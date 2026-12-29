@@ -42,7 +42,7 @@ os.environ.setdefault("ENGRAM_HOME", ENGRAM_HOME)
 
 if HOOK_DIR not in sys.path:
     sys.path.insert(0, HOOK_DIR)
-from _hooklib import resolve_runtime_dir, emit_context, write_route_ledger, prompt_fire_key
+from _hooklib import resolve_runtime_dir, emit_context, write_route_ledger, prompt_fire_key, whole_characters
 from _hooklib import DaemonRefusal, read_daemon_reply  # #5463
 from _hooklib import (
     append_shown_record, build_exclusion_resolver, in_context_drop_ids,
@@ -2642,12 +2642,16 @@ def query_fts_fallback(prompt: str, top_k: int = 10) -> "dict | DaemonRefusal | 
         if PROJECT_DIR not in sys.path:
             sys.path.insert(0, PROJECT_DIR)
         from engram_client import EngramClient
+        from engramd_client import cut_surface_args
         # #3767: hook class -- if another process is running the one-time DB
         # setup, EngramClient raises DbSetupLockBusy after ~2 s instead of
         # waiting minutes; the except below degrades to None (no surface this
         # prompt), the same as every other failure here.
         client = EngramClient(setup_wait="hook")
-        reply = client.call("engram_surface", {"query": prompt, "top_k": top_k, "semantic": False})
+        # #5297: never fits light; with the owner's embedding reads switched on (off by default, see
+        # engram_tool_reads.py), the cut keeps an owner request under MAX_REQUEST_BYTES.
+        args = cut_surface_args({"query": prompt, "top_k": top_k, "semantic": False})
+        reply = client.call("engram_surface", args)
         result, refusal = read_daemon_reply({"status": "ok", "result": reply})  # #5463
         return result if refusal is None else refusal
     except Exception:
@@ -4627,7 +4631,7 @@ def _main_impl():
     except (json.JSONDecodeError, EOFError):
         sys.exit(1)
 
-    prompt = hook_input.get("prompt", "").strip()
+    prompt = whole_characters(hook_input.get("prompt", "")).strip()  # #5462: a client can cut inside an emoji
     if not prompt or prompt.startswith("/") or prompt.startswith("!"):
         print(json.dumps({}))
         sys.exit(0)
@@ -4684,7 +4688,7 @@ def _main_impl():
                 _as_cfg["prev_response_tail_chars"],
             )
             if prev_tail:
-                embed_query = f"{prev_tail}\n\n{recall_query}"
+                embed_query = f"{whole_characters(prev_tail)}\n\n{recall_query}"
     except Exception as exc:
         # Any unexpected failure in gate logic must not break the hook.
         # Degrade to no-prepend (embed_query stays None). #3821: an unimportable owner client
@@ -5274,7 +5278,8 @@ def _main_impl():
     # Route ledger (#3458 A): one line per fire when the probe is live for
     # this session (opt-in by presence, fail-open -- see _hooklib). `query` is
     # the text sent to the daemon/FTS (the recall query; embed_query, when set,
-    # only widens the semantic side and is recorded separately).
+    # only widens the semantic side and is recorded separately). It is recorded
+    # whole: the daemon and the FTS fallback cut very long text (#5297).
     if not _recall_skipped:  # empty marker: no recall ran, nothing to record
         # #3821 (row 5): the ledger builds its own in-context resolver when the probe is live for
         # this session -- the same `_focused_ids` read, through the owner when the flag is ON

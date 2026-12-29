@@ -133,7 +133,7 @@ let _whatsNewInitialised = false;
 // because TIER2_MAX=1000 was hardcoded while production config had
 // tier2_max_nodes=4000). The default below is used only as a fallback
 // until /api/meta resolves. Tier-1 is retired (#1220); two tiers remain:
-// queryable (importance_score >= TIER2_MAX rank) vs faded.
+// the top TIER2_MAX by importance vs the rest (recall searches both).
 let TIER2_MAX = 10000;
 
 // ═══════════════════════════════════════════════════════════════════
@@ -274,7 +274,7 @@ function nodeRadius(d) {
 }
 
 // Compute memory tiers for current nodes based on importance_score ranking.
-// Two tiers: queryable (rank < TIER2_MAX) → tier 2, faded → tier 3.
+// Two tiers: importance rank < TIER2_MAX → tier 2, the rest → tier 3.
 // Tier-1 is retired (#1220).
 function computeTiers(nodes) {
   const current = nodes.filter(n => n.is_current).slice();
@@ -292,7 +292,7 @@ function computeTiers(nodes) {
 function nodeOpacity(d, tierMap) {
   if (!showTierOpacity) return 1.0;
   const tier = tierMap[d.id] || 3;
-  // Two tiers: queryable (2) → full opacity, faded (3) → dimmed.
+  // Two tiers: top by importance (2) → full opacity, the rest (3) → dimmed.
   // Tier-1 is retired (#1220).
   if (tier === 2) return 1.0;
   return 0.2;
@@ -615,7 +615,7 @@ const tooltip = document.getElementById('tooltip');
 function showTooltip(event, d) {
   const tierMap = computeTiers(rawData.nodes);
   const tier = tierMap[d.id] || 3;
-  const tierLabel = tier === 2 ? 'Tier 2 (searchable)' : 'Tier 3 (archive)';
+  const tierLabel = tier === 2 ? 'Tier 2 (top by importance)' : 'Tier 3 (the rest)';
   const tierColor = tier === 2 ? '#f0ad4e' : '#e05252';
 
   let lines = [`<b>${escHtml(d.id)}</b> <span style="color:#7788aa">${escHtml(NODE_STYLE[d.type]?.label || d.type)}</span>`];
@@ -967,7 +967,7 @@ function renderDetailBody(d) {
   if (d.importance_score != null || d.importance_base != null) {
     const tierMap = computeTiers(rawData.nodes);
     const tier = tierMap[d.id] || 3;
-    const tierLabel = tier === 2 ? 'Tier 2 (searchable)' : 'Tier 3 (archive)';
+    const tierLabel = tier === 2 ? 'Tier 2 (top by importance)' : 'Tier 3 (the rest)';
     const tierColor = tier === 2 ? '#f0ad4e' : '#e05252';
 
     body.insertAdjacentHTML('beforeend',
@@ -1634,8 +1634,8 @@ async function fetchGraph() {
     });
     sd.insertAdjacentHTML('beforeend',
       `<div style="margin-top:8px;padding-top:6px;border-top:1px solid #0f3460">
-        <div class="stat-row"><span class="k" style="color:#f0ad4e">Tier 2 (search)</span><span class="v">${tierCounts[2]}</span></div>
-        <div class="stat-row"><span class="k" style="color:#e05252">Tier 3 (archive)</span><span class="v">${tierCounts[3]}</span></div>
+        <div class="stat-row"><span class="k" style="color:#f0ad4e">Tier 2 (top by importance)</span><span class="v">${tierCounts[2]}</span></div>
+        <div class="stat-row"><span class="k" style="color:#e05252">Tier 3 (the rest)</span><span class="v">${tierCounts[3]}</span></div>
       </div>`
     );
 

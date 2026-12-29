@@ -12,9 +12,6 @@ Contract (stated by the spec, written before the implementation):
       sandbox literal (exempt, by file AND enclosing function) and the three parity
       files (viz config.py, config.json.example, graph.js), each of which must EQUAL
       DEFAULT_TIER2_MAX_NODES.
-  T3  with the tier A/B test enabled and no base ``tier2_max_nodes`` in config,
-      the A/B summary's ``base.tier2_max_nodes`` is DEFAULT_TIER2_MAX_NODES and
-      ``base.threshold`` equals ``_get_tier_threshold(conn, 2)``.
   T4  the viz literal equals ``engram_core.DEFAULT_TIER2_MAX_NODES``.
 """
 
@@ -223,25 +220,6 @@ def test_t2_parity_file_equals_constant(rel):
     assert values[0] == core.DEFAULT_TIER2_MAX_NODES, (
         f"{rel}: tier2 default literal is {values[0]}, "
         f"DEFAULT_TIER2_MAX_NODES is {core.DEFAULT_TIER2_MAX_NODES}")
-
-
-# ---------------------------------------------------------------------------
-# T3
-# ---------------------------------------------------------------------------
-
-def test_t3_ab_base_cap_is_the_default_and_threshold_matches():
-    core, qry = _fresh()
-    _no_key_memory(core, test={"enabled": True, "tier2_max_nodes": 2})
-    _insert_many(core, 1500, claim_prefix="ababmarker")
-    out = json.loads(qry._surface_impl(query="ababmarker", top_k=10, semantic=False))
-    ab = out["tier_ab"]
-    conn = core._get_db()
-    try:
-        expected = core._get_tier_threshold(conn, 2)
-    finally:
-        conn.close()
-    assert ab["base"]["tier2_max_nodes"] == core.DEFAULT_TIER2_MAX_NODES
-    assert ab["base"]["threshold"] == round(expected, 4)
 
 
 # ---------------------------------------------------------------------------

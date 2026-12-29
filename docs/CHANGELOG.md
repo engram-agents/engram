@@ -18,6 +18,18 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Added
 
+- The engramd owner now runs tool reads on two connections, each with its own lock, so a slow tool no longer holds up a
+  recall that is inside the limits it was measured at (part of #5297). Only the server settings
+  `engramd.tool_reads_via_owner` and `engramd.embedding_reads_via_owner` reach this; both stay off. An `engram_surface`
+  call inside the limits it was measured at runs on the first (`light`) connection; every other tool read runs on the
+  second (`heavy`). `engram_surface` waits at most 0.5 s for a connection and then answers `read_lane_busy`. The owner
+  no longer runs the slow Python similarity loop: without a usable vector index, `engram_surface` with semantic search
+  and the two embedding patterns of `engram_query_pattern` are refused as `vector_index_unavailable`, `engram_query`
+  searches by keywords and says so. `engram_surface` with `"semantic": false` needs no index; it runs on `heavy`, so
+  while a slow tool holds that connection it gets `read_lane_busy` after 0.5 s (before, it waited). Without an
+  embedding vector (embedder off or failing) recall is not refused for the index, it answers by keywords. A `light`
+  call that holds its connection over 0.5 s is logged at most once an hour per tool and counted in the ping reply
+  (`slow_light_holds`).
 - `engram_surface` can now run in the engramd owner (first part of unit S-3b of #2652, part of #5438). The setting is
   `engramd.embedding_reads_via_owner` in `config.json`; it is off unless the value is the boolean `true`, and it is
   independent of `engramd.tool_reads_via_owner`. With it on, the server checks that the owner serves this home's
@@ -58,6 +70,15 @@ with an `-alpha` suffix during the alpha phase.
   the saved focus sets (focus, unfocus, save, load, swap, delete set) run inside the engramd owner, in one
   transaction each, recorded in the owner's write ledger. With it off they behave as before [part of #2652]
   [addresses #5449].
+- `engramd.creates_via_owner` in `config.json` (default off): with it on, `engram_ask` creates its question and
+  `engram_goal_tension` its tension and `engram_add_conjecture` its conjecture inside the engramd owner, each in one
+  transaction, recorded in the owner's write ledger (first three tools of unit S-4.3 of #2652; the other
+  node-creating tools are not moved yet). The server computes the vector before the call and the owner
+  refuses one that is not of the node's text or not of the store's current embedding model; both refuse a vector
+  with no cosine distance (all zero, or a norm beyond float32); only an embedding model
+  with 384-value vectors works with the flag on, and the owner needs Python 3.12 or newer for it. If the write committed but the reply could not give the new id, it
+  says to search with `engram_query` before repeating the call. With the setting off these tools behave as before
+  [part of #5473].
 - `baton repo-list`, a read-only verb that prints the effective prefix-to-repo table and every refused agent repo
   row or file with the reason (part of #5354).
 - In the Antigravity bundle, the session-start text and the recall hints for each user turn are injected by a
@@ -86,6 +107,30 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Changed
 
+- The automatic hints, `engram_surface` and the nightly review search every current note (part of #5501). Before,
+  a graph with more searchable notes than `memory.tier2_max_nodes` (default 10,000) left its least important ones
+  out of the hints and out of `engram_reflect`'s scans for weakly grounded notes, single-source derivations and
+  same-source or uncited observations. The setting now hides nothing: it scales the importance part of the ranking
+  (unchanged), bounds the "queryable" counts (in the checkpoint and in `engram_reflect` alike) and orders
+  `engram_reflect`'s same-source list, and the checkpoint line says so. A graph under the limit sees the same hints. The `tier_ab`
+  report of `engram_surface`, the `ab_test_enabled` and `ab_test_tier2` fields of `engram_diagnose` and the
+  `memory.test` config block are gone; a config that still has the block loads as before and nothing reads it. The graph viewer labels its two tiers
+  "top by importance" and "the rest" instead of "searchable" and "archive". The review's report shows only a few entries
+  per list, so old notes appear there only when few others outrank them: weakly grounded, single-source and uncited
+  nodes are listed most important first, and same-source sources with a note at or above the floor first. The
+  single-source and same-source totals count every one; the weakly grounded and uncited totals stop at 10 and 15.
+
+- The recall of a very long prompt searches only its beginning. The recall daemon and the prompt hook's keyword
+  fallback cut the search text to at most 64,000 characters and 130,362 bytes of arguments. Text in a script such as
+  Chinese or Cyrillic reaches the byte limit first, at about 21,700 characters, or at about 10,600 when the end of the
+  previous reply is searched with it (the text is then sent twice). Words after the cut do not take part in the
+  recall. The daemon logs the lengths, not the text. This applies with every setting. With
+  `engramd.embedding_reads_via_owner` on, the daemon's call for such a prompt now fits the owner's `light` connection;
+  the keyword fallback, where it runs, still uses `heavy`. `engram_query` and direct `engram_surface` calls are not cut
+  (part of #5297).
+- `engram_embedding_cluster` compares its nodes in one similarity matrix instead of one cosine call per pair, so
+  large inputs are much faster. Pairs within 1e-9 of the threshold are still decided by the old per-pair
+  calculation, so the clusters are unchanged (part of #5297).
 - Counting uncited observations is faster. `engram_diagnose` and `engram_reflect` now look up the citing
   derivation or theory with a join, which took seconds on a store of about 20,000 nodes and now takes
   milliseconds. The counts and the reflect list are identical to before (part of #5325).
@@ -144,7 +189,7 @@ with an `-alpha` suffix during the alpha phase.
   `engram_surface`, `engram_sign` and `engram_cascade_frontier` are not part of this change. Three more read tools stay
   on the server: `engram_scan_emergence` (a pure-Python loop that the owner's statement deadline cannot stop; its
   loop is bounded on dev now, and the tool joins the owner route in its own unit, tracked in #5323),
-  `engram_embedding_cluster` (the same kind of loop; it joins after its loop uses the one-pass similarity matrix) and
+  `engram_embedding_cluster` (it now uses the one-pass similarity matrix, and joins the owner route in a later unit) and
   `engram_diagnose` (it is not a pure store read: it starts a `git ls-files` subprocess when the data home is a git repository, and reads inputs of the calling process; issue 5297). Because the setting name
   ends in `_via_owner`, the SessionStart owner launcher starts an owner when it is on.
 - A person named in a prompt (by name, or by an alias of 3 or more characters, or of 2 Chinese, Japanese or Korean characters, that is not an everyday word) now gets
@@ -165,6 +210,12 @@ with an `-alpha` suffix during the alpha phase.
   still decide, and the refusal now says how to go on. The `dag_violations` count of `engram_diagnose` and the warning
   at startup use the same rule. `engram_add_edge`, `engram_retype_edge` and `engram-surgical` still compare the stamps,
   so after a clock step the two reports can name an edge that one of these accepted (part of #4019).
+- Missing embeddings are repaired again after a hook starts first (#5474). The session-start hook took the repair
+  lease and exited, so a server started in the next ten minutes skipped the repair for its whole life. A hook now
+  only counts what is missing and takes no lease, and it no longer imports the embedding model for this. The recall
+  hook no longer marks the store `embedder-unavailable` for its own setting. A process that would repair the store
+  itself and meets a fresh lease now waits until the lease is old or gone, and then repairs what is missing. It gives
+  up after three failed tries.
 - `check_stubbed_signatures.py` no longer takes a `def` line that only moved its indentation for a changed signature,
   which could select every test file that names the module. A signature written over several lines, a move to or from
   column 0, and a `def` line that the diff removes and adds at the same indentation in one hunk still count. The same
@@ -220,6 +271,13 @@ with an `-alpha` suffix during the alpha phase.
   before in a different order.
 - The deference Stop hook ends quietly when its input is JSON but not an object, or is nested too deeply to parse.
   Before, it ended with a traceback and exit code 1. No harness is known to send such input (#5451).
+- A prompt that holds half an emoji, as a client sends when it cuts a text inside a character, gets its recall again
+  (#5462). The recall hook ended with an error and printed nothing for that turn. It now reads each half as U+FFFD, in
+  the prompt and in the part of the last reply that it adds to the search.
+- A long prompt of common words repeated as separate words no longer stalls recall: the keyword search that is used
+  when no distinctive keyword is found now sends each word once, and is skipped above 2,000 different words (the
+  search by meaning still runs where embeddings are available). For prompts with repeated words, keyword hits get
+  a lower score and can change order, so the memories recall returns can change (part of #5477).
 
 ## [v0.5.8] - 2026-12-12
 

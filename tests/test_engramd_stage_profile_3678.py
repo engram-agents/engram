@@ -591,6 +591,14 @@ def _is_read_line(line):
     return any(x[0] == "read_handler" for x in json.loads(line)["records"])
 
 
+def _read_lines_by_entry(lines):
+    """Indexes of the read records' lines, in entry-time order (#5497). Line order
+    is not call order, because a record is written after its reply. With all
+    records there, the record of measured call k stands at place `warmup + k`."""
+    return sorted((i for i, x in enumerate(lines) if _is_read_line(x)),
+                  key=lambda i: json.loads(lines[i])["entry"])
+
+
 class _RecordsView:
     """Stands in for the records path: `_read_records` sees what `show` returns,
     given the number of this read (1-based) and the complete lines on disk."""
@@ -665,50 +673,80 @@ def test_a_late_ping_record_and_a_late_last_record_do_not_shift_the_pairing(tool
 
 
 @requires_linux_owner
+@pytest.mark.parametrize("late", [False, True], ids=["as-written", "call-0-line-late"])
 @pytest.mark.parametrize("shift,named", [(-100.0, 0), (100.0, 2)], ids=["before-the-call", "after-the-call"])
-def test_a_record_that_does_not_belong_to_its_call_raises(tool, store, monkeypatch, shift, named):
+def test_a_record_that_does_not_belong_to_its_call_raises(tool, store, monkeypatch, shift, named, late):
     """The own time of the record of measured call 2 is moved. Records are taken
     by entry time, so a record moved back leaves call 0 with a warm-up record,
     and one moved ahead leaves call 2 with the record of call 3. Mutation: drop
     the ownership check, check only the first call, or check only one end of
-    [t0, t1] -> red."""
+    [t0, t1] -> red.
+
+    `late` puts the line of call 0 after those of calls 1 and 2 (#5497).
+    Mutation: choose the moved record by line order -> the late case with the
+    shift ahead is red (the late case with the shift back stays green: the record
+    then moved is call 0's, and call 0 is the call it names)."""
     n, warmup, bad = 5, 2, 2
+    stood_late = []
 
     def show(read, lines):
-        out, seen = [], 0
-        for line in lines:
-            if _is_read_line(line):
-                if seen == warmup + bad:
-                    rec = json.loads(line)
-                    rec["spawn"] += shift
-                    rec["entry"] += shift
-                    line = json.dumps(rec)
-                seen += 1
-            out.append(line)
+        at = _read_lines_by_entry(lines)
+        if len(at) <= warmup + bad:
+            return lines
+        # "exit" is never moved below, so it names a record in the final view.
+        calls = [json.loads(lines[i])["exit"] for i in at[warmup:warmup + 3]]
+        out = list(lines)
+        if late:
+            first, last = at[warmup], max(at[warmup + 1], at[warmup + 2])
+            if first < last:
+                out.insert(last, out.pop(first))
+        chosen = _read_lines_by_entry(out)[warmup + bad]
+        rec = json.loads(out[chosen])
+        rec["spawn"] += shift
+        rec["entry"] += shift
+        out[chosen] = json.dumps(rec)
+        view = [json.loads(x)["exit"] for x in out if _is_read_line(x)]
+        stood_late.append(view.index(calls[0]) > max(view.index(calls[1]), view.index(calls[2])))
         return out
 
     _serve_view(tool, monkeypatch, show)
     with pytest.raises(RuntimeError, match=rf"record of call {named} does not belong"):
         tool.profile(n=n, home=store, warmup=warmup, unwrapped=False)
+    if late:
+        assert stood_late and stood_late[-1], "the line of call 0 was not late, so this case checked nothing"
 
 
 @requires_linux_owner
-def test_two_records_written_in_the_other_order_are_paired_right(tool, store, monkeypatch):
-    """The lines of measured calls 1 and 2 stand swapped in the file.
+@pytest.mark.parametrize("prewritten", [False, True], ids=["as-written", "already-swapped"])
+def test_two_records_written_in_the_other_order_are_paired_right(tool, store, monkeypatch, prewritten):
+    """The line of measured call 2 stands before that of call 1.
+    `already-swapped`: the file has them so before this test arranges it (#5497).
     Mutation: take the records in file order -> the ownership check raises -> red."""
     n, warmup = 5, 2
-    swapped = []
+    arrived_swapped, swapped = [], []
 
     def show(read, lines):
-        at = [i for i, x in enumerate(lines) if _is_read_line(x)]
-        if len(at) >= warmup + n:
+        if len(_read_lines_by_entry(lines)) < warmup + n:
+            return lines
+        if prewritten:  # stand in for an owner that wrote call 2 first
+            at = _read_lines_by_entry(lines)
             a, b = at[warmup + 1], at[warmup + 2]
+            if a < b:
+                lines[a], lines[b] = lines[b], lines[a]
+        arrived = _read_lines_by_entry(lines)
+        arrived_swapped.append(arrived[warmup + 2] < arrived[warmup + 1])
+        at = _read_lines_by_entry(lines)
+        a, b = at[warmup + 1], at[warmup + 2]  # the lines of calls 1 and 2
+        if a < b:
             lines[a], lines[b] = lines[b], lines[a]
-            swapped.append(json.loads(lines[a])["entry"] > json.loads(lines[b])["entry"])
+        first, second = sorted((a, b))
+        swapped.append(json.loads(lines[first])["entry"] > json.loads(lines[second])["entry"])
         return lines
 
     _serve_view(tool, monkeypatch, show)
     assert tool.profile(n=n, home=store, warmup=warmup, unwrapped=False)["n"] == n
+    if prewritten:
+        assert arrived_swapped and arrived_swapped[-1], "the lines were not already swapped"
     assert swapped and swapped[-1], "the two lines were not in the other order, so this test checked nothing"
 
 

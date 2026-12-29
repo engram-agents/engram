@@ -5,9 +5,9 @@ engram_focus_sets, engram_list.
 NOT moved (they stay on the server, asserted absent from the owner): engram_query_pattern (two of its
 patterns embed text and the owner has no embedder; it moves with S-3b), engram_surface, engram_sign,
 engram_cascade_frontier, and three tools the design seat and the merge seat took out of S-3a on 12-18:
-engram_scan_emergence and engram_embedding_cluster (each a pure-Python pairwise cosine loop that the owner's
+engram_scan_emergence and engram_embedding_cluster (each computes pairwise cosine similarity, which the owner's
 statement deadline cannot stop, holding the single tool-read lock for its whole run; scan_emergence is issue 5323,
-embedding_cluster joins after its loop uses the one-pass similarity matrix) and engram_diagnose (not a pure store
+embedding_cluster uses the one-pass similarity matrix and has not joined yet) and engram_diagnose (not a pure store
 read: it starts a git subprocess and reads the calling process's inputs; issue 5297 ruling). One parametrised
 exclusion guard pins the three.
 
@@ -78,8 +78,8 @@ TOOLS = {
 }
 # Registered nowhere in the owner (asserted absent from its method table). engram_query_pattern leaves S-3a
 # whole (two patterns embed text); engram_sign and engram_cascade_frontier read the calling process's environment or
-# ask the owner. The EXCLUDED three stay server-side, exactly as on dev: scan_emergence and embedding_cluster are
-# pure-Python cosine loops the owner's statement deadline cannot stop, diagnose is not a pure store read (it starts a
+# ask the owner. The EXCLUDED three stay server-side, exactly as on dev: scan_emergence and embedding_cluster
+# compute pairwise similarity, which the owner's statement deadline cannot stop, diagnose is not a pure store read (it starts a
 # git subprocess and reads the calling process's inputs). All of them are untouched controls.
 EXCLUDED = ("engram_scan_emergence", "engram_embedding_cluster", "engram_diagnose")
 CONTROLS = ("engram_query_pattern", "engram_surface", "engram_sign", "engram_cascade_frontier") + EXCLUDED
@@ -480,7 +480,7 @@ def _same_reply(tool, a, b):
 @pytest.mark.parametrize("tool", EXCLUDED)
 def test_3a_exclusion_guard_an_excluded_tool_is_served_server_side_and_never_reaches_the_owner(fx, monkeypatch, tool):
     """Cell 3a (EXCLUSION GUARD, design seat rulings 12-18; merge seat's ruling on diagnose). `engram_scan_emergence`,
-    `engram_embedding_cluster` and `engram_diagnose` are NOT S-3a tools: the first two are pure-Python cosine loops
+    `engram_embedding_cluster` and `engram_diagnose` are NOT S-3a tools: the first two compute pairwise similarity, which
     the owner's statement deadline cannot stop, diagnose is not a pure store read (a git subprocess, the calling process's inputs). With
     the flag ON and an owner up, a call to any of them
       (a) runs dev's body IN THIS PROCESS (a spy on the dev body path sees exactly one call) and the reply equals the
@@ -1167,7 +1167,7 @@ def test_a_body_closing_the_lent_connection_closes_nothing_for_real(fx, monkeypa
         for _ in range(3):
             assert normalise(tool, fx.call(tool, payload)) == normalise(tool, off)
         monkeypatch.setattr(fx.core.LentConnection, "close", real_close)
-        conn = o._tool_read_conn
+        conn = o._heavy.conn
         assert conn is not None
         assert conn.execute("SELECT count(*) FROM nodes").fetchone()[0] > 0  # still open
     assert len(closes) >= 3, f"{tool}: the cell saw {len(closes)} closes on the lent connection over three calls"
@@ -1183,15 +1183,15 @@ def test_the_tool_read_connection_is_lazy_dedicated_and_closed_at_stop(fx):
     o = fx.eo.EngramdOwner(fx.home)
     o.start(install_signal_handlers=False)
     try:
-        assert o._tool_read_conn is None
+        assert o._heavy.conn is None
         res = fx.ec.read("engram_list_focused", {}, timeout=10.0, socket_path=o.socket_path)
         assert isinstance(res, fx.ec.Ok)
-        conn = o._tool_read_conn
+        conn = o._heavy.conn
         assert conn is not None and conn is not o._owner_conn and conn is not o._client_read_conn
         assert conn.row_factory is sqlite3.Row
     finally:
         o.stop()
-    assert o._tool_read_conn is None
+    assert o._heavy.conn is None
     with pytest.raises(sqlite3.ProgrammingError):
         conn.execute("SELECT 1")
 
@@ -1205,7 +1205,7 @@ def test_the_tool_read_connection_is_parked_not_closed_on_a_displaced_substrate(
     keep_before = len(fx.eo._DISPLACED_CONNECTIONS_KEEPALIVE)
     res = fx.ec.read("engram_focus_sets", {}, timeout=10.0, socket_path=o.socket_path)
     assert isinstance(res, fx.ec.Ok)
-    conn = o._tool_read_conn
+    conn = o._heavy.conn
     o._displaced = True
     try:
         o.stop()
@@ -1229,7 +1229,7 @@ def test_a_request_after_stop_is_not_served_and_opens_nothing(fx):
     o.stop()
     out = o._handle_tool_read("engram_list_focused", {}, time.monotonic() + 5.0)
     assert out["status"] == "rejected" and out["reason"] == "owner_stopping", out
-    assert o._tool_read_conn is None
+    assert o._heavy.conn is None
 
 
 # ===================================================================================================== controls

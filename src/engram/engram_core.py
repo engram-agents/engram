@@ -30,10 +30,12 @@ import re
 import signal
 import socket
 import sqlite3
+import string
 import subprocess
 import sys
 import textwrap
 import threading
+import types
 import time
 import uuid as _uuid
 from datetime import date, datetime, timedelta, timezone
@@ -748,8 +750,8 @@ _embedder = EmbeddingManager()
 
 DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 
-# The one shipped default of memory.tier2_max_nodes (#3058): the auto-surface importance
-# floor. Defined in engram_restamp (imported above; it cannot import
+# The one shipped default of memory.tier2_max_nodes (#3058): the importance floor that
+# sets the ranking scale, the "queryable" count and the order of reflect's same-source list. Defined in engram_restamp (imported above; it cannot import
 # this module), re-exported here; every reader of the default uses this name.
 DEFAULT_TIER2_MAX_NODES = _restamp.DEFAULT_TIER2_MAX_NODES
 
@@ -5866,6 +5868,21 @@ def _apply_embedding_restore_state(conn: sqlite3.Connection, null_count: int) ->
     return False
 
 
+def _record_embedding_restore_state_for_hook(conn: sqlite3.Connection, null_count: int) -> None:
+    """A hook's share of the restore check (#5474): record what is missing, nothing more. A hook ends within
+    seconds, so it never loads the model, starts a thread or takes the lease: a lease left by a process that is
+    gone stops every later process for _REGENERATION_LEASE_STALENESS_SECONDS. A row that already says
+    `embedder-unavailable`, `per-node-failures` or `write-embed-failed` is left as it is: a hook cannot know better,
+    and a running server clears the last one by its first words (`_maybe_clear_write_embed_failed_flag`)."""
+    if null_count > 0:
+        _set_embedding_restore_flag(
+            conn, null_count=null_count, cause="regeneration-pending", respect_lease=True,
+            keep_exact_cause=True,
+        )
+    else:
+        _clear_embedding_restore_flag(conn, respect_lease=True)
+
+
 def _record_restore_detection_failed(conn: sqlite3.Connection, error_class: str) -> None:
     """Best-effort: the durable `detection-failed: <class>` restore flag (null_count=-1 is a SENTINEL, the real
     count is unknown, never zero), so the hooks surface "restore state unknown" instead of silence. Never raises
@@ -5883,7 +5900,8 @@ def _run_db_one_time_setup(
     outcome: "dict | None" = None,
     *,
     via_owner_conn: bool = False,
-) -> bool:
+    setup_wait: str = SETUP_WAIT_SERVER,
+) -> "bool | str":
     """Run the one-shot backfill/migration/DAG-check block for `conn`.
 
     S-2 (#2652): `outcome`, when a dict, is filled as `{"backup": "ok" | "<error text>",
@@ -5912,16 +5930,16 @@ def _run_db_one_time_setup(
     unmarked so the next _get_db() call retries the whole block
     (guard-after-success, not guard-after-attempt).
 
-    Returns: True iff the caller must start the async embedding
-    restore-completeness regeneration thread (#3075 C5 round 2) AFTER
-    releasing _db_setup_lock AND the setup lock directory -- see the
-    "Restore-completeness check" block below and _run_embedding_restore_regeneration's own docstring. False in
-    every other case (no NULL embeddings, or the embedder is unavailable --
-    that last case is handled synchronously, in-line, before this function
-    returns; #345 PR2 retired the separate "disabled by config" case, which
-    used to also return False here). The caller (_get_db()) MUST NOT
-    start that thread while still holding _db_setup_lock -- doing so is
-    exactly the round-1 defect this round fixes.
+    Returns, for the embedding restore check (#3075 C5 round 2, #5474):
+    True -- the caller must start the regeneration thread;
+    _RESTORE_WAIT_FOR_LEASE -- another process holds a fresh lease, so the
+    caller must start the thread that waits and looks again;
+    False -- nothing to start (no NULL embeddings, no embedder, or
+    `setup_wait` is the hook class, which only records the count).
+    Either thread starts only AFTER the caller has released _db_setup_lock
+    AND the setup lock directory: starting it while they are held is
+    exactly the round-1 defect of #3075. See the "Restore-completeness
+    check" block below.
     """
     # Local import (matches this file's established pattern of function-local
     # `import sys` — see e.g. lines 174/779/833). Unconditional at the top of
@@ -6496,6 +6514,8 @@ def _run_db_one_time_setup(
         # being fresh, only on the underlying writes being atomic, which
         # they now are unconditionally. See _set_embedding_restore_flag's
         # own `respect_lease` docstring for the full rationale.
+        # #5474: the same pre-check also picks what a non-hook process does
+        # next: with a fresh lease it waits and looks again.
         if via_owner_conn:
             # S-2 (#2652, design ruling of 2026-12-11): the OWNER runs the count only. It never imports
             # the embedding model (`_embedder.is_available()` imports sentence_transformers), never
@@ -6504,7 +6524,13 @@ def _run_db_one_time_setup(
             # `outcome["null_embeddings"]`). Row 10 stays direct.
             if outcome is not None:
                 outcome["null_embeddings"] = _count_missing_embeddings(conn)
-        elif not _fresh_regeneration_lease_held(conn):
+        elif setup_wait == SETUP_WAIT_HOOK:
+            # #5474: a hook only counts. A fresh lease means nothing at all is written.
+            if not _fresh_regeneration_lease_held(conn):
+                _record_embedding_restore_state_for_hook(conn, _count_missing_embeddings(conn))
+        elif _fresh_regeneration_lease_held(conn):
+            _needs_async_embedding_regen = _RESTORE_WAIT_FOR_LEASE  # #5474: look again later
+        else:
             _needs_async_embedding_regen = _apply_embedding_restore_state(
                 conn, _count_missing_embeddings(conn)
             )
@@ -8017,16 +8043,21 @@ def _decide_setup_beside_owner(setup_wait: str) -> "tuple[str, dict | None]":
     return "answered", answer
 
 
-def _restore_state_from_owner_answer(conn: sqlite3.Connection, answer: dict) -> bool:
+def _restore_state_from_owner_answer(
+    conn: sqlite3.Connection, answer: dict, outcome: "dict | None" = None,
+) -> bool:
     """The restore-completeness work for a store the OWNER set up, on THIS server's own connection, after the decision and
     with no lock held, in today's order: lease check, then `_apply_embedding_restore_state` with the owner's count
     (returns whether the regeneration thread is needed). The owner reports `null_embeddings` (an int) or, when its
     count failed, `null_embeddings_error` (a class name) and no count; a missing count is written as the same
-    `detection-failed: <class>` flag the direct handler writes. Never raises, as the direct block."""
+    `detection-failed: <class>` flag the direct handler writes. A fresh lease sets `outcome["restore_lease_wait"]`,
+    so that the caller starts the thread that looks again (#5474). Never raises, as the direct block."""
     try:
         count = answer.get("null_embeddings")
         if isinstance(count, int) and not isinstance(count, bool):
             if _fresh_regeneration_lease_held(conn):
+                if outcome is not None:
+                    outcome["restore_lease_wait"] = True
                 return False
             return _apply_embedding_restore_state(conn, count)
         name = answer.get("null_embeddings_error")
@@ -8140,6 +8171,27 @@ def vectors_lent() -> bool:
     return _LENT_VECTORS.get() is not None
 
 
+# #5297 (U4): in the owner a search never falls back to the pure-Python cosine loop, which no statement deadline
+# can stop. Same ContextVar rules as `lend_connection`: token reset in `finally`, nests, not inherited by another
+# thread. With nothing set, `_semantic_search` is as it was.
+_NO_PYTHON_VECTOR_LOOP: "contextvars.ContextVar[Optional[types.SimpleNamespace]]" = contextvars.ContextVar(
+    "engram_no_python_vector_loop", default=None
+)
+
+
+@contextlib.contextmanager
+def forbid_python_vector_loop():
+    """Inside this block, in this context only, a `_semantic_search` that would start the Python cosine loop raises
+    `SemanticSearchNotRun("vector_index_unavailable")`, `strict` or not. Yields the state: its `refused` is True
+    once that has happened, so a caller sees it even where the exception was caught on the way."""
+    state = types.SimpleNamespace(refused=False)
+    token = _NO_PYTHON_VECTOR_LOOP.set(state)
+    try:
+        yield state
+    finally:
+        _NO_PYTHON_VECTOR_LOOP.reset(token)
+
+
 # ---------------------------------------------------------------------------
 # The owner-write context (#5437, part of #2652)
 # ---------------------------------------------------------------------------
@@ -8151,6 +8203,12 @@ _OWNER_WRITE: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar(
     "engram_owner_write_post_commit", default=None
 )
 POST_COMMIT_SLOT = "$post"
+
+
+def in_owner_write() -> bool:
+    """True while the engramd owner runs a tool body: the body's transaction is the owner's to commit and to read
+    back."""
+    return _OWNER_WRITE.get() is not None
 
 
 @contextlib.contextmanager
@@ -8565,6 +8623,11 @@ def _get_db(setup_wait: "str | None" = None) -> sqlite3.Connection:
     resolves to this process's default caller class
     (`_set_process_setup_wait`, set by `EngramClient(setup_wait=...)`), else
     SETUP_WAIT_SERVER; an explicit argument wins over the process default.
+
+    #5474: the class also decides the embedding restore check. A hook only
+    records the count of missing embeddings. Any other process starts the
+    repair thread, or, when another process holds a fresh lease, a thread
+    that waits for it and looks again.
     """
     # #5297 (S-3a, D2): a lent connection (`lend_connection`) is returned as is, before anything else.
     _lent_provider = _LENT_PROVIDER.get()
@@ -8690,6 +8753,7 @@ def _get_db(setup_wait: "str | None" = None) -> sqlite3.Connection:
             return False
 
     _needs_async_embedding_regen = False
+    _restore_outcome: dict = {}
     if resolved_db_path not in _db_setup_done_paths or not _schema_present():
         # S-2 (#2652): flag ON, decide ONCE, before either setup lock is taken, whether this process runs the
         # setup itself ("direct": the block below, unchanged) or the live owner does (_decide_setup_beside_owner).
@@ -8706,7 +8770,9 @@ def _get_db(setup_wait: "str | None" = None) -> sqlite3.Connection:
                 raise
         if _route == "answered":
             _db_setup_done_paths.add(resolved_db_path)
-            _needs_async_embedding_regen = _restore_state_from_owner_answer(conn, _owner_answer)
+            _needs_async_embedding_regen = _restore_state_from_owner_answer(
+                conn, _owner_answer, _restore_outcome,
+            )
         elif _route == "direct":
             with _db_setup_lock:
                 if resolved_db_path not in _db_setup_done_paths or not _schema_present():
@@ -8724,7 +8790,9 @@ def _get_db(setup_wait: "str | None" = None) -> sqlite3.Connection:
                             pass
                         raise
                     try:
-                        _needs_async_embedding_regen = _run_db_one_time_setup(conn)
+                        # The class is passed only for a hook; every other class is the default.
+                        _class_arg = {"setup_wait": setup_wait} if setup_wait == SETUP_WAIT_HOOK else {}
+                        _needs_async_embedding_regen = _run_db_one_time_setup(conn, **_class_arg)
                     finally:
                         _release_db_setup_lock(_setup_fd)
                     _db_setup_done_paths.add(resolved_db_path)
@@ -8736,7 +8804,10 @@ def _get_db(setup_wait: "str | None" = None) -> sqlite3.Connection:
     # other concurrent session's DB access for the pass's full duration on a
     # real restore. Mirrors server.py's #276 _prewarm_embeddings shape (a
     # daemon thread started at the end of startup, off the main thread).
-    if _needs_async_embedding_regen:
+    # #5474: the thread that waits for another process's lease starts here too.
+    if _restore_outcome.get("restore_lease_wait") or _needs_async_embedding_regen == _RESTORE_WAIT_FOR_LEASE:
+        _start_restore_lease_wait(resolved_db_path)
+    elif _needs_async_embedding_regen:
         threading.Thread(
             target=_run_embedding_restore_regeneration,
             args=(resolved_db_path,),
@@ -9094,7 +9165,8 @@ def _sanitize_fts_query(text: str, conn: sqlite3.Connection | None = None) -> Op
     bootstrap), falls back to the legacy whitespace-split + AND behavior so
     callers without DB access still get a valid (if weak) query.
 
-    Returns None if no valid keywords remain (caller should skip FTS).
+    Returns None if no valid keywords remain (caller should skip FTS). Through
+    the fallback, None also means "too many different words".
     """
     if conn is None:
         return _sanitize_fts_query_legacy(text)  # preserved as a fallback
@@ -9130,16 +9202,45 @@ def _sanitize_fts_query(text: str, conn: sqlite3.Connection | None = None) -> Op
     return " OR ".join(pairs)
 
 
+# The keyword fallback ANDs its words, so a hit needs one memory that contains all
+# of them. A text with more distinct words than this gets no keyword search.
+FTS_FALLBACK_MAX_TERMS = 2000
+
+# The characters stripped from a word's ends when the keyword fallback compares
+# words. FTS5's unicode61 must treat each one as a separator, so this is a fixed
+# list: not every Unicode punctuation or symbol character is one.
+FTS_WORD_EDGE_CHARS = string.punctuation + (
+    "\u201c\u201d\u201e\u2018\u2019\u201a"  # curly double and single quotes, low-9 forms
+    "\u00ab\u00bb\u2039\u203a"              # angle quotes, double and single
+    "\u2013\u2014\u2026\u2022"              # en dash, em dash, ellipsis, bullet
+    "\u00a1\u00bf"                          # inverted exclamation and question marks
+)
+
+
 def _sanitize_fts_query_legacy(text: str) -> Optional[str]:
     """Legacy whitespace-split + AND behavior. Kept as fallback for callers
-    without DB access (tests, bootstrap, or engram_idf errors)."""
-    tokens = text.split()
-    quoted = []
-    for t in tokens:
+    without DB access (tests, bootstrap, or engram_idf errors).
+
+    Each word is sent once, in first-seen order and spelling. Two tokens are
+    the same word when they match after dropping `"`, stripping
+    FTS_WORD_EDGE_CHARS from both ends and then lowercasing what is left, only if
+    it is ASCII: FTS5's case table is older than Python's, so lower() can merge
+    two words that FTS5 keeps apart. Returns None for no words, or for more than
+    FTS_FALLBACK_MAX_TERMS distinct words."""
+    terms: dict[str, str] = {}
+    for t in text.split():
         cleaned = t.replace('"', '')
-        if cleaned:
-            quoted.append(f'"{cleaned}"')
-    return ' '.join(quoted) if quoted else None
+        if not cleaned:
+            continue
+        key = cleaned.strip(FTS_WORD_EDGE_CHARS)
+        if key.isascii():
+            key = key.lower()
+        if key in terms:
+            continue
+        terms[key] = f'"{cleaned}"'
+        if len(terms) > FTS_FALLBACK_MAX_TERMS:
+            return None
+    return ' '.join(terms.values()) if terms else None
 
 
 def _get_memory_config() -> dict:
@@ -9315,13 +9416,11 @@ def _importance_base_for_node(
 # the ONE definition of "not searchable" (Lei 2026-10-08, tracker #2005 §4).
 # Node types in that set are reached by TRAVERSAL (cites edges, engram_inspect,
 # engram_get_subgraph, engram_list), never by SEARCH (FTS or semantic), and they
-# do not consume tier-2 slots -- the tier budget exists purely for search
-# efficiency. Do NOT hand-write ``type != 'evidence'`` elsewhere.
+# do not consume tier-2 slots -- the budget counts searchable nodes only.
+# Do NOT hand-write ``type != 'evidence'`` elsewhere.
 
 
-def _get_tier_threshold(
-    conn: sqlite3.Connection, tier: int, max_nodes: Optional[int] = None
-) -> float:
+def _get_tier_threshold(conn: sqlite3.Connection, tier: int) -> float:
     """Compute the importance_score threshold for a visibility tier.
 
     Instead of a fixed threshold, we compute dynamically based on target
@@ -9331,33 +9430,28 @@ def _get_tier_threshold(
     Tier 1 (working memory): RETIRED — tier1_max_nodes config key removed.
                              Callers use tier=2 instead.
     Tier 2 (queryable): the importance floor such that about tier2_max_nodes
-                        searchable nodes sit at or above it; nodes below it
-                        count as "faded" (nothing marks, moves or decays them
-                        because of the cap). Callers: _search_nodes (the
-                        auto-surface FILTERS by it), _get_min_queryable_importance,
-                        checkpoint's tier counts, _reflect_impl's scan gate,
-                        _compute_recall_set_continuity, engram_stats (stats and
-                        diagnose) and the server.py shim. engram_query reads the
-                        floor (normalisation anchor and the below_tier_floor
-                        marker) but does NOT filter by it: since #3058 it
-                        searches every current node.
+                        searchable nodes sit at or above it. It hides nothing
+                        (#5501): the auto-surface, engram_query and reflect
+                        read every current node, and nothing marks, moves or
+                        decays a node because of the cap. The floor sets the
+                        ranking scale (_get_min_queryable_importance) and
+                        engram_query's below_tier_floor marker, orders reflect's
+                        same-source list (sources at or above it first), bounds
+                        the "queryable" counts (checkpoint, reflect, stats,
+                        diagnose)
+                        and _compute_recall_set_continuity's set.
     Tier 3 (total): no threshold, everything visible
 
     Only the SEARCHABLE population (_searchable_where_sql: current and not a
     SEARCH_EXCLUDED_TYPES type, i.e. evidence today) is counted and ranked --
     excluded types neither consume tier-2 slots nor shift the cutoff.
-
-    max_nodes: optional cap override (default: config ``tier2_max_nodes``).
-    The engram_surface tier A/B comparison passes its test cap here instead
-    of re-implementing this logic.
     """
     if tier >= 3:
         return 0.0  # no filter
 
-    if max_nodes is None:
-        mem = _get_memory_config()
-        # Tier 1 is retired; fall through to tier-2 handling for any legacy callers.
-        max_nodes = mem.get("tier2_max_nodes", DEFAULT_TIER2_MAX_NODES)
+    mem = _get_memory_config()
+    # Tier 1 is retired; fall through to tier-2 handling for any legacy callers.
+    max_nodes = mem.get("tier2_max_nodes", DEFAULT_TIER2_MAX_NODES)
 
     # Count active current searchable nodes
     total = conn.execute(
@@ -9383,7 +9477,7 @@ def _compute_recall_set_continuity(conn: sqlite3.Connection, checkpoint_mode: st
     """Compute the Recall-Set Continuity metric (v1) for the current checkpoint.
 
     Recall-Set Continuity = Jaccard similarity J(A,B) = |A∩B| / |A∪B| between
-    the active-recallable (tier1+tier2 / "searchable") node-ID set at this
+    the at-or-above-the-floor (tier1+tier2 / "queryable") node-ID set at this
     checkpoint (B, the "current" set) and the set stored at the
     immediately-prior diagnostic_history row (A, the "prior" set). Tier1 is
     a verified strict subset of tier2 (see _get_tier_threshold — tier1's
@@ -9853,20 +9947,29 @@ def _embedding_text_for_node(conn: sqlite3.Connection, node_id: str) -> str:
     if not row:
         return ""
 
-    if row["type"] == "evidence":
-        base = row["source_title"] or ""
-    elif row["type"] == "prediction":
-        base = row["predicted_event"] or row["claim"] or ""
-    elif row["type"] == "feeling_report":
-        base = (row["claim"] or "").removeprefix(_FEELING_REPORT_HEDGE_PREFIX)
+    return _embedding_text_from_fields(
+        row["type"], row["claim"], row["recall_summary"], row["recall_keywords"],
+        source_title=row["source_title"], predicted_event=row["predicted_event"])
+
+
+def _embedding_text_from_fields(node_type: str, claim, recall_summary=None, recall_keywords=None, *,
+                                source_title=None, predicted_event=None) -> str:
+    """The one rule for the text a node's vector is made from, over the node's fields. `_embedding_text_for_node`
+    applies it to a stored row; a caller that has no row yet (the server, before an owner create) applies it to the
+    values the row will hold. `recall_keywords` is the stored JSON string."""
+    if node_type == "evidence":
+        base = source_title or ""
+    elif node_type == "prediction":
+        base = predicted_event or claim or ""
+    elif node_type == "feeling_report":
+        base = (claim or "").removeprefix(_FEELING_REPORT_HEDGE_PREFIX)
     else:
-        base = row["claim"] or ""
+        base = claim or ""
 
-    summary = row["recall_summary"]
-    if summary:
-        base = f"{base}\n{summary}" if base else summary
+    if recall_summary:
+        base = f"{base}\n{recall_summary}" if base else recall_summary
 
-    keywords = _reflect_keywords(row)
+    keywords = _reflect_keywords({"recall_keywords": recall_keywords})
     if keywords:
         keywords_str = " ".join(str(kw) for kw in keywords if kw)
         if keywords_str:
@@ -10383,6 +10486,11 @@ def _compute_and_store_embedding_with_revive(
     above. The ONLY two functions that ever called conn.commit() on this
     path were those two helpers -- now gated by this kwarg.
     """
+    # Under an owner create the server already ran the embedder; only the store half is left.
+    prepared = _PREPARED_EMBEDDING.get()
+    if prepared is not None:
+        return _store_prepared_embedding(conn, node_id, prepared)
+
     outcome = _compute_and_store_embedding(conn, node_id)
 
     if outcome.status == "skipped":
@@ -10400,17 +10508,22 @@ def _compute_and_store_embedding_with_revive(
     # no revive is attempted, no cooldown is started, and the flag/message
     # built below must not claim the embedder is down.
     if outcome.stage != "embed":
-        _set_embedding_restore_flag(
-            conn,
-            null_count=_safe_count_missing_embeddings(conn),
-            cause=f"write-embed-failed: {outcome.stage} error: {outcome.detail}",
-            respect_lease=True,
-            commit=False,
-        )
+        _flag_write_embed_failed(conn, outcome)
         return outcome
 
     model_name = _get_embedding_config().get("model", DEFAULT_EMBEDDING_MODEL)
+    final_outcome = _revive_and_retry(model_name, outcome, lambda: _compute_and_store_embedding(conn, node_id))
+    if final_outcome.status == "embedded":
+        _maybe_clear_write_embed_failed_flag(conn)
+    else:
+        _flag_write_embed_failed(conn, final_outcome)
+    return final_outcome
 
+
+def _revive_and_retry(model_name: str, outcome: "EmbeddingOutcome", attempt) -> "EmbeddingOutcome":
+    """The cooldown, the one in-process revive and the one retry that follow an "embed"-stage failure (#345 PR3
+    B2, Rider 1). `attempt()` embeds again. No store access of its own: the direct path passes an attempt that
+    also stores, the server (before an owner create) one that only embeds."""
     # #345 PR3 round 2 (R3): production code does not branch on whether
     # `_embedder` is the real EmbeddingManager or a test double -- any
     # caller-substituted double (tests that replace the whole `_embedder`
@@ -10426,23 +10539,11 @@ def _compute_and_store_embedding_with_revive(
             + timedelta(seconds=EMBED_REVIVE_COOLDOWN_S)
         )
         if now_dt < not_before_dt:
-            final_outcome = outcome._replace(
+            return outcome._replace(
                 revive_attempted_at=cooldown_started,
                 revive_result="cooldown",
                 next_revive_not_before=not_before_dt.isoformat(),
             )
-            _set_embedding_restore_flag(
-                conn,
-                null_count=_safe_count_missing_embeddings(conn),
-                cause=(
-                    f"write-embed-failed: revive {final_outcome.revive_attempted_at} "
-                    f"-> {final_outcome.revive_result}; next revive not before "
-                    f"{final_outcome.next_revive_not_before}"
-                ),
-                respect_lease=True,
-                commit=False,
-            )
-            return final_outcome
         # Cooldown expired on wall-clock time alone -- fall through to a
         # fresh revive attempt below, same as a never-cooled-down model.
 
@@ -10450,16 +10551,14 @@ def _compute_and_store_embedding_with_revive(
     # embed for this node ONCE in the same write (B2).
     revive_attempted_at = _now()
     _embedder.revive(model_name)
-    retry_outcome = _compute_and_store_embedding(conn, node_id)
+    retry_outcome = attempt()
 
     if retry_outcome.status == "embedded":
         _embedder._revive_cooldown.pop(model_name, None)
-        final_outcome = retry_outcome._replace(
+        return retry_outcome._replace(
             revive_attempted_at=revive_attempted_at,
             revive_result="recovered",
         )
-        _maybe_clear_write_embed_failed_flag(conn)
-        return final_outcome
 
     # Still failing (retry_outcome.status in {"failed", "skipped"} -- a
     # skip here would mean the embedder became unavailable mid-revive,
@@ -10469,23 +10568,174 @@ def _compute_and_store_embedding_with_revive(
     next_revive_not_before = (
         datetime.now(timezone.utc) + timedelta(seconds=EMBED_REVIVE_COOLDOWN_S)
     ).isoformat()
-    final_outcome = retry_outcome._replace(
+    return retry_outcome._replace(
         status="failed",
         revive_attempted_at=revive_attempted_at,
         revive_result="still-failing",
         next_revive_not_before=next_revive_not_before,
     )
+
+
+def _flag_write_embed_failed(conn: sqlite3.Connection, outcome: "EmbeddingOutcome") -> None:
+    """Set the restore flag for a write that stored no vector (#345 PR3 B3), in the caller's transaction."""
+    if outcome.revive_result is None:
+        cause = f"write-embed-failed: {outcome.stage} error: {outcome.detail}"
+    else:
+        cause = (
+            f"write-embed-failed: revive {outcome.revive_attempted_at} "
+            f"-> {outcome.revive_result}; next revive not before "
+            f"{outcome.next_revive_not_before}"
+        )
     _set_embedding_restore_flag(
         conn,
         null_count=_safe_count_missing_embeddings(conn),
-        cause=(
-            f"write-embed-failed: revive {revive_attempted_at} -> "
-            f"still-failing; next revive not before {next_revive_not_before}"
-        ),
+        cause=cause,
         respect_lease=True,
         commit=False,
     )
-    return final_outcome
+
+
+# ---------------------------------------------------------------------------
+# A vector computed by another process (part of #2652, unit S-4.3)
+# ---------------------------------------------------------------------------
+# A node the engramd owner creates gets its vector from the server, which has the embedder. The server embeds
+# BEFORE the call (`prepare_write_embedding`, no store access) and sends one block:
+#   {"vector", "text_sha256", "epoch"} | {"failure": {...}} | {"skipped": True}
+# The owner lends that block to the body with `prepared_embedding`; `_stamp_new_node` then stores it instead of
+# embedding, after checking that the vector is of the text the inserted row has and of the store's current model.
+
+#: The `embedding_failure.detail` of a vector the owner could not store: a code, never an exception's text.
+EMBED_STORE_FAILED_CODE = "embedding_store_failed"
+
+_PREPARED_EMBEDDING: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar(
+    "engram_prepared_embedding", default=None
+)
+
+
+class PreparedVectorRefused(RuntimeError):
+    """The vector sent with a create does not belong to the row or to the store: the whole write is refused.
+    `reason` / `detail` / `remedy` are fixed strings and carry nothing the caller sent."""
+
+    def __init__(self, reason: str, detail: str, remedy: str) -> None:
+        super().__init__(detail)
+        self.reason, self.detail, self.remedy = reason, detail, remedy
+
+
+@contextlib.contextmanager
+def prepared_embedding(block: "Optional[dict]"):
+    """Lend `block` to `_stamp_new_node` for the duration of the `with`, in this context only. None lends
+    nothing."""
+    token = _PREPARED_EMBEDDING.set(block)
+    try:
+        yield
+    finally:
+        _PREPARED_EMBEDDING.reset(token)
+
+
+def prepared_vector_refusal(vector) -> "Optional[str]":
+    """None for a vector the store can take, else the refusal class: `invalid_params` (not a list of numbers),
+    `bad_dimension`, `non_finite` (NaN, infinity, or beyond the float32 range), or `unusable_norm` (the publish
+    primitive's norm rule: such a row has no KNN distance, and one of them stops semantic search on the store)."""
+    import engram_embedding_publish as publish
+
+    if not isinstance(vector, list):
+        return "invalid_params"
+    if len(vector) != publish.EMBED_DIMENSION:
+        return "bad_dimension"
+    for item in vector:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return "invalid_params"
+        try:
+            if not math.isfinite(item) or abs(item) > publish._FLOAT32_MAX:
+                return "non_finite"
+        except OverflowError:
+            return "non_finite"
+    if not publish._usable_norm(vector):
+        return "unusable_norm"
+    return None
+
+
+def prepare_write_embedding(text: str, row_text: "str | None" = None) -> dict:
+    """The embedder half of `_compute_and_store_embedding_with_revive`: embed `text`, with the same revive, retry
+    and cooldown, and return the block an owner create carries. Opens no store. `row_text`: the part of `text`
+    the row must hold as it is (default: all of it). A `text` that cannot be encoded only in another part is
+    still given to the embedder, so its failure is reported."""
+    import engram_embedding_publish as publish
+
+    try:
+        (text if row_text is None else row_text).encode("utf-8")
+    except UnicodeEncodeError:
+        return {"skipped": True}  # no row can hold this text: the insert will refuse it
+    produced: dict = {}
+
+    def attempt() -> "EmbeddingOutcome":
+        try:
+            epoch = publish.current_epoch()
+            if not _embedder.is_available() or not text:
+                return EmbeddingOutcome(status="skipped", node_id="")
+            vector = _embedder.embed(text, epoch.model)
+            if not vector:
+                raise RuntimeError("embed() returned empty/None")
+        except Exception as exc:
+            logging.getLogger(__name__).warning("embedding computation FAILED before an owner create: %r", exc)
+            return EmbeddingOutcome(status="failed", node_id="", detail=repr(exc), stage="embed")
+        produced.update(vector=vector, epoch=epoch)
+        return EmbeddingOutcome(status="embedded", node_id="")
+
+    outcome = attempt()
+    if outcome.status == "failed":
+        model_name = _get_embedding_config().get("model", DEFAULT_EMBEDDING_MODEL)
+        outcome = _revive_and_retry(model_name, outcome, attempt)
+    if outcome.status == "skipped":
+        return {"skipped": True}
+    if outcome.status == "embedded":
+        epoch = produced["epoch"]
+        return {
+            "vector": produced["vector"],
+            "text_sha256": publish.text_sha256(text),
+            "epoch": {"model": epoch.model, "dimension": epoch.dimension, "normalisation": epoch.normalisation},
+        }
+    return {"failure": {
+        "detail": str(outcome.detail or "the embedder was unavailable after the revive"),
+        "revive_attempted_at": outcome.revive_attempted_at,
+        "revive_result": outcome.revive_result,
+        "next_revive_not_before": outcome.next_revive_not_before,
+    }}
+
+
+def _store_prepared_embedding(conn: sqlite3.Connection, node_id: str, block: dict) -> "EmbeddingOutcome":
+    """The store half for a lent block: what `_compute_and_store_embedding_with_revive` does to `conn` for the
+    same outcome. Raises `PreparedVectorRefused` for a vector of another text or model. Does not commit."""
+    import engram_embedding_publish as publish
+
+    if block.get("skipped"):
+        return EmbeddingOutcome(status="skipped", node_id=node_id)
+    failure = block.get("failure")
+    if failure is not None:
+        outcome = EmbeddingOutcome(
+            status="failed", node_id=node_id, stage="embed", detail=failure["detail"],
+            revive_attempted_at=failure["revive_attempted_at"], revive_result=failure["revive_result"],
+            next_revive_not_before=failure["next_revive_not_before"])
+        _flag_write_embed_failed(conn, outcome)
+        return outcome
+    now = publish.current_epoch()
+    if block["epoch"] != {"model": now.model, "dimension": now.dimension, "normalisation": now.normalisation}:
+        raise PreparedVectorRefused(
+            "epoch_changed", "the vector was made by another embedding model or dimension than this store's",
+            "nothing was written: reconnect the MCP server and restart the owner so both read the same embedding "
+            "config, then repeat the call")
+    if publish.text_sha256(_embedding_text_for_node(conn, node_id)) != block["text_sha256"]:
+        raise PreparedVectorRefused(
+            "recipe_changed", "the vector is not of the text of the node as written",
+            "nothing was written: put the MCP server and the owner on the same build and repeat the call, or set "
+            "engramd.creates_via_owner to false in $ENGRAM_HOME/config.json")
+    outcome = _store_embedding_vector(conn, node_id, block["vector"])
+    if outcome.status == "embedded":
+        _maybe_clear_write_embed_failed_flag(conn)
+        return outcome
+    outcome = outcome._replace(detail=EMBED_STORE_FAILED_CODE)
+    _flag_write_embed_failed(conn, outcome)
+    return outcome
 
 
 def _embedding_response_block(outcome: "EmbeddingOutcome") -> dict | None:
@@ -10682,13 +10932,18 @@ def _ensure_embedding_restore_state_table(conn: sqlite3.Connection) -> None:
     table was found to reuse (checked: focus_state is the nearest
     precedent — a dedicated singleton-row table, not a generic KV store —
     and this follows that same shape).
+
+    Under an owner write (#2652) nothing is created: the owner admits no DDL inside a tool's transaction, and its
+    store is already set up. A store without the table then fails the write, loudly, at the INSERT.
     """
+    if in_owner_write():
+        return
     conn.execute(_EMBEDDING_RESTORE_STATE_SCHEMA)
 
 
 def _set_embedding_restore_flag(
     conn: sqlite3.Connection, *, null_count: int, cause: str,
-    respect_lease: bool = False, commit: bool = True,
+    respect_lease: bool = False, commit: bool = True, keep_exact_cause: bool = False,
 ) -> bool:
     """Persist the "DB not fully restored" flag (#3075 C5 round 2).
 
@@ -10745,6 +11000,11 @@ def _set_embedding_restore_flag(
     default `commit=True` preserves every PRE-EXISTING caller (the
     detection site, the lease finalize write, the manual regen script)
     exactly as before.
+
+    #5474: `keep_exact_cause=True` (with `respect_lease=True` only) also
+    leaves a row alone, in the same SQL statement, when its cause is
+    `embedder-unavailable`, `per-node-failures` or `write-embed-failed`;
+    the return is then False.
     """
     _ensure_embedding_restore_state_table(conn)
     if respect_lease:
@@ -10756,8 +11016,15 @@ def _set_embedding_restore_flag(
             "ON CONFLICT(singleton_key) DO UPDATE SET "
             "not_fully_restored=1, null_count=excluded.null_count, "
             "cause=excluded.cause, updated_at=excluded.updated_at "
-            "WHERE embedding_restore_state.cause IS NOT 'regeneration-running' "
-            "   OR embedding_restore_state.updated_at < ?",
+            "WHERE (embedding_restore_state.cause IS NOT 'regeneration-running' "
+            "       OR embedding_restore_state.updated_at < ?)"
+            # The hook's rule, added only for it: the engramd owner runs this statement too, and its authorizer
+            # denies LIKE. A cause starting "per-node-failures" includes the recovered-write wording.
+            + (" AND (embedding_restore_state.cause IS NULL "
+               "      OR (embedding_restore_state.cause IS NOT 'embedder-unavailable' "
+               "          AND embedding_restore_state.cause NOT LIKE 'per-node-failures%' "
+               "          AND embedding_restore_state.cause NOT LIKE 'write-embed-failed%'))"
+               if keep_exact_cause else ""),
             (null_count, cause, _now(), _cutoff),
         )
         if commit:
@@ -10993,7 +11260,7 @@ def _finalize_embedding_restore_flag(
 # safe (NULL-only, idempotent) but wasteful under concurrency: N concurrent
 # MCP sessions / short-lived CLIs each redundantly re-embed the same rows.
 # This section adds a lease so only one pass actually does the work at a
-# time; the rest exit immediately without touching anything.
+# time; the rest touch nothing, wait for the lease and look again (#5474).
 # ---------------------------------------------------------------------------
 
 _REGENERATION_LEASE_STALENESS_SECONDS = 600  # 10 minutes, per Borges's ruling
@@ -11079,8 +11346,8 @@ def _iso_seconds_ago(seconds: int) -> str:
 
 
 def _fresh_regeneration_lease_held(conn: sqlite3.Connection) -> bool:
-    """Read-only check: is a FRESH "regeneration-running" lease currently
-    held by some process (#3077 round 2, closing the PR#3078 round-1
+    """Check, without writing the row: is a FRESH "regeneration-running" lease
+    currently held by some process (#3077 round 2, closing the PR#3078 round-1
     reviewer-fairy's blocker)?
 
     The round-1 lease mechanism (_try_acquire_regeneration_lease) was
@@ -11096,6 +11363,9 @@ def _fresh_regeneration_lease_held(conn: sqlite3.Connection) -> bool:
     functions) before this fix: no crash, no 10-minute wait required —
     just ordinary concurrent session startup while a nontrivial backfill
     is still running on the first session.
+
+    The startup check also uses it to decide that a process must wait and
+    look again (#5474), and the waiting thread polls it.
 
     This function is the shared guard used by every writer that
     STRUCTURALLY NEVER HOLDS THE LEASE ITSELF: the detection site (below)
@@ -11125,6 +11395,92 @@ def _fresh_regeneration_lease_held(conn: sqlite3.Connection) -> bool:
     return row[1] is not None and row[1] >= _cutoff
 
 
+def _regenerate_under_lease(conn: sqlite3.Connection) -> bool:
+    """One repair pass on `conn`, under the lease. False, with nothing done, when another process holds it."""
+    if not _try_acquire_regeneration_lease(conn, null_count=-1):
+        return False  # another process's pass is already in flight (#3077)
+    _reembed_counts = _reembed_null_nodes(conn)
+    _finalize_embedding_restore_flag(conn, _reembed_counts)
+    return True
+
+
+# #5474: a process that meets a fresh lease waits and looks again, instead of skipping the repair for good (the
+# holder may be gone). Returned by _run_db_one_time_setup for "start that thread".
+_RESTORE_WAIT_FOR_LEASE = "wait-for-lease"
+_RESTORE_LEASE_WAIT_POLL_SECONDS = 30.0  # time between two looks
+_RESTORE_LEASE_WAIT_LIMIT = 3            # tries in all, then the flag stays set
+
+
+def _start_restore_lease_wait(db_path: str) -> None:
+    """Start the waiting thread, unless one is already alive for this path. The record lives on `sys`, not in this
+    module, because the client imports engram_core again on each construction."""
+    lock = sys.__dict__.setdefault("_engram_restore_wait_lock", threading.Lock())
+    threads = sys.__dict__.setdefault("_engram_restore_wait_threads", {})
+    with lock:
+        current = threads.get(db_path)
+        if current is not None and current.is_alive():
+            return
+        thread = threading.Thread(
+            target=_wait_for_restore_lease, args=(db_path,), daemon=True,
+            name="engram-embedding-restore-wait",
+        )
+        thread.start()
+        threads[db_path] = thread
+
+
+def _open_for_restore(db_path: str) -> sqlite3.Connection:
+    """The one connection both restore threads open, never the caller's `_get_db()` connection. `mode=rw`: a store
+    that is gone is an error here, never a new empty file."""
+    conn = sqlite3.connect(Path(db_path).as_uri() + "?mode=rw", uri=True, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _wait_for_restore_lease(db_path: str) -> None:
+    """Daemon thread (#5474): wait until the lease is stale or gone, count again, and repair what is missing. While
+    it waits it loads no model and holds no lock, transaction or connection. An error, such as a locked database,
+    uses up one of the tries, and is printed only when the last try ends in one. After an error in the repair itself
+    this process's own lease stays, so the next try waits until that lease is old. Never raises."""
+    error = None
+    for _ in range(_RESTORE_LEASE_WAIT_LIMIT):
+        try:
+            if _wait_once_and_repair(db_path):
+                return
+            error = None
+        except Exception as exc:
+            error = exc
+            time.sleep(_RESTORE_LEASE_WAIT_POLL_SECONDS)
+    if error is not None:
+        print(
+            f"[engram] waiting to repair missing embeddings FAILED: {error!r} — run "
+            f"tools/engram-regenerate-embeddings.py to check/repair.",
+            file=sys.stderr,
+        )
+
+
+def _wait_once_and_repair(db_path: str) -> bool:
+    """One wait and one try. False when another process took the lease first."""
+    while True:
+        conn = _open_for_restore(db_path)
+        try:
+            held = _fresh_regeneration_lease_held(conn)
+        finally:
+            conn.close()
+        if not held:
+            break
+        time.sleep(_RESTORE_LEASE_WAIT_POLL_SECONDS)
+    conn = _open_for_restore(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        _load_vec_extension(conn)
+        # Nothing missing: this clears the flag. No embedder: it says so. Both end the thread.
+        if not _apply_embedding_restore_state(conn, _count_missing_embeddings(conn)):
+            return True
+        return _regenerate_under_lease(conn)
+    finally:
+        conn.close()
+
+
 def _run_embedding_restore_regeneration(db_path: str) -> None:
     """Background (daemon thread) NULL-only re-embed pass for the
     restore-completeness flag (#3075 C5 round 2, Borges's design ruling).
@@ -11144,12 +11500,13 @@ def _run_embedding_restore_regeneration(db_path: str) -> None:
 
     #3077: FIRST attempts to acquire the single-flight lease
     (_try_acquire_regeneration_lease) before doing any work at all. If
-    another process's lease is fresh, this returns IMMEDIATELY — no
+    another process's lease is fresh, this does no work — no
     _reembed_null_nodes call, no embed() calls, the existing lease row is
     left completely untouched. This is what actually eliminates the
-    redundant-compute cost (#3077's whole point) — a thread still gets
-    spawned per process (cheap), but only the lease-holder does the
-    expensive scan-and-embed work.
+    redundant-compute cost (#3077's whole point): only the lease-holder
+    does the expensive scan-and-embed work. #5474: it then starts the
+    thread that waits for that lease and looks again, because the holder
+    may never finish.
 
     On completion: delegates to _finalize_embedding_restore_flag, which
     (round 4) decides clear-vs-set from a FRESH, skip-aware state
@@ -11166,16 +11523,15 @@ def _run_embedding_restore_regeneration(db_path: str) -> None:
     """
     import sys
     try:
-        conn = sqlite3.connect(db_path, timeout=30.0)
+        conn = _open_for_restore(db_path)
         try:
             conn.execute("PRAGMA foreign_keys=ON")
             _load_vec_extension(conn)
-            if not _try_acquire_regeneration_lease(conn, null_count=-1):
-                return  # another process's pass is already in flight (#3077)
-            _reembed_counts = _reembed_null_nodes(conn)
-            _finalize_embedding_restore_flag(conn, _reembed_counts)
+            held_elsewhere = not _regenerate_under_lease(conn)
         finally:
             conn.close()
+        if held_elsewhere:
+            _start_restore_lease_wait(db_path)
     except Exception as exc:
         print(
             f"[engram] async embedding restore-completeness regeneration "
@@ -13302,12 +13658,19 @@ _KNN_MAX_K = 4096
 
 # #5453: the value of the `semantic_search` reply field, the one copy every reply shape uses.
 SEMANTIC_SEARCH_FAILED_NOTE = "failed; only keywords were searched"
+# #5297: the same field when the owner could not use the vector index for this call. The words are true for every
+# way there: the extension not loaded, the index not built, switched off, or its query failed.
+SEMANTIC_SEARCH_NO_INDEX_NOTE = "not run: the vector index could not be used for this call; only keywords were searched"
 
 
 class SemanticSearchNotRun(RuntimeError):
     """A strict `_semantic_search` did not run to its end. `.reason` is one of `embedder_unavailable`,
     `nothing_to_embed`, `no_query_vector`, `search_failed`; neither it nor the message holds the query text or
-    another exception's text."""
+    another exception's text.
+
+    `vector_index_unavailable` (#5297) is raised whether or not the search was strict, and only inside
+    `forbid_python_vector_loop`: the vector index could not be used for this call (not loaded, not built, switched
+    off, or its query failed) and the Python loop may not run here."""
 
     def __init__(self, reason: str):
         super().__init__(f"semantic search did not run: {reason}")
@@ -13320,7 +13683,6 @@ def _semantic_search(
     top_k: int = 10,
     min_similarity: float = 0.3,
     type_filter: set = None,
-    importance_threshold: float = 0.0,
     include_superseded: bool = False,
     *,
     strict: bool = False,
@@ -13329,7 +13691,7 @@ def _semantic_search(
 
     Fast path: sqlite-vec vec0 KNN on the vec_nodes virtual table
     (SIMD cosine distance). Joined back to nodes for metadata + filtered
-    by is_current, importance_threshold, type_filter, min_similarity.
+    by is_current, type_filter, min_similarity. There is no importance floor.
     KNN is applied before filtering, so overfetch (top_k * OVERFETCH) to
     allow post-filtering without starving the result set, and widen the
     overfetch (bounded) when the filters still leave fewer than top_k.
@@ -13364,7 +13726,7 @@ def _semantic_search(
             try:
                 # vec0 has no metadata column to pre-filter on (a type/current
                 # column would need a vec_nodes schema migration), so the KNN
-                # runs BEFORE the is_current / importance / type filters.
+                # runs BEFORE the is_current / type filters.
                 # Fetch k = max(top_k*4, 40) first, then WIDEN (x4 per round, at
                 # most _KNN_MAX_ROUNDS rounds, k capped at _KNN_MAX_K) while the
                 # filters left fewer than top_k results AND the KNN still has
@@ -13408,19 +13770,18 @@ def _semantic_search(
                             where_parts.append("is_current = 1")
                         where_parts.append("(status IS NULL OR status != 'retracted')")
                         where_parts.append(_not_search_excluded_sql())
-                        where_parts.append("COALESCE(importance_score, 0) >= ?")
                         where_clause = " AND ".join(where_parts)
                         meta_rows = conn.execute(
                             f"SELECT id, type, claim, confidence, quote_type, importance_score "
                             f"FROM nodes WHERE {where_clause}",
-                            ids + [importance_threshold],
+                            ids,
                         ).fetchall()
                         meta = {r["id"]: r for r in meta_rows}
 
                         for node_id, sim in keep:
                             r = meta.get(node_id)
                             if r is None:
-                                continue  # filtered out (non-current / retracted / excluded type / below threshold)
+                                continue  # filtered out (non-current / retracted / excluded type)
                             if type_filter and r["type"] not in type_filter:
                                 continue
                             scored.append({
@@ -13450,6 +13811,11 @@ def _semantic_search(
                 pass  # fall through to Python cosine
 
         # ── Slow path: pure-Python O(N) cosine (legacy fallback) ──────────
+        # #5297: every way into the loop passes here. In the owner it is refused.
+        no_loop = _NO_PYTHON_VECTOR_LOOP.get()
+        if no_loop is not None:
+            no_loop.refused = True
+            raise SemanticSearchNotRun("vector_index_unavailable")
         # When include_superseded=False: require is_current=1 (excludes both
         # superseded and retracted). When include_superseded=True: allow
         # superseded but always exclude retracted (defense-in-depth).
@@ -13459,8 +13825,7 @@ def _semantic_search(
                      FROM nodes
                      WHERE (status IS NULL OR status != 'retracted')
                      AND embedding IS NOT NULL
-                     AND {excluded}
-                     AND COALESCE(importance_score, 0) >= ?"""
+                     AND {excluded}"""
         else:
             sql = """SELECT id, type, claim, confidence, is_current, embedding,
                             importance_score, quote_type
@@ -13468,10 +13833,9 @@ def _semantic_search(
                      WHERE is_current = 1
                      AND (status IS NULL OR status != 'retracted')
                      AND embedding IS NOT NULL
-                     AND {excluded}
-                     AND COALESCE(importance_score, 0) >= ?"""
+                     AND {excluded}"""
         rows = conn.execute(
-            sql.format(excluded=_not_search_excluded_sql()), (importance_threshold,)
+            sql.format(excluded=_not_search_excluded_sql())
         ).fetchall()
 
         scored = []
@@ -13525,8 +13889,8 @@ def _similar_existing_matches(
 
     Both paths share the type_filter and apply NO importance floor (#3058):
     an old near-duplicate below the tier-2 floor must still be found, so the
-    FTS path has no importance clause and the semantic path passes
-    importance_threshold=0.0. Uniform across observation and lesson callers.
+    FTS path has no importance clause and _semantic_search has none either.
+    Uniform across observation and lesson callers.
 
     Args:
         conn: sqlite connection.
@@ -13602,7 +13966,6 @@ def _similar_existing_matches(
                 top_k=int(_th["dedup_top_k"]),
                 min_similarity=float(_th["dedup_min_similarity"]),
                 type_filter=type_filter,
-                importance_threshold=0.0,
             )
             extras_cols: list[str] = list(extra_columns)
             if extra_metadata_keys:

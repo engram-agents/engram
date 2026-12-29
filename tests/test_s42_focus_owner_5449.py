@@ -82,7 +82,7 @@ def test_the_owner_write_methods_named_for_tools_are_the_two_registries(env):
     it has to be widened in the same change that adds these ops."""
     tw = tool_writes()
     named = {m for m in env.eo.WRITE_METHODS if m.startswith("engram_")}
-    assert named == set(tw.TOOL_WRITES) | set(tw.FOCUS_WRITES)
+    assert named == set(tw.TOOL_WRITES) | set(tw.FOCUS_WRITES) | set(tw.CREATE_WRITES)
 
 
 @requires_linux_owner

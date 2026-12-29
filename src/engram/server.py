@@ -1685,10 +1685,10 @@ mcp.tool = _timing_mcp_tool
 # ---------------------------------------------------------------------------
 # engram_stats, engram_list_focused, engram_focus_sets and engram_list.
 # Their bodies are in engram_tool_reads.py; each wrapper below calls `_tool_read`. engram_scan_emergence,
-# engram_embedding_cluster and engram_diagnose are NOT among them: each stays here exactly as on dev. The first two are
-# pure-Python pairwise cosine loops that the owner's statement deadline cannot stop (scan_emergence: issue 5323;
-# embedding_cluster joins after its loop uses the one-pass similarity matrix); diagnose would hold the single tool-read
-# lock for its whole run (issue 5325).
+# engram_embedding_cluster and engram_diagnose are NOT among them: each stays here. The first two compute pairwise
+# cosine similarity in Python or numpy, which the owner's statement deadline cannot stop (scan_emergence: issue 5323;
+# embedding_cluster now uses the one-pass similarity matrix and has not joined yet); diagnose would hold the single
+# tool-read lock for its whole run (issue 5325).
 #
 #   * Flag `engramd.tool_reads_via_owner` OFF (the default; NOT in DEFAULT_ON): the body runs in this process, exactly
 #     as before the move.
@@ -2047,11 +2047,14 @@ def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) 
 
 TOOL_WRITE_FLAG_KEY = "updates_via_owner"
 FOCUS_WRITE_FLAG_KEY = "focus_via_owner"
+CREATE_WRITE_FLAG_KEY = "creates_via_owner"
 _TOOL_WRITE_NEVER_DIRECT_STEP = "Do NOT write knowledge.db directly to work around this; tell the human what is shown here."
 
 
 def _tool_write_flag_key(tool: str) -> str:
     """The `engramd` key that moves `tool` into the owner."""
+    if tool in _tool_writes.CREATE_WRITES:
+        return CREATE_WRITE_FLAG_KEY
     return FOCUS_WRITE_FLAG_KEY if tool in _tool_writes.FOCUS_WRITES else TOOL_WRITE_FLAG_KEY
 
 
@@ -2084,20 +2087,46 @@ _TOOL_WRITE_NOTHING_CLAUSES = re.compile(
     r"|(?:(?:the (?:whole )?op|it) )?was rolled back)", re.IGNORECASE)
 
 
+def _tool_write_unknown_step(tool: str) -> str:
+    """What to do when the outcome is not known. A create has no id to read back, so it names a search."""
+    return _tool_writes.search_step(tool) if tool in _tool_writes.CREATE_WRITES else _TOOL_WRITE_UNKNOWN_STEP
+
+
+def _create_embedding_block(tool: str, payload_json: str) -> tuple:
+    """(block, None) or (None, <the refusal reply>): the vector a create carries to the owner, computed here, where
+    the embedder is, from the text the node will hold. Opens no store."""
+    params, _ = _parse_payload(payload_json)
+    fields = _tool_writes.new_node_fields(tool, params or {})
+    if fields is None:
+        return {"skipped": True}, None  # the body refuses this call; nothing to embed
+    # The keywords are stored as escaped JSON, so the row holds them even when their text cannot be encoded.
+    block = core.prepare_write_embedding(
+        core._embedding_text_from_fields(**fields),
+        row_text=core._embedding_text_from_fields(**{**fields, "recall_keywords": None}))
+    if "vector" in block:
+        reason = core.prepared_vector_refusal(block["vector"])
+        if reason is not None:
+            return None, _tool_write_rejected(
+                tool, reason, "this server's embedder gave a vector the store cannot hold",
+                "check the embedding model in $ENGRAM_HOME/config.json, then repeat the call")
+    return block, None
+
+
 def _tool_write_unavailable(tool: str, reason: str, detail: str, agent_steps, human_steps, socket_path: str = "",
                             resent: bool = False) -> str:
     """The `unavailable` reply: the owner could not be reached or did not answer in time. `resent`: the call went out
     twice, so the first send may have committed, and the client's own "retry" steps are not given to the agent."""
     unknown = " The outcome is unknown: the first send may have committed." if resent else ""
     if resent:
-        agent_steps = [_TOOL_WRITE_UNKNOWN_STEP]
+        agent_steps = [_tool_write_unknown_step(tool)]
+    then = (_tool_write_unknown_step(tool) if resent and tool in _tool_writes.CREATE_WRITES
+            else "Read the current state back before repeating the call.")
     return json.dumps({
         "status": "unavailable",
         "tool": tool,
         "reason": reason,
         "error": (f"[ENGRAM UNAVAILABLE: the engramd owner did not answer {tool}.{unknown} This server did not write "
-                  f"the store itself (engramd.{_tool_write_flag_key(tool)} is ON). Read the current state back before repeating "
-                  "the call.]"),
+                  f"the store itself (engramd.{_tool_write_flag_key(tool)} is ON). {then}]"),
         "detail": detail,
         "socket_path": socket_path,
         "agent_steps": list(agent_steps) + [_TOOL_WRITE_NEVER_DIRECT_STEP],
@@ -2132,7 +2161,8 @@ def _tool_write_unknown(tool: str, reason: str, what: str, detail: str, who: str
         "error": (f"[ENGRAM: {what} (reason: {reason}). The outcome is unknown: {who} may have committed. This server "
                   "did not write the store directly.]"),
         "detail": _TOOL_WRITE_NOTHING_CLAUSES.sub("", str(detail)),
-        "remedy": f"{remedy_prefix}Read the current state back before repeating the call: {who} may have committed.",
+        "remedy": remedy_prefix + (_tool_write_unknown_step(tool) if tool in _tool_writes.CREATE_WRITES else
+                                   f"Read the current state back before repeating the call: {who} may have committed."),
     })
 
 
@@ -2170,6 +2200,16 @@ def _tool_write_via_owner(tool: str, payload_json: str) -> str:
                     f"or set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json")
             request_id = str(_uuid.uuid4())
             params = {"payload_json": payload_json, "request_id": request_id}
+            if tool in _tool_writes.CREATE_WRITES:
+                try:
+                    params["embedding"], refusal = _create_embedding_block(tool, payload_json)
+                except Exception as exc:  # nothing has been sent yet
+                    return _tool_write_rejected(
+                        tool, "vector_not_prepared",
+                        f"preparing the vector failed in this server process ({type(exc).__name__})",
+                        "see the MCP server's stderr; reconnect it with /mcp, then repeat the call")
+                if refusal is not None:
+                    return refusal
             sent = True
             answer = ec.write(tool, params, request_id=request_id, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
             if isinstance(answer, ec.Unavailable) and answer.reason in ("timeout", "protocol"):
@@ -2207,6 +2247,8 @@ def _tool_write_via_owner(tool: str, payload_json: str) -> str:
         if answer.reason == "unknown_operation":
             remedy = (f"the running owner predates this tool write: restart the owner on the current build, or set "
                       f"engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json")
+        elif answer.commit == "committed" and tool in _tool_writes.CREATE_WRITES:
+            remedy = _tool_write_unknown_step(tool)  # committed, and no id can be given
         return _tool_write_rejected(tool, answer.reason, answer.detail, remedy, committed=answer.commit == "committed")
     detail = f"the owner client answered a {type(answer).__name__}"
     remedy = f"report this; set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json"
@@ -2970,8 +3012,9 @@ def engram_query(payload_json: str) -> str:
     when you just want ambient relevance hints without refreshing recall.
 
     Searches every current node (superseded, retracted and evidence nodes stay
-    excluded); a result below the auto-surface importance floor carries
-    below_tier_floor: true.
+    excluded); a result below the tier-2 importance floor carries
+    below_tier_floor: true. The floor hides nothing: the automatic hints
+    search the same nodes.
 
     Args:
         payload_json: JSON object (as a string) with these fields:
@@ -3731,7 +3774,7 @@ def engram_checkpoint(payload_json: str) -> str:
         advance), changes summary, graph stats, and memory tiers.
         `diagnostic_snapshot.recall_set_continuity` carries the Recall-Set
         Continuity metric (v1, #1630) — Jaccard similarity of the tier2
-        (searchable, which strictly contains tier1) node-ID set against the
+        ("queryable": at or above the importance floor) node-ID set against the
         prior checkpoint's snapshot: {jaccard, set_size, prior_snapshot_turn,
         prior_checkpoint_mode} plus a `reason` key when jaccard is null (no
         prior checkpoint to compare, or the prior snapshot predates this
@@ -3815,7 +3858,7 @@ def engram_checkpoint(payload_json: str) -> str:
         conn2 = core._get_db()
         try:
             # Recall-Set Continuity (v1, #1630): Jaccard similarity of the
-            # tier1+tier2 (searchable) node-ID set between consecutive
+            # tier1+tier2 ("queryable") node-ID set between consecutive
             # diagnostic_history checkpoints (nap AND sleep — see
             # _compute_recall_set_continuity docstring for the cadence
             # decision). Computed HERE (nap wrapper), not inside
@@ -4925,10 +4968,7 @@ def engram_add_definition(payload_json: str) -> str:
 
 
 # Set of legitimate field names for the engram_add_conjecture payload.
-_ADD_CONJECTURE_FIELDS = frozenset({
-    "claim", "basis", "initial_confidence", "context_ids",
-    "recall_summary", "recall_keywords",
-})
+_ADD_CONJECTURE_FIELDS = _tool_writes._ADD_CONJECTURE_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_conjecture
@@ -5023,6 +5063,8 @@ def engram_add_conjecture(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_CONJECTURE_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_conjecture", payload_json)
     return _attach_walguard_banner(_add_conjecture_impl(**params))
 
 
@@ -6397,9 +6439,7 @@ def engram_scan_emergence(payload_json: str = "") -> str:
     return _scan_emergence_impl(**params)
 
 
-_GOAL_TENSION_FIELDS = frozenset({
-    "goal_id_a", "goal_id_b", "description", "analysis",
-})
+_GOAL_TENSION_FIELDS = _tool_writes._GOAL_TENSION_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_goal_tension
@@ -6473,6 +6513,8 @@ def engram_goal_tension(payload_json: str) -> str:
                      f"Allowed: {sorted(_GOAL_TENSION_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_goal_tension", payload_json)
     return _attach_walguard_banner(_goal_tension_impl(**params))
 
 
@@ -7389,9 +7431,7 @@ def engram_contradict(payload_json: str) -> str:
 
 
 
-_ASK_FIELDS = frozenset({
-    "question", "context_ids", "category", "lacks", "bears_on",
-})
+_ASK_FIELDS = _tool_writes._ASK_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_ask
@@ -7476,6 +7516,8 @@ def engram_ask(payload_json: str) -> str:
                      f"Allowed: {sorted(_ASK_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_ask", payload_json)
     return _attach_walguard_banner(_ask_impl(**params))
 
 
@@ -8708,15 +8750,22 @@ def engram_embedding_cluster(payload_json: str) -> str:
         if px != py:
             parent[py] = px
 
-    pair_count = 0
     n = len(embedded_ids)
-    for i in range(n):
-        for j in range(i + 1, n):
-            a, b = embedded_ids[i], embedded_ids[j]
-            sim = core.EmbeddingManager.cosine_similarity(id_to_vec[a], id_to_vec[b])
-            pair_count += 1
-            if sim >= threshold:
-                _union(a, b)
+    pair_count = n * (n - 1) // 2
+    if pair_count:
+        vecs = [id_to_vec[nid] for nid in embedded_ids]
+        sim_matrix = _epistemic_mod._scan_similarity_matrix(vecs)
+        for i in range(n):
+            row = sim_matrix[i]
+            for j in range(i + 1, n):
+                sim = row[j]
+                # The matrix normalises before the dot product, so it can differ
+                # from cosine_similarity by a few ulps. Next to the threshold,
+                # cosine_similarity on the stored vectors decides.
+                if abs(sim - threshold) <= 1e-9:
+                    sim = core.EmbeddingManager.cosine_similarity(vecs[i], vecs[j])
+                if sim >= threshold:
+                    _union(embedded_ids[i], embedded_ids[j])
 
     # Collect groups.
     groups: dict[str, list[str]] = {}

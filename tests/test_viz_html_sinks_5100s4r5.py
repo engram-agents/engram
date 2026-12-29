@@ -92,8 +92,8 @@ _GRAPH_CFG = w.Cfg(
         ('edge-legend-row', "color", "a colour from EDGE_STYLE (the server's own schema)"),
         ('<span>${rel}</span>', "rel", "a relation name from EDGE_STYLE (the server's own "
                                        "schema), not an edge of the file"),
-        ('Tier 2 (search)', "tierCounts[2]", "a count this page computed itself: a number"),
-        ('Tier 2 (search)', "tierCounts[3]", "a count this page computed itself: a number"),
+        ('Tier 2 (top by importance)', "tierCounts[2]", "a count this page computed itself: a number"),
+        ('Tier 2 (top by importance)', "tierCounts[3]", "a count this page computed itself: a number"),
     ),
     min_sinks=30)
 
