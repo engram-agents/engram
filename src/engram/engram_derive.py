@@ -438,6 +438,13 @@ def _contradict_impl(
         return json.dumps({"error": "node_id_b is required and cannot be empty."})
     if not description or not description.strip():
         return json.dumps({"error": "description is required and cannot be empty."})
+    # Refused before the database is opened: the second 'contradicts' edge
+    # would break the edges UNIQUE constraint and raise (#5513).
+    if node_id_a == node_id_b:
+        return json.dumps({
+            "error": f"A contradiction needs two different nodes; node_id_a and "
+                     f"node_id_b are both '{node_id_a}'.",
+        })
 
     conn = core._get_db()
     try:

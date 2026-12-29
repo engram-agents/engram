@@ -251,3 +251,68 @@ def test_contradict_superseded_node_b_rejected_names_successor():
     assert new_b in r["error"], (
         f"error must name the current successor {new_b}, got: {r['error']}"
     )
+
+
+# ── 6. #5513: a contradiction needs two different nodes ────────────────────
+
+
+def _db_dump(server):
+    conn = server._derive_mod.core._get_db()
+    try:
+        return list(conn.iterdump())
+    finally:
+        conn.close()
+
+
+def _assert_same_node_refused(server, node_id):
+    """The same id on both sides is refused by name and writes nothing."""
+    before = _db_dump(server)
+    r = json.loads(server._contradict_impl(
+        node_id_a=node_id,
+        node_id_b=node_id,
+        description="one node against itself",
+    ))
+    assert set(r) == {"error"}, r
+    assert "two different nodes" in r["error"], r["error"]
+    assert node_id in r["error"], r["error"]
+    assert _db_dump(server) == before
+
+
+def test_contradict_same_node_rejected_and_writes_nothing():
+    server = fresh_server()
+    a_id, b_id = _seed_two_observations(server)
+    _assert_same_node_refused(server, a_id)
+    # Control: two different ids still create the contradiction.
+    r = json.loads(server._contradict_impl(
+        node_id_a=a_id, node_id_b=b_id, description="two different nodes",
+    ))
+    assert "error" not in r, r
+    assert r["contradiction_id"].startswith("ct_"), r
+
+
+def test_contradict_same_retracted_node_rejected():
+    server = fresh_server()
+    retracted = _seed_conjecture(server, "Claim that will be retracted.")
+    _retract(server, retracted)
+    _assert_same_node_refused(server, retracted)
+
+
+def test_contradict_same_non_claim_node_rejected():
+    server = fresh_server()
+    q = json.loads(server.engram_ask(payload_json=json.dumps({
+        "question": "Is a question claim-bearing?",
+    })))
+    _assert_same_node_refused(server, q["question_id"])
+
+
+def test_contradict_same_missing_node_rejected_before_db_open(monkeypatch):
+    server = fresh_server()
+
+    def _no_db(*args, **kwargs):
+        raise AssertionError("the database must not be opened")
+
+    monkeypatch.setattr(server._derive_mod.core, "_get_db", _no_db)
+    r = json.loads(server._contradict_impl(
+        node_id_a="ob_9999", node_id_b="ob_9999", description="x",
+    ))
+    assert "two different nodes" in r["error"] and "ob_9999" in r["error"], r
