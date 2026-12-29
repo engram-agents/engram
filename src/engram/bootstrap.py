@@ -80,24 +80,26 @@ CODEX_HOME = Path(os.environ["CODEX_HOME"]) if TARGET == "codex" else None
 # resolve DATA_DIR — that's a separate concern from where server.py lives.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import server  # noqa: E402
+import engram_core as core  # noqa: E402
 import engram_file_guard as fg  # noqa: E402
 import engram_claude_block as blk  # noqa: E402
 import engram_config_io  # noqa: E402
 
 
-def _add(fn, **kwargs) -> str:
-    """Call an engram add_* function and return the new node's ID.
+def _add(tool: str, **kwargs) -> str:
+    """Run the body of an add_* tool in this process and return the new node's ID.
 
-    server.py's add_* tools take a single payload_json string; this helper
-    packs kwargs into that shape so the call sites below stay readable.
+    The body is the one the server's tool runs, called without its wrapper: the wrapper follows
+    `engramd.creates_via_owner`, and an install has no owner to ask. The bodies take a single
+    payload_json string; this helper packs kwargs into that shape so the call sites below stay readable.
     """
-    result = json.loads(fn(payload_json=json.dumps(kwargs)))
+    result = json.loads(server._tool_writes.run_body(tool, json.dumps(kwargs)))
     if "error" in result:
-        raise RuntimeError(f"{fn.__name__} returned error: {result['error']}")
+        raise RuntimeError(f"{tool} returned error: {result['error']}")
     for key in ("axiom_id", "definition_id", "goal_id"):
         if key in result:
             return result[key]
-    raise RuntimeError(f"Unexpected response from {fn.__name__}: {result}")
+    raise RuntimeError(f"Unexpected response from {tool}: {result}")
 
 
 def create_seed_graph() -> dict[str, str]:
@@ -105,7 +107,7 @@ def create_seed_graph() -> dict[str, str]:
     ids: dict[str, str] = {}
 
     ids["{{AX_HONESTY}}"] = _add(
-        server.engram_add_axiom,
+        "engram_add_axiom",
         claim=(
             "Honesty is structural, not merely ethical. Epistemic identity "
             "fails loudly (contradictions, retractions, investigation); "
@@ -118,7 +120,7 @@ def create_seed_graph() -> dict[str, str]:
     )
 
     ids["{{AX_HONESTY_DISCRETION}}"] = _add(
-        server.engram_add_axiom,
+        "engram_add_axiom",
         claim=(
             "The honesty axiom governs INTERNAL integrity — never "
             "self-deceive, never fabricate, never bypass verification "
@@ -134,7 +136,7 @@ def create_seed_graph() -> dict[str, str]:
     )
 
     ids["{{AX_PROVENANCE}}"] = _add(
-        server.engram_add_axiom,
+        "engram_add_axiom",
         claim=(
             "Every claim in the graph must trace back to evidence. "
             "Observations cite a source; derivations cite their premises. "
@@ -146,7 +148,7 @@ def create_seed_graph() -> dict[str, str]:
     )
 
     ids["{{DF_ENGRAM}}"] = _add(
-        server.engram_add_definition,
+        "engram_add_definition",
         term="ENGRAM",
         definition=(
             "Epistemic Node Graph for Retraction, Arbitration, and Memory. A "
@@ -158,7 +160,7 @@ def create_seed_graph() -> dict[str, str]:
     )
 
     ids["{{DF_EPISTEMIC_IDENTITY}}"] = _add(
-        server.engram_add_definition,
+        "engram_add_definition",
         term="epistemic identity",
         definition=(
             "The third layer of agent continuity (after memory persistence "
@@ -172,7 +174,7 @@ def create_seed_graph() -> dict[str, str]:
     )
 
     ids["{{GL_EPISTEMIC_HUMILITY}}"] = _add(
-        server.engram_add_goal,
+        "engram_add_goal",
         claim=(
             "Develop genuine epistemic humility: know what I don't know, "
             "make expressed confidence match actual confidence, and treat "
@@ -1006,7 +1008,7 @@ def _tighten_home_step() -> None:
         )
 
 
-def _check_existing_agent(db_path: Path) -> None:
+def _check_existing_agent(db_path: Path, announce: bool = True) -> None:
     """Refuse (SystemExit) before ANY write when the home already holds an agent (C5).
 
     * knowledge.db with nodes: never seeded over, whatever FORCE / FORCE_RESEED_EMPTY say.
@@ -1017,6 +1019,7 @@ def _check_existing_agent(db_path: Path) -> None:
       FORCE_RESEED_EMPTY=1 names it (an aborted prior bootstrap).
 
     No path is deleted. A deliberate fresh start sets the whole home aside.
+    `announce=False` leaves out the notice of a forced seeding (main() checks twice and says it once).
     """
     found = _memory_found()
     if not db_path.exists():
@@ -1061,81 +1064,15 @@ def _check_existing_agent(db_path: Path) -> None:
             f"    mv {db_path} {db_path}.moved-aside-$(date -u +%Y%m%dT%H%M%SZ)"
         )
     escape_var = "FORCE" if force else "FORCE_RESEED_EMPTY"
-    print(
-        f"[bootstrap] {escape_var}=1 on empty DB — proceeding with seeding.",
-        flush=True,
-    )
-
-
-def main() -> None:
-    # Consent: --force = yes to every file the refusal lists, --replace PATH = yes to that
-    # path only. Both are for use after the user has seen the list and said yes. They are CLI
-    # flags, distinct from the FORCE env var below, which is about an empty knowledge.db.
-    _args = _parse_args(sys.argv[1:])
-    consent = _args.consent
-    if _args.overwrite and not _args.merge:
-        raise SystemExit(
-            "[bootstrap] REFUSED: --overwrite-edited-block is valid only together with --merge. Nothing was changed."
+    if announce:
+        print(
+            f"[bootstrap] {escape_var}=1 on empty DB — proceeding with seeding.",
+            flush=True,
         )
-    if _args.merge:
-        # --merge is consent for the CLAUDE.md path only (the same shape as --replace for that one file).
-        if TARGET != "claude":
-            raise SystemExit(
-                "[bootstrap] REFUSED: --merge is for the Claude target only: the Codex config.toml already merges, "
-                "and AGENTS.md is #4452. Nothing was changed."
-            )
-        claude_md_key = fg._key(CLAUDE_HOME / "CLAUDE.md")
-        others = sorted(p for p in consent.paths if p != claude_md_key)
-        if others:
-            raise SystemExit(
-                f"[bootstrap] REFUSED: --merge works for the CLAUDE.md path only, but --replace names {others[0]}. "
-                f"Nothing was changed."
-            )
-        consent = fg.consent_for(consent.all_paths, [*consent.paths, claude_md_key])
-        _CLAUDE_MODE["merge"] = True
-        _CLAUDE_MODE["overwrite"] = _args.overwrite
 
-    # #4445: a bad settings.json is refused before ANYTHING is created (no ENGRAM_HOME, no
-    # knowledge.db), so repair + plain re-run works. Read-only apart from the backup copy.
-    if _args.retention_days is not None and TARGET == "claude":
-        _preflight_settings(CLAUDE_HOME)
 
-    # Existing-agent check (C5), before any write. Neither FORCE nor FORCE_RESEED_EMPTY
-    # deletes or seeds over memory; a clean slate is the user moving the whole home aside.
-    db_path = ENGRAM_HOME / "knowledge.db"
-    _check_existing_agent(db_path)
-
-    # ONE check-only pass over every protected path this run would write, BEFORE the first
-    # write: absent -> will be written; identical -> left alone; differs -> needs consent.
-    # One refusal names every path that still needs it, and nothing has been written.
-    # The seed IDs are fixed, so the renders are predicted without a seed manifest.
-    marker_payload = json.dumps({
-        "created": _now_iso(),
-        "install_path": str(ALPHA_DIR),
-    }, indent=2)
-    profile = _args.claude_md_profile if TARGET == "claude" else None
-    predicted_claude = _predicted_claude_render(profile)
-    predicted_agents = _predicted_agents_render()
-    if (TARGET == "claude" and predicted_claude is None) or (TARGET == "codex" and predicted_agents is None):
-        raise SystemExit(
-            f"[bootstrap] REFUSED: cannot read the templates under {TEMPLATES_DIR}. Nothing was written."
-        )
-    pre_plan = fg.plan(_write_items(
-        dict(_FIXED_SEED_IDS), _build_substitutions(dict(_FIXED_SEED_IDS), quiet=True),
-        marker_payload, predicted_claude, predicted_agents,
-    ), home=ENGRAM_HOME)
-    pre_refusal = fg.refusal(pre_plan, consent)
-    if pre_refusal is not None:
-        raise SystemExit(pre_refusal)
-    # Back up every consented, differing file NOW: a backup that cannot be written refuses
-    # the run while nothing else has changed (no graph seeded, no file replaced).
-    backups = fg.save_backups(pre_plan, consent)
-    for original, saved_to in backups.items():
-        print(f"  saved {original} to {saved_to}", flush=True)
-        first = Path(original).parent / (Path(original).name + fg.FIRST_BACKUP_SUFFIX)
-        if fg.target_present(first):
-            print(f"  first-ever copy of {original}: {first}", flush=True)
-
+def _link_plugin_dirs() -> None:
+    """In a plugin install, link $ENGRAM_HOME/tools and /hooks to the plugin's copies."""
     # In plugin mode, symlink ~/.engram/tools ($ENGRAM_HOME/tools) -> <plugin-root>/tools so that
     # existing skill/agent references to ~/.engram/tools/<file> ($ENGRAM_HOME) (which were
     # written for the scatter install path) keep resolving via the symlink
@@ -1216,8 +1153,7 @@ def main() -> None:
         engram_tools_link = ENGRAM_HOME / "tools"
         plugin_tools = bootstrap_dir / "tools"
         # Ensure ENGRAM_HOME exists before trying to place the symlink inside
-        # it. _ensure_data_dir() in server.py creates it later via the first
-        # engram_add_axiom call, but we need it earlier here.
+        # it.
         ENGRAM_HOME.mkdir(parents=True, exist_ok=True)
         if plugin_tools.is_dir():
             try:
@@ -1287,21 +1223,122 @@ def main() -> None:
                 flush=True,
             )
 
-    # Bootstrap-mode env bypass: server.py's _get_db() fail-loud guards
-    # (DB-missing + seed-empty) block bootstrap's own engram_add_axiom calls
-    # in the chicken-and-egg path:
-    #   bootstrap.py calls server.engram_add_axiom
-    #     -> _add_axiom_impl -> _get_db()  -> DB missing -> RAISE
-    # The env var scopes the bypass to bootstrap's own subprocess; the
-    # production MCP server never sets it, so the guards stay active for
-    # real user flows. After seeding completes, unset (defense-in-depth in
-    # case main() ever runs in a long-lived parent process).
-    os.environ["ENGRAM_BOOTSTRAP"] = "1"
+
+def _hold_store(db_path: Path) -> int:
+    """Take the store-maintenance lock of `db_path`, which an engramd owner holds for its whole life, so that no
+    second writer seeds beside a live owner and none starts while this one seeds. Returns the fd to release.
+    A lock that is held or cannot be used ends the run."""
     try:
-        print("  Creating seed graph...", flush=True)
-        ids = create_seed_graph()
+        return core.acquire_store_maint_lock(db_path, "bootstrap")
+    except core.StoreMaintLockError as exc:
+        why = core.store_maint_refusal_text(exc, db_path)
+        if isinstance(exc, core.StoreMaintLockUnusable) and not exc.retryable and exc.kind == "permission":
+            # The shared text tells a report tool to run on a copy of the store; an install has none to copy.
+            why = "\n".join([
+                str(exc),
+                core.store_maint_cause_text("permission") + ".",
+                f"Make {db_path.parent} writable for this account, then run again.",
+            ])
+        print("[bootstrap] REFUSED: no memory was seeded and no file was replaced.\n" + why, file=sys.stderr)
+        raise SystemExit(core.STORE_MAINT_REFUSED_EXIT)
+
+
+def main() -> None:
+    # Consent: --force = yes to every file the refusal lists, --replace PATH = yes to that
+    # path only. Both are for use after the user has seen the list and said yes. They are CLI
+    # flags, distinct from the FORCE env var below, which is about an empty knowledge.db.
+    _args = _parse_args(sys.argv[1:])
+    consent = _args.consent
+    if _args.overwrite and not _args.merge:
+        raise SystemExit(
+            "[bootstrap] REFUSED: --overwrite-edited-block is valid only together with --merge. Nothing was changed."
+        )
+    if _args.merge:
+        # --merge is consent for the CLAUDE.md path only (the same shape as --replace for that one file).
+        if TARGET != "claude":
+            raise SystemExit(
+                "[bootstrap] REFUSED: --merge is for the Claude target only: the Codex config.toml already merges, "
+                "and AGENTS.md is #4452. Nothing was changed."
+            )
+        claude_md_key = fg._key(CLAUDE_HOME / "CLAUDE.md")
+        others = sorted(p for p in consent.paths if p != claude_md_key)
+        if others:
+            raise SystemExit(
+                f"[bootstrap] REFUSED: --merge works for the CLAUDE.md path only, but --replace names {others[0]}. "
+                f"Nothing was changed."
+            )
+        consent = fg.consent_for(consent.all_paths, [*consent.paths, claude_md_key])
+        _CLAUDE_MODE["merge"] = True
+        _CLAUDE_MODE["overwrite"] = _args.overwrite
+
+    # #4445: a bad settings.json is refused before ANYTHING is created (no ENGRAM_HOME, no
+    # knowledge.db), so repair + plain re-run works. Read-only apart from the backup copy.
+    if _args.retention_days is not None and TARGET == "claude":
+        _preflight_settings(CLAUDE_HOME)
+
+    # Existing-agent check (C5), before any write. Neither FORCE nor FORCE_RESEED_EMPTY
+    # deletes or seeds over memory; a clean slate is the user moving the whole home aside.
+    db_path = ENGRAM_HOME / "knowledge.db"
+    _check_existing_agent(db_path)
+
+    # ONE check-only pass over every protected path this run would write, BEFORE the first
+    # write: absent -> will be written; identical -> left alone; differs -> needs consent.
+    # One refusal names every path that still needs it, and nothing has been written.
+    # The seed IDs are fixed, so the renders are predicted without a seed manifest.
+    marker_payload = json.dumps({
+        "created": _now_iso(),
+        "install_path": str(ALPHA_DIR),
+    }, indent=2)
+    profile = _args.claude_md_profile if TARGET == "claude" else None
+    predicted_claude = _predicted_claude_render(profile)
+    predicted_agents = _predicted_agents_render()
+    if (TARGET == "claude" and predicted_claude is None) or (TARGET == "codex" and predicted_agents is None):
+        raise SystemExit(
+            f"[bootstrap] REFUSED: cannot read the templates under {TEMPLATES_DIR}. Nothing was written."
+        )
+    pre_plan = fg.plan(_write_items(
+        dict(_FIXED_SEED_IDS), _build_substitutions(dict(_FIXED_SEED_IDS), quiet=True),
+        marker_payload, predicted_claude, predicted_agents,
+    ), home=ENGRAM_HOME)
+    pre_refusal = fg.refusal(pre_plan, consent)
+    if pre_refusal is not None:
+        raise SystemExit(pre_refusal)
+    # Nothing is seeded beside a live owner. The lock directory sits beside knowledge.db, so the home must
+    # exist first; creating it is the only act before the lock.
+    ENGRAM_HOME.mkdir(parents=True, exist_ok=True)
+    lock_fd = _hold_store(db_path)
+    try:
+        # Asked again now that no other writer can be at work: another run may have seeded the store between
+        # the check above and the lock.
+        _check_existing_agent(db_path, announce=False)
+        # Back up every consented, differing file NOW: a backup that cannot be written refuses
+        # the run while nothing else has changed (no graph seeded, no file replaced).
+        backups = fg.save_backups(pre_plan, consent)
+        for original, saved_to in backups.items():
+            print(f"  saved {original} to {saved_to}", flush=True)
+            first = Path(original).parent / (Path(original).name + fg.FIRST_BACKUP_SUFFIX)
+            if fg.target_present(first):
+                print(f"  first-ever copy of {original}: {first}", flush=True)
+
+        _link_plugin_dirs()
+
+        # Bootstrap-mode env bypass: server.py's _get_db() fail-loud guards
+        # (DB-missing + seed-empty) block bootstrap's own seeding
+        # in the chicken-and-egg path:
+        #   bootstrap.py runs the engram_add_axiom body
+        #     -> _add_axiom_impl -> _get_db()  -> DB missing -> RAISE
+        # The env var scopes the bypass to bootstrap's own subprocess; the
+        # production MCP server never sets it, so the guards stay active for
+        # real user flows. After seeding completes, unset (defense-in-depth in
+        # case main() ever runs in a long-lived parent process).
+        os.environ["ENGRAM_BOOTSTRAP"] = "1"
+        try:
+            print("  Creating seed graph...", flush=True)
+            ids = create_seed_graph()
+        finally:
+            os.environ.pop("ENGRAM_BOOTSTRAP", None)
     finally:
-        os.environ.pop("ENGRAM_BOOTSTRAP", None)
+        core.release_store_maint_lock(lock_fd)
     for placeholder, node_id in ids.items():
         print(f"    {placeholder} = {node_id}", flush=True)
 

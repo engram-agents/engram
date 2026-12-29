@@ -2761,6 +2761,9 @@ TOOL_WRITE_ALLOWS = {
     "engram_ask": _NEW_NODE,
     "engram_add_conjecture": _NEW_NODE,
     "engram_contradict": _NEW_NODE,
+    "engram_add_axiom": _NEW_NODE,
+    "engram_add_definition": _NEW_NODE,
+    "engram_add_goal": _NEW_NODE,
     # A goal tension cites nothing for reward: no utility update and no reward savepoint.
     "engram_goal_tension": tuple(
         shape for shape in _NEW_NODE

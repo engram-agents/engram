@@ -336,7 +336,12 @@ def test_C1_the_backups_are_taken_before_the_first_write(tmp_path, prof):
     assert "unknown argument" not in out, f"--merge is not implemented yet: {out}"
     assert r.returncode != 0 and "REFUSED" in out, out
     assert md.read_bytes() == b"my own rules\n"
-    assert _tree(tmp_path) == before
+    # The store-maintenance lock is taken before the backups (#5473). Its directory and the informational
+    # `holder` file stay on disk after the release, by design; nothing else may be new or changed.
+    after = _tree(tmp_path)
+    for left_by_the_lock in ("knowledge.db.maint.lockdir", "knowledge.db.maint.lockdir/holder"):
+        after.pop(f".engram/{left_by_the_lock}", None)
+    assert after == before
 
 
 # ------------------------------------------------------------------------------ C2 .. C5
