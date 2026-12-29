@@ -112,6 +112,15 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Changed
 
+- A nap or a turn advance now takes the backup snapshot first and writes the turn counter after it (part of #2652).
+  A process that dies during the snapshot leaves the counter unchanged, so the call can be made again. The
+  checkpoint waits at most 60 seconds for the snapshot; a failed or late one is reported in `version_control` and
+  does not stop the advance. Until a late snapshot ends, later checkpoints report it and start no other; restarting
+  the server clears it. The daily `git gc` now runs last. `backup_ok` in `compact/last-checkpoint.json` is now true
+  only when this checkpoint left a complete capture of the database (the per-turn snapshot or the full SQL dump)
+  and the daily copy did not fail. A checkpoint with git unavailable, or with a failed SQL dump, used to read as
+  backed up and now reads as not.
+
 - The automatic hints, `engram_surface` and the nightly review search every current note (part of #5501). Before,
   a graph with more searchable notes than `memory.tier2_max_nodes` (default 10,000) left its least important ones
   out of the hints and out of `engram_reflect`'s scans for weakly grounded notes, single-source derivations and

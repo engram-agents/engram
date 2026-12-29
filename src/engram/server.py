@@ -3891,6 +3891,7 @@ def engram_checkpoint(payload_json: str) -> str:
         )
     except Exception:
         result_dict["backup_push"] = None
+    _lifecycle_mod._run_git_gc(result_dict)  # last: it delays nothing (#2652)
     banner = _walguard_degraded_banner()
     if banner:
         result_dict["_walguard_warning"] = banner
@@ -4269,6 +4270,7 @@ def engram_advance_turn(payload_json: str) -> str:
             conn2.close()
     except Exception:
         result_dict["diagnostic_snapshot"] = {"stored": False, "reason": "diagnostic computation failed"}
+    _lifecycle_mod._run_git_gc(result_dict)  # last: it delays nothing (#2652)
     banner = _walguard_degraded_banner()
     if banner:
         result_dict["_walguard_warning"] = banner

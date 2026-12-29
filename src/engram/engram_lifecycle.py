@@ -27,6 +27,8 @@ import datetime
 import json
 import os
 import sys
+import threading
+import time
 import zoneinfo
 from pathlib import Path
 
@@ -278,13 +280,114 @@ def _index_lacks_stats_on_nonempty_table(conn) -> bool:
     return False
 
 
+#: The longest a checkpoint waits for the snapshot step (seconds). 60 is the design's floor; the design asks
+#: for ten times the slowest step measured on a real-size store, which has not been measured yet.
+SNAPSHOT_STEP_TIMEOUT_S = 60
+
+
+def _failed_step(reason: str) -> dict:
+    """The reply of a step with no result to report: nothing in it counts as a backup."""
+    return {"git_committed": False, "reason": reason}
+
+
+class _SnapshotStep:
+    """One snapshot: the capture on its own thread and DB connection, then the commit phase.
+
+    The commit phase runs exactly once, after the turn counter and the session-log line: the checkpoint
+    calls ``commit_if_captured`` there. If the capture has not finished by then, this thread runs the
+    commit phase itself when it ends. The thread cannot be killed; ``finished`` stays False until the
+    commit phase has ended, and no second snapshot starts before that."""
+
+    def __init__(self, message: str, mode: str, turn: int) -> None:
+        self.turn = turn
+        self.started = time.monotonic()
+        self.finished = False
+        self.result: dict = {}
+        self._lock = threading.Lock()
+        self._captured = False
+        self._commit_wanted = False
+        self._commit_phases: list = []
+        self.thread = threading.Thread(
+            target=self._capture, args=(message, mode), name="engram-snapshot-step", daemon=True)
+        self.thread.start()
+
+    def _capture(self, message: str, mode: str) -> None:
+        try:
+            conn = core._get_db()
+            try:
+                self.result = core._commit_snapshot(
+                    conn, message, mode, turn=self.turn, commit_later=self._commit_phases)
+            finally:
+                conn.close()
+        except BaseException as exc:  # whatever happens, the hand-over below must run
+            self.result = _failed_step(f"snapshot failed: {type(exc).__name__}: {exc}")
+        with self._lock:
+            self._captured = True
+            commit_here = self._commit_wanted
+        if commit_here:
+            self._commit()
+
+    def _commit(self) -> None:
+        try:
+            for phase in self._commit_phases:
+                self.result = phase()
+        except Exception as exc:  # noqa: BLE001 - reported, never stops the checkpoint
+            print(f"engram checkpoint: snapshot commit phase failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+            self.result = {**self.result, "git_committed": False,
+                           "commit_error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            self.finished = True
+
+    def commit_if_captured(self) -> bool:
+        """Run the commit phase now and return True, or leave it to the capture thread and return False."""
+        with self._lock:
+            if not self._captured:
+                self._commit_wanted = True
+                return False
+        self._commit()
+        return True
+
+
+#: The latest snapshot step of this process; while it is unfinished no other one starts.
+_snapshot_step: "_SnapshotStep | None" = None
+
+
+def _start_snapshot_step(message: str, mode: str, turn: int) -> "tuple[_SnapshotStep, bool]":
+    """Start a step and wait for it at most the bound. Returns ``(step, True)``, or ``(earlier step, False)``
+    when an earlier one is still running and nothing was started."""
+    global _snapshot_step
+    if _snapshot_step is not None and not _snapshot_step.finished:
+        return _snapshot_step, False
+    _snapshot_step = _SnapshotStep(message, mode, turn)
+    _snapshot_step.thread.join(SNAPSHOT_STEP_TIMEOUT_S)
+    return _snapshot_step, True
+
+
+def _run_git_gc(result_dict: dict) -> None:
+    """The daily ``git gc``, once per checkpoint and after everything else, so it delays nothing (#2652)."""
+    version_control = result_dict.get("version_control")
+    if version_control is not None and core._git_available:
+        version_control["git_gc"] = core._maybe_run_daily_git_gc(core.DATA_DIR)
+
+
 def _backup_ok(version_control: dict | None) -> bool:
-    """The backup verdict, defined once: neither ``db_backup`` nor ``binary_backup`` carries an
-    ``"error"`` key. A skipped or fresh write is healthy; only an error is not. The engram-nap
-    skill's Step 3 and ``compact-request.py`` read this verdict from ``compact/last-checkpoint.json``
-    instead of restating the rule."""
+    """The backup verdict, defined once: True only when THIS checkpoint left a complete capture of the
+    database on disk AND the daily copy did not fail.
+
+    The capture is the per-turn snapshot (``binary_backup``, async path) or the full SQL dump
+    (``sql_dump`` without ``sql_dump_error``, sync path). The daily copy (``db_backup``) is healthy when
+    written or skipped because today's file exists. It needs positive evidence: a missing key is never
+    success, whatever caused it (git unavailable, a failed, timed-out or still-running step). The
+    engram-nap skill's Step 3 and ``compact-request.py`` read this verdict from
+    ``compact/last-checkpoint.json`` instead of restating the rule."""
     vc = version_control or {}
-    return all("error" not in (vc.get(key) or {}) for key in ("db_backup", "binary_backup"))
+    daily = vc.get("db_backup")
+    if not isinstance(daily, dict) or "error" in daily:
+        return False
+    snapshot = vc.get("binary_backup")
+    if snapshot is not None:
+        return "error" not in snapshot
+    return "sql_dump" in vc and "sql_dump_error" not in vc
 
 
 def _write_last_checkpoint_record(checkpoint_at: str, session_id, version_control) -> None:
@@ -328,7 +431,11 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> s
     """Internal checkpoint logic shared by engram_checkpoint (formerly
     engram_nap) and engram_advance_turn.
 
-    Computes graph stats, appends to session_log, snapshots + commits.
+    Order (#2652): graph stats; snapshot capture (bounded, own thread); turn counter; session-log line;
+    the snapshot's commit phase; health snapshot; planner statistics. The server.py wrappers then add the
+    diagnosis and its row, and run ``git gc`` last. A process that dies in the capture leaves the counter
+    where it was, so calling again is safe. A failed or timed-out capture never stops the advance.
+
     If advance_turn is True, increments the global turn counter (subsequent
     writes/recalls are then stamped at a correspondingly higher
     importance_score). If False, leaves the turn counter alone (nap mode) and
@@ -349,15 +456,10 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> s
     mem = core._get_memory_config()
     old_turn = mem.get("current_turn", 0)
 
-    if advance_turn:
-        new_turn = old_turn + 1
-        try:
-            core._set_current_turn(new_turn)
-        except engram_config_io.ConfigMissingError as exc:
-            # #1989: loud, named, process alive; str(exc), never a repr wrapper.
-            return json.dumps({"error": str(exc)})
-    else:
-        new_turn = old_turn  # no advancement
+    new_turn = old_turn + 1 if advance_turn else old_turn
+    if advance_turn and not core.CONFIG_PATH.exists():
+        # #1989: loud, named, process alive; refused before the snapshot, so nothing is captured.
+        return json.dumps({"error": str(engram_config_io.ConfigMissingError(core.CONFIG_PATH))})
 
     conn = core._get_db()
     try:
@@ -405,22 +507,44 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> s
             f"\n---\n"
         )
 
-        # Create or append to log file
-        if not core.LOG_PATH.exists():
-            core.LOG_PATH.write_text("# KG Memory Session Log\n\n---\n", encoding="utf-8")
-        with open(core.LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(log_entry)
+        # Snapshot first (#2652): capture only, bounded. The turn is passed in, because the counter still
+        # holds the old one here.
+        step, started = _start_snapshot_step(message, mode, new_turn)
+        captured = False
+        try:
+            if advance_turn:
+                try:
+                    core._set_current_turn(new_turn)
+                except engram_config_io.ConfigMissingError as exc:
+                    return json.dumps({"error": str(exc)})
 
-        # Snapshot + git commit (durable version-controlled record + restore point)
-        # Best-effort: never raises. If git is unavailable, the checkpoint still
-        # succeeds and the version_control field reports why.
-        version_control = core._commit_snapshot(conn, message, mode)
+            # Create or append to log file. After the counter, so a header never names a turn that
+            # did not happen.
+            if not core.LOG_PATH.exists():
+                core.LOG_PATH.write_text("# KG Memory Session Log\n\n---\n", encoding="utf-8")
+            with open(core.LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(log_entry)
+        finally:
+            # The commit phase: git records the new counter and the log line. It also runs when the
+            # counter or the log could not be written: what was captured is committed.
+            if started:
+                captured = step.commit_if_captured()
+
+        # Best-effort, never raises: the reply's version_control says what happened.
+        if not started:
+            version_control = _failed_step(
+                f"previous snapshot still running: it belongs to turn {step.turn}, running for "
+                f"{time.monotonic() - step.started:.0f} s; a restart of the server clears it")
+        elif captured:
+            version_control = step.result
+        else:
+            version_control = _failed_step(f"snapshot: timed out after {SNAPSHOT_STEP_TIMEOUT_S} s")
 
         # Health-score engine snapshot (engram-alpha#1991 PR2) — piggybacked
         # on this exact call site because this is "where the graph is
-        # already checkpointed and committed" (design doc §4.4): the
-        # knowledge.sql dump + git commit just above has already happened,
-        # so `conn` reflects a fresh, already-durable state.
+        # already checkpointed" (design doc §4.4). It reads the turn from
+        # the config, so it must stay after the counter. After a snapshot
+        # that timed out, this state is not yet backed up.
         #
         # checkpoint_mode mapping: this function's own two modes are "nap"
         # (advance_turn=False) and "session" (advance_turn=True). "nap" maps
@@ -439,7 +563,7 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> s
         # fires, which the design doc explicitly calls worse than leaving it
         # unwired and reporting the gap.
         #
-        # Best-effort, mirrors core._commit_snapshot's own posture just above:
+        # Best-effort, mirrors the snapshot step's own posture above:
         # a health-snapshot failure must never break the underlying nap/
         # advance_turn checkpoint tool it's piggybacked onto.
         _health_checkpoint_mode = "nap" if mode == "nap" else "post_dream"
