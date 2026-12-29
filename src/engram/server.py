@@ -2163,20 +2163,82 @@ def _tool_write_unknown(tool: str, reason: str, what: str, detail: str, who: str
     })
 
 
-def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None) -> str:
+#: The closed words a write through the owner ends in, for a caller that loops over writes and must know what each one
+#: was: the entry is in the store (`written`); committed and not read back (`unverified`); refused, nothing written
+#: (`refused`); nothing was sent or it surely did not arrive (`unavailable`); the owner cannot serve this tool here at
+#: all (`not_served`); sent, and nothing says what was done (`unknown`).
+WRITE_OUTCOMES = ("written", "unverified", "refused", "unavailable", "not_served", "unknown")
+#: The `Unavailable` reasons that mean the request never reached the owner's operation.
+_UNAVAILABLE_NOT_REACHED = frozenset({"down", "permission", "path_too_long", "local", "invalid_timeout",
+                                      "request_not_serializable", "request_too_large"})
+
+
+def _done(outcome, word, text, reason=None):
+    """The one way out of `_tool_write_via_owner`: it sets the caller's `outcome` (a dict, or None for a caller that
+    wants none) to the closed `word` and the closed `reason` that goes with it, and returns the text unchanged. `word`
+    may be the (word, reason) pair a placing function gives."""
+    if isinstance(word, tuple):
+        word, reason = word
+    if outcome is not None:
+        outcome["word"], outcome["reason"] = word, reason
+    return text
+
+
+def _place_ok(result) -> tuple:
+    """(word, reason) of an ok answer: `written` only for an ack that has a reply and says `durable`; a committed write
+    that was not read back, or whose ack has no usable reply, is `unverified`."""
+    if not isinstance(result, dict) or not isinstance(result.get("reply"), str):
+        return "unverified", None
+    return ("written" if result.get("verdict") == "durable" else "unverified"), None
+
+
+def _place_unavailable(answer, sent: bool, resent: bool) -> tuple:
+    """(word, reason) of an `Unavailable`: nothing was sent, or it surely did not arrive, is `unavailable`; a resend, or
+    a reason that may mean the first send arrived, leaves the outcome `unknown`."""
+    if resent or (sent and answer.reason not in _UNAVAILABLE_NOT_REACHED):
+        return "unknown", None
+    return "unavailable", None
+
+
+def _place_rejected(answer, sent: bool, resent: bool) -> tuple:
+    """(word, reason) of a `Rejected`. The owner's own `commit` says first whether anything was committed; then a
+    resend leaves it unknown; then the closed reasons of the summaries tool place it. A reason that cannot be placed is
+    `unknown` if something was sent and `unavailable` if not: never `written`."""
+    if answer.commit in ("committed", "committed_unverified"):
+        return "unverified", None
+    if answer.commit == "indeterminate" or resent:
+        return "unknown", None
+    reason = answer.reason
+    if reason in _recall_summaries_mod.NOT_SERVED_REASONS:
+        return "not_served", reason
+    if reason in _recall_summaries_mod.REFUSED_REASONS:
+        return "refused", reason
+    return ("unknown" if sent else "unavailable"), None
+
+
+def _place_raised(sent: bool) -> tuple:
+    """(word, reason) when the client raised: before the send nothing arrived; after it nobody knows."""
+    return ("unknown" if sent else "unavailable"), None
+
+
+def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None, outcome: dict | None = None,
+                          block: dict | None = None) -> str:
     """Flag ON: ask the owner to run `tool`. Order: (1) the ping, whose `store_path` must be this process's store;
     (2) ONE tool op with a fresh request_id, sent once more with the SAME id when its ack was lost (the owner's
     ledger replays a write that had committed). Every failure is a typed reply, never an exception, and this process
     never opens the store. A resend that is refused or unanswered leaves the first send's outcome unknown, and the
-    reply says so. A caller that passes `acks` gets `(result, resent)` appended when the owner answered ok."""
+    reply says so. A caller that passes `acks` gets `(result, resent)` appended when the owner answered ok. A caller
+    that passes `outcome` gets `word` and `reason` set on every way out of this function (the text is the same either
+    way). `block`: the vector block for a tool in `_ledger.VECTOR_WRITE_OPS`, when the caller made it from text of its
+    own; without it the block is made from the payload as a create's."""
     try:
         import engramd_client as ec
     except Exception as exc:
-        return _tool_write_unavailable(
+        return _done(outcome, "unavailable", _tool_write_unavailable(
             tool, "client_unavailable", f"engramd_client could not be loaded ({type(exc).__name__})",
             ["Do not retry in a loop: the owner client itself failed to load."],
             ["This is an install problem: reinstall the plugin and report the Detail line."],
-        )
+        ))
     sent = resent = False
     try:
         sock = ec.socket_path_for_home(Path(core.DATA_DIR))
@@ -2191,22 +2253,27 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
                                 f"cannot be tied to this process's store ({this_store})"),
                     "uncomparable": f"the owner's store path and this process's store ({this_store}) could not be compared ({why})",
                 }[verdict]
-                return _tool_write_rejected(
+                return _done(outcome, "not_served", _tool_write_rejected(
                     tool, "owner_store_mismatch", sentence,
                     "start the owner of THIS home (a second owner on the same host must not answer for this store), "
-                    f"or set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json")
+                    f"or set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json"),
+                    "owner_store_mismatch")
             request_id = str(_uuid.uuid4())
             params = {"payload_json": payload_json, "request_id": request_id}
             if tool in _ledger.VECTOR_WRITE_OPS:
-                try:
-                    params["embedding"], refusal = _create_embedding_block(tool, payload_json)
-                except Exception as exc:  # nothing has been sent yet
-                    return _tool_write_rejected(
-                        tool, "vector_not_prepared",
-                        f"preparing the vector failed in this server process ({type(exc).__name__})",
-                        "see the MCP server's stderr; reconnect it with /mcp, then repeat the call")
-                if refusal is not None:
-                    return refusal
+                if block is not None:
+                    params["embedding"] = block
+                else:
+                    try:
+                        params["embedding"], refusal = _create_embedding_block(tool, payload_json)
+                    except Exception as exc:  # nothing has been sent yet
+                        return _done(outcome, "refused", _tool_write_rejected(
+                            tool, "vector_not_prepared",
+                            f"preparing the vector failed in this server process ({type(exc).__name__})",
+                            "see the MCP server's stderr; reconnect it with /mcp, then repeat the call"),
+                            "vector_not_prepared")
+                    if refusal is not None:
+                        return _done(outcome, "refused", refusal, "invalid_vector")
             sent = True
             answer = ec.write(tool, params, request_id=request_id, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
             if isinstance(answer, ec.Unavailable) and answer.reason in ("timeout", "protocol"):
@@ -2214,47 +2281,49 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
                 answer = ec.write(tool, params, request_id=request_id, timeout=TOOL_READ_OWNER_TIMEOUT_S,
                                   socket_path=sock)
     except Exception as exc:  # the client does not raise by contract; belt
-        return _tool_write_unavailable(
+        return _done(outcome, _place_raised(sent), _tool_write_unavailable(
             tool, "client_raised", f"the owner client raised {type(exc).__name__}",
             ["Do not retry in a loop: the client raised rather than reporting the owner down."],
             ["This is a client-side bug: report the Detail line."],
-        )
+        ))
     if isinstance(answer, ec.Ok):
         if acks is not None:
             acks.append((answer.result, resent))
-        return _tool_write_reply(tool, payload_json, answer.result)
+        return _done(outcome, _place_ok(answer.result), _tool_write_reply(tool, payload_json, answer.result))
     if isinstance(answer, ec.Unavailable):
-        return _tool_write_unavailable(
+        return _done(outcome, _place_unavailable(answer, sent, resent), _tool_write_unavailable(
             tool, answer.reason or "unavailable", answer.detail or "", answer.agent_steps, answer.human_steps,
-            str(answer.socket_path or ""), resent=resent)
+            str(answer.socket_path or ""), resent=resent))
     if isinstance(answer, ec.Rejected):
         if answer.commit == "committed_unverified":
             params, _ = _parse_payload(payload_json)
-            return _attach_walguard_banner(json.dumps(
-                _tool_writes.failure_reply(tool, params or {}, None, core.DURABILITY_INDETERMINATE)))
+            return _done(outcome, _place_rejected(answer, sent, resent), _attach_walguard_banner(json.dumps(
+                _tool_writes.failure_reply(tool, params or {}, None, core.DURABILITY_INDETERMINATE))))
         if resent and answer.commit != "committed":  # before the body's own text, which says it was rolled back
-            return _tool_write_unknown(
+            return _done(outcome, _place_rejected(answer, sent, resent), _tool_write_unknown(
                 tool, answer.reason, f"the reply to {tool} was lost and the resend was refused",
-                f"the resend's answer: {answer.detail}", who="the first send")
+                f"the resend's answer: {answer.detail}", who="the first send"))
         # The owner's catch-all carries no `commit`, whether it failed before the commit or after it.
         if sent and answer.reason == "internal_error" and answer.commit != "committed":
-            return _tool_write_unknown(tool, answer.reason, f"the engramd owner failed while handling {tool}",
-                                       answer.detail)
+            return _done(outcome, _place_rejected(answer, sent, resent), _tool_write_unknown(
+                tool, answer.reason, f"the engramd owner failed while handling {tool}", answer.detail))
         if answer.reason == "tool_body_rolled_back":  # engramd_owner.TOOL_BODY_ROLLED_BACK
-            return _attach_walguard_banner(answer.detail)
+            return _done(outcome, _place_rejected(answer, sent, resent), _attach_walguard_banner(answer.detail))
         remedy = answer.remedy
         if answer.reason == "unknown_operation":
             remedy = (f"the running owner predates this tool write: restart the owner on the current build, or set "
                       f"engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json")
         elif answer.commit == "committed" and tool in _tool_writes.CREATE_WRITES:
             remedy = _tool_write_unknown_step(tool)  # committed, and no id can be given
-        return _tool_write_rejected(tool, answer.reason, answer.detail, remedy, committed=answer.commit == "committed")
+        return _done(outcome, _place_rejected(answer, sent, resent), _tool_write_rejected(
+            tool, answer.reason, answer.detail, remedy, committed=answer.commit == "committed"))
     detail = f"the owner client answered a {type(answer).__name__}"
     remedy = f"report this; set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json"
     if sent:
-        return _tool_write_unknown(tool, "owner_answer_unusable", f"the answer to {tool} could not be used", detail,
-                                   remedy_prefix=remedy + ". ")
-    return _tool_write_rejected(tool, "owner_answer_unusable", detail, remedy)
+        return _done(outcome, "unknown", _tool_write_unknown(
+            tool, "owner_answer_unusable", f"the answer to {tool} could not be used", detail,
+            remedy_prefix=remedy + ". "))
+    return _done(outcome, "unavailable", _tool_write_rejected(tool, "owner_answer_unusable", detail, remedy))
 
 
 #: The most distinct node ids one read of the recall-summaries tool asks for.

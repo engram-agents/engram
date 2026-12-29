@@ -134,6 +134,63 @@ def entry_refusal(reason: str, subject: "str | None" = None) -> "core.PreparedVe
     return core.PreparedVectorRefused(reason, f"{detail} ({subject})" if subject else detail, remedy)
 
 
+#: Refusals of one entry that the server or the owner's own checks make, besides `ENTRY_REFUSALS`: the vector rules of the
+#: owner's parameter check, a busy owner, and a write the owner rolled back. Each has ONE fixed detail and remedy.
+LOOP_REFUSALS = {
+    "bad_dimension": ENTRY_REFUSALS["invalid_vector"],
+    "non_finite": ENTRY_REFUSALS["invalid_vector"],
+    "unusable_norm": ENTRY_REFUSALS["invalid_vector"],
+    "vector_not_prepared": ("the vector for this entry could not be prepared in this server process; nothing was "
+                            "written", "see the MCP server's stderr, then repeat the call"),
+    "busy": ("the owner was busy and nothing was written for this entry", "repeat the call for this entry"),
+    "tool_body_rolled_back": ("the owner rolled the write back; nothing was written",
+                              "repeat the call for this entry"),
+}
+#: Every reason that refuses ONE entry and lets the batch go on.
+REFUSED_REASONS = frozenset(ENTRY_REFUSALS) | frozenset(LOOP_REFUSALS)
+#: The reasons that say the owner cannot serve this tool here at all: every later entry would fail the same way.
+NOT_SERVED_REASONS = frozenset({"owner_store_mismatch", "unknown_operation", "unregistered_template",
+                                "create_guard_unavailable", "vec_unavailable", "vector_index_unavailable"})
+_RESTART = "restart the owner on the current build"
+#: What the entry that stopped the batch says, by its closed reason, and what the entries after it say. The last four
+#: of the first group are not stops: they are the words of an entry that was sent and not confirmed or not known.
+STOP_WORDS = {
+    "unavailable": ("the engramd owner could not be reached, so this entry was not written and nothing after it was "
+                    "attempted; start the owner and repeat the call for this entry and the ones after it, or " + _FLAG_OFF),
+    "owner_store_mismatch": ("the owner on this home's socket serves another store, so nothing was sent; start the owner "
+                             "of THIS home and repeat the call for this entry and the ones after it, or " + _FLAG_OFF),
+    "unknown_operation": ("the running owner does not know this tool and nothing after this entry was attempted; "
+                          + _RESTART + " and repeat the call, or " + _FLAG_OFF),
+    "unregistered_template": ("the running owner does not know the read this tool needs and nothing was written; "
+                              + _RESTART + " and repeat the call, or " + _FLAG_OFF),
+    "create_guard_unavailable": ("the owner's Python cannot protect the index tables during a vector write, so nothing "
+                                 "was written; run the owner with Python 3.12 or newer, or " + _FLAG_OFF),
+    "vec_unavailable": ("the owner has no vector extension, so nothing was written; " + _RESTART + " where it loads, or "
+                        + _FLAG_OFF),
+    "vector_index_unavailable": ("the owner's vector index is not available, so nothing was written; " + _RESTART
+                                 + " where it loads, or " + _FLAG_OFF),
+    "outcome_unknown": ("outcome unknown: it may have been written. Nothing after it was attempted. Read the node back "
+                        "with engram_inspect before repeating this entry"),
+    "unverified": ("committed, but the read-back did not confirm it (not confirmed as durable), so it is not sent "
+                   "again; read the node back with engram_inspect: its vector is not known to be good"),
+    "not_attempted": "not attempted: nothing was sent for this entry",
+}
+
+
+def refusal_row(node_id: str, reason: str) -> dict:
+    """The error row of one entry that was refused. A node that is missing or superseded gets today's words and, as
+    today, no `reason` key. Every other row names its closed reason."""
+    if reason in ("not_found", "not_current"):
+        return {"node_id": node_id, "error": _refusal_error_text(reason)}
+    detail, remedy = (ENTRY_REFUSALS.get(reason) or LOOP_REFUSALS[reason])
+    return {"node_id": node_id, "error": f"{detail} ({remedy})", "reason": reason}
+
+
+def stop_row(node_id: str, reason: str) -> dict:
+    """The error row of an entry that stopped the batch, was not confirmed, or was never attempted."""
+    return {"node_id": node_id, "error": STOP_WORDS[reason], "reason": reason}
+
+
 def _block_kind(block) -> str:
     """"vector", "skipped" or "failure" for one of the three closed kinds of block; any other shape is refused."""
     if isinstance(block, dict):
@@ -220,8 +277,50 @@ def _refusal_error_text(reason: str) -> str:
     }[reason]
 
 
-def _set_recall_summaries_impl(payload_json: str) -> str:
-    """Impl for engram_set_recall_summaries — takes raw payload_json string."""
+def _apply_in_process(valid_entries: list) -> tuple:
+    """Apply the valid entries in this process, each in its own savepoint: (ok, errors, debt, warnings). `debt` is one
+    stable-order state per target node, overwritten only by a successfully applied entry."""
+    ok: list[dict] = []
+    errors: list[dict] = []
+    # Per-entry `ok` retains every attempt.  The response-level debt is instead
+    # one stable-order state per target, overwritten only by a successfully
+    # applied entry, so a later strict refresh can resolve earlier batch debt.
+    response_debt_by_node: dict[str, bool] = {}
+    warnings: list[str] = []
+    conn = core._get_db()
+    try:
+        # Each outermost entry savepoint commits independently on RELEASE.
+        # This is the best-effort peer-isolation transaction boundary.
+        with conn:
+            for entry in valid_entries:
+                node_id = entry["node_id"].strip()
+                recall_summary = entry["recall_summary"]
+                recall_keywords = entry["recall_keywords"]
+                conn.execute("SAVEPOINT recall_summary_entry")
+                try:
+                    item, warning = write_summary_entry(conn, node_id, recall_summary, recall_keywords)
+                    if warning is not None:
+                        warnings.append(warning)
+                    conn.execute("RELEASE recall_summary_entry")
+                    ok.append(item)
+                    response_debt_by_node[node_id] = (
+                        item["embedding_refresh"] == "pending"
+                    )
+                except SummaryEntryRefused as refused:
+                    errors.append({"node_id": node_id, "error": _refusal_error_text(refused.reason)})
+                    conn.execute("RELEASE recall_summary_entry")
+                except Exception as exc:  # noqa: BLE001
+                    conn.execute("ROLLBACK TO recall_summary_entry")
+                    conn.execute("RELEASE recall_summary_entry")
+                    errors.append({"node_id": node_id, "error": str(exc)})
+    finally:
+        conn.close()
+    return ok, errors, response_debt_by_node, warnings
+
+
+def _set_recall_summaries_impl(payload_json: str, apply_entries=None) -> str:
+    """Impl for engram_set_recall_summaries — takes raw payload_json string. `apply_entries`: where the valid entries
+    are applied, a function of the list that returns what `_apply_in_process` returns (default: in this process)."""
     # -- Parse payload --
     try:
         payload = json.loads(payload_json)
@@ -310,41 +409,9 @@ def _set_recall_summaries_impl(payload_json: str) -> str:
         else:
             valid_entries.append(entry)
 
-    # -- Apply valid entries with independent per-entry transactions --
-    ok: list[dict] = []
-    # Per-entry `ok` retains every attempt.  The response-level debt is instead
-    # one stable-order state per target, overwritten only by a successfully
-    # applied entry, so a later strict refresh can resolve earlier batch debt.
-    response_debt_by_node: dict[str, bool] = {}
-    warnings: list[str] = []
-    conn = core._get_db()
-    try:
-        # Each outermost entry savepoint commits independently on RELEASE.
-        # This is the best-effort peer-isolation transaction boundary.
-        with conn:
-            for entry in valid_entries:
-                node_id = entry["node_id"].strip()
-                recall_summary = entry["recall_summary"]
-                recall_keywords = entry["recall_keywords"]
-                conn.execute("SAVEPOINT recall_summary_entry")
-                try:
-                    item, warning = write_summary_entry(conn, node_id, recall_summary, recall_keywords)
-                    if warning is not None:
-                        warnings.append(warning)
-                    conn.execute("RELEASE recall_summary_entry")
-                    ok.append(item)
-                    response_debt_by_node[node_id] = (
-                        item["embedding_refresh"] == "pending"
-                    )
-                except SummaryEntryRefused as refused:
-                    errors.append({"node_id": node_id, "error": _refusal_error_text(refused.reason)})
-                    conn.execute("RELEASE recall_summary_entry")
-                except Exception as exc:  # noqa: BLE001
-                    conn.execute("ROLLBACK TO recall_summary_entry")
-                    conn.execute("RELEASE recall_summary_entry")
-                    errors.append({"node_id": node_id, "error": str(exc)})
-    finally:
-        conn.close()
+    # -- Apply the valid entries: in this process (today), or where the caller says (the owner) --
+    ok, apply_errors, response_debt_by_node, warnings = (apply_entries or _apply_in_process)(valid_entries)
+    errors.extend(apply_errors)
 
     needs_reembed = [
         node_id for node_id, is_pending in response_debt_by_node.items() if is_pending
