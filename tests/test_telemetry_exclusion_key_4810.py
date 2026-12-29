@@ -5,7 +5,7 @@ A call it does not describe is never excused, wherever it stands. An exclusion
 that describes nothing is an error, never a leftover.
 
 The key of an exclusion is (file, function, call), plus an optional `count`.
-Cells 1 to 12 below follow the brief of the change.
+Cells 1 to 12 below take these rules one by one.
 """
 
 from __future__ import annotations

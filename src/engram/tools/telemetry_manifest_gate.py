@@ -86,7 +86,8 @@ An exclusion names the call by what it is, never by its line: `file`,
 `function` (qualified: `Class.method`, `outer.inner`, `<module>`) and `call`
 (the source text of the whole call, runs of whitespace turned into one
 space), plus an optional `count` (default 1). It excuses exactly that many
-calls in that function. More live calls than `count`: none of them is excused
+calls with that text in that function; what the names in the text are bound
+to is not looked at. More live calls than `count`: none of them is excused
 (nobody can say which one was reviewed). Fewer, or none: the entry is stale.
 A malformed entry (including one with a `line` key) excuses nothing and is
 named. Both fail `--check`.
