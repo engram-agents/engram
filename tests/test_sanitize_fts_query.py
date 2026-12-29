@@ -448,10 +448,11 @@ class TestFallbackCallersOverCeiling:
         core, _, conn, seen = _caller_db(tmp_path, monkeypatch)
         kinds = {"observation_factual"}
         try:
-            core._similar_existing_matches(conn, "zorblax", type_filter=kinds)
+            core._similar_existing_matches(conn, "zorblax", probe_vector=[1.0], type_filter=kinds)
             assert _fts_statements(seen), "the spy does not see the keyword statement"
             seen.clear()
-            matches = core._similar_existing_matches(conn, _OVER_CEILING, type_filter=kinds)
+            matches = core._similar_existing_matches(
+                conn, _OVER_CEILING, probe_vector=[1.0], type_filter=kinds)
             assert _fts_statements(seen) == []
             assert [(m["id"], m["match_type"]) for m in matches] == [("node_a", "semantic")]
         finally:

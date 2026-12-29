@@ -2159,8 +2159,10 @@ def _add_observation_impl(
         # been removed). Since #3058 it applies no importance floor and
         # reaches every current observation, so an old near-duplicate is
         # found.
+        probe_vector = core._similarity_probe_vector(claim)
         similar_matches = core._similar_existing_matches(
             conn, claim,
+            probe_vector=probe_vector,
             type_filter={"observation_factual", "observation_predictive"},
             extra_columns=("evidence_id", "recall_summary", "recall_keywords"),
         )

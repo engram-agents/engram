@@ -259,6 +259,7 @@ def test_c7_dedup_reaches_below_floor_duplicates():
     _over_limit(server)
     matches = server._similar_existing_matches(
         conn, "quokka telemetry anomaly",
+        probe_vector=None,
         type_filter={"observation_factual"},
     )
     ids = {m["id"] for m in matches}
@@ -268,6 +269,7 @@ def test_c7_dedup_reaches_below_floor_duplicates():
     try:
         server._similar_existing_matches(
             conn, "quokka telemetry anomaly",
+            probe_vector=[1.0, 0.0, 0.0],
             type_filter={"observation_factual"},
         )
         assert calls and "importance_threshold" not in calls[-1], calls

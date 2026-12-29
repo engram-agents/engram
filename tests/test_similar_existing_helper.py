@@ -94,6 +94,7 @@ def test_helper_fts_no_importance_floor_for_lessons():
     try:
         matches = server._similar_existing_matches(
             conn, "read error output before",
+            probe_vector=None,
             type_filter={"lesson"},
             extra_metadata_keys=("scaffolding_nudge",),
         )
@@ -127,6 +128,7 @@ def test_helper_pulls_extra_metadata_keys_for_lessons():
     # nowhere — keep the search vocabulary tight to the seeded text.
     matches = server._similar_existing_matches(
         conn, "read error output before",
+        probe_vector=None,
         type_filter={"lesson"},
         extra_metadata_keys=("scaffolding_nudge",),
     )
@@ -151,6 +153,7 @@ def test_helper_empty_type_filter_returns_empty():
     conn = server._get_db()
     matches = server._similar_existing_matches(
         conn, "anything",
+        probe_vector=None,
         type_filter=set(),
     )
     assert matches == []
@@ -180,6 +183,7 @@ def test_helper_exception_logs_warning_and_returns_empty(caplog):
         with caplog.at_level(logging.WARNING, logger="root"):
             matches = server._similar_existing_matches(
                 conn, "any query",
+                probe_vector=None,
                 type_filter={"observation_factual"},
             )
     finally:
@@ -196,11 +200,11 @@ def test_helper_semantic_complement_ignores_enabled_false():
     """(#345 PR2, A2) The dedup semantic complement (engram_core.py ~8072,
     inside _similar_existing_matches) no longer consults the retired
     `enabled` key: with `enabled: False` mocked, the semantic complement
-    must still run (is_available()=True) and contribute a match that FTS
+    must still run (a probe vector is given) and contribute a match that FTS
     alone would never find (a synonym with zero shared FTS tokens).
 
-    Mutation target: restoring the
-    `_embedder.is_available() and _get_embedding_config().get("enabled", True)`
+    Mutation target: adding a
+    `_get_embedding_config().get("enabled", True)`
     check here turns this RED (the semantic-only match disappears).
     """
     server = fresh_server()
@@ -216,7 +220,7 @@ def test_helper_semantic_complement_ignores_enabled_false():
 
     def _stub_semantic_search(conn, claim, top_k=10, min_similarity=0.3,
                                type_filter=None, importance_threshold=0.0,
-                               include_superseded=False):
+                               include_superseded=False, query_vector=None):
         return [{
             "id": "sem_only_345", "claim": "semantic-only synonym match",
             "confidence": 0.8, "similarity": 0.9,
@@ -229,6 +233,7 @@ def test_helper_semantic_complement_ignores_enabled_false():
     try:
         matches = server._similar_existing_matches(
             conn, "anything unrelated to the fts tokens",
+            probe_vector=[1.0, 0.0, 0.0],
             type_filter={"observation_factual"},
         )
     finally:
