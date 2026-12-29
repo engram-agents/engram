@@ -543,6 +543,19 @@ def test_same_url_added_concurrently_is_reused_not_duplicated(env):
     assert env.sequences().get("ev") == before_seq.get("ev"), "no evidence id was used"
 
 
+def test_add_evidence_alone_reuses_a_concurrently_added_row(env):
+    """The standalone tool shares the insert, so it takes the same answer: the row that is there wins.
+    Before this change it created a second row for the url."""
+    ev_id = _nid("ev", 900)
+    env.arm_dns(on_dns=_add_row_from_another_connection(env, ev_id))
+    before_seq = env.sequences()
+    r = json.loads(env.server.engram_add_evidence(payload_json=json.dumps({"url": URL, "title": TITLE})))
+    assert r == {"status": "already_exists", "evidence_id": ev_id,
+                 "message": f"Evidence node {ev_id} already registered for this URL."}, r
+    assert len(env.evidence_rows()) == 1
+    assert env.sequences().get("ev") == before_seq.get("ev"), "no evidence id was used"
+
+
 def test_second_lookup_is_after_begin_immediate_and_before_the_insert(env):
     env.arm_trace()
     r = env.observe()
