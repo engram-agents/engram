@@ -1084,6 +1084,24 @@ def test_overlap_second_advance_advances_when_the_first_one_failed(env, gate):
     assert env.headers() == [f"Turn {NEW_TURN}"]
 
 
+def test_overlap_a_turn_moved_from_outside_while_waiting_is_not_advanced_again(env):
+    """The turn can also be moved by something that does not take the lock
+    (another process): a waiting call must still see that it moved."""
+    env.use_async_path()
+    overlap = _Overlap(env)
+    env.core._advance_lock.acquire()
+    try:
+        b = overlap.thread("B")
+        assert overlap.b_read.wait(10), "call B never read the turn"
+        env.core._set_current_turn(NEW_TURN)
+    finally:
+        env.core._advance_lock.release()
+    b.join(30)
+    assert not overlap.errors, overlap.errors
+    assert overlap.replies["B"].get("turn_advanced") is False, overlap.replies["B"]
+    assert env.counter() == NEW_TURN and env.headers() == []
+
+
 def test_pin_advance_after_a_call_that_left_a_stuck_step_still_advances(env, gate):
     _hold_snapshot(env, gate, "async")
     env.set_bound(1)
