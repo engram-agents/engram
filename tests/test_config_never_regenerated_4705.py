@@ -23,7 +23,7 @@ Contract (design file 4705-design.md, draft 7)
       the seed-missing text plus the knowledge-pack sentence.  C3b (zero bytes, not
       SQLite, or no ``nodes`` table): the damaged-DB message.
   C4  DB and config both present: unchanged.
-  C5  the sandbox follows the same write rule (and keeps its own literal).
+  C5  the sandbox follows the same write rule (and writes its own minimal config).
   C6  the new-seat command: human-invoked, confirmation flag, writes only when absent.
   C7  fresh install (no DB) and bootstrap: the default is written as today.
   C8  install.sh refuses before the buffer build (config absent, DB present).
@@ -314,8 +314,9 @@ def test_cell5_control_guards_off_does_not_raise_the_guard(work, seeded_no_confi
 
 
 def test_cell5_sandbox_keeps_its_own_minimal_default_for_a_fresh_dir(work):
-    """C5: the sandbox literal stays (trust_pool, confidence_map, memory.tier2_max_nodes 2000; no
-    schema_version / cadence / self_lineage), where the dir holds no DB."""
+    """C5: the sandbox's own minimal config stays (trust_pool, confidence_map, memory with the one
+    shared tier2_max_nodes default; no schema_version / cadence / self_lineage), where the dir
+    holds no DB."""
     other = work / "other" / ".engram"
     other.mkdir(parents=True)
     fresh = work / "fresh"
@@ -324,7 +325,7 @@ def test_cell5_sandbox_keeps_its_own_minimal_default_for_a_fresh_dir(work):
     del out
     got = json.loads((fresh / "config.json").read_text())
     # _ensure_data_dir never overwrites, so the sandbox literal is what lands
-    assert got["memory"]["tier2_max_nodes"] == 2000
+    assert got["memory"]["tier2_max_nodes"] == 10000  # DEFAULT_TIER2_MAX_NODES
     assert "schema_version" not in got and "self_lineage" not in got and "cadence" not in got
 
 

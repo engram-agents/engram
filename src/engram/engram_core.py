@@ -1672,7 +1672,7 @@ def engram_sandbox(data_dir: str | Path | None = None, keep: bool = False):
             _SANDBOX_ACTIVE = True
 
             # Write default config -- under the same rule as _ensure_data_dir (#4705): not into a
-            # data dir that already holds a knowledge.db (C5); the sandbox keeps its own literal.
+            # data dir that already holds a knowledge.db (C5); the sandbox writes its own minimal config.
             if not CONFIG_PATH.exists() and _may_write_default_config():
                 _config_io.write_config_json(CONFIG_PATH, {
                     "trust_pool": [],
@@ -1680,7 +1680,7 @@ def engram_sandbox(data_dir: str | Path | None = None, keep: bool = False):
                     "memory": {
                         "decay_base": 1.014,
                         "current_turn": 0,
-                        "tier2_max_nodes": 2000,
+                        "tier2_max_nodes": DEFAULT_TIER2_MAX_NODES,
                     },
                 })
 
