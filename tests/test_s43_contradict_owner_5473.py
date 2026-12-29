@@ -95,7 +95,7 @@ def test_control_every_payload_creates_one_contradiction_as_today(env, name, pay
 
 @pytest.mark.parametrize("name,payload,error,prepare", CT_REFUSALS, ids=REFUSAL_IDS)
 def test_control_every_refusal_is_todays_and_writes_nothing(env, name, payload, error, prepare):
-    """CONTROL, except the three rows that name one node twice: their refusal comes with the fix of issue 5513, so
+    """CONTROL, except the rows whose error is `TWO_NODES`: their refusal comes with the fix of issue 5513, so
     they are red until it is merged."""
     env.arm()
     env.set_flag(ABSENT)

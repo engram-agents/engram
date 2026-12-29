@@ -662,6 +662,10 @@ CT_REFUSALS = [
      lambda i: _CT_B_REQUIRED),
     ("order_description_before_lookup", lambda i: {**ct_full(i), "node_id_a": "no-such-a", "description": " "},
      lambda i: _D_REQUIRED),
+    ("order_description_before_same_node", lambda i: {**ct_full(i), "node_id_b": i["o0"], "description": ""},
+     lambda i: _D_REQUIRED),
+    ("order_same_node_before_lookup", lambda i: {**ct_full(i), "node_id_a": "no-such-a", "node_id_b": "no-such-a"},
+     lambda i: TWO_NODES),
     ("order_both_missing", lambda i: {**ct_full(i), "node_id_a": "no-such-a", "node_id_b": "no-such-b"},
      lambda i: _ct_missing("no-such-a")),
     ("order_existence_before_type", lambda i: {**ct_full(i), "node_id_a": i["person"], "node_id_b": "no-such-b"},
@@ -677,9 +681,11 @@ CT_REFUSALS = [row if len(row) == 4 else (*row, _no_prepare) for row in CT_REFUS
 
 #: the refusals decided from the params alone: the server can know them without opening the store.
 CT_PARAM_ONLY_REFUSALS = ("a_absent", "a_empty", "a_blank", "a_null", "a_zero", "b_empty", "b_blank",
-                          "description_absent", "description_blank", "same_node_twice")
+                          "description_absent", "description_blank", "same_node_twice",
+                          "order_description_before_same_node", "order_same_node_before_lookup")
 #: the rows refused for naming one node twice. The server may refuse them itself or let the owner run the body.
-CT_SAME_NODE = ("same_node_twice", "same_retracted_node_twice", "same_wrong_type_node_twice")
+CT_SAME_NODE = ("same_node_twice", "same_retracted_node_twice", "same_wrong_type_node_twice",
+                "order_same_node_before_lookup")
 
 
 def ct_refused(i) -> dict:
