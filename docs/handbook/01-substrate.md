@@ -101,14 +101,14 @@ Embedding stored at creation via `_compute_and_store_embedding()` (called by `_s
 
 ---
 
-## **5. Memory Tiers, Importance Decay & Recall Surfaces**
+## **5. Importance Decay & Recall Surfaces**
 
-**what** — Two-tier memory architecture based on importance scores (confidence × surprise × exponential decay). Tier 1, the old working-memory band, is retired (#1220). Tier 2 ("queryable", about `tier2_max_nodes` nodes, default 10000) is a count and a ranking scale, and it orders `engram_reflect`'s same-source list; it is not a filter: the auto-surface and `engram_query` search every current node; Tier 3 is the total archive. Exponential decay driven by turn counter: `importance_score = importance_base × decay_base^turn` (default decay_base=1.014). Nodes acquire `importance_base` at creation (from confidence + surprise), then decay exponentially as turns accumulate. Recall events (surface/query/inspect) update `recall_turn` and `recall_count`, boosting the node's importance_score back up.
+**what** — Importance scores (confidence × surprise × exponential decay) rank what recall returns. There are no memory tiers: tier 1, the old working-memory band, is retired (#1220), and no limit on what is searched or counted remains (#5501). The auto-surface and `engram_query` search every current node. The setting `tier2_max_nodes` (default 10000) sets the anchor that normalises importance in the ranking; it limits nothing. Exponential decay driven by turn counter: `importance_score = importance_base × decay_base^turn` (default decay_base=1.014). Nodes acquire `importance_base` at creation (from confidence + surprise), then decay exponentially as turns accumulate. Recall events (surface/query/inspect) update `recall_turn` and `recall_count`, boosting the node's importance_score back up.
 
 **how** — Core functions:
 - `_compute_importance()` in `engram_core.py:1900`: `base × decay_base^turn`
 - `_importance_base_for_node()` in `engram_core.py:1907`: `confidence × (1 + surprise)`
-- `_get_tier_threshold()` in `engram_core.py`: dynamic percentile-based threshold, targets tier2_max_nodes (default 10000); it scales the importance part of the ranking, bounds the "queryable" count and orders `engram_reflect`'s same-source list, and hides nothing
+- `_importance_anchor()` in `engram_core.py`: the smallest positive importance among the `tier2_max_nodes` (default 10000) most important searchable nodes, or among all of them when there are fewer; 1.0 on an empty graph. The ranking divides a node's importance by it, and `engram_stats` / `engram_diagnose` report it as `importance_anchor`
 - `_refresh_recall()` in `engram_query.py:576`: re-stamps recalled nodes with current turn's importance
 - `_stamp_new_node()` in `engram_core.py:1959`: sets importance_base and importance_score on creation
 
@@ -116,9 +116,9 @@ Columns: `nodes.importance_base`, `nodes.importance_score`, `nodes.recall_turn`,
 
 **status-candidate** — **prod-presumed** (active in every retrieval; turn counter drives time passage).
 
-**files** — `engram_core.py` (core mechanics: `_compute_importance()` :1900, `_importance_base_for_node()` :1907, `_get_tier_threshold()` :1919, `_stamp_new_node()` :1959; `_get_memory_config()` :1747). `engram_query.py` (`_refresh_recall()` :576; threshold in `_search_nodes()` :1150).
+**files** — `engram_core.py` (core mechanics: `_compute_importance()` :1900, `_importance_base_for_node()` :1907, `_importance_anchor()`, `_stamp_new_node()` :1959; `_get_memory_config()` :1747). `engram_query.py` (`_refresh_recall()` :576; anchor used in `_search_nodes()`).
 
-**key constants** — Default decay_base=1.014 (lei 2026-05-19 calibration). Tier 2 max nodes 10000 (`DEFAULT_TIER2_MAX_NODES` in `engram_restamp.py`). Decay formula preserves semantic memory indefinitely but down-weights old observations (asymptotic forgetting curve).
+**key constants** — Default decay_base=1.014 (lei 2026-05-19 calibration). `tier2_max_nodes` default 10000 (`DEFAULT_TIER2_MAX_NODES` in `engram_restamp.py`). Decay formula preserves semantic memory indefinitely but down-weights old observations (asymptotic forgetting curve).
 
 **tests** — Implicit in all recall-related tests; explicit decay testing in integration suites.
 

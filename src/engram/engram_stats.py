@@ -5,7 +5,7 @@ Extracted from server.py as part of #872 wave 7.
 Family H covers the two read-only reporting tools:
   - ``engram_stats``: time-windowed graph statistics (structure, edges,
     confidence distribution, open questions/predictions, reasoning breakdown,
-    weakest nodes, memory tiers).
+    weakest nodes, memory).
   - ``engram_diagnose``: seven-dimension quantitative health audit (structure,
     epistemic, memory, provenance, experience, calibration, read-tool
     contention) plus a 0-100 health score.

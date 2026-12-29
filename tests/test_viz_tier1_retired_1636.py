@@ -5,11 +5,12 @@ C1. graph.js has no "Tier 1 (working" text.  The viewer's tier labels and
     computeTiers are gone altogether (#5501); test_limit_anchor_only_5501.py
     pins that.
 C2. Handbook section 5 (docs/handbook/01-substrate.md) has no ``tier1_max_nodes``
-    and no "Tier 1 (working memory" text, says tier 1 is retired (#1220) and
-    that two tiers remain, that tier 2 is a count and a ranking scale and that
-    every current note is searched (#5501); the ``_get_tier_threshold()`` bullet names
+    and no "Tier 1 (working memory" text, says tier 1 is retired (#1220), that
+    tier2_max_nodes only sets the ranking's importance anchor and that every
+    current note is searched (#5501); the ``_importance_anchor()`` bullet names
     tier2_max_nodes only; the config-keys line and key-constants line no longer
     list tier 1.
+
 Not touched (same word, other concepts): the retrieval-pipeline Tier 1, the
 recall-summary Tier 1, trust tiers, edge tiers.  These are source-text cells.
 """
@@ -22,7 +23,7 @@ HANDBOOK = (ROOT / "docs/handbook/01-substrate.md").read_text(encoding="utf-8")
 
 
 def _section5():
-    m = re.search(r"## \*\*5\. Memory Tiers.*?(?=\n---\n)", HANDBOOK, re.S)
+    m = re.search(r"## \*\*5\. Importance Decay.*?(?=\n---\n)", HANDBOOK, re.S)
     assert m, "section 5 not found"
     return m.group(0)
 
@@ -41,16 +42,16 @@ def test_c2_no_tier1_working_memory_text():
     assert "Tier 1 (working memory" not in _section5()
 
 
-def test_c2_says_retired_and_two_tiers():
+def test_c2_says_retired_and_only_an_anchor():
     s = _section5()
     assert "#1220" in s and "retired" in s
-    assert "a count and a ranking scale" in s
+    assert "sets the anchor that normalises importance in the ranking; it limits nothing" in s
     assert "search every current node" in s
-    assert "Two-tier" in s or "two tiers" in s.lower()
+    assert "Two-tier" not in s and "queryable" not in s
 
 
-def test_c2_threshold_bullet_names_tier2_only():
-    bullet = next(l for l in _section5().splitlines() if "`_get_tier_threshold()`" in l)
+def test_c2_anchor_bullet_names_the_key():
+    bullet = next(l for l in _section5().splitlines() if l.startswith("- `_importance_anchor()`"))
     assert "tier2_max_nodes" in bullet
     assert "tier1" not in bullet.lower()
 
@@ -62,5 +63,5 @@ def test_c2_config_keys_line_has_no_tier1():
 
 def test_c2_key_constants_line_has_no_tier1_max():
     line = next(l for l in _section5().splitlines() if l.startswith("**key constants**"))
-    assert "Tier 2 max nodes 10000 " in line
+    assert "`tier2_max_nodes` default 10000 " in line
     assert "Tier 1 max" not in line

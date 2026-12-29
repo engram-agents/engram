@@ -4417,7 +4417,7 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
 @mcp.tool(
     name="engram_stats",
     capability=(
-        "Fixed graph-level sections (counts, confidence distribution, memory tiers) — NOT "
+        "Fixed graph-level sections (counts, confidence distribution, memory) — NOT "
         "arbitrary group-bys. mode= restricts to a recent creation-time window."
     ),
     annotations={
@@ -4564,7 +4564,7 @@ def engram_sign(payload_json: str = "{}") -> str:
 # health_score is null when no checkpoint has ever run (fresh install, no
 # nap/sleep yet) -- never a fabricated number.
 #
-# Config summary block surfaces the runtime tunables (memory tiers, decay
+# Config summary block surfaces the runtime tunables (memory settings, decay
 # base, utility scoring α/β, etc.) so the diagnose snapshot doubles as an
 # operational config audit — "what knobs is this install currently set to?"
 @mcp.tool(
