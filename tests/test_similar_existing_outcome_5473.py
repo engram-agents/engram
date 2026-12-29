@@ -285,9 +285,13 @@ def test_cell7_no_probe_vector_means_keywords_only(server, graph):
 # -- the backstop and the closed set -----------------------------------------
 
 
-def test_the_outer_backstop_says_the_search_failed(server, graph, monkeypatch):
+def test_the_outer_backstop_says_the_search_failed(server, graph, caplog, monkeypatch):
     monkeypatch.setattr(server.core, "_sanitize_fts_query", boom)
-    matches, outcome = run(server, graph, probe_vector=X)
+    with caplog.at_level(logging.DEBUG):
+        matches, outcome = run(server, graph, probe_vector=X)
+    lines = [r.getMessage() for r in caplog.records]
+    assert any("failed (RuntimeError)" in line for line in lines), lines
+    assert not any(LEAK in line or MARKER in line for line in lines), lines
     assert matches == []
     assert outcome == {"ran": "none", "reason": "search_failed"}
 

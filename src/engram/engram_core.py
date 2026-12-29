@@ -13765,6 +13765,8 @@ def _similarity_probe_vector(claim: str) -> Optional[list[float]]:
 
 # #5473: why the similarity search did not run to its end. All but the last are the reasons
 # `SemanticSearchNotRun` documents; `keyword_search_failed` is the keyword half's.
+# The helper is given its vector, so a missing or loading embedder shows as `no_query_vector`;
+# `embedder_unavailable` and `nothing_to_embed` are kept so that every documented reason has a place.
 SIMILAR_NOT_RUN_REASONS: frozenset = frozenset({
     "embedder_unavailable",
     "nothing_to_embed",
@@ -13940,7 +13942,7 @@ def _similar_existing_matches(
                 sem_reason = "search_failed"
                 sem_matches = []  # a half that failed adds nothing, not even the part it had
     except Exception as e:
-        logging.warning("_similar_existing_matches failed: %s", e)
+        logging.warning("_similar_existing_matches failed (%s)", type(e).__name__)
         _say("none", "search_failed")
         return []
     if keyword_failed and sem_reason:
