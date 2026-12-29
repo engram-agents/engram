@@ -351,9 +351,9 @@ cost for any of its other clauses that stay unextracted.
 
 ## 6. Response keys that carry their own remedy
 
-Three advisory keys can come back on an `engram_add_observation` response, and none needs anything
-from you at call time. The first two are documented only here, not in the tool description; the
-third is also named in the description of each write tool that returns it:
+Four advisory keys can come back on an `engram_add_observation` response, and none needs anything
+from you at call time. The first, second and fourth are documented only here, not in the tool
+description; the third is also named in the description of each write tool that returns it:
 
 - **`anchoring_advisory`** — measures how many of the claim's hard facts (node ids, issue/PR refs,
   hex shas, 3+-digit numbers, dates/times) are literal substrings of `quoted_text`. When
@@ -372,3 +372,7 @@ third is also named in the description of each write tool that returns it:
   created. The same key comes back from `engram_derive`, `engram_add_definition`,
   `engram_add_conjecture` and `engram_add_lesson`. The remedy is to write the next summary at or
   under 140, or tighten this one; the sleep cycle's summary pass also picks it up.
+- **`lifetime_missing`** — appears when an observation is written without `lifetime`; a batch carries
+  it once, on the batch reply, naming the items. Advisory only; the node is created. Nothing to do
+  for this note: the stored value cannot be set later by an edit. Give `lifetime` on the next one
+  ("How to label a note", above).
