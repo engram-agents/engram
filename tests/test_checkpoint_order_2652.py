@@ -838,7 +838,7 @@ def test_two_checkpoints_that_enter_together_start_one_snapshot(env, gate):
     step before either has recorded its own. The first to build a step is held
     there until a second one does the same, or for two seconds if none can."""
     _hold_snapshot(env, gate, "async")
-    env.set_bound(1)
+    env.set_bound(3)
     # Not part of the cell: two threads creating a fresh store or repository collide.
     env.core._get_db().close()
     env.core._init_git()
@@ -860,7 +860,8 @@ def test_two_checkpoints_that_enter_together_start_one_snapshot(env, gate):
 
     def call_nap(i):
         try:
-            replies.append(env.nap(f"together {i}"))
+            reply = env.nap(f"together {i}")
+            replies.append((time.monotonic(), _vc_text(reply)))
         except Exception as exc:  # shown by the assertion below
             errors.append(f"{type(exc).__name__}: {exc}")
 
@@ -871,8 +872,10 @@ def test_two_checkpoints_that_enter_together_start_one_snapshot(env, gate):
         call.join(30)
     assert len(built) == 1 and len(gate.calls) == 1, f"steps built: {len(built)}, captures: {len(gate.calls)}"
     assert len(replies) == 2, f"a checkpoint did not answer: {errors}"
-    texts = [_vc_text(r) for r in replies]
-    assert sum("previous snapshot still running" in t for t in texts) == 1, texts
+    (first_at, first), (second_at, second) = replies
+    assert "previous snapshot still running" in first, "the refused call must not wait for the other one's step"
+    assert "previous snapshot still running" not in second, second
+    assert second_at - first_at > 1, "the refused call answered only after the other one stopped waiting"
     gate.release.set()
     assert _wait_for(env.jobs), "the one step never queued its job"
     time.sleep(0.2)

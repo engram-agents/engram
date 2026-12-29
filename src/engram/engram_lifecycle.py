@@ -351,10 +351,11 @@ class _SnapshotStep:
 def _start_snapshot_step(message: str, mode: str, turn: int) -> "tuple[_SnapshotStep, bool]":
     """Start a step and wait for it at most the bound. Returns ``(step, True)``, or ``(earlier step, False)``
     when an earlier one is still running and nothing was started."""
-    step = core._snapshot_step
-    if step is not None and not step.finished:
-        return step, False
-    step = core._snapshot_step = _SnapshotStep(message, mode, turn)
+    with core._snapshot_step_lock:
+        step = core._snapshot_step
+        if step is not None and not step.finished:
+            return step, False
+        step = core._snapshot_step = _SnapshotStep(message, mode, turn)
     step.thread.join(SNAPSHOT_STEP_TIMEOUT_S)
     return step, True
 

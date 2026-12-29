@@ -12283,8 +12283,10 @@ def _write_binary_backup_from_conn(
 
 
 #: The latest checkpoint snapshot step of this process (engram_lifecycle._SnapshotStep), or None. While it is
-#: unfinished no other one starts (#2652).
+#: unfinished no other one starts (#2652). The tools run on a thread pool: the lock makes the look for an
+#: unfinished step and the start of a new one a single act. It is never held while a step is waited for.
 _snapshot_step = None
+_snapshot_step_lock = threading.Lock()
 
 
 def _maybe_run_daily_git_gc(data_dir: "Path") -> dict:
