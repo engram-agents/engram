@@ -721,3 +721,201 @@ def ct_edges(a: str, b: str) -> list:
 def ct_utility(env) -> dict:
     """The utility of the two sides `ct_full` names and of one node it does not."""
     return {key: utility(env.home, env.ids[key]) for key in ("o0", "o1", "o2")}
+
+
+# --- the fifth tool: `engram_derive` ---------------------------------------------------------------------------
+# Additions only: nothing above this line changes meaning. It differs from the four tools above: the body can refuse
+# a call as BLOCKED, which starts an unblock run; the reply has three fields read back from the store; and the body
+# emits a tool event on the blocked path as well as on the created one.
+
+DERIVE = "engram_derive"  # owner method name = tool name
+DV_ID = "derivation_id"
+UNBLOCK_SESSION = "cell-server-session"
+STAMP = "2026-01-01T00:00:00+00:00"
+ARCH = "cell-arch-sentinel"  # lower case: the warning lowercases the stored value
+
+
+def dv_text(payload: dict) -> str:
+    """The text today's row is embedded from: the claim as typed, the stored summary, the stored keywords. The same
+    rule as `cj_text`. The logical chain and the warrant are not part of it."""
+    return cj_text(payload)
+
+
+def dv_plain(i) -> dict:
+    return {"claim": f"{PLANT}-claim both premises hold", "supporting_ids": f"{i['o0']},{i['o1']}",
+            "logical_chain": f"{PLANT}-chain both were read", "reasoning_type": "deductive_modus_ponens"}
+
+
+def dv_full(i) -> dict:
+    """Every field, with what the body normalises. The context ids hold one good id twice and one unknown id, and
+    their passed order (o3 before o2) is not the id order."""
+    return {"claim": f"  {PLANT}-claim both premises hold  ",
+            "supporting_ids": f" {i['o1']} , {i['o0']}, ",
+            "logical_chain": f"  {PLANT}-chain " + "long reasoning " * 30,
+            "reasoning_type": "abductive_best_explanation",
+            "context_ids": f" {i['o3']} , {PLANT}-no-such-node ,{i['o2']}, {i['o3']}",
+            "warrant": f"  {PLANT}-warrant what is read is known  ",
+            "use_stale": True,
+            "recall_summary": f"  {PLANT}-summary premises hold  ",
+            "recall_keywords": [f" {PLANT}-kw1 ", f"{PLANT}-kw2", f"{PLANT}-kw1", "  ", 7, "kw-é3"]}
+
+
+def dv_other(i) -> dict:
+    return {**dv_full(i), "claim": f"{PLANT}-claim another one"}
+
+
+def _without(payload: dict, *keys) -> dict:
+    return {k: v for k, v in payload.items() if k not in keys}
+
+
+DV_PAYLOADS = [
+    ("plain", dv_plain),
+    ("full", dv_full),
+    ("default_type", lambda i: _without(dv_plain(i), "reasoning_type")),
+    ("legacy_mode", lambda i: {**_without(dv_plain(i), "reasoning_type"), "derivation_mode": "corroboration"}),
+    ("one_premise", lambda i: {**dv_plain(i), "supporting_ids": i["o0"],
+                               "reasoning_type": "inductive_generalization"}),
+    ("list_ids", lambda i: {**dv_plain(i), "supporting_ids": [i["o1"], i["o0"]], "context_ids": [i["o2"]]}),
+    ("overrun", lambda i: {**dv_plain(i), "recall_summary": "s" * 200}),
+    ("context_is_premise", lambda i: {**dv_plain(i), "context_ids": i["o0"]}),
+]
+
+
+# --- the states that block a derivation -------------------------------------------------------------------------
+
+
+def mark(home, node_id: str, root: str, root_op: str) -> None:
+    """A pending cascade marker on `node_id`: `retract` blocks it as tainted, `supersede` as stale."""
+    execute(home, "INSERT INTO cascade_markers (node_id, cascade_event, root_node, root_op, status, created_at) "
+                  "VALUES (?, ?, ?, ?, 'pending', ?)", (node_id, f"cell:{root}", root, root_op, STAMP))
+
+
+def retract_row(home, node_id: str) -> None:
+    execute(home, "UPDATE nodes SET status = 'retracted', is_current = 0, metadata = ? WHERE id = ?",
+            (json.dumps({"retraction_reason": f"{PLANT}-reason it was wrong"}), node_id))
+
+
+def open_contradiction(home, node_id: str, ct_id: str = "ct_cell") -> None:
+    execute(home, "INSERT INTO nodes (id, type, claim, created_at, status) "
+                  "VALUES (?, 'contradiction', 'cell dispute', ?, 'active')", (ct_id, STAMP))
+    execute(home, "INSERT INTO edges (source_id, target_id, relation, created_at) VALUES (?, ?, 'contradicts', ?)",
+            (ct_id, node_id, STAMP))
+
+
+def _tainted_marker(home, i):
+    retract_row(home, i["o7"])
+    mark(home, i["o0"], i["o7"], "retract")
+
+
+def _stale_marker(home, i):
+    mark_superseded(home, i["o6"], i["o5"])
+    mark(home, i["o1"], i["o6"], "supersede")
+
+
+def _mixed(home, i):
+    """Of five cited premises two are targets: `o0` (tainted) and `o1` (stale). `o2` is retracted and `o3` is
+    superseded, each with a marker too; `o5` is clean."""
+    retract_row(home, i["o7"])
+    mark(home, i["o0"], i["o7"], "retract")
+    mark_superseded(home, i["o6"], i["o5"])
+    mark(home, i["o1"], i["o6"], "supersede")
+    mark(home, i["o2"], i["o7"], "retract")
+    retract_row(home, i["o2"])
+    mark(home, i["o3"], i["o6"], "supersede")
+    mark_superseded(home, i["o3"], i["o5"])
+
+
+def _cites(*keys):
+    return lambda i: {**dv_plain(i), "supporting_ids": ",".join(i[k] for k in keys)}
+
+
+#: (name, payload, status of the refusal, prepare(home, ids), the keys of the unblock targets).
+DV_BLOCKED = [
+    ("tainted_marker", _cites("o0", "o2"), "blocked_tainted", _tainted_marker, ("o0",)),
+    ("stale_marker", _cites("o1", "o2"), "blocked_stale", _stale_marker, ("o1",)),
+    ("mixed", _cites("o0", "o1", "o2", "o3", "o5"), "blocked_tainted", _mixed, ("o0", "o1")),
+    ("retracted_premise", _cites("o0", "o2"), "blocked_tainted", lambda h, i: retract_row(h, i["o0"]), ()),
+    ("superseded_premise", _cites("o0", "o2"), "blocked_stale",
+     lambda h, i: mark_superseded(h, i["o0"], i["o1"]), ()),
+    ("contradicted", _cites("o0", "o2"), "blocked_contradicted", lambda h, i: open_contradiction(h, i["o0"]), ()),
+    ("tainted_use_stale", lambda i: {**_cites("o1", "o2")(i), "use_stale": True}, "blocked_stale", _stale_marker,
+     ("o1",)),
+]
+
+
+# --- the other refusals ----------------------------------------------------------------------------------------
+
+
+def _bad_bool(field):
+    return lambda i: {**dv_plain(i), field: "false"}
+
+
+#: (name, payload, a phrase of today's error). The `order_` rows carry two faults and fix the ORDER of the checks:
+#: use_stale, use_contested, warrant, the summary, the reasoning type, the ids, existence, then the type.
+DV_REFUSALS = [
+    ("use_stale_string", _bad_bool("use_stale"), "use_stale must be a JSON boolean"),
+    ("use_contested_string", _bad_bool("use_contested"), "use_contested must be a JSON boolean"),
+    ("warrant_number", lambda i: {**dv_plain(i), "warrant": 5}, "warrant must be a string"),
+    ("summary_too_long", lambda i: {**dv_plain(i), "recall_summary": "s" * 280}, "recall_summary is 280 chars"),
+    ("bad_reasoning_type", lambda i: {**dv_plain(i), "reasoning_type": f"{PLANT}-type"}, "Invalid reasoning_type"),
+    ("no_ids", lambda i: _without(dv_plain(i), "supporting_ids"), "At least one supporting node ID"),
+    ("blank_ids", lambda i: {**dv_plain(i), "supporting_ids": " , ,"}, "At least one supporting node ID"),
+    ("missing", lambda i: {**dv_plain(i), "supporting_ids": f"{i['o0']},no-such-a"}, "not found: no-such-a"),
+    ("wrong_type", lambda i: {**dv_plain(i), "supporting_ids": f"{i['o0']},{i['person']}"},
+     "can only cite claim-bearing nodes"),
+    ("order_stale_before_contested", lambda i: {**_bad_bool("use_stale")(i), "use_contested": "x"},
+     "use_stale must be"),
+    ("order_contested_before_warrant", lambda i: {**_bad_bool("use_contested")(i), "warrant": 5},
+     "use_contested must be"),
+    ("order_warrant_before_summary", lambda i: {**dv_plain(i), "warrant": 5, "recall_summary": "s" * 280},
+     "warrant must be a string"),
+    ("order_summary_before_type", lambda i: {**dv_plain(i), "recall_summary": "s" * 280, "reasoning_type": "x"},
+     "recall_summary is 280 chars"),
+    ("order_type_before_ids", lambda i: {**dv_plain(i), "reasoning_type": "x", "supporting_ids": ""},
+     "Invalid reasoning_type"),
+    ("order_missing_before_type", lambda i: {**dv_plain(i), "supporting_ids": f"{i['person']},no-such-a"},
+     "not found: no-such-a"),
+]
+#: the refusals decided from the params alone: the server can know them without opening the store.
+DV_PARAM_ONLY_REFUSALS = tuple(name for name, _p, _e in DV_REFUSALS
+                               if name not in ("missing", "wrong_type", "order_missing_before_type"))
+
+
+def dv_refused(i) -> dict:
+    """One refusal that needs the store."""
+    return {**dv_full(i), "supporting_ids": f"{i['o0']},no-such-b"}
+
+
+def dv_block(env, payload: dict, **changes) -> dict:
+    """The params block of a good vector for `payload`, as the server computes it."""
+    text = dv_text(payload) if isinstance(payload.get("claim"), str) else ""
+    return {BLOCK_VECTOR: fake_vector(text), BLOCK_SHA: sha(text), BLOCK_EPOCH: env.epoch(), **changes}
+
+
+def dv_send(env, owner, payload: dict, rid: str, block: "dict | None" = None) -> dict:
+    """One `engram_derive` request on the owner's socket, as the server would send it."""
+    block = dv_block(env, payload) if block is None else block
+    return wire(owner, DERIVE, params(json.dumps(payload), block, rid), rid)
+
+
+def derivations(env) -> list:
+    """The derivations the call under test made: the template's own one is left out."""
+    return query(env.home, "SELECT id, claim, embedding FROM nodes WHERE type = 'derivation' AND id != ? "
+                           "ORDER BY id", (env.ids["derivation"],))
+
+
+def dv_edges(env, payload: dict) -> list:
+    """What `edges_from` gives for the new derivation of a good payload of `DV_PAYLOADS`."""
+    def split(value):
+        value = ",".join(value) if isinstance(value, list) else (value or "")
+        return [s.strip() for s in value.split(",") if s.strip()]
+
+    context = {c for c in split(payload.get("context_ids"))
+               if query(env.home, "SELECT 1 FROM nodes WHERE id = ?", (c,))}
+    return sorted([(s, "derives_from") for s in split(payload["supporting_ids"])]
+                  + [(c, "about") for c in context])
+
+
+def dv_utility(env) -> dict:
+    """The utility of the two premises of `dv_plain` / `dv_full` and of two nodes that are only context."""
+    return {key: utility(env.home, env.ids[key]) for key in ("o0", "o1", "o2", "o3")}
