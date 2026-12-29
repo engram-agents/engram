@@ -393,3 +393,143 @@ def cached_principles(home, node_id) -> list:
     if not path.exists():
         return []
     return sorted(e["principle_id"] for e in json.loads(path.read_text()).get(node_id, []))
+
+
+# --- the third tool: `engram_add_conjecture` ------------------------------------------------------------------
+# Additions only: nothing above this line changes meaning. It differs from the two tools above in three ways: the
+# embedded text folds in the normalised recall summary and keywords, the cited nodes are rewarded, and the reply may
+# carry `recall_summary_overrun`.
+
+CONJECTURE = "engram_add_conjecture"  # owner method name = tool name
+CJ_ID = "conjecture_id"
+CJ_OVERRUN = "recall_summary_overrun"
+RECALL_TARGET = 140  # today's recall_summary target, written here by hand
+CONFIDENCE_ERROR = "initial_confidence must be a number in [0.10, 0.60]."
+_CLAIM_REQUIRED = "claim is required and cannot be empty."
+_BASIS_REQUIRED = "basis is required and cannot be empty."
+
+
+def cj_summary(payload: dict) -> str:
+    """The summary today's body stores: stripped; anything that is no string counts as absent."""
+    value = payload.get("recall_summary")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def cj_keywords(payload: dict) -> list:
+    """The keywords today's body stores: strings only, trimmed, empties and repeats dropped, at most six; anything
+    that is no list counts as none."""
+    raw = payload.get("recall_keywords")
+    out: list = []
+    for kw in raw if isinstance(raw, list) else []:
+        if isinstance(kw, str) and kw.strip() and kw.strip() not in out:
+            out.append(kw.strip())
+    return out[:6]
+
+
+def cj_text(payload: dict) -> str:
+    """The text today's row is embedded from, written here by hand and not taken from the product: the claim as
+    typed, the stored summary on a new line, the stored keywords after a space."""
+    text = payload["claim"]
+    if cj_summary(payload):
+        text += "\n" + cj_summary(payload)
+    if cj_keywords(payload):
+        text += " " + " ".join(cj_keywords(payload))
+    return text
+
+
+def cj_plain(i) -> dict:
+    return {"claim": f"{PLANT}-claim memory stands in for scale", "basis": f"{PLANT}-basis worth a test"}
+
+
+def cj_full(i) -> dict:
+    """Every field, with what the body normalises: the claim and basis are NOT stripped; the context ids are
+    stripped and kept in order with repeats (one names no node); the summary is stripped; the keywords are trimmed,
+    deduplicated, emptied of non-strings and capped at six."""
+    return {"claim": f"  {PLANT}-claim memory stands in for scale  ",
+            "basis": f"  {PLANT}-basis worth a test\n ",
+            "initial_confidence": 0.55,
+            "context_ids": f" {i['o0']} , {PLANT}-no-such-node ,{i['o1']}, {i['o0']}",
+            "recall_summary": f"  {PLANT}-summary memory for scale  ",
+            "recall_keywords": [f" {PLANT}-kw1 ", f"{PLANT}-kw2", f"{PLANT}-kw1", "  ", 7, "kw-é3", "kw4",
+                                "kw5", "kw6", "kw7-past-the-cap"]}
+
+
+def cj_other(i) -> dict:
+    return {**cj_full(i), "claim": f"{PLANT}-claim another one"}
+
+
+CJ_PAYLOADS = [
+    ("plain", cj_plain),
+    ("full", cj_full),
+    ("overrun", lambda i: {**cj_plain(i), "recall_summary": "s" * 200}),
+    ("padded_to_look_long", lambda i: {**cj_plain(i), "recall_summary": " " * 100 + "s" * 100 + " " * 100}),
+    ("padded_overrun", lambda i: {**cj_plain(i), "recall_summary": " " * 9 + "s" * 150 + " " * 9}),
+    ("string_confidence", lambda i: {**cj_plain(i), "initial_confidence": "0.30"}),
+    ("confidence_over", lambda i: {**cj_plain(i), "initial_confidence": 5}),
+    ("confidence_under", lambda i: {**cj_plain(i), "initial_confidence": -1}),
+    ("list_context", lambda i: {**cj_plain(i), "context_ids": [i["o1"], i["o0"]]}),
+    ("keywords_only", lambda i: {**cj_plain(i), "recall_keywords": ["kw-a", "kw-b"]}),
+]
+
+
+def _too_long(n: int) -> str:
+    return f"recall_summary is {n} chars — the limit is {RECALL_TARGET}: \"{'s' * n}\""
+
+
+#: (name, payload, today's exact error). The rows with two faults fix the ORDER of the checks: claim, basis, the
+#: summary's length, the confidence. None of them looks at the store.
+CJ_REFUSALS = [
+    ("claim_absent", lambda i: {k: v for k, v in cj_full(i).items() if k != "claim"}, lambda i: _CLAIM_REQUIRED),
+    ("claim_blank", lambda i: {**cj_full(i), "claim": " \n "}, lambda i: _CLAIM_REQUIRED),
+    ("claim_null", lambda i: {**cj_full(i), "claim": None}, lambda i: _CLAIM_REQUIRED),
+    ("basis_absent", lambda i: {k: v for k, v in cj_full(i).items() if k != "basis"}, lambda i: _BASIS_REQUIRED),
+    ("basis_blank", lambda i: {**cj_full(i), "basis": "   "}, lambda i: _BASIS_REQUIRED),
+    ("summary_too_long", lambda i: {**cj_full(i), "recall_summary": "s" * 280}, lambda i: _too_long(280)),
+    ("confidence_word", lambda i: {**cj_full(i), "initial_confidence": f"{PLANT}-high"},
+     lambda i: CONFIDENCE_ERROR),
+    ("confidence_null", lambda i: {**cj_full(i), "initial_confidence": None}, lambda i: CONFIDENCE_ERROR),
+    ("confidence_list", lambda i: {**cj_full(i), "initial_confidence": [0.3]}, lambda i: CONFIDENCE_ERROR),
+    ("order_claim_before_basis", lambda i: {**cj_full(i), "claim": "", "basis": ""}, lambda i: _CLAIM_REQUIRED),
+    ("order_basis_before_summary", lambda i: {**cj_full(i), "basis": "", "recall_summary": "s" * 280},
+     lambda i: _BASIS_REQUIRED),
+    ("order_summary_before_confidence",
+     lambda i: {**cj_full(i), "recall_summary": "s" * 280, "initial_confidence": "x"}, lambda i: _too_long(280)),
+]
+
+
+def cj_refused(i) -> dict:
+    """One refusal of a call the server can embed for: the claim is good, the confidence is not."""
+    return {**cj_full(i), "initial_confidence": f"{PLANT}-high"}
+
+
+def cj_block(env, payload: dict, **changes) -> dict:
+    """The params block of a good vector for `payload`, as the server computes it."""
+    text = cj_text(payload) if isinstance(payload.get("claim"), str) else ""
+    return {BLOCK_VECTOR: fake_vector(text), BLOCK_SHA: sha(text), BLOCK_EPOCH: env.epoch(), **changes}
+
+
+def cj_send(env, owner, payload: dict, rid: str, block: "dict | None" = None) -> dict:
+    """One `engram_add_conjecture` request on the owner's socket, as the server would send it."""
+    block = cj_block(env, payload) if block is None else block
+    return wire(owner, CONJECTURE, params(json.dumps(payload), block, rid), rid)
+
+
+def conjectures(home) -> list:
+    return query(home, "SELECT id, claim, embedding FROM nodes WHERE type = 'conjecture' ORDER BY id")
+
+
+def cj_edges(i) -> list:
+    """What `edges_from` gives for a `cj_full` conjecture: two `about` edges, the unknown id and the repeat
+    dropped."""
+    return sorted([(i["o0"], "about"), (i["o1"], "about")])
+
+
+def cj_utility(env) -> dict:
+    """The utility of the nodes `cj_full` cites (`o0` twice, `o1` once) and of one it does not."""
+    return {key: utility(env.home, env.ids[key]) for key in ("o0", "o1", "o2")}
+
+
+def block_reward(home, node_id) -> None:
+    """The reward's own UPDATE fails, on either path: a trigger on the cited node's utility."""
+    execute(home, f"CREATE TRIGGER cell_block_reward BEFORE UPDATE OF utility_score ON nodes "
+                  f"WHEN OLD.id = '{node_id}' BEGIN SELECT RAISE(ABORT, '{PLANT}-reward'); END")

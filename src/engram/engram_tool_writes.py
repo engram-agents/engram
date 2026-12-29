@@ -1,6 +1,7 @@
 """The bodies and registries of the fourteen in-place-update and edge tools (#5437, unit S-4.1 of #2652) and of
 the six focus tools that write (#5449, unit S-4.2; flag `engramd.focus_via_owner`), and of the node-creating tools
-(unit S-4.3 of #2652; flag `engramd.creates_via_owner`; `engram_ask` and `engram_goal_tension` so far).
+(unit S-4.3 of #2652; flag `engramd.creates_via_owner`; `engram_ask`, `engram_goal_tension` and
+`engram_add_conjecture` so far).
 
 The decorated wrappers stay in `server.py` with the same name, signature and docstring. Each calls `run_body` here
 (flag `engramd.updates_via_owner` OFF, the default) or asks the engramd owner to run it (flag ON). The owner calls
@@ -39,7 +40,8 @@ FOCUS_WRITES = FOCUS_WRITE_OPS
 #: The node-creating tools. Each takes, beside its payload, the block with the vector the server computed.
 CREATE_WRITES = CREATE_WRITE_OPS
 #: The reply key that holds the id each create hands out.
-CREATED_ID_KEYS = {"engram_ask": "question_id", "engram_goal_tension": "tension_id"}
+CREATED_ID_KEYS = {"engram_ask": "question_id", "engram_goal_tension": "tension_id",
+                   "engram_add_conjecture": "conjecture_id"}
 
 _DEACTIVATE_GOAL_FIELDS = frozenset({"goal_id", "reason"})
 _ACTIVATE_GOAL_FIELDS = frozenset({"goal_id", "reason"})
@@ -63,6 +65,8 @@ _FOCUS_SWAP_FIELDS = frozenset({"save_as", "load", "description"})
 _FOCUS_DELETE_SET_FIELDS = frozenset({"name"})
 _ASK_FIELDS = frozenset({"question", "context_ids", "category", "lacks", "bears_on"})
 _GOAL_TENSION_FIELDS = frozenset({"goal_id_a", "goal_id_b", "description", "analysis"})
+_ADD_CONJECTURE_FIELDS = frozenset({
+    "claim", "basis", "initial_confidence", "context_ids", "recall_summary", "recall_keywords"})
 
 
 # --- the bodies -------------------------------------------------------------------------------------------
@@ -321,8 +325,24 @@ def engram_goal_tension(payload_json, finish):
     return finish(_epistemic_mod._goal_tension_impl(**params))
 
 
+def engram_add_conjecture(payload_json, finish):
+    params, err = _checked(payload_json, _ADD_CONJECTURE_FIELDS)
+    if err:
+        return err
+    return finish(_epistemic_mod._add_conjecture_impl(**params))
+
+
 def _filled(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+def _is_number(value) -> bool:
+    """True when `float(value)`, which the conjecture body applies to its confidence, succeeds."""
+    try:
+        float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return True
 
 
 def new_node_fields(tool: str, params: dict) -> "dict | None":
@@ -339,6 +359,14 @@ def new_node_fields(tool: str, params: dict) -> "dict | None":
                 and params["goal_id_a"] != params["goal_id_b"]):
             return {"node_type": "goal_tension",
                     "claim": _epistemic_mod._goal_tension_claim(params["description"], params.get("analysis"))}
+    if tool == "engram_add_conjecture":
+        # The summary and keywords are normalised by the body's own function: the row holds those, not the typed ones.
+        summary, keywords, _, _, error = core._validate_recall_fields(
+            params.get("recall_summary"), params.get("recall_keywords"))
+        if (_filled(params.get("claim")) and _filled(params.get("basis")) and not error
+                and _is_number(params.get("initial_confidence", core.CONJECTURE_CONFIDENCE_DEFAULT))):
+            return {"node_type": "conjecture", "claim": params["claim"], "recall_summary": summary or None,
+                    "recall_keywords": json.dumps(keywords) if keywords else None}
     return None
 
 
@@ -393,6 +421,8 @@ def run_body(tool: str, payload_json: str, finish=None) -> str:
         return engram_ask(payload_json, finish)
     if tool == "engram_goal_tension":
         return engram_goal_tension(payload_json, finish)
+    if tool == "engram_add_conjecture":
+        return engram_add_conjecture(payload_json, finish)
     raise KeyError(tool)
 
 
@@ -424,6 +454,7 @@ RETRY_CLASSES = {
     "engram_focus_delete_set": "refused_if_landed",
     "engram_ask": "appends",  # a second run creates a second question
     "engram_goal_tension": "appends",  # a second run creates a second tension
+    "engram_add_conjecture": "appends",  # a second run creates a second conjecture
 }
 
 _LIST_FOCUSED, _FOCUS_SETS = "engram_list_focused", "engram_focus_sets"
@@ -468,7 +499,8 @@ def retry_remedy(tool: str, params: dict) -> str:
 #: The read tool a create names when it can give no id.
 SEARCH_TOOL = "engram_query"
 #: The text of a create that a search can be made with, per tool.
-_CREATED_TEXT_FIELDS = {"engram_ask": "question", "engram_goal_tension": "description"}
+_CREATED_TEXT_FIELDS = {"engram_ask": "question", "engram_goal_tension": "description",
+                        "engram_add_conjecture": "claim"}
 
 
 def search_step(tool: str) -> str:
@@ -630,6 +662,10 @@ REPLY_FIELDS = {
         "status tension_id embedding_failure goals goals.goal_a.id goals.goal_b.id",
         "description analysis embedding_failure.detail embedding_failure.message",
         "goals.goal_a.claim goals.goal_b.claim"),
+    # The overrun note is made from the call's own summary, so a replay says what was true of that call.
+    "engram_add_conjecture": _fields(
+        "status conjecture_id confidence embedding_failure",
+        "claim context_nodes recall_summary_overrun embedding_failure.detail embedding_failure.message"),
 }
 
 # --- the focus replies ------------------------------------------------------------------------------------
@@ -884,6 +920,11 @@ def echo_values(tool: str, params: dict) -> dict:
     if tool == "engram_goal_tension":
         return {"description": params.get("description"),
                 "analysis": params.get("analysis") or _epistemic_mod._NOT_ANALYZED}
+    if tool == "engram_add_conjecture":
+        summary = core._validate_recall_fields(params.get("recall_summary"), None)[0]
+        return {"claim": params.get("claim"),
+                "context_nodes": _derive_mod._ask_context_ids(params.get("context_ids", "")),
+                "recall_summary_overrun": core._recall_summary_overrun_note(len(summary or ""))}
     if tool in ("engram_register_exemplar", "engram_lesson_register_incident"):
         return {"edge.note": params.get("note") or None}
     return {}
