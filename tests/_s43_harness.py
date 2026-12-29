@@ -784,6 +784,10 @@ BASIC_FULL = {AXIOM: ax_full, DEFINITION: df_full, GOAL: gl_full}
 BASIC_PAYLOADS = [(tool, name, payload) for tool in BASIC_TOOLS for name, payload in (
     ("plain", BASIC_PLAIN[tool]), ("full", BASIC_FULL[tool]), ("list_context", _list_context(BASIC_PLAIN[tool])))
 ] + [(DEFINITION, "overrun", lambda i: {**df_plain(i), "recall_summary": "s" * 200}),
+     (DEFINITION, "padded_to_look_long",
+      lambda i: {**df_plain(i), "recall_summary": " " * 100 + "s" * 100 + " " * 100}),
+     (DEFINITION, "padded_overrun",
+      lambda i: {**df_plain(i), "recall_summary": " " * 9 + "s" * 150 + " " * 9}),
      (DEFINITION, "keywords_only", lambda i: {**df_plain(i), "recall_keywords": ["kw-a", "kw-b"]})]
 
 

@@ -1231,11 +1231,15 @@ def _hold_store(db_path: Path) -> int:
     try:
         return core.acquire_store_maint_lock(db_path, "bootstrap")
     except core.StoreMaintLockError as exc:
-        print(
-            "[bootstrap] REFUSED: no memory was seeded and no file was replaced.\n"
-            + core.store_maint_refusal_text(exc, db_path),
-            file=sys.stderr,
-        )
+        why = core.store_maint_refusal_text(exc, db_path)
+        if isinstance(exc, core.StoreMaintLockUnusable) and not exc.retryable and exc.kind == "permission":
+            # The shared text tells a report tool to run on a copy of the store; an install has none to copy.
+            why = "\n".join([
+                str(exc),
+                core.store_maint_cause_text("permission") + ".",
+                f"Make {db_path.parent} writable for this account, then run again.",
+            ])
+        print("[bootstrap] REFUSED: no memory was seeded and no file was replaced.\n" + why, file=sys.stderr)
         raise SystemExit(core.STORE_MAINT_REFUSED_EXIT)
 
 

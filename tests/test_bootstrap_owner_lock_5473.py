@@ -193,6 +193,42 @@ def test_an_empty_store_with_force_is_refused_while_the_lock_is_held(plugin, tmp
         conn.close()
 
 
+def _unusable(run, home: Path) -> str:
+    """The refusal of a run whose lock cannot be used at all; nothing seeded."""
+    assert run.returncode == REFUSED_EXIT, (run.returncode, run.stdout, run.stderr)
+    assert REFUSED in run.stderr and SAID in run.stderr, run.stderr
+    assert "stop:" not in run.stderr and "Creating seed graph" not in run.stdout, run.stdout + run.stderr
+    assert not (home / "knowledge.db").exists()
+    return run.stderr
+
+
+def test_a_planted_lock_path_is_refused(plugin, tmp_path):
+    """Wrong builds: another exit code for a lock that cannot be used; seeding without the lock."""
+    home = tmp_path / ".engram"
+    home.mkdir()
+    planted = home / "knowledge.db.maint.lockdir"
+    planted.write_text("not a directory", encoding="utf-8")
+    before = _listing(home)
+    said = _unusable(_run(plugin, tmp_path, home), home)
+    assert "Fix or remove that path" in said, said
+    assert _listing(home) == before
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root writes to a read-only directory")
+def test_a_read_only_home_is_told_to_make_it_writable(plugin, tmp_path):
+    """Wrong build: the shared text for report tools, which says to run on a copy of the store."""
+    home = tmp_path / ".engram"
+    home.mkdir()
+    home.chmod(0o555)
+    try:
+        said = _unusable(_run(plugin, tmp_path, home), home)
+        assert f"Make {home} writable" in said, said
+        assert "report" not in said and "copy the store" not in said, said
+        assert _listing(home) == []
+    finally:
+        home.chmod(0o755)
+
+
 @requires_linux_owner
 def test_a_running_owner_whose_store_was_moved_aside_refuses_bootstrap(plugin, tmp_path, env):
     """A real owner in this process, not a bare lock."""
