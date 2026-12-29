@@ -587,6 +587,7 @@ import engram_tool_reads as _tool_reads
 from engram_tool_reads import _parse_payload  # noqa: F401  (every other tool in this file uses it)
 # The bodies of the fourteen in-place-update and edge tools (#5437): each wrapper below calls `_tool_write`.
 import engram_tool_writes as _tool_writes
+import engramd_ledger as _ledger  # which tool ops carry a vector block (VECTOR_WRITE_OPS)
 # ---- end #5297 tool-read imports -------------------------------------------------------------------
 
 # ---- #872 wave-9 family imports --------------------------------------
@@ -2193,7 +2194,7 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
                     f"or set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json")
             request_id = str(_uuid.uuid4())
             params = {"payload_json": payload_json, "request_id": request_id}
-            if tool in _tool_writes.CREATE_WRITES:
+            if tool in _ledger.VECTOR_WRITE_OPS:
                 try:
                     params["embedding"], refusal = _create_embedding_block(tool, payload_json)
                 except Exception as exc:  # nothing has been sent yet
