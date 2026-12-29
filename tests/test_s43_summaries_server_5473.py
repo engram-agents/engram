@@ -161,6 +161,15 @@ def test_cell20_the_read_template_is_these_bytes_in_this_column_order(env):
     hits = [t for t in registry["templates"] if t["sql"] == READ_SQL]
     assert len(hits) == 1 and hits[0]["key"] == hashlib.sha256(READ_SQL.encode("utf-8")).hexdigest(), hits
     assert hits[0]["sites"] == [SITE], hits[0]["sites"]
+    seen = []
+
+    class Reader:
+        def execute(self, sql, params=()):
+            seen.append((sql, params))
+            return type("Cursor", (), {"fetchall": staticmethod(lambda: [])})()
+
+    env.srv._summaries_node_rows(Reader(), ["a", "b"])
+    assert seen == [(READ_SQL, (json.dumps(["a", "b"]),))], seen  # the server runs these bytes, the ids bound as one list
     node, gone = env.ids["o0"], env.ids["o4"]
     with on(env) as o:
         answer = env.ec.read("read", {"sql": READ_SQL, "args": [json.dumps([node, gone, "no-such-node"])]},
@@ -879,6 +888,26 @@ def test_s1_a_client_that_raises_after_the_send_is_an_unknown_outcome(env, monke
     assert len(wire.sends) == 1 and reply["applied"] == 0 and reply["failed"] == 3
     assert reply["errors"][0]["reason"] == "outcome_unknown" and UNKNOWN_SAID in reply["errors"][0]["error"]
     assert [r["reason"] for r in reply["errors"][1:]] == ["not_attempted"] * 2
+
+
+def test_s1_the_function_places_a_client_that_raises_by_whether_it_had_sent(env, monkeypatch):
+    """The function, not the loop: a client that raises before anything is sent is `unavailable`; one that raises once
+    the request is sent is `unknown`. Mutant: either word for both."""
+    e = three(env)[1]
+    payload = json.dumps({"summaries": [e]})
+    with on(env):
+        with monkeypatch.context() as mp:
+            def raising(*a, **k):
+                raise RuntimeError("cell")
+
+            mp.setattr(env.ec, "socket_path_for_home", raising)
+            before = {}
+            env.srv._tool_write_via_owner(TOOL, payload, [], before, {"skipped": True})
+        with monkeypatch.context() as mp:
+            Wire(env, mp, {e["node_id"]: [RuntimeError("cell")]})
+            after = {}
+            env.srv._tool_write_via_owner(TOOL, payload, [], after, {"skipped": True})
+    assert before == {"word": "unavailable", "reason": None} and after == {"word": "unknown", "reason": None}, (before, after)
 
 
 @pytest.mark.parametrize("answer,reason", [("down", "unavailable"), ("unregistered_template", "unregistered_template"),
