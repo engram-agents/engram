@@ -621,12 +621,13 @@ MODULE_SCOPE = "<module>"
 
 
 def _collect_function_scopes(tree: ast.Module) -> list:
-    """Partition a module's AST into (qualified name, [Call nodes], [Assign
-    nodes]) units, one per function definition, one per class body, PLUS one
-    for module-level code (named `<module>`) — each unit holding only the
-    statements that belong to it, not to any scope nested inside it (those
-    get their own unit). The name is the dotted path of enclosing classes and
-    functions: `Class.method`, `outer.inner`.
+    """Partition a module's AST into ([(Call node, qualified name)], [Assign
+    nodes]) units, one per function definition PLUS one for module-level code
+    — each unit holding only the statements that belong to it, not to any
+    function nested inside it (those get their own unit). The name is the
+    dotted path of the classes and functions around the call (`Class.method`,
+    `outer.inner`), or `<module>`. A class body names its calls but is no unit
+    of its own: a call in it can use a local bound around the class.
 
     This is what makes the scan correct for a CLASS METHOD (`engram_client.py`'s
     `ClientHarness.call`, the doc's own worked dynamic-dispatch example, lives
@@ -638,19 +639,22 @@ def _collect_function_scopes(tree: ast.Module) -> list:
     units: list = []
     module_calls: list = []
     module_assigns: list = []
-    units.append((MODULE_SCOPE, module_calls, module_assigns))
+    units.append((module_calls, module_assigns))
 
     def visit(node: ast.AST, path: str, calls: list, assigns: list) -> None:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 name = f"{path}.{child.name}" if path else child.name
+                if isinstance(child, ast.ClassDef):
+                    visit(child, name, calls, assigns)
+                    continue
                 own_calls: list = []
                 own_assigns: list = []
-                units.append((name, own_calls, own_assigns))
+                units.append((own_calls, own_assigns))
                 visit(child, name, own_calls, own_assigns)
                 continue
             if isinstance(child, ast.Call):
-                calls.append(child)
+                calls.append((child, path or MODULE_SCOPE))
             elif isinstance(child, ast.Assign):
                 assigns.append(child)
             visit(child, path, calls, assigns)
@@ -688,7 +692,7 @@ def find_dynamic_dispatch_hits(src_root_path: str) -> list:
                 return lines[lineno - 1].strip()[:120]
             return ""
 
-        for scope, calls, assigns in _collect_function_scopes(tree):
+        for calls, assigns in _collect_function_scopes(tree):
             getattr_bound_locals: dict = {}  # local name -> lineno of getattr() assignment
             for a in assigns:
                 if _is_getattr_call(a.value):
@@ -696,7 +700,7 @@ def find_dynamic_dispatch_hits(src_root_path: str) -> list:
                         if isinstance(target, ast.Name):
                             getattr_bound_locals[target.id] = a.lineno
 
-            for call in calls:
+            for call, scope in calls:
                 shape = None
                 if _is_getattr_call(call.func):
                     shape = "a"

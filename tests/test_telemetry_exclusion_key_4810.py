@@ -322,6 +322,29 @@ def test_cell8_a_call_in_a_class_body_belongs_to_the_class(tmp_path):
     assert hit.function == "Cfg"
 
 
+def test_cell8_a_getattr_bound_outside_a_class_body_and_called_in_it_is_a_hit(tmp_path):
+    """The class gives the call its name; it must not hide the assignment around it from the scan."""
+    src = (
+        "handler = getattr(thing, 'go')\n"
+        "class A:\n"
+        "    value = handler()\n"
+        "def make():\n"
+        "    local = getattr(thing, 'go')\n"
+        "    class B:\n"
+        "        value = local()\n"
+        "    return B\n"
+    )
+    root = _tree(tmp_path, {"m.py": src})
+    hits = gate.find_dynamic_dispatch_hits(root)
+    assert [(h.shape, h.function, h.call) for h in hits] == [
+        ("c", "A", "handler()"), ("c", "make.B", "local()")]
+
+
+def test_cell8_a_call_before_the_getattr_assignment_is_no_hit(tmp_path):
+    src = "def f(o, fn):\n    fn()\n    fn = getattr(o, 'y')\n"
+    assert _run(_tree(tmp_path, {"m.py": src}), []).dynamic_hits == []
+
+
 def test_cell8_two_step_getattr_hit_carries_function_and_call(tmp_path):
     src = "def f(o):\n    fn = getattr(o, 'y', None)\n    other = 1\n    fn()\n"
     (hit,) = _run(_tree(tmp_path, {"m.py": src}), []).dynamic_hits
@@ -404,6 +427,14 @@ def test_cell9_valid_extras_are_accepted(tmp_path):
     root = _tree(tmp_path, {"m.py": BASE_SRC})
     report = _run(root, [_entry(count=1, zero_emit_file=True)])
     assert report.malformed_exclusions == [] and gate.check_ok(report)
+
+
+def test_cell9_a_malformed_entry_alone_fails_the_check(tmp_path):
+    """No dynamic call in the tree, so nothing but the bad entry can fail it."""
+    report = _run(_tree(tmp_path, {"m.py": "X = 1\n"}), [{"file": "m.py", "line": 1, "reason": "why"}])
+    assert (report.unresolved_dynamic_hits, report.stale_exclusions) == ([], [])
+    assert len(report.malformed_exclusions) == 1
+    assert not gate.check_ok(report)
 
 
 def test_cell9_a_bad_entry_does_not_spoil_a_good_one(tmp_path):
