@@ -138,6 +138,7 @@ _ALLOWLIST = {
     "test_owner_launchd_3709.py": "its only EngramdOwner( is inside a CHILD-process code string (K6 shared-predicate cell); the in-process owner is never started here",
     "test_s41_owner_5437.py": "its stores are copies of the _s41_harness template, built by the real server tools and so at latest; its child-process owners pass the real gate",
     "test_s42_focus_owner_5449.py": "its stores are copies of the _s41_harness template (via _s42_harness), built by the real server tools and so at latest; its child-process owners pass the real gate",
+    "test_bootstrap_owner_lock_5473.py": "its only EngramdOwner( is inside a CHILD-process code string: that owner is refused by the store-maintenance lock while bootstrap seeds, which the cell asserts; its in-process owner serves a copy of the _s41_harness template (via _s43_harness), so at latest",
 }
 
 
