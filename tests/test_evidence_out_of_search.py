@@ -315,6 +315,7 @@ def test_hints_fts_site_never_lists_evidence():
         conn.commit()
         matches = core._similar_existing_matches(
             conn, "gloopnitz regression nightly",
+            probe_vector=None,
             type_filter={"observation_factual", "evidence"},
         )
         ids = {m["id"] for m in matches}

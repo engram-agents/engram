@@ -57,6 +57,7 @@ def _stub_semantic_with(server, similarity, target_id, target_claim):
         }]
     # _similar_existing_matches now lives in engram_core, so patch core.
     server.core._semantic_search = stub
+    server.core._similarity_probe_vector = lambda claim: [1.0, 0.0, 0.0]
 
     # Force the embedder gate so the semantic-search branch fires
     class _StubEmb:

@@ -1297,8 +1297,10 @@ def _add_lesson_impl(
         # that floor has since been removed). Since #3058 it applies no
         # importance floor and reaches every current lesson, so an old
         # near-duplicate is found.
+        probe_vector = core._similarity_probe_vector(claim)
         similar_lessons = core._similar_existing_matches(
             conn, claim,
+            probe_vector=probe_vector,
             type_filter={"lesson"},
             extra_metadata_keys=("scaffolding_nudge",),
         )

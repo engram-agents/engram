@@ -13549,6 +13549,7 @@ def _semantic_search(
     include_superseded: bool = False,
     *,
     strict: bool = False,
+    query_vector: Optional[list[float]] = None,
 ) -> list[dict]:
     """Search nodes by embedding similarity.
 
@@ -13569,16 +13570,21 @@ def _semantic_search(
     Returns list of {"id", "type", "claim", "similarity", ...} sorted by
     similarity descending. Falls back to empty list on any error, unless
     `strict`: then a search that did not run raises SemanticSearchNotRun.
+
+    query_vector: a vector the caller already computed. When given, it is
+    searched with as it is and no embedder method is called.
     """
     try:
-        emb_config = _get_embedding_config()
-        if not _embedder.is_available():
-            if strict:
-                raise SemanticSearchNotRun("embedder_unavailable")
-            return []
+        precomputed = query_vector is not None
+        if not precomputed:
+            emb_config = _get_embedding_config()
+            if not _embedder.is_available():
+                if strict:
+                    raise SemanticSearchNotRun("embedder_unavailable")
+                return []
 
-        model_name = emb_config.get("model", DEFAULT_EMBEDDING_MODEL)
-        query_vector = _embedder.embed(query_text, model_name)
+            model_name = emb_config.get("model", DEFAULT_EMBEDDING_MODEL)
+            query_vector = _embedder.embed(query_text, model_name)
         if not query_vector:
             if strict:
                 raise SemanticSearchNotRun("no_query_vector" if query_text else "nothing_to_embed")
@@ -13709,7 +13715,10 @@ def _semantic_search(
                 node_vector = json.loads(r["embedding"])
             except (json.JSONDecodeError, TypeError):
                 continue
-            sim = _embedder.cosine_similarity(query_vector, node_vector)
+            # With a precomputed vector, take the static method off the
+            # class: the embedder instance is not used at all.
+            cosine = (EmbeddingManager if precomputed else _embedder).cosine_similarity
+            sim = cosine(query_vector, node_vector)
             if sim >= min_similarity:
                 scored.append({
                     "id": r["id"],
@@ -13733,10 +13742,28 @@ def _semantic_search(
         return []
 
 
+def _similarity_probe_vector(claim: str) -> Optional[list[float]]:
+    """The vector `_similar_existing_matches` searches with for `claim`.
+
+    None when the embedder is unavailable, returns nothing, or anything
+    raises: the similarity search is advisory, so it then runs on keywords
+    only. Never raises.
+    """
+    try:
+        if not _embedder.is_available():
+            return None
+        model_name = _get_embedding_config().get("model", DEFAULT_EMBEDDING_MODEL)
+        return _embedder.embed(claim, model_name) or None
+    except Exception as e:
+        logging.warning("_similarity_probe_vector failed: %s", e)
+        return None
+
+
 def _similar_existing_matches(
     conn: sqlite3.Connection,
     claim: str,
     *,
+    probe_vector: Optional[list[float]],
     type_filter: set[str],
     extra_columns: tuple[str, ...] = (),
     extra_metadata_keys: tuple[str, ...] = (),
@@ -13750,6 +13777,9 @@ def _similar_existing_matches(
     insert proceeds regardless. Best-effort: any exception returns an
     empty list rather than blocking creation.
 
+    This function never embeds: the semantic half searches with the
+    `probe_vector` it is given, so it can run where there is no embedder.
+
     Both paths share the type_filter and apply NO importance floor (#3058):
     an old near-duplicate of low importance must still be found, so the
     FTS path has no importance clause and _semantic_search has none either.
@@ -13758,6 +13788,8 @@ def _similar_existing_matches(
     Args:
         conn: sqlite connection.
         claim: claim text to scan against.
+        probe_vector: the claim's vector from `_similarity_probe_vector`,
+            or None for keyword matching only. Required.
         type_filter: node types to include (e.g. {"lesson"} or
             {"observation_factual", "observation_predictive"}).
         extra_columns: `nodes` table columns to include in each returned
@@ -13822,13 +13854,14 @@ def _similar_existing_matches(
         # Semantic complement. _semantic_search returns standardized
         # records (no per-caller column augmentation), so extras come
         # from a per-match SELECT against `nodes`.
-        if _embedder.is_available():
+        if probe_vector is not None:
             _th = _get_thresholds_config()
             sem_results = _semantic_search(
                 conn, claim,
                 top_k=int(_th["dedup_top_k"]),
                 min_similarity=float(_th["dedup_min_similarity"]),
                 type_filter=type_filter,
+                query_vector=probe_vector,
             )
             extras_cols: list[str] = list(extra_columns)
             if extra_metadata_keys:

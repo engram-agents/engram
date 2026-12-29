@@ -331,6 +331,7 @@ class TestSimilarExistingStripping:
             }]
         # _similar_existing_matches now lives in engram_core — patch core.
         server.core._semantic_search = stub
+        server.core._similarity_probe_vector = lambda claim: [1.0, 0.0, 0.0]
 
         class _FakeEmb:
             def is_available(self_): return True
@@ -429,6 +430,7 @@ class TestSimilarExistingLessonsStripping:
             }]
         # _similar_existing_matches now lives in engram_core — patch core.
         server.core._semantic_search = stub
+        server.core._similarity_probe_vector = lambda claim: [1.0, 0.0, 0.0]
 
         class _FakeEmb:
             def is_available(self_): return True

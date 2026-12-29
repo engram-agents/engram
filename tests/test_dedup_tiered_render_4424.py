@@ -93,6 +93,7 @@ def fresh_server(polarity_nli=None):
         return list(server._hits)
 
     engram_core._semantic_search = stub
+    engram_core._similarity_probe_vector = lambda claim: [1.0, 0.0, 0.0]
 
     if polarity_nli is not None:
         os.environ.pop("ENGRAM_NO_POLARITY", None)
@@ -549,6 +550,7 @@ def test_f_lesson_reply_is_byte_identical_to_dev():
     c.row_factory = sqlite3.Row
     expected = server.core._strip_similar_block(server.core._similar_existing_matches(
         c, "Zorblat rule: always read stderr before guessing.",
+        probe_vector=server.core._similarity_probe_vector("unused"),
         type_filter={"lesson"}, extra_metadata_keys=("scaffolding_nudge",)))
     c.close()
     # the builder now also sees the 4th lesson itself; the first 3 are the block
