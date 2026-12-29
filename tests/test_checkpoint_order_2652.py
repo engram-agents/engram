@@ -453,3 +453,23 @@ def test_T11_late_snapshot_keeps_its_turn_and_no_second_one_starts(env, gate):
         reply = env.nap()
     assert "still running" not in _vc_text(reply), "the step stays marked as running after it finished"
     assert [j["turn"] for j in env.jobs()] == [NEW_TURN, NEW_TURN + 1]
+
+
+def test_T10_timed_out_and_still_running_snapshots_are_recorded_as_no_backup(env, gate):
+    """A timed-out step counts as failed, so the record a compaction reads must
+    not say the backup is good: not after the timeout, and not on the next
+    checkpoint while the step is still running."""
+    _hold_snapshot(env, gate, "async")
+    env.set_bound(0.5)
+    record = env.home / "compact" / "last-checkpoint.json"
+
+    first = _within(0.5 + MARGIN_S, env.nap)
+    assert "timed out" in _vc_text(first)
+    assert json.loads(record.read_text(encoding="utf-8"))["backup_ok"] is False, "after the timeout"
+
+    record.unlink()  # the next assertion must read the second checkpoint's own record
+    env.set_bound(30.0)
+    second = _within(MARGIN_S, env.nap)
+    assert "previous snapshot still running" in _vc_text(second)
+    assert len(gate.calls) == 1
+    assert json.loads(record.read_text(encoding="utf-8"))["backup_ok"] is False, "while still running"
