@@ -119,7 +119,8 @@ with an `-alpha` suffix during the alpha phase.
   the server clears it. The daily `git gc` now runs last. `backup_ok` in `compact/last-checkpoint.json` is now true
   only when this checkpoint left a complete capture of the database (the per-turn snapshot or the full SQL dump)
   and the daily copy did not fail. A checkpoint with git unavailable, or with a failed SQL dump, used to read as
-  backed up and now reads as not.
+  backed up and now reads as not. With git absent, or with `ENGRAM_DISABLE_GIT` set, `backup_ok` is now false,
+  so `compact-request.py` refuses to self-compact.
 
 - The automatic hints, `engram_surface` and the nightly review search every current note (part of #5501). Before,
   a graph with more searchable notes than `memory.tier2_max_nodes` (default 10,000) left its least important ones

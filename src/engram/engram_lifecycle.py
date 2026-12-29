@@ -410,6 +410,8 @@ def _write_last_checkpoint_record(checkpoint_at: str, session_id, version_contro
             snapshot_backlog = {"status": "unreadable", "line": _bl_line, "lines": [_bl_line], "set_aside": []}
         directory = core.DATA_DIR / "compact"
         directory.mkdir(parents=True, exist_ok=True)
+        # A commit phase that raised: the verdict stays (the capture is on disk), and the skill prints this.
+        commit_error = (version_control or {}).get("commit_error")
         engram_config_io.write_config_json(
             directory / "last-checkpoint.json",
             {
@@ -417,6 +419,7 @@ def _write_last_checkpoint_record(checkpoint_at: str, session_id, version_contro
                 "session_id": session_id if isinstance(session_id, str) else None,
                 "backup_ok": _backup_ok(version_control),
                 "snapshot_backlog": snapshot_backlog,
+                **({"commit_error": commit_error} if commit_error else {}),
             },
         )
     except Exception as exc:  # noqa: BLE001 - never fails the checkpoint

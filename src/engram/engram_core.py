@@ -12500,6 +12500,15 @@ def _capture_async_snapshot(conn: sqlite3.Connection, turn: int, seq: int, sw) -
     return None, label, detail
 
 
+def _degraded_marker_present() -> bool:
+    """True when the store is marked degraded (#786). A marker that cannot be read counts as absent."""
+    try:
+        import engram_walguard as _wg
+        return _wg.read_degraded_marker(DATA_DIR) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _commit_snapshot(
     conn: sqlite3.Connection,
     message: str,
@@ -12748,8 +12757,11 @@ def _commit_snapshot_async(
         return None
 
     # 3b. WAL RESTART checkpoint (same skip rules; no sync dump ⇒ no _dump_error gate).
+    # The marker is read again here: it may have appeared during the capture (#2652).
     wal_warning = None
-    if not skip_checkpoint:
+    if not skip_checkpoint and _degraded_marker_present():
+        wal_warning = "wal_checkpoint skipped: the store is marked degraded"
+    elif not skip_checkpoint:
         try:
             conn.execute("PRAGMA wal_checkpoint(RESTART)")
         except Exception as e:
@@ -13049,7 +13061,10 @@ def _commit_snapshot_sync(
     # before we reach here, but _dump_error being set signals the failed backup;
     # conservative choice: skip WAL compaction on a failed nap backup).
     wal_warning = None
-    if not skip_checkpoint and _dump_error is None:
+    if not skip_checkpoint and _degraded_marker_present():
+        # Read again: the marker may have appeared during the dump (#2652).
+        wal_warning = "wal_checkpoint skipped: the store is marked degraded"
+    elif not skip_checkpoint and _dump_error is None:
         try:
             conn.execute("PRAGMA wal_checkpoint(RESTART)")
         except Exception as e:
