@@ -4361,7 +4361,7 @@ def run_cell_s6(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
                       "delay_applied": delay_ok, "why_not_applied": delay_why, "target": target,
                       "first_attempt_classes": first_classes, "fsync_gap": S6_NOT_COVERED["fsync"],
                       "first_round_markers": len(first_markers), "all_markers": len(marker_rows),
-                      "first_attempt_refusals": not_acked_attempts(first_rows), "owner_publish": publish,
+                      "first_attempt_not_acked": not_acked_attempts(first_rows), "owner_publish": publish,
                       "not_covered": dict(S6_NOT_COVERED)}},
         not_acked=not_acked_attempts(lines, [c["call_id"] for c in flat]))
 

@@ -1617,7 +1617,7 @@ def test_s6_over_with_the_first_round_refused_by_an_outside_writer_names_the_fir
         assert needle in text, (needle, text)
     s6 = c["s6"]
     assert s6["first_round_markers"] == 0 and s6["all_markers"] >= 1 and c["marker"]["seen"] is False, s6
-    refused = s6["first_attempt_refusals"]
+    refused = s6["first_attempt_not_acked"]
     assert len(refused) == 4 and {r["class"] for r in refused} == {"rejected"}, refused
     assert all(r["reason"] == "busy" and r["detail"] and r["duration_s"] > 0 and r["call_id"] for r in refused)
     assert any(SQLITE_LOCK_DETAIL in r["detail"] for r in refused), refused
@@ -1646,7 +1646,7 @@ def test_a_marker_that_only_a_retry_wrote_does_not_show_the_delay_applied(script
 def test_the_reason_and_the_summary_carry_both_busy_refusals(script, verdict):
     """#5511 D. The two locks behind `busy` are told apart by the refusal's detail only, so both texts must reach the
     reason and the printed summary; so must a call that left no ack line. Red under a reason that keeps the class and
-    drops the detail."""
+    drops the detail, and under a list that leaves out a call once a later retry is acked."""
     ec = _load(SRC_TREE / "engramd_client.py", "engramd_client_5511")
     rows = []
     for i, (attempt, detail) in enumerate([(1, OWNER_LOCK_DETAIL), (2, SQLITE_LOCK_DETAIL)]):
@@ -1655,6 +1655,8 @@ def test_the_reason_and_the_summary_carry_both_busy_refusals(script, verdict):
         rows.append({"call_id": f"c{i}", "attempt": attempt, "class": cls, "fields": fields, "t_send": 1.0,
                      "t_reply": 2.0})
     rows.append({"call_id": "c2", "attempt": 1, "class": "ok", "fields": {}, "t_send": 1.0, "t_reply": 2.0})
+    # c0's retry was acked: its refused first attempt is still listed
+    rows.append({"call_id": "c0", "attempt": 2, "class": "ok", "fields": {}, "t_send": 3.0, "t_reply": 4.0})
     items = script.not_acked_attempts(rows, ["c0", "c1", "c2", "c3"])
     assert [(x["call_id"], x["class"]) for x in items] == [("c0", "rejected"), ("c1", "rejected"), ("c3", "lost")]
     why = script.explain_not_acked(verdict, "the base reason", items)
@@ -1710,5 +1712,7 @@ def test_the_publish_record_tells_a_file_left_by_the_baseline_from_one_this_owne
     assert left["warnings"] == ["snapshot publish: outcome busy"]
     fresh = script.publish_record(None, new, new, 4_000_000_000, [])
     assert fresh["own_db_written_by_this_owner_at_go"] and not fresh["own_db_left_by_earlier_owner"]
+    replaced = script.publish_record(old, new, new, 4_000_000_000, [])      # the under level: a file was there before
+    assert replaced["own_db_left_by_earlier_owner"] and replaced["own_db_written_by_this_owner_at_go"]
     none = script.publish_record(None, None, None, 1, [])
     assert not none["own_db_at_go"] and none["own_db_mtime_minus_go_s"] is None
