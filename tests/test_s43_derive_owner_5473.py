@@ -24,11 +24,12 @@ from _owner_platform import requires_linux_owner
 from _s41_harness import (ABSENT, FIELD_CLASS_NAMES, SRC, cache_bytes, execute, integrity_ok, leaf_paths,
                           ledger_rows, path_matches, query, store_rows, tool_writes, wire)
 from _s43_harness import (ARCH, BLOCK_EPOCH, BLOCK_FAILURE, BLOCK_SHA, BLOCK_VECTOR, BOUNDARY_VECTOR, DERIVE,
-                          DV_BLOCKED, DV_ID, DV_PAYLOADS, DV_REFUSALS, FLAG_KEY, NO_DISTANCE_VECTORS, PLANT,
+                          DV_BLOCKED, DV_ID, DV_PAYLOADS, DV_REFUSALS, FLAG_KEY, NO_DISTANCE_VECTORS,
+                          PENDING_COUNT_KEY, PENDING_COUNT_PARAM, PENDING_COUNT_READ, PLANT,
                           REASON_BLOCK, REASON_DIMENSION, REASON_EPOCH, REASON_NON_FINITE, REASON_NORM, REASON_TEXT,
                           REGISTRY, UNBLOCK_SESSION, block_reward, block_vector_store, cj_keywords, cj_summary,
                           derivations, dv_block, dv_edges, dv_full, dv_other, dv_plain, dv_send, dv_text,
-                          dv_utility, edges_from, env, failure_block, fake_vector, flag_row, leftover_flag,
+                          dv_utility, edges_from, env, failure_block, fake_vector, flag_row, leftover_flag, mark,
                           open_contradiction, params, reply_of, sha, skip_settle_once, vec_rows)
 from test_s41_owner_5437 import _CHILD, with_fault
 from test_s43_ask_owner_5473 import BODY_WRITES, INDEX_WRITES, VERBS, _indexed, index_rows
@@ -227,6 +228,84 @@ def test_c6_derive_has_no_post_commit_cache_part(env, monkeypatch):
     assert wrote == [], wrote
     tw = tool_writes()
     assert DERIVE in set(getattr(tw, REGISTRY)) and DERIVE not in tw.POST_COMMIT_TOOLS
+
+
+# --- the pending count of an active unblock run: an owner read (pin-now 4) ----------------------------------
+
+
+def _run_markers(env) -> list:
+    """Pending markers for a run of two targets whose count (3) differs from the number of targets and of all pending
+    nodes (5). Returns the targets."""
+    i = env.ids
+    for node in (i["o0"], i["o1"], i["derivation"], i["o3"], i["o5"]):
+        mark(env.home, node, i["o7"], "retract")
+    return sorted([i["derivation"], i["o5"]])
+
+
+def _count(env, owner, params_: dict, rid: str) -> dict:
+    return wire(owner, PENDING_COUNT_READ, params_, rid)
+
+
+@requires_linux_owner
+def test_b2_the_pending_count_is_a_read_op_and_records_nothing(env):
+    """Wrong build: the count served as a write, or recorded in the ledger."""
+    env.arm()
+    with env.owner() as o:
+        assert o._method_kinds.get(PENDING_COUNT_READ) == "read" and PENDING_COUNT_READ in o._methods
+    assert PENDING_COUNT_READ not in env.eo.WRITE_METHODS and PENDING_COUNT_READ not in env.lg.RECORDING_OPS
+
+
+@requires_linux_owner
+def test_b2_the_answer_is_the_count_and_nothing_else(env):
+    """Wrong builds: the node ids, claims or markers returned too; the number of targets or of all pending nodes."""
+    env.arm()
+    targets = _run_markers(env)
+    before = store_rows(env.home)
+    with env.owner() as o:
+        answer = _count(env, o, {PENDING_COUNT_PARAM: targets}, "cell-count")
+    assert answer["status"] == "ok" and answer["result"] == {PENDING_COUNT_KEY: 3}, answer
+    assert not [t for t in targets if t in json.dumps(answer)], answer
+    _nothing_written(env, before)
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("extra", ["session_key", "path", "db_path", "engram_home", "no_targets"])
+def test_b2_the_parameters_are_closed(env, extra):
+    """The good call is answered first, so a refusal here is not the refusal of an unknown op. Wrong build: unknown
+    keys ignored, or a path or home taken from the caller."""
+    env.arm()
+    targets = _run_markers(env)
+    bad = {} if extra == "no_targets" else {PENDING_COUNT_PARAM: targets, extra: f"{PLANT}-value"}
+    with env.owner() as o:
+        good = _count(env, o, {PENDING_COUNT_PARAM: targets}, "cell-count-good")
+        answer = _count(env, o, bad, "cell-count-bad")
+    assert good["status"] == "ok", good
+    assert answer["status"] == "rejected" and "result" not in answer, answer
+
+
+@requires_linux_owner
+def test_b2_the_read_connection_admits_no_write(env, monkeypatch):
+    """A write is tried on the connection the count walks the graph with, and is refused. Planted in the walk that the
+    direct path's count uses. Wrong builds: the count run on a connection that can write; a second copy of the walk."""
+    env.arm()
+    targets = _run_markers(env)
+    revision = importlib.import_module("engram_revision")
+    real, refused = revision._cascade_pending_union, []
+
+    def planted(conn, *a, **k):
+        try:
+            conn.execute("UPDATE nodes SET claim = 'cell-planted' WHERE id = ?", (env.ids["o0"],))
+            refused.append(False)
+        except Exception:  # noqa: BLE001 -- the refusal is what is asserted
+            refused.append(True)
+        return real(conn, *a, **k)
+
+    monkeypatch.setattr(revision, "_cascade_pending_union", planted)
+    before = store_rows(env.home)
+    with env.owner() as o:
+        _count(env, o, {PENDING_COUNT_PARAM: targets}, "cell-count-write")
+    assert refused == [True], (refused, "the walk was not reached" if not refused else "the write was admitted")
+    _nothing_written(env, before)
 
 
 # --- parameters (pin 2, pin 7, pin-now 4 and 9) -------------------------------------------------------------

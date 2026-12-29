@@ -21,7 +21,8 @@ from _s41_harness import (ABSENT, FakeOwner, OpenSpy, all_keys, cache_bytes, exe
                           served, store_rows, tool_writes)
 from _s43_harness import (ARCH, BLOCK_EPOCH, BLOCK_SHA, BLOCK_SKIPPED, BLOCK_VECTOR, BOUNDARY_VECTOR, CITE_SENTENCE,
                           DERIVE, DIMENSION, DV_BLOCKED, DV_ID, DV_PARAM_ONLY_REFUSALS, DV_PAYLOADS, DV_REFUSALS,
-                          FLAG_KEY, NO_DISTANCE_VECTORS, PARAM_BLOCK, PLANT, REACHED_EVENT, REASON_DIMENSION,
+                          FLAG_KEY, NO_DISTANCE_VECTORS, PARAM_BLOCK, PENDING_COUNT_KEY, PENDING_COUNT_PARAM,
+                          PENDING_COUNT_READ, PLANT, REACHED_EVENT, REASON_DIMENSION,
                           REASON_EPOCH, REASON_NON_FINITE, REASON_NORM, REASON_TEXT, SEARCH_TOOL, TEXT_BUILDER,
                           UNBLOCK_SESSION, block_reward, block_vector_store, derivations, dv_full, dv_other,
                           dv_plain, dv_refused, dv_text, dv_utility, env, fake_vector, flag_row, leftover_flag, mark,
@@ -221,23 +222,6 @@ def test_control_no_flag_off_tool_event_when_the_reply_raises_after_the_read_bac
     with pytest.raises(RuntimeError, match="cell: the reply cannot be built"):
         env.call(DERIVE, env.text(dv_full))
     assert len(derivations(env)) == 1 and events == [], events
-
-
-#: values today's body writes a node for and then fails on.
-AFTER_WRITE = [("number_chain", {"logical_chain": 5}), ("null_chain", {"logical_chain": None}),
-               ("empty_claim", {"claim": ""})]
-
-
-@pytest.mark.parametrize("name,payload", AFTER_WRITE)
-def test_control_a_call_that_writes_and_then_fails_today_emits_nothing(env, monkeypatch, name, payload):
-    """CONTROL: today's direct path commits these and then raises, or answers not durable. No tool event."""
-    env.arm()
-    env.set_flag(ABSENT)
-    events = _recorded(env, monkeypatch)
-    reply = ""
-    with contextlib.suppress(Exception):
-        reply = env.call(DERIVE, json.dumps({**dv_plain(env.ids), **payload}))
-    assert '"created"' not in reply and len(derivations(env)) == 1 and events == [], (reply, events)
 
 
 # --- 3a: old path and new path end equal (C2, C3, the reward) -----------------------------------------------------
@@ -495,6 +479,36 @@ def test_c5_a_failed_count_read_says_unavailable_and_keeps_the_refusal(env, monk
         assert call in on["guidance"], on
     assert {k: v for k, v in on.items() if k != "guidance"} == {k: v for k, v in off.items() if k != "guidance"}
     assert on["guidance"].split("\n")[1:] == off["guidance"].split("\n")[1:]
+
+
+def test_c5_the_pending_count_is_one_owner_read_of_the_runs_targets(env, monkeypatch):
+    """On the blocked path with a run already active the server asks the owner for the create, the run and the count,
+    and nothing else. The count's line is the owner's answer. Wrong builds: the count taken from another read; the
+    cited premises sent in place of the run's targets; the answer asked for and not used."""
+    env.arm()
+    env.set_flag(True)
+    active, text = _other_run_setup(env, "other")
+    env.embedder(monkeypatch)
+    real, answers = env.ec.read, []
+
+    def spy(method, params, *a, **k):
+        got = real(method, params, *a, **k)
+        if method == PENDING_COUNT_READ:
+            answers.append(got)
+            return env.ec.Ok({PENDING_COUNT_KEY: 41}, got.request_id)
+        return got
+
+    with env.owner() as o:
+        assert _unblock().start(env.home, UNBLOCK_SESSION, active, "explicit")["ok"]
+        monkeypatch.setattr(env.ec, "read", spy)
+        o.seen.clear()
+        reply = json.loads(env.call(DERIVE, text))
+        asked = list(o.seen)
+    assert {m for m, _ in asked} == {"ping", DERIVE, "cascade_unblock_get", PENDING_COUNT_READ}, served(o)
+    assert [p for m, p in asked if m == PENDING_COUNT_READ] == [{PENDING_COUNT_PARAM: active}], asked
+    [answer] = answers
+    assert isinstance(answer, env.ec.Ok) and answer.result == {PENDING_COUNT_KEY: 3}, answer
+    assert "(41 pending)" in reply["guidance"], reply
 
 
 def _no_session(m):
@@ -1044,6 +1058,47 @@ def test_pin7_a_replay_after_a_premise_changed_is_not_blocked_and_shows_current_
     assert run is None and replay["status"] == "created" and replay[DV_ID] == fresh[DV_ID], (run, replay)
 
 
+def test_c6_a_replay_whose_warnings_cannot_be_computed_says_committed_and_emits_nothing(env, monkeypatch):
+    """The replay computes `structure_warnings` again and that raises. The owner answers
+    `committed_reply_unbuildable`, committed, never `internal_error`; the first write stays as it was. Wrong builds:
+    the warnings stored and not computed again; the raise let out as `internal_error`; a second node; a tool event."""
+    env.embedder(monkeypatch)
+    with env.on() as o, env.pinned_request_id("cell-unbuildable"):
+        for key in ("o0", "o1"):
+            execute(env.home, "UPDATE nodes SET standpoint_architecture = ? WHERE id = ?", (ARCH, env.ids[key]))
+        events = _recorded(env, monkeypatch)
+        fresh = json.loads(on_call(env, o, env.text(dv_plain)))
+        assert fresh["status"] == "created" and fresh["structure_warnings"], fresh
+        assert len(_calls(events)) == 2, events
+        stored, rows = store_rows(env.home), ledger_rows(env.home, DERIVE)
+        events.clear()
+        raised = []
+
+        def broken(*a, **k):
+            raised.append(1)
+            raise RuntimeError("cell: the warnings cannot be computed")
+
+        for module in list(sys.modules.values()):
+            if callable(getattr(module, "__dict__", {}).get("_validate_reasoning_structure")):
+                monkeypatch.setattr(module, "_validate_reasoning_structure", broken)
+        real, answers = env.ec.write, []
+
+        def spy(method, params, **kw):
+            answers.append(real(method, params, **kw))
+            return answers[-1]
+
+        monkeypatch.setattr(env.ec, "write", spy)
+        replay = on_call(env, o, env.text(dv_plain))
+    assert raised, "the replay did not compute the warnings again"
+    [answer] = answers
+    assert isinstance(answer, env.ec.Rejected), answer
+    assert (answer.reason, answer.commit) == ("committed_reply_unbuildable", "committed"), answer
+    assert '"created"' not in replay and "already committed" in replay and SEARCH_TOOL in replay, replay
+    assert events == [], events
+    assert store_rows(env.home) == stored and ledger_rows(env.home, DERIVE) == rows
+    assert len(derivations(env)) == 1
+
+
 def test_2_a_failed_reward_writes_nothing_with_the_flag_on(env, monkeypatch):
     """Wrong builds: the reward in a second transaction or a second op; its failure swallowed."""
     env.embedder(monkeypatch)
@@ -1157,12 +1212,14 @@ def test_a_a_committed_unverified_answer_with_no_id_names_the_search(env, monkey
 
 
 @pytest.mark.parametrize("kind", ["fresh_and_replay", "embedder_down", "leftover_flag", "refused", "blocked",
-                                  "blocked_with_active_run"])
+                                  "blocked_with_active_run", "param_refused", "no_embedder"])
 def test_pin4_the_server_opens_the_store_zero_times(env, monkeypatch, kind):
     """The text build, the premise checks, the warnings and context nodes, the vector, the flag, the reward, the
-    refused call's targets and the active run's count. Wrong build: any read left in the server."""
+    refused call's targets and the active run's count, a refusal from the params and a server with no embedder.
+    Wrong build: any read left in the server."""
     env.arm()
     env.set_flag(ABSENT)
+    bare = env.core._embedder
     env.embedder(monkeypatch)
     env.call(DERIVE, env.text(dv_full))  # the one-time bootstrap, outside the count
     spy = OpenSpy(env, monkeypatch)
@@ -1178,9 +1235,18 @@ def test_pin4_the_server_opens_the_store_zero_times(env, monkeypatch, kind):
         if kind == "blocked_with_active_run":
             active, text = _other_run_setup(env, "other")
             assert _unblock().start(env.home, UNBLOCK_SESSION, active, "explicit")["ok"]
+        if kind == "param_refused":
+            assert "same_premise_twice" in DV_PARAM_ONLY_REFUSALS
+            text = _refusal_case(env, "same_premise_twice")[0]
         env.embedder(monkeypatch, fail=-1 if kind == "embedder_down" else 0)
+        if kind == "no_embedder":
+            monkeypatch.setattr(env.core, "_embedder", bare)
         spy.records.clear()
-        on_call(env, o, text)
+        reply = json.loads(on_call(env, o, text))
+        if kind == "param_refused":
+            assert "more than once" in reply.get("error", ""), reply
+        if kind == "no_embedder":
+            assert o.seen[-1][1][PARAM_BLOCK] == {BLOCK_SKIPPED: True}, o.seen[-1][1]
         if kind == "fresh_and_replay":
             on_call(env, o, text)
     assert spy.records == [], spy.records
@@ -1316,12 +1382,11 @@ def test_d1_an_odd_value_that_works_today_is_the_same_on_and_off(env, monkeypatc
     assert stored is not None and vec_rows(env, node_id) == off_vec
 
 
-#: values today's body raises on before it commits: (field, value). "@o0,o0" is the first premise twice.
+#: values today's body raises on before it commits: (field, value).
 RAISING_VALUES = {
-    "same_premise_twice": ("supporting_ids", "@o0,o0"), "ids_number": ("supporting_ids", 5),
-    "ids_surrogate": ("supporting_ids", "cut \ud83d"), "claim_list": ("claim", ["x"]),
+    "ids_number": ("supporting_ids", 5), "ids_surrogate": ("supporting_ids", "cut \ud83d"),
     "claim_surrogate": ("claim", "cut \ud83d"), "claim_nul": ("claim", "a\x00b"),
-    "chain_list": ("logical_chain", ["x"]), "chain_surrogate": ("logical_chain", "cut \ud83d"),
+    "chain_surrogate": ("logical_chain", "cut \ud83d"),
     "type_list": ("reasoning_type", ["x"]), "summary_surrogate": ("recall_summary", "cut \ud83d"),
     "context_surrogate": ("context_ids", "cut \ud83d"),
 }
@@ -1329,8 +1394,6 @@ RAISING_VALUES = {
 
 def _raising(env, case) -> str:
     field, value = RAISING_VALUES[case]
-    if value == "@o0,o0":
-        value = f"{env.ids['o0']},{env.ids['o0']}"
     return json.dumps({**dv_plain(env.ids), field: value})
 
 
@@ -1362,17 +1425,3 @@ def test_d2_a_value_today_raises_on_writes_nothing_with_the_flag_on(env, monkeyp
         assert store_rows(env.home) == before and cache_bytes(env.home) == caches
         assert ledger_rows(env.home, DERIVE) == [] and events == [], events
         on_call(env, o, env.text(dv_plain))  # the flag is honoured at all
-
-
-@pytest.mark.parametrize("name,payload", AFTER_WRITE)
-def test_d2_a_call_that_fails_after_its_write_today_says_no_created_with_the_flag_on(env, monkeypatch, name, payload):
-    """What is left in the store is not settled and not asserted. Wrong build: `created`, or a tool event."""
-    env.embedder(monkeypatch)
-    with env.on() as o:
-        events = _recorded(env, monkeypatch)
-        o.seen.clear()
-        reply = ""
-        with contextlib.suppress(Exception):
-            reply = env.call(DERIVE, json.dumps({**dv_plain(env.ids), **payload}))
-        assert DERIVE in served(o), served(o)
-    assert '"created"' not in reply and events == [], (reply, events)

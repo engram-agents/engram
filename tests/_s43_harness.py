@@ -735,6 +735,13 @@ STAMP = "2026-01-01T00:00:00+00:00"
 ARCH = "cell-arch-sentinel"  # lower case: the warning lowercases the stored value
 
 
+#: The owner read that gives the pending count of an active unblock run (ruled on #5473: a run's targets in, the
+#: count out). The names were chosen with the cells: the op, its one parameter and its one result key.
+PENDING_COUNT_READ = "cascade_unblock_pending_count"
+PENDING_COUNT_PARAM = "targets"
+PENDING_COUNT_KEY = "remaining_pending"
+
+
 def dv_text(payload: dict) -> str:
     """The text today's row is embedded from: the claim as typed, the stored summary, the stored keywords. The same
     rule as `cj_text`. The logical chain and the warrant are not part of it."""
@@ -778,6 +785,7 @@ DV_PAYLOADS = [
     ("list_ids", lambda i: {**dv_plain(i), "supporting_ids": [i["o1"], i["o0"]], "context_ids": [i["o2"]]}),
     ("overrun", lambda i: {**dv_plain(i), "recall_summary": "s" * 200}),
     ("context_is_premise", lambda i: {**dv_plain(i), "context_ids": i["o0"]}),
+    ("empty_chain", lambda i: {**dv_plain(i), "logical_chain": ""}),  # stays accepted beside the #5520 refusals
 ]
 
 
@@ -875,6 +883,14 @@ DV_REFUSALS = [
      "Invalid reasoning_type"),
     ("order_missing_before_type", lambda i: {**dv_plain(i), "supporting_ids": f"{i['person']},no-such-a"},
      "not found: no-such-a"),
+    # #5520: the body refuses these before it opens the store.
+    ("number_chain", lambda i: {**dv_plain(i), "logical_chain": 5}, "logical_chain must be a string, got int"),
+    ("null_chain", lambda i: {**dv_plain(i), "logical_chain": None}, "logical_chain must be a string, got NoneType"),
+    ("chain_list", lambda i: {**dv_plain(i), "logical_chain": ["x"]}, "logical_chain must be a string, got list"),
+    ("empty_claim", lambda i: {**dv_plain(i), "claim": ""}, "claim is required and cannot be empty."),
+    ("claim_list", lambda i: {**dv_plain(i), "claim": ["x"]}, "claim is required and cannot be empty."),
+    ("same_premise_twice", lambda i: {**dv_plain(i), "supporting_ids": f"{i['o0']},{i['o0']}"},
+     "supporting_ids names the same node more than once"),
 ]
 #: the refusals decided from the params alone: the server can know them without opening the store.
 DV_PARAM_ONLY_REFUSALS = tuple(name for name, _p, _e in DV_REFUSALS
