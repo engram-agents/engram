@@ -201,6 +201,8 @@ def test_h6_a_changed_helper_selects_importers_direct_and_through_another_helper
     assert "tests/test_direct.py" in selected
     assert "tests/test_via.py" in selected
     assert "tests/test_out.py" not in selected
+    # a helper in between is not a test file: it never enters the pytest list
+    assert "tests/_h2.py" not in selected
     assert "tests/test_zz_other.py" not in selected
 
 
