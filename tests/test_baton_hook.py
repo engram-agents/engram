@@ -1685,6 +1685,8 @@ class TestTotalBudget:
 
     def test_hung_gh_calls_stay_inside_the_budget(self, tmp_path):
         projects = [_pr(n) for n in range(1, 13)]
+        # One project anchor, so that fetch's time limit is covered too.
+        projects[0]["github"] = "project/example-org/7"
         pid_dir = tmp_path / "gh-pids"
         pid_dir.mkdir()
 
@@ -1759,10 +1761,11 @@ class TestStaleAndMissingStatus:
         assert cache == {_ANCHOR.format(1): {
             "fetched_at": stamp, "render": "OPEN · review:APPROVED"}}
 
-    def test_a_late_worker_leaves_the_callers_cache_alone(self, engram_home):
+    @pytest.mark.parametrize("old", ["OPEN", None], ids=["stale-entry", "no-entry"])
+    def test_a_late_worker_leaves_the_callers_cache_alone(self, engram_home, old):
         mod = _budget_mod(engram_home)
         anchor = _ANCHOR.format(1)
-        cache = {anchor: {"fetched_at": time.time() - 3600, "render": "OPEN"}}
+        cache = {anchor: {"fetched_at": time.time() - 3600, "render": old}} if old else {}
         before = copy.deepcopy(cache)
         started, release, done = (threading.Event() for _ in range(3))
         real_worker = mod._fetch_worker
@@ -1787,7 +1790,7 @@ class TestStaleAndMissingStatus:
                 finally:
                     release.set()
                 assert done.wait(10), "the worker did not finish"
-        assert statuses == {anchor: ("OPEN", True)}
+        assert statuses == {anchor: (old, bool(old))}
         assert cache == before
 
     def test_marker_is_not_cut_off_by_the_field_cap(self, engram_home):

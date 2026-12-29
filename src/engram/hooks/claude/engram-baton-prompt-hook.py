@@ -25,9 +25,10 @@ Anti-patterns guarded:
     Uncached anchors are fetched concurrently (8 at a time, each once) on
     daemon threads; each gh or baton call gets min(4s, time left). A status
     that was not refreshed is marked " · not refreshed", or reads "status not
-    fetched in time" when nothing is cached. What was fetched is saved before
-    the auto-archive pass, which stops when the time is used up. Most prompts
-    hit the 30s-TTL status cache and call gh zero times.
+    fetched in time" when nothing is cached. When gh fails fast and nothing is
+    cached, the line carries no status. What was fetched is saved before the
+    auto-archive pass, which stops when the time is used up. Most prompts hit
+    the 30s-TTL status cache and call gh zero times.
   - Missing/malformed project files are silently skipped (hook must
     not crash on corrupted state).
   - gh absent or auth failure: degrades gracefully to turn_reason only (or
