@@ -1,0 +1,455 @@
+"""Cells for the checkpoint order change (part of #2652, unit S-4.5 (o)).
+
+The order under test: snapshot, turn counter, session-log line, health snapshot,
+diagnosis and diagnostic row, then ``git gc`` once.
+
+Cells: T5 (the process dies, or the snapshot fails), T7 (the turn number is an
+argument and every record carries it), T10 (the snapshot step has a time bound,
+and ``git gc`` is outside it), T11 (a snapshot step that finishes late).
+Tests with ``pin`` in the name hold on the code before the change as well.
+
+Seams. Nothing here names a new product function; the patches sit on the
+in-process work below ``engram_core._commit_snapshot``, which the old and the
+new order both reach:
+
+- async path: ``engram_snapshot_worker.write_durable_snapshot`` (the database
+  copy). ``start_worker`` is a no-op, so the queued job and its snapshot file
+  stay on disk to be read.
+- sync path: ``engram_backup.dump_stripped``; ``start_worker`` raises, which is
+  the product's own route to the sync path.
+- the time bound: ``engram_lifecycle.SNAPSHOT_STEP_TIMEOUT_S``. This name is
+  CHOSEN HERE; the product has to provide it (seconds, at least 60).
+"""
+
+import inspect
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+SRC = Path(__file__).resolve().parents[1] / "src" / "engram"
+BOUND_NAME = "SNAPSHOT_STEP_TIMEOUT_S"
+OLD_TURN = 7
+NEW_TURN = 8
+MARGIN_S = 4.0  # what a checkpoint of an empty store may take on top of the bound
+
+
+# ---------------------------------------------------------------------------
+# Fixtures and readers
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _put_the_health_package_back():
+    """The fixture below re-imports ``health``; restore the earlier module
+    objects afterwards (same reason as the health wiring tests)."""
+    saved = {k: v for k, v in sys.modules.items() if k == "health" or k.startswith("health.")}
+    yield
+    for key in [k for k in sys.modules if k == "health" or k.startswith("health.")]:
+        del sys.modules[key]
+    sys.modules.update(saved)
+
+
+class Env:
+    def __init__(self, server, home, monkeypatch):
+        self.server = server
+        self.core = server.core
+        self.home = home
+        self.monkeypatch = monkeypatch
+        import engram_snapshot_worker
+        self.worker = engram_snapshot_worker
+
+    def use_async_path(self):
+        self.monkeypatch.setattr(self.worker, "start_worker", lambda *a, **k: None)
+
+    def use_sync_path(self):
+        def unavailable(*a, **k):
+            raise RuntimeError("test: no snapshot worker")
+        self.monkeypatch.setattr(self.worker, "start_worker", unavailable)
+
+    def set_bound(self, seconds):
+        self.monkeypatch.setattr(sys.modules["engram_lifecycle"], BOUND_NAME, seconds, raising=False)
+
+    def advance(self, message="cell advance"):
+        return json.loads(self.server.engram_advance_turn(payload_json=json.dumps({"message": message})))
+
+    def nap(self, message="cell nap"):
+        return json.loads(self.server.engram_checkpoint(payload_json=json.dumps({"message": message})))
+
+    def counter(self):
+        return _counter(self.home)
+
+    def jobs(self):
+        queue = self.home / "db-backup" / ".pending" / "queue.jsonl"
+        if not queue.exists():
+            return []
+        entries = [json.loads(line) for line in queue.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return [e for e in entries if e.get("type") == "job"]
+
+    def headers(self):
+        return _headers(self.home)
+
+    def health_files(self):
+        directory = self.home / "health-snapshots"
+        if not directory.is_dir():
+            return []
+        return sorted(p for p in directory.iterdir() if re.match(r"^\d+-(post_dream|nap)-.*\.json$", p.name))
+
+    def diagnostic_rows(self):
+        conn = self.core._get_db()
+        try:
+            return [(r["turn"], r["checkpoint_mode"]) for r in conn.execute(
+                "SELECT turn, checkpoint_mode FROM diagnostic_history ORDER BY id").fetchall()]
+        finally:
+            conn.close()
+
+
+def _counter(home):
+    return json.loads((home / "config.json").read_text(encoding="utf-8"))["memory"]["current_turn"]
+
+
+def _headers(home):
+    log = home / "session_log.md"
+    if not log.exists():
+        return []
+    return re.findall(r"^## (Turn \d+|Nap \(turn \d+\)) ", log.read_text(encoding="utf-8"), re.M)
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("ENGRAM_HOME", str(home))
+    monkeypatch.setenv("ENGRAM_NO_EMBEDDINGS", "1")
+    for key in list(sys.modules):
+        if key == "server" or key.startswith("engram_") or key == "health" or key.startswith("health."):
+            del sys.modules[key]
+    import server
+    server._configure_paths(str(home))
+    server._ensure_data_dir()
+    server.core._set_current_turn(OLD_TURN)
+    return Env(server, home, monkeypatch)
+
+
+class Gate:
+    """A step that does not return until released."""
+
+    def __init__(self):
+        self.release = threading.Event()
+        self.calls = []
+
+    def wrap(self, real):
+        def held(*args, **kwargs):
+            self.calls.append(args)
+            self.release.wait(60)
+            return real(*args, **kwargs)
+        return held
+
+
+@pytest.fixture
+def gate(env):
+    before = set(threading.enumerate())
+    g = Gate()
+    yield g
+    g.release.set()
+    deadline = time.monotonic() + 10
+    for thread in set(threading.enumerate()) - before:
+        thread.join(max(0.0, min(3.0, deadline - time.monotonic())))
+
+
+def _hold_snapshot(env, gate, path):
+    if path == "async":
+        env.use_async_path()
+        env.monkeypatch.setattr(env.worker, "write_durable_snapshot", gate.wrap(env.worker.write_durable_snapshot))
+    else:
+        env.use_sync_path()
+        import engram_backup
+        env.monkeypatch.setattr(engram_backup, "dump_stripped", gate.wrap(engram_backup.dump_stripped))
+
+
+def _within(limit, call):
+    """Run ``call`` in a thread; fail the test if it has not returned after ``limit`` seconds."""
+    box = {}
+
+    def run():
+        try:
+            box["value"] = call()
+        except BaseException as exc:  # handed to the test thread below
+            box["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(limit)
+    if thread.is_alive():
+        pytest.fail(f"the checkpoint did not answer within {limit:.1f} s: no time bound on the snapshot step "
+                    f"(or the bound is not read from engram_lifecycle.{BOUND_NAME})")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def _vc_text(reply):
+    return json.dumps(reply.get("version_control"))
+
+
+# ---------------------------------------------------------------------------
+# T5: the process dies during the snapshot; a snapshot that fails
+# ---------------------------------------------------------------------------
+
+_CHILD = """
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+import server
+server._configure_paths(sys.argv[2])
+import engram_snapshot_worker as worker
+worker.start_worker = lambda *a, **k: None
+if sys.argv[3] == "die":
+    worker.write_durable_snapshot = lambda *a, **k: os._exit(77)
+print(server.engram_advance_turn(payload_json=json.dumps({"message": "child " + sys.argv[3]})))
+"""
+
+
+def _child(env, how):
+    return subprocess.run([sys.executable, "-c", _CHILD, str(SRC), str(env.home), how],
+                          capture_output=True, text=True, timeout=90, env=dict(os.environ))
+
+
+def test_T5_death_during_snapshot_leaves_counter_and_log_then_retry_advances_once(env):
+    died = _child(env, "die")
+    assert died.returncode == 77, f"the child did not die in the snapshot step: {died.returncode} {died.stderr[-800:]}"
+    assert env.counter() == OLD_TURN, "the counter moved although the process died in the snapshot"
+    assert f"Turn {NEW_TURN}" not in env.headers(), "the session log names a turn that did not happen"
+    assert (NEW_TURN, "session") not in env.diagnostic_rows()
+
+    again = _child(env, "live")
+    assert again.returncode == 0, again.stderr[-800:]
+    assert env.counter() == NEW_TURN, "calling again after the death must give N+1"
+    assert env.headers().count(f"Turn {NEW_TURN}") == 1
+
+
+def test_T5_pin_snapshot_that_returns_an_error_still_advances(env):
+    calls = []
+
+    def failed(*args, **kwargs):
+        calls.append(1)
+        return {"git_committed": False, "reason": "PIN-SNAPSHOT-ERROR"}
+
+    env.monkeypatch.setattr(env.core, "_commit_snapshot", failed)
+    reply = env.advance()
+    assert calls, "the failing snapshot was never called: the pin would be vacuous"
+    assert env.counter() == NEW_TURN, "a failed snapshot must not stop the advance"
+    assert "PIN-SNAPSHOT-ERROR" in _vc_text(reply)
+
+
+def _raising_copy(env, calls):
+    env.use_async_path()
+
+    def boom(*args, **kwargs):
+        calls.append(1)
+        raise OSError("PIN-SNAPSHOT-RAISE")
+
+    env.monkeypatch.setattr(env.worker, "write_durable_snapshot", boom)
+
+
+def test_T5_pin_snapshot_that_raises_still_advances_the_counter(env):
+    calls = []
+    _raising_copy(env, calls)
+    try:
+        env.advance()
+    except OSError:
+        pass  # before the change the exception escapes; the next cell covers the reply
+    assert calls
+    assert env.counter() == NEW_TURN
+
+
+def test_T5_snapshot_that_raises_is_reported_in_the_reply(env):
+    calls = []
+    _raising_copy(env, calls)
+    reply = env.advance()
+    assert env.counter() == NEW_TURN
+    assert reply.get("current_turn") == NEW_TURN
+    assert "PIN-SNAPSHOT-RAISE" in _vc_text(reply)
+    env.advance()
+    assert len(calls) == 2, "a snapshot that raised must not leave the step marked as still running"
+    assert env.counter() == NEW_TURN + 1
+
+
+# ---------------------------------------------------------------------------
+# T7: the turn is an argument, and every record carries it
+# ---------------------------------------------------------------------------
+
+
+def test_T7_snapshot_step_is_given_the_target_turn_while_the_counter_is_still_old(env):
+    env.use_async_path()
+    real = env.worker.write_durable_snapshot
+    seen = []
+
+    def spy(conn, turn, seq):
+        seen.append({"argument": turn, "counter": env.counter(), "headers": env.headers()})
+        return real(conn, turn, seq)
+
+    env.monkeypatch.setattr(env.worker, "write_durable_snapshot", spy)
+    env.advance()
+    assert len(seen) == 1
+    assert seen[0]["counter"] == OLD_TURN, "the counter must still be N while the snapshot is taken"
+    assert seen[0]["argument"] == NEW_TURN, "the snapshot step must be given N+1 as an argument"
+    assert f"Turn {NEW_TURN}" not in seen[0]["headers"], "the log line comes after the counter"
+
+
+def test_T7_pin_five_places_say_the_new_turn(env):
+    env.use_async_path()
+    reply = env.advance()
+    assert env.counter() == NEW_TURN and reply["current_turn"] == NEW_TURN and reply["previous_turn"] == OLD_TURN
+
+    jobs = env.jobs()
+    assert [j["turn"] for j in jobs] == [NEW_TURN], "queued job"
+    name = jobs[0]["snapshot"]
+    assert name == f"snapshot-{NEW_TURN}-{jobs[0]['seq']}.db", "snapshot name"
+    assert (env.home / "db-backup" / ".pending" / name).is_file()
+    assert env.headers() == [f"Turn {NEW_TURN}"], "session log header"
+    assert env.diagnostic_rows() == [(NEW_TURN, "session")], "diagnostic row"
+    health = env.health_files()
+    assert len(health) == 1 and health[0].name.startswith(f"{NEW_TURN}-post_dream-"), "health snapshot name"
+    assert json.loads(health[0].read_text(encoding="utf-8"))["turn"] == NEW_TURN, "health snapshot content"
+
+
+def test_T7_pin_a_nap_passes_the_current_turn(env):
+    env.use_async_path()
+    env.nap()
+    assert env.counter() == OLD_TURN
+    assert [j["turn"] for j in env.jobs()] == [OLD_TURN]
+    assert env.headers() == [f"Nap (turn {OLD_TURN})"]
+    assert env.diagnostic_rows() == [(OLD_TURN, "nap")]
+
+
+def test_T7_pin_new_node_count_uses_the_old_turn(env):
+    env.use_async_path()
+    conn = env.core._get_db()
+    try:
+        conn.execute("INSERT INTO nodes (id, type, claim, created_at, recall_turn) VALUES (?, ?, ?, ?, ?)",
+                     ("cell-node-of-turn-n", "observation", "made in turn N", env.core._now(), OLD_TURN))
+        conn.commit()
+    finally:
+        conn.close()
+    assert env.advance()["new_nodes_this_session"] == 1
+
+
+# ---------------------------------------------------------------------------
+# T10: the time bound, and git gc outside the step
+# ---------------------------------------------------------------------------
+
+
+def test_T10_bound_is_a_module_constant_of_at_least_60_seconds(env):
+    bound = getattr(sys.modules["engram_lifecycle"], BOUND_NAME, None)
+    assert bound is not None, f"engram_lifecycle.{BOUND_NAME} does not exist"
+    assert bound >= 60
+
+
+@pytest.mark.parametrize("path", ["async", "sync"])
+def test_T10_snapshot_step_that_never_returns_advance_answers_within_the_bound(env, gate, path):
+    _hold_snapshot(env, gate, path)
+    env.set_bound(0.5)
+    reply = _within(0.5 + MARGIN_S, env.advance)
+    assert len(gate.calls) == 1, "the held step was never entered"
+    assert env.counter() == NEW_TURN, "the counter moves by exactly one"
+    assert reply["current_turn"] == NEW_TURN and reply["turn_advanced"] is True
+    assert "timed out" in _vc_text(reply)
+    assert env.headers() == [f"Turn {NEW_TURN}"]
+
+
+def test_T10_snapshot_step_that_never_returns_nap_answers_within_the_bound(env, gate):
+    _hold_snapshot(env, gate, "async")
+    env.set_bound(0.5)
+    reply = _within(0.5 + MARGIN_S, env.nap)
+    assert len(gate.calls) == 1
+    assert env.counter() == OLD_TURN
+    assert "timed out" in _vc_text(reply)
+
+
+def _recording_gc(env, seconds):
+    seen = []
+
+    def slow_gc(*args, **kwargs):
+        seen.append({"counter": env.counter(), "rows": env.diagnostic_rows()})
+        time.sleep(seconds)
+        return {"ran": True, "marker": "gc-of-this-test"}
+
+    env.monkeypatch.setattr(env.core, "_maybe_run_daily_git_gc", slow_gc)
+    return seen
+
+
+@pytest.mark.parametrize("path,tool,turn,mode", [
+    ("async", "advance", NEW_TURN, "session"),
+    ("sync", "advance", NEW_TURN, "session"),
+    ("async", "nap", OLD_TURN, "nap"),
+])
+def test_T10_gc_slower_than_the_bound_runs_once_after_the_counter_and_the_row(env, path, tool, turn, mode):
+    env.use_async_path() if path == "async" else env.use_sync_path()
+    env.set_bound(2.0)
+    seen = _recording_gc(env, 2.5)
+    reply = _within(2.0 + 2.5 + MARGIN_S, getattr(env, tool))
+    assert len(seen) == 1, f"git gc ran {len(seen)} times"
+    assert seen[0]["counter"] == turn, "git gc ran before the counter moved, so it can delay the advance"
+    assert (turn, mode) in seen[0]["rows"], "git gc must come after the diagnostic row"
+    assert "timed out" not in _vc_text(reply), "a slow git gc was counted against the snapshot step"
+    assert reply["version_control"]["git_gc"]["marker"] == "gc-of-this-test"
+
+
+@pytest.mark.parametrize("mode", ["emergency", "recovery"])
+def test_T10_emergency_and_recovery_dumps_run_no_gc(env, mode):
+    env.use_sync_path()
+    seen = _recording_gc(env, 0)
+    # The walguard callers will pass the current turn; its parameter name is not fixed here.
+    turn_kwargs = {name: OLD_TURN for name in inspect.signature(env.core._commit_snapshot).parameters
+                   if "turn" in name}
+    conn = env.core._get_db()
+    try:
+        result = env.core._commit_snapshot(conn, "dump", mode, skip_checkpoint=True, **turn_kwargs)
+    finally:
+        conn.close()
+    assert "sql_dump" in json.dumps(result) or "git_committed" in result, f"no dump was attempted: {result}"
+    assert seen == [], "an emergency or recovery dump must not run git gc"
+
+
+# ---------------------------------------------------------------------------
+# T11: a snapshot step that finishes after the timeout
+# ---------------------------------------------------------------------------
+
+
+def test_T11_late_snapshot_keeps_its_turn_and_no_second_one_starts(env, gate):
+    _hold_snapshot(env, gate, "async")
+    env.set_bound(0.5)
+    first = _within(0.5 + MARGIN_S, env.advance)
+    assert "timed out" in _vc_text(first)
+    assert env.counter() == NEW_TURN
+
+    # A long bound now: only an immediate answer can meet the limit.
+    env.set_bound(30.0)
+    second = _within(MARGIN_S, env.advance)
+    assert "previous snapshot still running" in _vc_text(second)
+    assert len(gate.calls) == 1, "a second snapshot was started behind the stuck one"
+    assert env.counter() == NEW_TURN + 1
+
+    gate.release.set()
+    deadline = time.monotonic() + 10
+    while not env.jobs() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    jobs = env.jobs()
+    assert [j["turn"] for j in jobs] == [NEW_TURN], "the late record names the turn it was started with"
+    assert jobs[0]["snapshot"].startswith(f"snapshot-{NEW_TURN}-")
+    assert (env.home / "db-backup" / ".pending" / jobs[0]["snapshot"]).is_file()
+    assert env.counter() == NEW_TURN + 1, "the late finish moved the counter"
+
+    # The late thread has ended (or ends now): snapshots start again.
+    deadline = time.monotonic() + 10
+    reply = env.nap()
+    while "still running" in _vc_text(reply) and time.monotonic() < deadline:
+        time.sleep(0.1)
+        reply = env.nap()
+    assert "still running" not in _vc_text(reply), "the step stays marked as running after it finished"
+    assert [j["turn"] for j in env.jobs()] == [NEW_TURN, NEW_TURN + 1]
