@@ -1016,7 +1016,9 @@ S2_PAYLOADS += [(TRUST_SIGNAL, name, payload) for name, payload in (
     ("number_claim", _with(ts_plain, claim=7)),
     ("bool_claim", _with(ts_plain, claim=True)),
     ("float_claim", _with(ts_plain, claim=2.5)),
-    ("large_float_claim", _with(ts_plain, claim=1e20)))]
+    ("large_float_claim", _with(ts_plain, claim=1e20)),
+    # More digits than a double keeps: the row holds the helper's text, not SQLite's own rounding.
+    ("long_float_claim", _with(ts_plain, claim=540300.1930874635)))]
 S2_REFUSALS += [(TRUST_SIGNAL, name, payload, _error(error), embeds_nothing) for name, payload, error, embeds_nothing in (
     [(f"{f}_absent", _without(ts_full, f), _ts_missing(f), f == "claim") for f in _TS_FIELDS]
     + [("claim_empty", _with(ts_full, claim=""), _ts_missing("claim"), True),
@@ -1057,8 +1059,8 @@ S2_REFUSALS += [(TRUST_SIGNAL, name, payload, _error(error), embeds_nothing) for
         "subject_pn 'no-such-pn' not found.", False)])]
 
 
-#: How SQLite writes each float the payloads use.
-_TS_FLOAT_TEXT = {2.5: "2.5", 1e20: "1.0e+20"}
+#: The stored text of each float the payloads use.
+_TS_FLOAT_TEXT = {2.5: "2.5", 1e20: "1.0e+20", 540300.1930874635: "540300.193087463"}
 
 
 def _ts_text(payload: dict) -> str:

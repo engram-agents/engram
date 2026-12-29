@@ -1181,6 +1181,16 @@ def _set_trust_tier_impl(
 # Trust signal impl
 # ---------------------------------------------------------------------------
 
+def _sqlite_float_text(value: float) -> str:
+    """A finite float as text, in the form SQLite gives it in a TEXT column (15 digits, always a decimal point).
+    Equal to SQLite's own for a number of up to 15 significant digits; for a longer one the last digit can differ
+    by one. The body stores this text, so the row and the vector agree either way."""
+    mantissa, e, exponent = f"{value:.15g}".partition("e")
+    if "." not in mantissa:
+        mantissa += ".0"
+    return mantissa + e + exponent
+
+
 def _trust_claim(claim):
     """The claim `engram_add_trust_signal` stores, or None when it counts as missing: an empty value, a string of
     white space only, a float that is not finite. A string is kept as typed; a number becomes the text SQLite
@@ -1193,11 +1203,7 @@ def _trust_claim(claim):
     if isinstance(claim, int) and -2 ** 63 <= claim < 2 ** 63:
         return str(int(claim))
     if isinstance(claim, float):
-        conn = sqlite3.connect(":memory:")  # not the store: SQLite's own number-to-text rule
-        try:
-            return conn.execute("SELECT CAST(? AS TEXT)", (claim,)).fetchone()[0]
-        finally:
-            conn.close()
+        return _sqlite_float_text(claim)
     return claim
 
 def _add_trust_signal_impl(

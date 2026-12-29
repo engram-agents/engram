@@ -10,9 +10,11 @@ import builtins
 import io
 import json
 import os
+import random
 import re
 import socket
 import sqlite3
+import sys
 import threading
 import time
 
@@ -677,6 +679,23 @@ def test_a_claim_the_store_cannot_hold_creates_no_node_on_either_path(env, claim
         answer = s2_send(env, o, TS, payload, "cell-odd", block={"skipped": True})
     assert answer["status"] == "rejected" and answer["reason"] != "unknown_operation", answer
     _nothing_written(env, TS, before)
+
+
+def test_a_float_claim_of_up_to_15_digits_is_the_text_sqlite_would_store(env):
+    """The body stores the helper's text, so for such a number it must be the text SQLite gave a float claim before
+    this step. Wrong build: `str` or `repr` of the float (1e20 is "1e+20" there and "1.0e+20" in SQLite)."""
+    env.arm()
+    helper = sys.modules["engram_trust"]._trust_claim
+    rng = random.Random(5473)
+    values = [2.5, 100.0, -3.0, 1e20, 1e-7, 1e15, 1e16, 0.1 + 0.2, 1 / 3, -1.5e300, 5e-324]
+    values += [round(rng.uniform(-1000, 1000), rng.randint(0, 6)) or 1.5 for _ in range(1000)]
+    conn = sqlite3.connect(":memory:")
+    try:
+        different = [(v, helper(v), conn.execute("SELECT CAST(? AS TEXT)", (v,)).fetchone()[0]) for v in values]
+    finally:
+        conn.close()
+    different = [row for row in different if row[1] != row[2]]
+    assert different == [], different[:5]
 
 
 # --- the person's own cells --------------------------------------------------------------------------------------
