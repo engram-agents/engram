@@ -11394,7 +11394,8 @@ def created_before_sql(a: str, b: str) -> str:
 
 # What a refusal that rests on the stamps adds: the reader's way out when the clock is the reason.
 CLOCK_STEP_HINT = ("The ids do not give the order of these two, so their time stamps decided. If the clock of this machine "
-                   "was set back between the two creations, create the replacement again: it gets a new stamp.")
+                   "was set back between the two creations, create the replacement again once the clock has passed the "
+                   "older node's stamp: it gets a new stamp.")
 
 
 # Durability verdicts returned by verify_write_durability().
