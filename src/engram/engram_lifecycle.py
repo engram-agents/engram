@@ -384,16 +384,9 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> s
             for r in new_nodes
         ]
 
-        # Memory tier stats. The floor is a count here and a ranking scale in
-        # search; it hides nothing (#5501).
-        t2 = core._get_tier_threshold(conn, 2)
-        # queryable = the SEARCHABLE population only (evidence excluded,
-        # core.SEARCH_EXCLUDED_TYPES); "total" in the log line counts every current node.
-        tier2_count = conn.execute(
-            f"SELECT COUNT(*) as c FROM nodes WHERE {core._searchable_where_sql()} "
-            "AND COALESCE(importance_score, 0) >= ?",
-            (t2,),
-        ).fetchone()["c"]
+        # "total" in the log line counts every current node; "searchable" leaves
+        # out the types search never reaches (evidence).
+        searchable_count = core._count_searchable(conn)
 
         # Append to session log
         now = core._now()
@@ -408,8 +401,7 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> s
             f"**New nodes ({len(new_node_summary)}):**\n{new_nodes_text}\n\n"
             f"**Graph totals:** {current_count} current nodes ({node_count} total), {edge_count} edges\n"
             f"**By type:** {', '.join(f'{t}: {c}' for t, c in sorted(type_counts.items()))}\n"
-            f"**Memory tiers:** queryable={tier2_count}, total={current_count} "
-            "(queryable is a count at or above the importance floor; recall searches every searchable node)\n"
+            f"**Memory:** searchable={searchable_count}, total={current_count}\n"
             f"\n---\n"
         )
 
@@ -642,9 +634,9 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> s
                 "total_edges": edge_count,
                 "by_type": type_counts,
             },
-            "memory_tiers": {
-                "tier2_queryable": tier2_count,
-                "tier3_total": current_count,
+            "memory_counts": {
+                "searchable": searchable_count,
+                "total_current": current_count,
                 "decay_base": mem.get("decay_base", 1.014),
             },
             "health_snapshot": health_snapshot_summary,
@@ -700,7 +692,7 @@ def _advance_turn_impl(message: str) -> str:
 def _slim_reflect_briefing(report: dict) -> dict:
     """Trim a full reflect report to ~5KB pre-dream briefing size.
 
-    - Always preserves `summary`, `memory_tiers`, `recommended_actions`.
+    - Always preserves `summary`, `memory_counts`, `recommended_actions`.
     - Drops list categories with zero items (counts remain in `summary`).
     - Truncates each list to `_REFLECT_TOP_N[key]` with a `truncated` marker.
     - Shortens long string fields (claim/question/reason/etc) to _REFLECT_FIELD_MAX chars (currently 200).
@@ -721,8 +713,8 @@ def _slim_reflect_briefing(report: dict) -> dict:
     out = {}
     if "summary" in report:
         out["summary"] = report["summary"]
-    if "memory_tiers" in report:
-        out["memory_tiers"] = report["memory_tiers"]
+    if "memory_counts" in report:
+        out["memory_counts"] = report["memory_counts"]
     if "feeling_report_nudge" in report:
         out["feeling_report_nudge"] = report["feeling_report_nudge"]
 
@@ -1323,17 +1315,6 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
         total_current = conn.execute(
             "SELECT COUNT(*) as c FROM nodes WHERE is_current = 1"
         ).fetchone()["c"]
-        # tier2_queryable = the SEARCHABLE population (evidence excluded,
-        # core.SEARCH_EXCLUDED_TYPES) at or above the tier-2 floor, the same
-        # count the checkpoint reports under this key. It is a count and hides
-        # nothing: the scans above read every current node (#5501).
-        # total_current above counts every current node.
-        tier2_count = conn.execute(
-            f"SELECT COUNT(*) as c FROM nodes WHERE {core._searchable_where_sql()} "
-            "AND COALESCE(importance_score, 0) >= ?",
-            (t2,),
-        ).fetchone()["c"]
-
         report["summary"] = {
             "contradictions": len(report["unresolved_contradictions"]),
             "open_questions": len(report["open_questions"]),
@@ -1353,9 +1334,9 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
             "support_lost_marked": len(report["support_lost_marked"]),
             "recent_feeling_reports": len(report["recent_feeling_reports"]),
         }
-        report["memory_tiers"] = {
-            "tier2_queryable": tier2_count,
-            "tier3_total": total_current,
+        report["memory_counts"] = {
+            "searchable": core._count_searchable(conn),
+            "total_current": total_current,
             "current_turn": core._get_current_turn(),
         }
 

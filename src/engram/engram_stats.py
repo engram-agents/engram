@@ -986,20 +986,12 @@ def _diagnose_impl() -> str:
         current_turn = core._get_current_turn()
         memory["current_turn"] = current_turn
 
-        t2 = core._get_tier_threshold(conn, 2)
-        # tier2_queryable counts the SEARCHABLE population only (evidence is
-        # out of search and out of the tier budget -- core.SEARCH_EXCLUDED_TYPES);
-        # tier3_total below still counts every current node, evidence included.
-        tier2_count = conn.execute(
-            f"SELECT COUNT(*) as c FROM nodes WHERE {core._searchable_where_sql()} "
-            "AND COALESCE(importance_score, 0) >= ?",
-            (t2,),
-        ).fetchone()["c"]
-        memory["tiers"] = {
-            "tier2_queryable": tier2_count,
-            "tier2_threshold": round(t2, 4),
-            "tier3_total": total_current,
+        # counts.total_current counts every current node, evidence included.
+        memory["counts"] = {
+            "searchable": core._count_searchable(conn),
+            "total_current": total_current,
         }
+        memory["importance_anchor"] = round(core._get_tier_threshold(conn, 2), 4)
 
         # Importance score distribution
         imp_rows = conn.execute(

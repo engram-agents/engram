@@ -6,7 +6,7 @@
       found the same way keeps its composite score, and two such notes keep their order
   T4  the same prompt twice gives the same hints
   T5  no hint row carries below_tier_floor; engram_query still does
-  T6  reflect over the limit lists old notes and counts `queryable` as the checkpoint does;
+  T6  reflect over the limit lists old notes and counts `searchable` as the checkpoint does;
       under the limit its report is unchanged
   T8  same-source review: sources with an observation at or above the floor come first, the rest
       follow and none is dropped; under the limit the order is that of the code before the change
@@ -300,8 +300,8 @@ def _reflect_view(lifecycle_reply):
         "thin_support": [d["id"] for d in lifecycle_reply.get("thin_support_derivations", [])],
         "same_source": lifecycle_reply.get("same_source_review", []),
         "uncited": [u["id"] for u in lifecycle_reply.get("uncited_observations", [])],
-        "queryable": lifecycle_reply["memory_tiers"]["tier2_queryable"],
-        "total": lifecycle_reply["memory_tiers"]["tier3_total"],
+        "searchable": lifecycle_reply["memory_counts"]["searchable"],
+        "total": lifecycle_reply["memory_counts"]["total_current"],
     }
 
 
@@ -315,7 +315,7 @@ PINNED_REFLECT = {
     "thin_support": ["n_old_dv"],
     "same_source": [{"evidence_id": "ev_old", "observation_count": 2}],
     "uncited": ["n_old_ob", "n_old_src_a", "n_old_src_b"],
-    "queryable": 12,
+    "searchable": 12,
     "total": 13,
 }
 
@@ -333,16 +333,16 @@ def test_t6_reflect_over_the_limit_lists_old_notes():
     assert view["uncited"] == ["n_old_ob", "n_old_src_a", "n_old_src_b"], view
 
 
-def test_t6_reflect_queryable_count_is_the_checkpoints_over_the_limit():
+def test_t6_reflect_searchable_count_is_the_checkpoints_over_the_limit():
     """One key, one meaning: reflect and the checkpoint count the same notes."""
     core, _qry = _fresh(max_nodes=8)
     _reflect_store(core)
     lifecycle = importlib.import_module("engram_lifecycle")
     reflected = _reflect(core)
     checkpoint = json.loads(lifecycle._checkpoint_internal("t", advance_turn=False))
-    want = checkpoint["memory_tiers"]["tier2_queryable"]
-    assert want == 8, "premise: the floor leaves four searchable notes out of the count"
-    assert reflected["queryable"] == want, reflected
+    want = checkpoint["memory_counts"]["searchable"]
+    assert want == 12, "premise: every searchable note counts, over the limit too"
+    assert reflected["searchable"] == want, reflected
 
 
 def test_t6_reflect_under_the_limit_is_unchanged():

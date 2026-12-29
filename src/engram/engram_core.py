@@ -9413,6 +9413,14 @@ def _importance_base_for_node(
 # Do NOT hand-write ``type != 'evidence'`` elsewhere.
 
 
+def _count_searchable(conn: sqlite3.Connection) -> int:
+    """Every current note search can reach (_searchable_where_sql): the
+    ``searchable`` count of checkpoint, reflect and diagnose."""
+    return conn.execute(
+        f"SELECT COUNT(*) as c FROM nodes WHERE {_searchable_where_sql()}"
+    ).fetchone()["c"]
+
+
 def _get_tier_threshold(conn: sqlite3.Connection, tier: int) -> float:
     """Compute the importance_score threshold for a visibility tier.
 
