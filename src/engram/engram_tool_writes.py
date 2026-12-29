@@ -1018,7 +1018,8 @@ def _node(conn, node_id) -> "tuple | None":
 
 def _derive_store_values(conn, form: dict, params: dict) -> dict:
     """The `store_read` fields of a derive reply. `context_nodes`: the passed ids, in the passed order, each once, that
-    have a context edge from the new node. `structure_warnings`: computed again from the current store."""
+    have an edge from the new node (one that is also a premise gets its context edge too).
+    `structure_warnings`: computed again from the current store."""
     node_id = form.get("derivation_id")
     node = _node(conn, node_id)
     if node is None:
@@ -1027,7 +1028,7 @@ def _derive_store_values(conn, form: dict, params: dict) -> dict:
         "context_nodes": [
             cid for cid in dict.fromkeys(_derive_mod._ask_context_ids(params.get("context_ids", "")))
             if _bindable(cid) and conn.execute(
-                "SELECT 1 FROM edges WHERE source_id = ? AND target_id = ? AND relation IN ('about', 'cites')",
+                "SELECT 1 FROM edges WHERE source_id = ? AND target_id = ?",
                 (node_id, cid)).fetchone()],
     }
     if "structure_warnings" in form:
