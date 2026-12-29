@@ -1,7 +1,8 @@
 """The bodies and registries of the fourteen in-place-update and edge tools (#5437, unit S-4.1 of #2652) and of
 the six focus tools that write (#5449, unit S-4.2; flag `engramd.focus_via_owner`), and of the node-creating tools
 (unit S-4.3 of #2652; flag `engramd.creates_via_owner`; `engram_ask`, `engram_goal_tension`,
-`engram_add_conjecture`, `engram_contradict` and `engram_derive` so far).
+`engram_add_conjecture`, `engram_contradict`, `engram_add_axiom`, `engram_add_definition`,
+`engram_add_goal` and `engram_derive` so far).
 
 The decorated wrappers stay in `server.py` with the same name, signature and docstring. Each calls `run_body` here
 (flag `engramd.updates_via_owner` OFF, the default) or asks the engramd owner to run it (flag ON). The owner calls
@@ -42,6 +43,8 @@ CREATE_WRITES = CREATE_WRITE_OPS
 #: The reply key that holds the id each create hands out.
 CREATED_ID_KEYS = {"engram_ask": "question_id", "engram_goal_tension": "tension_id",
                    "engram_add_conjecture": "conjecture_id", "engram_contradict": "contradiction_id",
+                   "engram_add_axiom": "axiom_id",
+                   "engram_add_definition": "definition_id", "engram_add_goal": "goal_id",
                    "engram_derive": "derivation_id"}
 #: The key of a blocked derive's unblock targets in the body's reply; the owner moves it out of the reply.
 REFUSAL_TARGETS_KEY = _derive_mod._REFUSAL_TARGETS_KEY
@@ -71,6 +74,9 @@ _GOAL_TENSION_FIELDS = frozenset({"goal_id_a", "goal_id_b", "description", "anal
 _ADD_CONJECTURE_FIELDS = frozenset({
     "claim", "basis", "initial_confidence", "context_ids", "recall_summary", "recall_keywords"})
 _CONTRADICT_FIELDS = frozenset({"node_id_a", "node_id_b", "description", "root_cause"})
+_ADD_AXIOM_FIELDS = frozenset({"claim", "basis", "context_ids"})
+_ADD_DEFINITION_FIELDS = frozenset({"term", "definition", "context_ids", "recall_summary", "recall_keywords"})
+_ADD_GOAL_FIELDS = frozenset({"claim", "motivation", "context_ids"})
 _DERIVE_FIELDS = frozenset({
     "claim", "supporting_ids", "logical_chain", "reasoning_type", "derivation_mode", "context_ids", "use_stale",
     "use_contested", "warrant", "recall_summary", "recall_keywords"})
@@ -346,6 +352,27 @@ def engram_contradict(payload_json, finish):
     return finish(_derive_mod._contradict_impl(**params))
 
 
+def engram_add_axiom(payload_json, finish):
+    params, err = _checked(payload_json, _ADD_AXIOM_FIELDS)
+    if err:
+        return err
+    return finish(_epistemic_mod._add_axiom_impl(**params))
+
+
+def engram_add_definition(payload_json, finish):
+    params, err = _checked(payload_json, _ADD_DEFINITION_FIELDS)
+    if err:
+        return err
+    return finish(_epistemic_mod._add_definition_impl(**params))
+
+
+def engram_add_goal(payload_json, finish):
+    params, err = _checked(payload_json, _ADD_GOAL_FIELDS)
+    if err:
+        return err
+    return finish(_tasks_mod._add_goal_impl(**params))
+
+
 def engram_derive(payload_json, finish):
     params, err = _checked(payload_json, _DERIVE_FIELDS)
     if err:
@@ -395,6 +422,20 @@ def new_node_fields(tool: str, params: dict) -> "dict | None":
                 and params["node_id_a"] != params["node_id_b"]):
             return {"node_type": "contradiction",
                     "claim": _derive_mod._contradiction_claim(params["description"], params.get("root_cause"))}
+    if tool == "engram_add_axiom":
+        if _filled(params.get("claim")) and _filled(params.get("basis")):
+            return {"node_type": "axiom", "claim": params["claim"]}
+    if tool == "engram_add_definition":
+        summary, keywords, _, _, error = core._validate_recall_fields(
+            params.get("recall_summary"), params.get("recall_keywords"))
+        if _filled(params.get("term")) and _filled(params.get("definition")) and not error:
+            return {"node_type": "definition",
+                    "claim": _epistemic_mod._definition_claim(params["term"], params["definition"]),
+                    "recall_summary": summary or None,
+                    "recall_keywords": json.dumps(keywords) if keywords else None}
+    if tool == "engram_add_goal":
+        if _filled(params.get("claim")) and _filled(params.get("motivation")):
+            return {"node_type": "goal", "claim": params["claim"]}
     if tool == "engram_derive":
         return _derivation_fields(params)
     return None
@@ -476,6 +517,12 @@ def run_body(tool: str, payload_json: str, finish=None) -> str:
         return engram_add_conjecture(payload_json, finish)
     if tool == "engram_contradict":
         return engram_contradict(payload_json, finish)
+    if tool == "engram_add_axiom":
+        return engram_add_axiom(payload_json, finish)
+    if tool == "engram_add_definition":
+        return engram_add_definition(payload_json, finish)
+    if tool == "engram_add_goal":
+        return engram_add_goal(payload_json, finish)
     if tool == "engram_derive":
         return engram_derive(payload_json, finish)
     raise KeyError(tool)
@@ -511,6 +558,9 @@ RETRY_CLASSES = {
     "engram_goal_tension": "appends",  # a second run creates a second tension
     "engram_add_conjecture": "appends",  # a second run creates a second conjecture
     "engram_contradict": "appends",  # a second run creates a second contradiction
+    "engram_add_axiom": "appends",  # a second run creates a second axiom
+    "engram_add_definition": "appends",  # a second run creates a second definition
+    "engram_add_goal": "appends",  # a second run creates a second goal
     "engram_derive": "appends",  # a second run creates a second derivation
 }
 
@@ -558,6 +608,8 @@ SEARCH_TOOL = "engram_query"
 #: The text of a create that a search can be made with, per tool.
 _CREATED_TEXT_FIELDS = {"engram_ask": "question", "engram_goal_tension": "description",
                         "engram_add_conjecture": "claim", "engram_contradict": "description",
+                        "engram_add_axiom": "claim",
+                        "engram_add_definition": "term", "engram_add_goal": "claim",
                         "engram_derive": "claim"}
 
 
@@ -729,6 +781,16 @@ REPLY_FIELDS = {
         "status contradiction_id embedding_failure conflicts conflicts.node_a.id conflicts.node_b.id",
         "description root_cause embedding_failure.detail embedding_failure.message",
         "conflicts.node_a.claim conflicts.node_b.claim"),
+    "engram_add_axiom": _fields(
+        "status axiom_id confidence embedding_failure",
+        "claim context_nodes embedding_failure.detail embedding_failure.message"),
+    "engram_add_definition": _fields(
+        "status definition_id embedding_failure",
+        "term definition context_nodes recall_summary_overrun embedding_failure.detail "
+        "embedding_failure.message"),
+    "engram_add_goal": _fields(
+        "status goal_id embedding_failure",
+        "claim motivation context_nodes embedding_failure.detail embedding_failure.message"),
     # The three read-back fields hold stored text or ids: `structure_warnings` can carry a premise's stored column,
     # `context_nodes` is the passed ids that got an edge, `built_on_contested` is what the node recorded.
     "engram_derive": _fields(
@@ -999,6 +1061,17 @@ def echo_values(tool: str, params: dict) -> dict:
     if tool == "engram_contradict":
         return {"description": params.get("description"),
                 "root_cause": params.get("root_cause") or _derive_mod._ROOT_CAUSE_NOT_ANALYZED}
+    if tool == "engram_add_axiom":
+        return {"claim": params.get("claim"),
+                "context_nodes": _derive_mod._ask_context_ids(params.get("context_ids", ""))}
+    if tool == "engram_add_definition":
+        summary = core._validate_recall_fields(params.get("recall_summary"), None)[0]
+        return {"term": params.get("term"), "definition": params.get("definition"),
+                "context_nodes": _derive_mod._ask_context_ids(params.get("context_ids", "")),
+                "recall_summary_overrun": core._recall_summary_overrun_note(len(summary or ""))}
+    if tool == "engram_add_goal":
+        return {"claim": params.get("claim"), "motivation": params.get("motivation"),
+                "context_nodes": _derive_mod._ask_context_ids(params.get("context_ids", ""))}
     if tool == "engram_derive":
         summary = core._validate_recall_fields(params.get("recall_summary"), None)[0]
         return {"claim": params.get("claim"),

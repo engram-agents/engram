@@ -499,17 +499,17 @@ _OS_OPEN_WRITE_RE = re.compile(r"O_(WRONLY|RDWR|CREAT|TRUNC|APPEND)")
 # it must go through the consent/backup helper (src/engram/engram_file_guard.py) instead; the
 # helper's own writes are exempt by file. `call=None` allows the whole function.
 BOOTSTRAP_ALLOWLIST = [
-    {"func": "main", "call": "engram_tools_link.unlink()",
+    {"func": "_link_plugin_dirs", "call": "engram_tools_link.unlink()",
      "reason": "removes a symlink at that name (guarded by is_symlink()); only the link, never its target"},
-    {"func": "main", "call": "engram_tools_link.rename(backup)",
+    {"func": "_link_plugin_dirs", "call": "engram_tools_link.rename(backup)",
      "reason": "moves an existing scatter-install dir aside to tools.scatter-backup, nothing deleted"},
-    {"func": "main", "call": "engram_tools_link.symlink_to(plugin_tools)",
+    {"func": "_link_plugin_dirs", "call": "engram_tools_link.symlink_to(plugin_tools)",
      "reason": "creates the plugin tools link after the old entry was removed or moved aside"},
-    {"func": "main", "call": "engram_hooks_link.unlink()",
+    {"func": "_link_plugin_dirs", "call": "engram_hooks_link.unlink()",
      "reason": "removes a symlink at that name (guarded by is_symlink()); only the link, never its target"},
-    {"func": "main", "call": "engram_hooks_link.rename(backup)",
+    {"func": "_link_plugin_dirs", "call": "engram_hooks_link.rename(backup)",
      "reason": "moves an existing scatter-install dir aside to hooks.scatter-backup, nothing deleted"},
-    {"func": "main", "call": "engram_hooks_link.symlink_to(plugin_hooks)",
+    {"func": "_link_plugin_dirs", "call": "engram_hooks_link.symlink_to(plugin_hooks)",
      "reason": "creates the plugin hooks link after the old entry was removed or moved aside"},
 ]
 
