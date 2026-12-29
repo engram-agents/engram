@@ -13763,6 +13763,18 @@ def _similarity_probe_vector(claim: str) -> Optional[list[float]]:
         return None
 
 
+# #5473: why the similarity search did not run to its end. All but the last are the reasons
+# `SemanticSearchNotRun` documents; `keyword_search_failed` is the keyword half's.
+SIMILAR_NOT_RUN_REASONS: frozenset = frozenset({
+    "embedder_unavailable",
+    "nothing_to_embed",
+    "no_query_vector",
+    "vector_index_unavailable",
+    "search_failed",
+    "keyword_search_failed",
+})
+
+
 def _similar_existing_matches(
     conn: sqlite3.Connection,
     claim: str,
@@ -13771,6 +13783,7 @@ def _similar_existing_matches(
     type_filter: set[str],
     extra_columns: tuple[str, ...] = (),
     extra_metadata_keys: tuple[str, ...] = (),
+    outcome: Optional[dict] = None,
 ) -> list[dict]:
     """Return advisory similar-existing matches via FTS + semantic complement.
 
@@ -13778,8 +13791,8 @@ def _similar_existing_matches(
     the new node is inserted, so the new node doesn't match itself. The
     returned records are advisory (non-blocking): a non-empty list surfaces
     as a similar_existing action_hint nudging the agent to dedupe, but the
-    insert proceeds regardless. Best-effort: any exception returns an
-    empty list rather than blocking creation.
+    insert proceeds regardless. Best-effort: a failure never raises and never
+    blocks creation.
 
     This function never embeds: the semantic half searches with the
     `probe_vector` it is given, so it can run where there is no embedder.
@@ -13801,103 +13814,144 @@ def _similar_existing_matches(
         extra_metadata_keys: JSON keys to pull from each node's metadata
             blob and include in each returned record (e.g.
             ("scaffolding_nudge",) for lessons).
+        outcome: when given, a dict the function fills with what it did, so
+            an empty list can be told apart from a search that did not look
+            (#5473). `ran` is `full`, `keywords` (only the keyword half ran),
+            `semantic` (only the semantic half ran) or `none`. `reason` is None
+            when `full`, else one of SIMILAR_NOT_RUN_REASONS; when both halves
+            failed it is the semantic half's. It is right on every return path.
 
     Returns:
-        List of dicts with keys {id, claim, confidence, match_type} plus
-        `similarity` on semantic matches, plus any requested
-        extra_columns / extra_metadata_keys. Empty list on any failure
-        (FTS syntax error, semantic backend unavailable, exception).
+        A plain list of dicts with keys {id, claim, confidence, match_type}
+        plus `similarity` on semantic matches, plus any requested
+        extra_columns / extra_metadata_keys. A half that failed adds none of
+        its matches (the other half's are kept); a claim with no searchable
+        words is not a failure.
     """
+    def _say(ran: str, reason: Optional[str]) -> None:
+        if outcome is not None:
+            outcome["ran"] = ran
+            outcome["reason"] = reason
+
     if not type_filter:
+        _say("full", None)  # nothing was asked for
         return []
-    matches: list[dict] = []
+    _say("none", "search_failed")  # what a path that forgets to say more would mean
     try:
         # FTS keyword search. No importance floor (#3058; see docstring).
+        kw_matches: list[dict] = []
         fts_ids: set[str] = set()
+        keyword_failed = False
         fts_query = _sanitize_fts_query(claim, conn)
-        try:
-            if not fts_query:
-                raise sqlite3.OperationalError("empty FTS query")
-            type_placeholders = ", ".join(["?"] * len(type_filter))
-            extra_col_select = (
-                ", " + ", ".join(f"n.{c}" for c in extra_columns)
-                if extra_columns else ""
-            )
-            meta_col_select = ", n.metadata" if extra_metadata_keys else ""
-            fts_sql = (
-                "SELECT n.id, n.type, n.claim, n.confidence, "
-                "n.is_current, n.importance_score"
-                f"{extra_col_select}{meta_col_select} "
-                "FROM nodes_fts fts "
-                "JOIN nodes n ON n.rowid = fts.rowid "
-                f"WHERE nodes_fts MATCH ? AND n.is_current = 1 "
-                f"AND {_not_search_excluded_sql('n')} "
-                f"AND n.type IN ({type_placeholders}) "
-                "ORDER BY rank "
-                "LIMIT 5"
-            )
-            params = (fts_query, *tuple(type_filter))
-            for r in conn.execute(fts_sql, params).fetchall():
-                rec = {
-                    "id": r["id"],
-                    "claim": r["claim"],
-                    "confidence": r["confidence"],
-                    "match_type": "keyword",
-                }
-                for col in extra_columns:
-                    rec[col] = r[col]
-                if extra_metadata_keys:
-                    meta = _metadata_dict(r["metadata"])
-                    for key in extra_metadata_keys:
-                        rec[key] = meta.get(key, "")
-                matches.append(rec)
-                fts_ids.add(r["id"])
-        except sqlite3.OperationalError:
-            pass  # FTS syntax error; semantic complement still runs
+        if fts_query:  # no searchable words: nothing to look for, not a failure
+            try:
+                type_placeholders = ", ".join(["?"] * len(type_filter))
+                extra_col_select = (
+                    ", " + ", ".join(f"n.{c}" for c in extra_columns)
+                    if extra_columns else ""
+                )
+                meta_col_select = ", n.metadata" if extra_metadata_keys else ""
+                fts_sql = (
+                    "SELECT n.id, n.type, n.claim, n.confidence, "
+                    "n.is_current, n.importance_score"
+                    f"{extra_col_select}{meta_col_select} "
+                    "FROM nodes_fts fts "
+                    "JOIN nodes n ON n.rowid = fts.rowid "
+                    f"WHERE nodes_fts MATCH ? AND n.is_current = 1 "
+                    f"AND {_not_search_excluded_sql('n')} "
+                    f"AND n.type IN ({type_placeholders}) "
+                    "ORDER BY rank "
+                    "LIMIT 5"
+                )
+                params = (fts_query, *tuple(type_filter))
+                for r in conn.execute(fts_sql, params).fetchall():
+                    rec = {
+                        "id": r["id"],
+                        "claim": r["claim"],
+                        "confidence": r["confidence"],
+                        "match_type": "keyword",
+                    }
+                    for col in extra_columns:
+                        rec[col] = r[col]
+                    if extra_metadata_keys:
+                        meta = _metadata_dict(r["metadata"])
+                        for key in extra_metadata_keys:
+                            rec[key] = meta.get(key, "")
+                    kw_matches.append(rec)
+                    fts_ids.add(r["id"])
+            except sqlite3.Error as e:
+                # Type only: the message can hold the query, which holds the claim.
+                logging.warning(
+                    "_similar_existing_matches: keyword search failed (%s)", type(e).__name__)
+                keyword_failed = True
+                kw_matches, fts_ids = [], set()  # a half that failed adds nothing
 
         # Semantic complement. _semantic_search returns standardized
         # records (no per-caller column augmentation), so extras come
         # from a per-match SELECT against `nodes`.
-        if probe_vector is not None:
-            _th = _get_thresholds_config()
-            sem_results = _semantic_search(
-                conn, claim,
-                top_k=int(_th["dedup_top_k"]),
-                min_similarity=float(_th["dedup_min_similarity"]),
-                type_filter=type_filter,
-                query_vector=probe_vector,
-            )
-            extras_cols: list[str] = list(extra_columns)
-            if extra_metadata_keys:
-                extras_cols.append("metadata")
-            extras_select = ", ".join(extras_cols) if extras_cols else None
-            for s in sem_results:
-                if s["id"] in fts_ids:
-                    continue
-                rec = {
-                    "id": s["id"],
-                    "claim": s["claim"],
-                    "confidence": s.get("confidence"),
-                    "match_type": "semantic",
-                    "similarity": s.get("similarity"),
-                }
-                if extras_select:
-                    row = conn.execute(
-                        f"SELECT {extras_select} FROM nodes WHERE id = ?",
-                        (s["id"],),
-                    ).fetchone()
-                    if row:
-                        for col in extra_columns:
-                            rec[col] = row[col]
-                        if extra_metadata_keys:
-                            meta = _metadata_dict(row["metadata"])
-                            for key in extra_metadata_keys:
-                                rec[key] = meta.get(key, "")
-                matches.append(rec)
+        sem_matches: list[dict] = []
+        sem_reason: Optional[str] = None
+        if probe_vector is None:
+            sem_reason = "no_query_vector"
+        else:
+            try:
+                _th = _get_thresholds_config()
+                sem_results = _semantic_search(
+                    conn, claim,
+                    top_k=int(_th["dedup_top_k"]),
+                    min_similarity=float(_th["dedup_min_similarity"]),
+                    type_filter=type_filter,
+                    strict=True,
+                    query_vector=probe_vector,
+                )
+                extras_cols: list[str] = list(extra_columns)
+                if extra_metadata_keys:
+                    extras_cols.append("metadata")
+                extras_select = ", ".join(extras_cols) if extras_cols else None
+                for s in sem_results:
+                    if s["id"] in fts_ids:
+                        continue
+                    rec = {
+                        "id": s["id"],
+                        "claim": s["claim"],
+                        "confidence": s.get("confidence"),
+                        "match_type": "semantic",
+                        "similarity": s.get("similarity"),
+                    }
+                    if extras_select:
+                        row = conn.execute(
+                            f"SELECT {extras_select} FROM nodes WHERE id = ?",
+                            (s["id"],),
+                        ).fetchone()
+                        if row:
+                            for col in extra_columns:
+                                rec[col] = row[col]
+                            if extra_metadata_keys:
+                                meta = _metadata_dict(row["metadata"])
+                                for key in extra_metadata_keys:
+                                    rec[key] = meta.get(key, "")
+                    sem_matches.append(rec)
+            except SemanticSearchNotRun as e:
+                sem_reason = e.reason if e.reason in SIMILAR_NOT_RUN_REASONS else "search_failed"
+                sem_matches = []
+            except Exception as e:
+                logging.warning(
+                    "_similar_existing_matches: semantic half failed (%s)", type(e).__name__)
+                sem_reason = "search_failed"
+                sem_matches = []  # a half that failed adds nothing, not even the part it had
     except Exception as e:
         logging.warning("_similar_existing_matches failed: %s", e)
+        _say("none", "search_failed")
         return []
-    return matches
+    if keyword_failed and sem_reason:
+        _say("none", sem_reason)
+    elif keyword_failed:
+        _say("semantic", "keyword_search_failed")
+    elif sem_reason:
+        _say("keywords", sem_reason)
+    else:
+        _say("full", None)
+    return kw_matches + sem_matches
 
 
 # Keys stripped from similar_existing / similar_existing_lessons entries

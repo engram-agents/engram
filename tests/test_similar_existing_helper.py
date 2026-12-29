@@ -220,7 +220,7 @@ def test_helper_semantic_complement_ignores_enabled_false():
 
     def _stub_semantic_search(conn, claim, top_k=10, min_similarity=0.3,
                                type_filter=None, importance_threshold=0.0,
-                               include_superseded=False, query_vector=None):
+                               include_superseded=False, strict=False, query_vector=None):
         return [{
             "id": "sem_only_345", "claim": "semantic-only synonym match",
             "confidence": 0.8, "similarity": 0.9,
