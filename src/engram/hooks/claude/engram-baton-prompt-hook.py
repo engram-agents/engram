@@ -695,7 +695,7 @@ def _fetch_statuses(anchors: list, cache: dict) -> dict:
                 cache[anchor] = new_entry
                 statuses[anchor] = (render, False)
                 continue
-            if not (late and render in ("", old)):
+            if not (late and render == ""):
                 statuses[anchor] = (render, bool(old) and render == old)
                 continue
         statuses[anchor] = (old, True) if old else (None, False)

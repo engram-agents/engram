@@ -63,11 +63,13 @@ Behaviors covered:
 """
 
 import contextlib
+import copy
 import importlib
 import importlib.util
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -1655,6 +1657,19 @@ def _run_real(tmp_path: Path, argv: list, gh_body: str, projects: list):
     return result, elapsed, home
 
 
+def _alive(pid: int) -> bool:
+    """True while the process runs. A zombie has exited, so it counts as gone."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return True  # no /proc here: signal 0 is all there is
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
 class TestTotalBudget:
     def test_slow_gh_calls_stay_inside_the_budget(self, tmp_path):
         projects = [_pr(n) for n in range(1, 13)]
@@ -1670,14 +1685,32 @@ class TestTotalBudget:
 
     def test_hung_gh_calls_stay_inside_the_budget(self, tmp_path):
         projects = [_pr(n) for n in range(1, 13)]
-        result, elapsed, home = _run_real(
-            tmp_path, [str(HOOK_PATH)], "exec sleep 60", projects)
-        assert result.returncode == 0, result.stderr
-        assert elapsed < _BUDGET + _MARGIN, elapsed
-        lines = _entry_lines(_parse_ctx(result.stdout))
-        assert len(lines) == 12
-        assert all(f"[{_NOT_IN_TIME}]" in ln for ln in lines), lines
-        assert _disk_cache(home) == {}
+        pid_dir = tmp_path / "gh-pids"
+        pid_dir.mkdir()
+
+        def _pids():
+            return [int(p.name) for p in pid_dir.iterdir()]
+
+        try:
+            result, elapsed, home = _run_real(
+                tmp_path, [str(HOOK_PATH)],
+                f": > '{pid_dir}'/$$\nexec sleep 60", projects)
+            assert result.returncode == 0, result.stderr
+            assert elapsed < _BUDGET + _MARGIN, elapsed
+            lines = _entry_lines(_parse_ctx(result.stdout))
+            assert len(lines) == 12
+            assert all(f"[{_NOT_IN_TIME}]" in ln for ln in lines), lines
+            assert _disk_cache(home) == {}
+            assert _pids(), "no gh call recorded its pid"
+            until = time.monotonic() + 1
+            while any(map(_alive, _pids())) and time.monotonic() < until:
+                time.sleep(0.05)
+            left = [pid for pid in _pids() if _alive(pid)]
+            assert not left, f"gh children outlived the hook: {left}"
+        finally:
+            for pid in filter(_alive, _pids()):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
 
     def test_a_fetch_that_ignores_its_limit_does_not_keep_the_process_alive(
             self, tmp_path):
@@ -1725,6 +1758,37 @@ class TestStaleAndMissingStatus:
         cache = _disk_cache(engram_home)
         assert cache == {_ANCHOR.format(1): {
             "fetched_at": stamp, "render": "OPEN · review:APPROVED"}}
+
+    def test_a_late_worker_leaves_the_callers_cache_alone(self, engram_home):
+        mod = _budget_mod(engram_home)
+        anchor = _ANCHOR.format(1)
+        cache = {anchor: {"fetched_at": time.time() - 3600, "render": "OPEN"}}
+        before = copy.deepcopy(cache)
+        started, release, done = (threading.Event() for _ in range(3))
+        real_worker = mod._fetch_worker
+
+        def _fetch(pr_num, repo=None):
+            started.set()
+            release.wait(30)
+            return "LATE"
+
+        def _worker(jobs, results):
+            try:
+                real_worker(jobs, results)
+            finally:
+                done.set()
+
+        with patch.object(mod, "_fetch_pr_status", side_effect=_fetch):
+            with patch.object(mod, "_fetch_worker", _worker):
+                try:
+                    with _leave(mod, 0.4):
+                        statuses = mod._fetch_statuses([anchor], cache)
+                    assert started.is_set() and not done.is_set()
+                finally:
+                    release.set()
+                assert done.wait(10), "the worker did not finish"
+        assert statuses == {anchor: ("OPEN", True)}
+        assert cache == before
 
     def test_marker_is_not_cut_off_by_the_field_cap(self, engram_home):
         mod = _budget_mod(engram_home)
