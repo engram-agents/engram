@@ -1075,18 +1075,14 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
         report["thin_support_derivations"] = thin_support
 
         # 7. Same-source observation tension check
-        # The tier-2 floor orders this list and hides nothing (#5501): the reply
-        # shows only its first entries, so a source with an observation at or
-        # above the floor comes first, then the rest, each part by evidence_id.
-        # Under the limit the floor is 0 and the order is by evidence_id alone.
-        t2 = core._get_tier_threshold(conn, 2)
+        # The reply shows only the first entries of this list, so the source
+        # with the most important observation comes first, then by evidence_id.
         evidence_with_multiple = conn.execute(
             """SELECT evidence_id, COUNT(*) as obs_count FROM nodes
                WHERE type IN ('observation_factual', 'observation_predictive')
                AND is_current = 1 AND evidence_id IS NOT NULL
                GROUP BY evidence_id HAVING obs_count >= 2
-               ORDER BY MAX(COALESCE(importance_score, 0) >= ?) DESC, evidence_id""",
-            (t2,),
+               ORDER BY MAX(COALESCE(importance_score, 0)) DESC, evidence_id""",
         ).fetchall()
 
         same_source_tensions = []

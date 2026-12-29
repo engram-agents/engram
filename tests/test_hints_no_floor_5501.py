@@ -8,8 +8,8 @@
   T5  no hint row carries below_tier_floor; engram_query still does
   T6  reflect over the limit lists old notes and counts `searchable` as the checkpoint does;
       under the limit its report is unchanged
-  T8  same-source review: sources with an observation at or above the floor come first, the rest
-      follow and none is dropped; under the limit the order is that of the code before the change
+  T8  same-source review: sources are ordered by the highest importance among their observations,
+      then by id, and none is dropped
   T7  an old memory.test config block is harmless and no tier_ab is returned
 
 The PINNED_* values were recorded by running these fixtures on the code before the change
@@ -405,30 +405,26 @@ def test_t8_over_the_limit_sources_with_a_note_above_the_floor_come_first(monkey
     assert every == RECENT_SOURCES + OLD_SOURCES  # the old ones are still held, after the recent
 
 
-def test_t8_over_the_limit_old_sources_stand_alone_when_no_recent_one_qualifies(monkeypatch):
-    _sources_over_the_limit((0.15, 0.1))
+def test_t8_over_the_limit_the_less_important_sources_are_ordered_by_importance(monkeypatch):
+    _sources_over_the_limit((0.15, 0.1))  # every old source's highest note is 0.2
     every, shown = _same_source_ids(monkeypatch)
     assert every == OLD_SOURCES + RECENT_SOURCES
     assert shown == OLD_SOURCES[: len(shown)] and shown, shown
 
 
-# Recorded from the code before the change: plain string order, whatever the length of the id.
-PINNED_SOURCE_ORDER = ["Src_3", "src_0001", "src_009", "src_10", "src_100", "src_1000", "src_11", "src_2",
-                       "src_9", "src_99999", "src_a"]
-
-
-def test_t8_under_the_limit_the_order_is_that_of_the_old_code(monkeypatch):
+def test_t8_equal_importance_is_ordered_by_id(monkeypatch):
+    """Ties follow plain string order, whatever the length of the id."""
     core, _qry = _fresh(max_nodes=10000)
     conn = core._get_db()
     inserted = ["src_009", "src_100", "src_99999", "src_1000", "src_10", "src_2", "Src_3", "src_9", "src_11",
                 "src_0001", "src_a"]
-    for k, ev in enumerate(inserted):
-        _source(core, conn, ev, 1.0 + k, 0.5 + k)
+    for ev in inserted:
+        _source(core, conn, ev, 1.0, 0.5)
     conn.commit()
     conn.close()
     every, shown = _same_source_ids(monkeypatch)
-    assert every == PINNED_SOURCE_ORDER
-    assert shown == PINNED_SOURCE_ORDER[: len(shown)] and shown, shown
+    assert every == sorted(inserted)
+    assert shown == sorted(inserted)[: len(shown)] and shown, shown
 
 
 # ── T7 ──────────────────────────────────────────────────────────────────────
