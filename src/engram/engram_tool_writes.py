@@ -472,8 +472,10 @@ def new_node_fields(tool: str, params: dict) -> "dict | None":
             return {"node_type": "trust_signal", "claim": claim}
     if tool == "engram_add_person":
         # Whether a self-anchor already exists is a look in the store: such a call is embedded, then refused.
+        # With a filled relation the body never looks at the role, so a role of any type is accepted there.
         relation, role = params.get("relation"), params.get("role")
-        if (_filled(params.get("name")) and all(not value or isinstance(value, str) for value in (relation, role))
+        if (_filled(params.get("name"))
+                and (_filled(relation) or all(not value or isinstance(value, str) for value in (relation, role)))
                 and isinstance(params.get("is_self", False), bool)
                 and _trust_mod._person_tier_refusal(params.get("trust_tier")) is None):
             return {"node_type": "person", "claim": _trust_mod._person_claim(params["name"], relation, role)}

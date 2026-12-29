@@ -1194,9 +1194,10 @@ def _sqlite_float_text(value: float) -> str:
 
 def _trust_claim(claim):
     """The claim `engram_add_trust_signal` stores, or None when it counts as missing: an empty value, a string of
-    white space only, a float that is not finite. A string is kept as typed; a number becomes the text SQLite
-    stores for it, so the vector can be made before there is a row. Any other value is returned as it is, for the
-    store to refuse. The body and the owner path's vector text both use this."""
+    white space only, a float that is not finite. A string is kept as typed; a number becomes text here, in the
+    form SQLite would give it (for a float, see `_sqlite_float_text`), so the vector can be made before there is a
+    row. Any other value is returned as it is, for the store to refuse. The body and the owner path's vector text
+    both use this."""
     if isinstance(claim, str):
         return claim if claim.strip() else None
     if not claim or (isinstance(claim, float) and not math.isfinite(claim)):

@@ -1192,6 +1192,9 @@ S2_PAYLOADS += [(PERSON, name, payload) for name, payload in (
     ("role_only", _with(pn_plain, role=f"  {PLANT}-role ")),
     ("role_and_relation", _with(pn_plain, relation=f"{PLANT}-relation", role=f"{PLANT}-role")),
     ("blank_relation_with_role", _with(pn_plain, relation="  ", role=f"{PLANT}-role")),
+    # A filled relation is enough: the body never looks at the role, whatever its type.
+    ("relation_and_number_role", _with(pn_plain, relation=f"{PLANT}-relation", role=5)),
+    ("relation_and_list_role", _with(pn_plain, relation=f"{PLANT}-relation", role=["x"])),
     ("empty_tier", _with(pn_plain, trust_tier="")),
     ("blank_tier", _with(pn_plain, trust_tier="   ")),
     ("null_tier", _with(pn_plain, trust_tier=None)),
@@ -1216,6 +1219,10 @@ S2_REFUSALS += [(PERSON, name, payload, error, embeds_nothing) for name, payload
     + [("self_exists", _with(pn_full, is_self=True), self_exists, False),
        ("order_is_self_before_name", _with(pn_full, is_self="x", name=""), _error(IS_SELF_NOT_A_BOOL), True),
        ("order_name_before_tier", _with(pn_full, name="", trust_tier="our_side"), _error(_NAME_REQUIRED), True),
+       # Since this step the tier is refused before the fields that follow it are read; these raised before.
+       ("order_tier_before_aliases", _with(pn_full, trust_tier="self", aliases=5), _error(tier_refusal("self")), True),
+       ("order_tier_before_pronouns", _with(pn_full, trust_tier=f"{PLANT}-tier", pronouns=5),
+        _error(f"Invalid trust_tier '{PLANT}-tier'. Must be one of: {_TIERS}"), True),
        # the look in the store comes first, so this one is not decided from the call alone
        ("order_self_before_tier", _with(pn_full, is_self=True, trust_tier="our_side"), self_exists, False)])]
 
