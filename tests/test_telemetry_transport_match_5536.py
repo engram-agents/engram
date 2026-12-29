@@ -127,6 +127,22 @@ def test_cellc_emitter_deleted_with_manifest_unchanged_fails_check(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# cell f: the emitter file is in the tree, the manifest does not name it
+# ---------------------------------------------------------------------------
+
+
+def test_cellf_emitter_in_the_tree_is_required_even_when_the_manifest_does_not_name_it(tmp_path):
+    root = _copy_real_tree(tmp_path)
+    _edit_emitter(root, CALL, CALL[:-1] + ",)")
+    manifest = gate.load_manifest()
+    manifest["mechanisms"] = [e for e in manifest["mechanisms"] if e.get("path") != EMITTER]
+    report = gate.run_gate(root, manifest)
+    assert report.transport_required is True
+    assert report.transport_matches == []
+    assert not gate.check_ok(report)
+
+
+# ---------------------------------------------------------------------------
 # cell d: a synthetic tree without the emitter stays valid
 # ---------------------------------------------------------------------------
 
