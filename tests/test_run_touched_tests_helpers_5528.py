@@ -25,6 +25,10 @@ The contract, by cell group:
   H10 a stem that is both a source module and a module of the tests directory: both
       changes select the importer; the two do not share a key.
   H11 a helper with a syntax error does not crash the selection.
+  H12 conftest.py is not a node; nothing is kept between two selections; a changed
+      helper counts its importers in layer 1, not as map residue.
+  H13 a changed forum helper selects its importers; the text of a helper that does
+      not parse still counts for layer 3; no helper is selected as a test.
 """
 
 from __future__ import annotations
@@ -229,6 +233,8 @@ _TESTS_FORMS = [
     "from tests import _h\n",
     "def f():\n    import _h\n",
     "def f():\n    from tests import _h\n",
+    "from ._h import a\n",
+    "from . import _h\n",
 ]
 
 _FORUM_FORMS = [
@@ -237,6 +243,8 @@ _FORUM_FORMS = [
     "from forum.tests._h import a\n",
     "from forum.tests import _h\n",
     "def f():\n    from forum.tests import _h\n",
+    "from ._h import a\n",
+    "from . import _h\n",
 ]
 
 
@@ -262,13 +270,20 @@ def test_h8_import_forms_of_the_forum_universe(tmp_path, form):
     assert got == ["src/forum/tests/test_b.py"]
 
 
-def test_h8_relative_imports_are_skipped(tmp_path):
+@pytest.mark.parametrize("form", ["from .._h import a\n", "from .. import _h\n", "import other._h\n", "from other import _h\n"])
+def test_h8_control_a_module_of_another_package_with_the_same_stem(tmp_path, form):
     repo = _repo(tmp_path, {
         "m.py": "M = 1\n",
-        "tests/_h.py": "import m\n",
-        "tests/test_b.py": "from . import _h\nfrom ._h import a\n",
+        "tests/_h.py": "import m\na = 1\n",
+        "tests/test_b.py": form,
     })
     assert "tests/test_b.py" not in _select(["m.py"], repo)
+    assert "tests/test_b.py" not in _select(["tests/_h.py"], repo)
+
+
+def test_h8_real_tree_a_forum_test_borrowed_by_a_relative_import():
+    got = _forum(["src/forum/tests/test_forum_auth_1459.py"], str(REPO_ROOT))
+    assert "src/forum/tests/test_startup_revocation_1459.py" in got
 
 
 # ---------------------------------------------------------------------------
@@ -402,3 +417,27 @@ def test_h13_a_helper_that_does_not_parse_still_names_a_file(tmp_path):
         "tests/test_b.py": "import _bad\n",
     })
     assert "tests/test_b.py" in _select(["thing.sh"], repo)
+
+
+def test_h13_a_helper_that_names_a_file_is_not_itself_selected(tmp_path):
+    repo = _repo(tmp_path, {
+        "m.py": "M = 1\n",
+        "thing.sh": "#!/bin/sh\n",
+        "tests/_h.py": 'import m\nARTIFACT = "thing.sh"\n',
+        "tests/test_b.py": "import _h\n",
+    })
+    assert _select(["m.py", "thing.sh"], repo) == ["tests/test_b.py"]
+
+
+def test_h12_a_test_reached_by_import_and_by_the_map_is_not_map_residue(tmp_path):
+    repo = _repo(tmp_path, {
+        "tests/_h.py": "H = 1\n",
+        "tests/test_b.py": "import _h\n",
+        "tests/test_c.py": "c = 1\n",
+    })
+    both = {"tests/test_b.py", "tests/test_c.py"}
+    with mock.patch.object(_runner, "guard_set", return_value=([], [])), \
+         mock.patch.object(_runner, "_resolve_convention_map", return_value=(both, False)):
+        selected, _full, _reasons, map_selected = _runner.select_tests(["tests/_h.py"], repo)
+    assert both <= set(selected)
+    assert map_selected == {"tests/test_c.py"}

@@ -48,8 +48,10 @@ Three-layer union, deterministic, stateless (#4358):
     and 3 plus "a changed test selects itself"), reported separately and never
     put into the tests/ pytest command: it runs in the forum's own environment.
     It follows helpers in src/forum/tests by the same function (#4891), with
-    the package name `forum.tests`.  Its conftest is left as it was: not a node,
-    and a changed forum conftest triggers nothing.
+    the package name `forum.tests`.
+
+  Bound: a helper that only a conftest.py imports is not followed.  pytest loads
+    a conftest by itself, so no test file names the link.
 
   Exit codes: 0 ok / test result; 2 unknown ref or bad arguments; 3 a guard
     path named by the policy is absent from the tree; 4 the policy document or
@@ -600,15 +602,15 @@ def _tests_dir_closure(
 
     Keys are the ``test_*.py`` files, values repo-relative paths of the modules
     (helpers and other test files; never the key itself).  Nodes are
-    `_tests_dir_nodes`: ``conftest.py`` is not one (a changed conftest of
-    ``tests/`` already triggers the full suite; for the forum universe it stays
-    as it is today: it is neither a node nor a trigger).
+    `_tests_dir_nodes`: ``conftest.py`` is not one (a changed conftest, of either
+    directory, already triggers the full suite).
 
     Import forms that count, at top level or inside a function: ``import _h``,
     ``from _h import a``, ``from tests._h import a``, ``from tests import _h``
-    (for ``src/forum/tests`` the package is ``forum.tests``).  Relative imports
-    are skipped, as `_iter_imports` skips them.  Cycles end.  A file that does
-    not parse has no imports, as in `_parse_imports`.
+    (for ``src/forum/tests`` the package is ``forum.tests``), ``from ._h import a``,
+    ``from . import _h``.  Two or more dots leave the directory and do not count.
+    Cycles end.  A file that does not parse has no imports, as in
+    `_parse_imports`.
     """
     return _tests_dir_scan(repo_root, tests_dir)[0]
 
@@ -648,8 +650,10 @@ def _compute_tests_dir_closure(
             names: list[str] = []
             if isinstance(node, ast.Import):
                 names = [a.name for a in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-                names = [node.module] + [f"{node.module}.{a.name}" for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level <= 1:
+                # One dot is this directory's own package.
+                base = ".".join(p for p in (pkg if node.level else "", node.module) if p)
+                names = [base] + [f"{base}.{a.name}" for a in node.names]
             for dotted in names:
                 hit = resolve(dotted)
                 if hit is not None and hit != rel:
@@ -688,6 +692,7 @@ def _build_import_graph(
     is both a source module and a module of the tests directory is two nodes:
     the source one is keyed by its stem here, the tests-directory one by its
     path in the closure; an import of the stem counts for both.
+    The scan of the tests directory comes from the `_scan_memo` scope, if one is open.
 
     Returns {module_stem: {relative_test_file_path, ...}}.
     """
@@ -1224,7 +1229,8 @@ def select_forum_tests(changed_files: list[str], repo_root: str) -> list[str]:
     module of ``src/forum/tests`` it reaches, transitively (`_tests_dir_closure`,
     the same function as for tests/; #4891), and a changed module of that
     directory selects every test whose closure holds it.  ``conftest.py`` is not
-    a node here and stays as it was: nothing selects from it.  Layer 1 uses the import roots ``src/forum/tests/conftest.py``
+    a node: a changed one asks for the full suite (`select_tests`).  Layer 1 uses
+    the import roots ``src/forum/tests/conftest.py``
     puts on sys.path, falling back to ``src/forum`` when that conftest is absent
     or yields nothing.  Bound: the forum tests mostly spell their imports
     ``from forum import X``, which layer 1 cannot map to a module stem, so layer
