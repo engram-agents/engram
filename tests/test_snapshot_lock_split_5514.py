@@ -266,15 +266,24 @@ def test_c1_a_real_write_is_accepted_while_a_views_file_write_is_blocked(rig, mo
     assert build.done() == ("published", True, True)
 
 
-def test_c1b_the_owner_connection_is_read_under_the_lock_not_before_it(rig, monkeypatch):
-    """Catches: `_owner_conn` captured before the prepare stage or the lock wait and used afterwards."""
-    real = sx.collect
+@pytest.mark.parametrize("gone", ["during_prepare", "as_the_lock_is_got"])
+def test_c1b_the_owner_connection_is_read_under_the_lock_not_before_it(rig, monkeypatch, gone):
+    """Catches: `_owner_conn` captured before the prepare stage, or between it and the lock, and used
+    afterwards."""
 
-    def collect(*a, **kw):
-        rig.owner._owner_conn = None  # what a shutdown does while this build is still preparing
-        return real(*a, **kw)
+    def shut():  # what a shutdown does while this build is on its way to the read
+        rig.owner._owner_conn = None
 
-    monkeypatch.setattr(sx, "collect", collect)
+    if gone == "during_prepare":
+        real = sx.collect
+
+        def collect(*a, **kw):
+            shut()
+            return real(*a, **kw)
+
+        monkeypatch.setattr(sx, "collect", collect)
+    else:
+        rig.owner._owner_lock = _WatchedLock(rig.owner._owner_lock, on_acquire=shut)
     assert _build(rig) == ("no_conn", False, False)
     assert not os.path.lexists(rig.shared) and not os.path.lexists(rig.own)
 
@@ -522,11 +531,15 @@ def test_c9_at_release_the_authorizer_is_restored_and_no_transaction_is_open(rig
 
 
 def test_c10_the_connection_closed_after_the_read_is_not_needed_by_the_file_steps(rig, monkeypatch, caplog):
-    """Catches: anything after the release that touches the owner connection."""
+    """Catches: anything after the release that touches the owner connection, and a release that comes only
+    after the files. The connection is closed as the lock is let go."""
 
     class Watch(_Proxy):
-        touched_after_close: list = []
         closed = False
+
+        def __init__(self, conn):
+            super().__init__(conn)
+            self.touched_after_close = []
 
         def __getattr__(self, name):
             if self.closed:
@@ -541,14 +554,16 @@ def test_c10_the_connection_closed_after_the_read_is_not_needed_by_the_file_step
     watch = Watch(rig.conn)
     rig.owner._owner_conn = watch
 
-    def hook(which):
-        if not watch.closed:
-            rig.conn.close()
-            watch.closed = True
+    def close():
+        rig.conn.close()
+        watch.closed = True
 
-    _on_write(monkeypatch, hook)
+    rig.owner._owner_lock = _WatchedLock(rig.owner._owner_lock, on_release=close)
+    closed_at_write = []
+    _on_write(monkeypatch, lambda which: closed_at_write.append(watch.closed))
     with caplog.at_level(logging.ERROR, logger="engramd_owner"):
         assert _build(rig) == ("published", True, True)
+    assert closed_at_write == [True, True]
     assert _whole(rig.shared) and _whole(rig.own)
     assert watch.touched_after_close == []
     assert [r.getMessage() for r in caplog.records] == []
