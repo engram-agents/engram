@@ -751,7 +751,7 @@ _embedder = EmbeddingManager()
 DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 
 # The one shipped default of memory.tier2_max_nodes (#3058): the importance floor that
-# sets the ranking scale and the "queryable" count. Defined in engram_restamp (imported above; it cannot import
+# sets the ranking scale, the "queryable" count and the order of reflect's same-source list. Defined in engram_restamp (imported above; it cannot import
 # this module), re-exported here; every reader of the default uses this name.
 DEFAULT_TIER2_MAX_NODES = _restamp.DEFAULT_TIER2_MAX_NODES
 
@@ -9428,7 +9428,8 @@ def _get_tier_threshold(conn: sqlite3.Connection, tier: int) -> float:
                         read every current node, and nothing marks, moves or
                         decays a node because of the cap. The floor sets the
                         ranking scale (_get_min_queryable_importance) and
-                        engram_query's below_tier_floor marker, and it bounds
+                        engram_query's below_tier_floor marker, orders reflect's
+                        same-source list (sources at or above it first), bounds
                         the "queryable" counts (checkpoint, reflect, stats,
                         diagnose)
                         and _compute_recall_set_continuity's set.

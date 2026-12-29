@@ -699,7 +699,7 @@ hand-edit; *(restart)* = takes effect after a Claude Code restart.
 | Field | Type | Description |
 |---|---|---|
 | `memory.tier1_max_nodes` | int | Retired and ignored (removed from the schema in #1220). |
-| `memory.tier2_max_nodes` | int | Default 10000. Sets an importance floor (about this many nodes sit at or above it) that scales the importance part of the ranking and bounds the "queryable" count. It hides nothing: the auto-surface and `engram_query` search every current node. Importance decays for every node regardless of the cap (see `decay_base`). |
+| `memory.tier2_max_nodes` | int | Default 10000. Sets an importance floor (about this many nodes sit at or above it) that scales the importance part of the ranking, bounds the "queryable" count and puts sources with a note at or above it first in `engram_reflect`'s same-source list. It hides nothing: the auto-surface and `engram_query` search every current node. Importance decays for every node regardless of the cap (see `decay_base`). |
 | `memory.decay_base` | float | Forgetting-curve exponential base (default 1.014). 1.0 = no decay; higher = faster. |
 
 **Polarity-dedup (NLI)** — *(advanced; off by default, needs a ~1.5GB GPU model):*

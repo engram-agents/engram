@@ -396,7 +396,8 @@ def _sources_over_the_limit(recent_importances):
     conn.close()
 
 
-@pytest.mark.parametrize("recent", [(6.0, 7.0), (6.0, 0.1)], ids=["both-above", "one-above"])
+@pytest.mark.parametrize("recent", [(6.0, 7.0), (6.0, 0.1), (5.0, 0.1)],
+                         ids=["both-above", "one-above", "highest-at-the-floor"])
 def test_t8_over_the_limit_sources_with_a_note_above_the_floor_come_first(monkeypatch, recent):
     _sources_over_the_limit(recent)
     every, shown = _same_source_ids(monkeypatch)
