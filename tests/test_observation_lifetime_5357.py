@@ -60,7 +60,7 @@ RULE = (
     "between people, kept for its own sake. STATE: how things stand until the next step or a named end "
     "outdates it; also a rule with a named end, and what a change that is not "
     "merged does. LOG: everything else, something in our own work that happened "
-    "and is over; also what one merged change does, and its tests and reviews, "
+    "and is over; also what one merged change does, and any change's tests and reviews, "
     "however many numbers they carry. In doubt between LASTING and the others, "
     "LASTING."
 )
