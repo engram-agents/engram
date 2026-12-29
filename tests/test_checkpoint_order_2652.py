@@ -204,6 +204,13 @@ def _vc_text(reply):
     return json.dumps(reply.get("version_control"))
 
 
+def _age_the_running_step(env, seconds):
+    """Make the unfinished step look ``seconds`` older, so that it is past the bound (stuck)."""
+    step = env.core._snapshot_step
+    assert step is not None and not step.finished, "the premise: an earlier step is still running"
+    step.started -= seconds
+
+
 # ---------------------------------------------------------------------------
 # T5: the process dies during the snapshot; a snapshot that fails
 # ---------------------------------------------------------------------------
@@ -438,8 +445,9 @@ def test_T11_late_snapshot_keeps_its_turn_and_no_second_one_starts(env, gate):
     assert "timed out" in _vc_text(first)
     assert env.counter() == NEW_TURN
 
-    # A long bound now: only an immediate answer can meet the limit.
+    # A long bound now, and a step older than it: only an immediate answer can meet the limit.
     env.set_bound(30.0)
+    _age_the_running_step(env, 100)
     second = _within(MARGIN_S, env.advance)
     assert "previous snapshot still running" in _vc_text(second)
     assert len(gate.calls) == 1, "a second snapshot was started behind the stuck one"
@@ -479,6 +487,7 @@ def test_T10_timed_out_and_still_running_snapshots_are_recorded_as_no_backup(env
 
     record.unlink()  # the next assertion must read the second checkpoint's own record
     env.set_bound(30.0)
+    _age_the_running_step(env, 100)
     second = _within(MARGIN_S, env.nap)
     assert "previous snapshot still running" in _vc_text(second)
     assert len(gate.calls) == 1
@@ -578,6 +587,7 @@ def test_commit_late_step_runs_one_commit_phase_and_holds_the_guard_until_it_end
 
         # The capture is over and the commit phase is not: the guard is still held.
         env.set_bound(30.0)
+        _age_the_running_step(env, 100)
         second = _within(MARGIN_S, env.nap)
         assert "previous snapshot still running" in _vc_text(second)
         assert len(gate.calls) == 1, "a second snapshot started before the commit phase ended"
@@ -623,15 +633,15 @@ def test_stuck_step_is_named_by_turn_age_and_remedy_on_every_checkpoint(env, gat
     _hold_snapshot(env, gate, "async")
     env.set_bound(0.5)
     _within(0.5 + MARGIN_S, env.advance)  # the stuck step belongs to turn 8
-    time.sleep(1.1)
     env.set_bound(30.0)  # so a reply that quotes the bound as the age is wrong
+    _age_the_running_step(env, 100)  # past the bound: no wait, and the restart advice applies
     backup_ok = sys.modules["engram_lifecycle"]._backup_ok
     for tool in (env.advance, env.nap):  # the counter is at 9 from here on
         text = _vc_text(_within(MARGIN_S, tool))
         assert "previous snapshot still running" in text
         assert re.search(rf"turn\D{{0,3}}{NEW_TURN}\b", text, re.I), f"the stuck step's turn: {text}"
         ages = [float(n) for n in re.findall(r"running for\D{0,6}(\d+(?:\.\d+)?)\s*(?:s\b|sec)", text)]
-        assert any(1 <= age < 20 for age in ages), f"how long it has been running: {text}"
+        assert any(100 <= age < 125 for age in ages), f"how long it has been running: {text}"
         assert "restart" in text.lower(), f"what clears it: {text}"
         assert backup_ok(json.loads(text)) is False
     record = json.loads((env.home / "compact" / "last-checkpoint.json").read_text(encoding="utf-8"))
@@ -861,7 +871,7 @@ def test_two_checkpoints_that_enter_together_start_one_snapshot(env, gate):
     def call_nap(i):
         try:
             reply = env.nap(f"together {i}")
-            replies.append((time.monotonic(), _vc_text(reply)))
+            replies.append(_vc_text(reply))
         except Exception as exc:  # shown by the assertion below
             errors.append(f"{type(exc).__name__}: {exc}")
 
@@ -872,10 +882,9 @@ def test_two_checkpoints_that_enter_together_start_one_snapshot(env, gate):
         call.join(30)
     assert len(built) == 1 and len(gate.calls) == 1, f"steps built: {len(built)}, captures: {len(gate.calls)}"
     assert len(replies) == 2, f"a checkpoint did not answer: {errors}"
-    (first_at, first), (second_at, second) = replies
-    assert "previous snapshot still running" in first, "the refused call must not wait for the other one's step"
-    assert "previous snapshot still running" not in second, second
-    assert second_at - first_at > 1, "the refused call answered only after the other one stopped waiting"
+    # One call timed out on its own step; the other waited for that step to reach the bound, then was refused.
+    assert sorted("previous snapshot still running" in text for text in replies) == [False, True], replies
+    assert all("timed out" in text or "still running" in text for text in replies), replies
     gate.release.set()
     assert _wait_for(env.jobs), "the one step never queued its job"
     time.sleep(0.2)
@@ -1260,3 +1269,154 @@ def test_overlap_processes_turn_that_cannot_be_read_again_is_not_written(env):
     assert env.counter() == OLD_TURN, "a counter computed before the snapshot was written unchecked"
     assert env.headers() == []
     assert len(seen) == 1, f"what was captured must be committed once; commit phases: {len(seen)}"
+
+
+# ---------------------------------------------------------------------------
+# A young earlier step is waited for; only one older than the bound is stuck
+# ---------------------------------------------------------------------------
+
+
+def _in_thread(call):
+    box = {}
+
+    def run():
+        try:
+            box["reply"] = call()
+        except BaseException as exc:  # shown by the assertion that reads the box
+            box["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, box
+
+
+def _answer(thread, box, limit):
+    thread.join(limit)
+    assert not thread.is_alive(), f"no answer within {limit:.1f} s more"
+    assert "reply" in box, box
+    return box["reply"]
+
+
+def test_wait_healthy_nap_is_waited_for_and_the_advance_takes_its_own_snapshot(env):
+    env.use_async_path()
+    real = env.worker.write_durable_snapshot
+    entered = []
+
+    def slow_first(*args, **kwargs):
+        entered.append(1)
+        if len(entered) == 1:
+            time.sleep(2.0)
+        return real(*args, **kwargs)
+
+    env.monkeypatch.setattr(env.worker, "write_durable_snapshot", slow_first)
+    seen = _spy_commit_phase(env, "async")
+    nap, nap_box = _in_thread(env.nap)
+    assert _wait_for(lambda: entered)
+    time.sleep(0.5)
+    reply = env.advance()
+    _answer(nap, nap_box, 10)
+
+    version_control = reply["version_control"]
+    assert version_control.get("enqueued_turn") == NEW_TURN, f"no capture of its own: {version_control}"
+    assert sys.modules["engram_lifecycle"]._backup_ok(version_control) is True
+    assert len(entered) == 2 and len(seen) == 2, f"captures {len(entered)}, commit phases {len(seen)}"
+    assert [j["turn"] for j in env.jobs()] == [OLD_TURN, NEW_TURN], "the nap's commit comes first"
+    assert env.counter() == NEW_TURN
+
+
+def test_wait_lasts_until_the_commit_phase_ends_not_only_the_capture(env, gate):
+    env.use_async_path()
+    seen = _spy_commit_phase(env, "async", hold=gate)
+    nap, nap_box = _in_thread(env.nap)
+    assert _wait_for(lambda: len(seen) == 1), "the nap never reached its commit phase"
+    env.core._snapshot_step.thread.join(5)
+    assert not env.core._snapshot_step.thread.is_alive(), "the premise: the capture thread has ended"
+
+    advance, advance_box = _in_thread(env.advance)
+    time.sleep(0.5)
+    used = time.process_time()
+    time.sleep(1.0)
+    used = time.process_time() - used
+    assert advance.is_alive(), f"the advance did not wait for the commit phase: {advance_box}"
+    assert env.counter() == OLD_TURN
+    assert used < 0.5, f"the wait spins ({used:.2f} s of CPU in 1 s): it waits on the thread, not on the step"
+
+    gate.release.set()
+    reply = _answer(advance, advance_box, 10)
+    _answer(nap, nap_box, 10)
+    assert reply["version_control"]["enqueued_turn"] == NEW_TURN
+    assert [j["turn"] for j in env.jobs()] == [OLD_TURN, NEW_TURN]
+
+
+def test_wait_step_older_than_the_bound_is_not_waited_for(env, gate):
+    _hold_snapshot(env, gate, "async")
+    env.set_bound(0.5)
+    _within(0.5 + MARGIN_S, env.nap)
+    env.set_bound(30.0)
+    _age_the_running_step(env, 100)
+    reply = _within(MARGIN_S, env.advance)
+    assert env.counter() == NEW_TURN and reply["turn_advanced"] is True
+    text = _vc_text(reply)
+    assert "previous snapshot still running" in text and "restart" in text
+    assert len(gate.calls) == 1
+
+
+def test_wait_young_step_that_never_ends_returns_within_the_bound(env, gate):
+    _hold_snapshot(env, gate, "async")
+    env.set_bound(2.0)
+    nap, nap_box = _in_thread(env.nap)
+    assert _wait_for(lambda: gate.calls)
+    time.sleep(0.5)
+    began = time.monotonic()
+    reply = _within(2.0 + MARGIN_S, env.advance)
+    assert time.monotonic() - began >= 1.0, "a young step must be waited for, up to the bound"
+    _answer(nap, nap_box, 10)
+    assert env.counter() == NEW_TURN
+    text = _vc_text(reply)
+    assert "previous snapshot still running" in text and "restart" in text, "it has passed the bound"
+    assert len(gate.calls) == 1
+
+
+def test_wait_and_own_step_share_one_deadline(env):
+    env.use_async_path()
+    real = env.worker.write_durable_snapshot
+    release_first, release_second = threading.Event(), threading.Event()
+    entered = []
+
+    def held(*args, **kwargs):
+        entered.append(1)
+        (release_first if len(entered) == 1 else release_second).wait(30)
+        return real(*args, **kwargs)
+
+    env.monkeypatch.setattr(env.worker, "write_durable_snapshot", held)
+    env.set_bound(4.0)
+    try:
+        nap, nap_box = _in_thread(env.nap)
+        assert _wait_for(lambda: entered)
+        threading.Timer(2.5, release_first.set).start()
+        began = time.monotonic()
+        reply = _within(4.0 + MARGIN_S, env.advance)
+        took = time.monotonic() - began
+        _answer(nap, nap_box, 10)
+        assert len(entered) == 2, "the advance started no step of its own after the wait"
+        assert "timed out" in _vc_text(reply)
+        assert took < 5.5, f"the wait and the own step did not share one bound: {took:.1f} s"
+    finally:
+        release_first.set()
+        release_second.set()
+    assert _wait_for(lambda: len(env.jobs()) == 2), "the timed-out step must still commit when it ends"
+
+
+def test_wait_that_runs_out_on_a_later_young_step_gives_no_restart_advice(env, gate):
+    _hold_snapshot(env, gate, "async")
+    env.set_bound(3.0)
+    nap, nap_box = _in_thread(env.nap)
+    assert _wait_for(lambda: gate.calls)
+    advance, advance_box = _in_thread(env.advance)
+    time.sleep(1.5)
+    env.core._snapshot_step.started = time.monotonic()  # as if a third call had just started a step
+    reply = _answer(advance, advance_box, 3.0 + MARGIN_S)
+    _answer(nap, nap_box, 10)
+    text = _vc_text(reply)
+    assert "previous snapshot still running" in text
+    assert "restart" not in text, f"the step has not passed the bound: {text}"
