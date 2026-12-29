@@ -348,6 +348,26 @@ def test_c4_an_empty_score_at_the_nth_place_counts_as_no_cutoff():
     assert _anchors(server) == (2.0, 2.0)
 
 
+# json.dumps writes inf and nan as Infinity and NaN, which the config reader accepts.
+@pytest.mark.parametrize("limit", [10000.5, 1e19, float("inf"), float("nan"), 10**19],
+                         ids=["fraction", "1e19", "inf", "nan", "int-1e19"])
+def test_c4_an_odd_number_under_the_limit_leaves_the_anchor_alone(limit):
+    server, _core = _built(limit)
+    assert _anchors(server) == (0.2, 0.2)
+
+
+def test_c4_a_fraction_over_the_limit_acts_as_its_whole_part():
+    server, core = _built(2.5)
+    stats, diagnosed = _anchors(server)
+    assert stats == diagnosed == _weights(core)[1]
+
+
+def test_c4_engram_query_answers_under_a_setting_too_large_for_sqlite():
+    server, _core = _built(1e19)
+    reply = server.engram_query(payload_json=json.dumps({"query": QUERY, "refresh_recall": False}))
+    assert "n_key_a" in reply, reply
+
+
 @pytest.mark.parametrize("limit", [UNDER, OVER], ids=["under", "over"])
 def test_c4_on_an_empty_graph_the_anchor_is_one(limit):
     server, _core = _fresh(limit)

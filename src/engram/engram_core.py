@@ -9448,7 +9448,9 @@ def _importance_anchor(conn: sqlite3.Connection) -> float:
            WHERE {_searchable_where_sql()}
            ORDER BY importance_score DESC
            LIMIT 1 OFFSET ?""",
-        (max_nodes - 1,),
+        # OFFSET takes only a whole number SQLite can hold. min() keeps its
+        # first argument against nan, so 2**62 stays first.
+        (int(min(2**62, max_nodes)) - 1,),
     ).fetchone()
     cutoff = (row["importance_score"] or 0.0) if row else 0.0
     row = conn.execute(
