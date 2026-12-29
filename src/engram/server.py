@@ -4463,7 +4463,7 @@ def engram_stats(payload_json: str = "{}") -> str:
             open_questions_count, open_questions_recent: open question summary.
             open_predictions_count, open_predictions_recent: open predictions.
             weakest_nodes: 5 lowest-confidence current non-evidence nodes.
-            memory: current_turn, importance_anchor (the importance that
+            memory: current_turn, importance_anchor (the anchor that
                 normalises importance in the ranking).
             confidence: distribution stats per type, quote_type, reasoning_type,
                 source_class.

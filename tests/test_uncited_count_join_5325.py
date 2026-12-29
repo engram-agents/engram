@@ -267,7 +267,7 @@ def test_ties_order_by_id_limit_and_floor_case_I(env, monkeypatch):
 
 
 def _check_with_limit(env, monkeypatch):
-    """Case I: 22 uncited observations, floor 0.5 drops two, LIMIT 15 cuts to 15."""
+    """Case I: 23 uncited observations; the LIMIT of 15 cuts the list to 15."""
     core, stats, lifecycle, conn = env
     conn.commit()
     old_ids = _old_reflect_ids(core, conn, 0.5)

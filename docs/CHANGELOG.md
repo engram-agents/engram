@@ -130,7 +130,7 @@ with an `-alpha` suffix during the alpha phase.
   - `below_tier_floor` is gone from `engram_query` results.
   - The recall-set continuity number is retired: no `diagnostic_snapshot.recall_set_continuity` in checkpoint
     replies. New rows of the history table carry `count_basis: "all_searchable"`; older rows stay, and the stored
-    id list of the newest older row is removed at the next checkpoint.
+    id list of the newest older row is removed at the next checkpoint, best effort.
   - The graph viewer has one tier: the tier labels, tier counts and "Tier opacity" switch are gone, and
     `/api/meta` no longer sends `tier2_max_nodes`.
 
