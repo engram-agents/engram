@@ -297,12 +297,13 @@ class _SnapshotStep:
     The commit phase runs exactly once, after the turn counter and the session-log line: the checkpoint
     calls ``commit_if_captured`` there. If the capture has not finished by then, this thread runs the
     commit phase itself when it ends. The thread cannot be killed; ``finished`` stays False until the
-    commit phase has ended, and no second snapshot starts before that."""
+    commit phase has ended (``done`` is set there), and no second snapshot starts before that."""
 
     def __init__(self, message: str, mode: str, turn: int) -> None:
         self.turn = turn
         self.started = time.monotonic()
         self.finished = False
+        self.done = threading.Event()  # set where ``finished`` becomes True
         self.result: dict = {}
         self._lock = threading.Lock()
         self._captured = False
@@ -338,6 +339,7 @@ class _SnapshotStep:
                            "commit_error": f"{type(exc).__name__}: {exc}"}
         finally:
             self.finished = True
+            self.done.set()
 
     def commit_if_captured(self) -> bool:
         """Run the commit phase now and return True, or leave it to the capture thread and return False."""
@@ -350,14 +352,25 @@ class _SnapshotStep:
 
 
 def _start_snapshot_step(message: str, mode: str, turn: int) -> "tuple[_SnapshotStep, bool]":
-    """Start a step and wait for it at most the bound. Returns ``(step, True)``, or ``(earlier step, False)``
-    when an earlier one is still running and nothing was started."""
-    with core._snapshot_step_lock:
-        step = core._snapshot_step
-        if step is not None and not step.finished:
+    """Start a step and wait for it. Returns ``(step, True)``, or ``(earlier step, False)`` when nothing was
+    started.
+
+    An earlier step that is not finished and younger than the bound is waited for, until it reaches that age;
+    an older one is stuck and is not waited for. The wait and the new step share one deadline, the bound
+    counted from here. The wait is on ``done``, not on the thread: the commit phase can run on the other
+    caller's thread after the capture thread has ended. No lock is held while waiting, so look again after it."""
+    deadline = time.monotonic() + SNAPSHOT_STEP_TIMEOUT_S
+    while True:
+        with core._snapshot_step_lock:
+            step = core._snapshot_step
+            if step is None or step.finished:
+                step = core._snapshot_step = _SnapshotStep(message, mode, turn)
+                break
+            wait = min(step.started + SNAPSHOT_STEP_TIMEOUT_S, deadline) - time.monotonic()
+        if wait <= 0:
             return step, False
-        step = core._snapshot_step = _SnapshotStep(message, mode, turn)
-    step.thread.join(SNAPSHOT_STEP_TIMEOUT_S)
+        step.done.wait(wait)
+    step.thread.join(max(0.0, deadline - time.monotonic()))
     return step, True
 
 
@@ -404,7 +417,7 @@ def _already_advanced_reply(turn: "int | None" = None, reason: "str | None" = No
 def _moved_during_snapshot_reply(turn: int, version_control: dict) -> dict:
     """The answer when another PROCESS moved the turn while this call was taking its snapshot (#2652). It
     claims a snapshot only when the capture is complete on disk."""
-    reason = (f"another advance moved the turn to {turn} while this call was taking its snapshot. "
+    reason = (f"another advance moved the turn to {turn} during this call's snapshot step. "
               "This call advanced nothing and wrote no turn counter and no session-log line. ")
     if _capture_ok(version_control):
         reason += "A snapshot was taken."
@@ -500,7 +513,8 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None,
     writes no counter and no log line, commits what it captured, and returns ``turn_advanced: false``. A
     window of a few lines between that read and the write stays open.
 
-    Order (#2652): graph stats; snapshot capture (bounded, own thread); turn counter; session-log line;
+    Order (#2652): graph stats; snapshot capture (bounded, own thread; first a wait for an earlier step that is
+    younger than the bound); turn counter; session-log line;
     the snapshot's commit phase; health snapshot; planner statistics. The server.py wrappers then add the
     diagnosis and its row, and run ``git gc`` last. A process that dies in the capture leaves the counter
     where it was, so calling again is safe. A failed or timed-out capture never stops the advance.
@@ -619,9 +633,13 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None,
 
         # Best-effort, never raises: the reply's version_control says what happened.
         if not started:
+            age = time.monotonic() - step.started
+            # A restart is advised only for a stuck step, one that has passed the bound.
+            advice = ("a restart of the server clears it" if age >= SNAPSHOT_STEP_TIMEOUT_S
+                      else f"this call's {SNAPSHOT_STEP_TIMEOUT_S} s ran out waiting for snapshots")
             version_control = _failed_step(
                 f"previous snapshot still running: it belongs to turn {step.turn}, running for "
-                f"{time.monotonic() - step.started:.0f} s; a restart of the server clears it")
+                f"{age:.0f} s; {advice}")
         elif captured:
             version_control = step.result
         else:

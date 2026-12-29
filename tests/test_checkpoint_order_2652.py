@@ -1129,6 +1129,7 @@ def test_pin_a_nap_does_not_wait_for_an_advance(env, gate):
     advance = threading.Thread(target=env.advance, daemon=True)
     advance.start()
     assert _wait_for(lambda: gate.calls), "the advance never reached its snapshot"
+    _age_the_running_step(env, 100)  # a young step is waited for; this cell is about the advance lock
     reply = _within(10, env.nap)
     assert "previous snapshot still running" in _vc_text(reply)
     gate.release.set()
