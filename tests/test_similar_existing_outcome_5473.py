@@ -146,6 +146,8 @@ def test_full_search_reports_full_and_returns_a_plain_list(server, graph):
     assert type(matches) is list
     assert ids(matches, "keyword") == ["node_kw"]
     assert ids(matches, "semantic") == ["node_x", "node_x2"]
+    # keyword matches first, then semantic ones from the nearest on
+    assert [m["id"] for m in matches] == ["node_kw", "node_x", "node_x2"]
     assert outcome == {"ran": "full", "reason": None}
 
 
