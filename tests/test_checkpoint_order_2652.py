@@ -629,7 +629,7 @@ def test_stuck_step_is_named_by_turn_age_and_remedy_on_every_checkpoint(env, gat
         text = _vc_text(_within(MARGIN_S, tool))
         assert "previous snapshot still running" in text
         assert re.search(rf"turn\D{{0,3}}{NEW_TURN}\b", text, re.I), f"the stuck step's turn: {text}"
-        ages = [float(n) for n in re.findall(r"(\d+(?:\.\d+)?)\s*(?:s\b|sec)", text)]
+        ages = [float(n) for n in re.findall(r"running for\D{0,6}(\d+(?:\.\d+)?)\s*(?:s\b|sec)", text)]
         assert any(1 <= age < 20 for age in ages), f"how long it has been running: {text}"
         assert "restart" in text.lower(), f"what clears it: {text}"
         assert backup_ok(json.loads(text)) is False
@@ -717,3 +717,42 @@ def test_failed_capture_is_recorded_as_no_backup(env, failure):
     assert calls
     record = json.loads((env.home / "compact" / "last-checkpoint.json").read_text(encoding="utf-8"))
     assert record["backup_ok"] is False
+
+
+def test_returned_capture_error_is_reported_and_recorded_as_no_backup(env):
+    """The copy's real failure shape: it RETURNS ``{"error": ...}``, it does not
+    raise. Whether another capture runs afterwards is not pinned here."""
+    env.use_async_path()
+    calls = []
+
+    def failed(*args, **kwargs):
+        calls.append(1)
+        return {"error": "capture failed"}
+
+    env.monkeypatch.setattr(env.worker, "write_durable_snapshot", failed)
+    reply = env.nap()
+    assert calls
+    assert "capture failed" in _vc_text(reply), "the reply does not carry the failure"
+    record = json.loads((env.home / "compact" / "last-checkpoint.json").read_text(encoding="utf-8"))
+    assert record["backup_ok"] is False
+
+
+@pytest.mark.parametrize("path", ["async", "sync"])
+def test_commit_phase_still_runs_once_when_the_counter_write_fails(env, path):
+    env.use_async_path() if path == "async" else env.use_sync_path()
+    seen = _spy_commit_phase(env, path)
+    writes = []
+
+    def unwritable(turn):
+        writes.append(turn)
+        raise OSError("counter write failed")
+
+    env.monkeypatch.setattr(env.core, "_set_current_turn", unwritable)
+    try:
+        env.advance()
+    except OSError:
+        pass  # how the failure is answered is not pinned here
+    assert writes == [NEW_TURN]
+    assert len(seen) == 1, f"what was captured must be committed once; commit phases: {len(seen)}"
+    assert env.counter() == OLD_TURN
+    assert f"Turn {NEW_TURN}" not in env.headers(), "the log names a turn that did not happen"
