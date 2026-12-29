@@ -2284,11 +2284,14 @@ def _add_observation_impl(
         # reaches every current observation, so an old near-duplicate is
         # found.
         probe_vector = core._similarity_probe_vector(claim)
+        # Starts as "did not run", so a path that never fills it says so (#5473).
+        _similar_outcome = {"ran": "none", "reason": "search_failed"}
         similar_matches = core._similar_existing_matches(
             conn, claim,
             probe_vector=probe_vector,
             type_filter={"observation_factual", "observation_predictive"},
             extra_columns=("evidence_id", "recall_summary", "recall_keywords"),
+            outcome=_similar_outcome,
         )
 
         # ---- Everything that needs a model runs BEFORE the first write (#5473).
@@ -2697,6 +2700,10 @@ def _add_observation_impl(
                 "(document vs conversation/file) and similarity score. "
                 "DUPLICATE only fires for high-similarity matches in discrete documents."
             )
+        # An empty similar_existing is only "nothing similar" when the search ran in full.
+        if _similar_outcome["ran"] != "full":
+            result["similar_existing_incomplete"] = {
+                "ran": _similar_outcome["ran"], "reason": _similar_outcome["reason"]}
 
         if _yellow_forward:
             result["yellow_card_warning"] = _yellow_forward

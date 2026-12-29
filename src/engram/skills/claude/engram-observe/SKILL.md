@@ -355,8 +355,8 @@ cost for any of its other clauses that stay unextracted.
 
 ## 6. Response keys that carry their own remedy
 
-Four advisory keys can come back on an `engram_add_observation` response, and none needs anything
-from you at call time. The first, second and fourth are documented only here, not in the tool
+Five advisory keys can come back on an `engram_add_observation` response. Only the fifth asks
+something of you at call time. The first, second and fourth are documented only here, not in the tool
 description; the third is also named in the description of each write tool that returns it:
 
 - **`anchoring_advisory`** — measures how many of the claim's hard facts (node ids, issue/PR refs,
@@ -380,3 +380,8 @@ description; the third is also named in the description of each write tool that 
   it once, on the batch reply, naming the items. Advisory only; the node is created. Nothing to do
   for this observation: the stored value cannot be set later by an edit. Give `lifetime` on the next one
   ("How to label a note", above).
+- **`similar_existing_incomplete`** — appears when the search for similar notes did not run in full;
+  `ran` says which half did, `reason` why the other did not. A missing `similar_existing` then does
+  not mean "nothing similar": run `engram_query` with the claim if a duplicate would matter. The note
+  is created either way. It comes with every note while embeddings are off or still loading, and
+  from `engram_add_lesson` too.

@@ -97,6 +97,8 @@ engram_add_lesson(payload_json=json.dumps({
 - If the existing lesson covers the same pattern: supersede it with a new lesson that cites BOTH the old and new incidents. More incidents = stronger matching surface.
 - If the existing lesson is related but different: keep both separate.
 
+When `similar_existing_incomplete` is in the reply, the similarity search did not run in full, so a missing `similar_existing_lessons` does not mean "nothing similar": run `engram_query` yourself.
+
 ## Step 3b — Arm the action-time tripwire (`situation_pattern`)
 
 If the mistake has a recognisable **tool-call shape**, add a `situation_pattern` to the lesson. This is a real regex, matched with `re.search(pattern, target, re.IGNORECASE)`.

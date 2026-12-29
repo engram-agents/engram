@@ -202,7 +202,8 @@ EXPECTED_KEYS = {
     "engram_epistemic._add_axiom_impl": ["axiom_id", "claim", "confidence", "context_nodes", "status"],
     "engram_epistemic._add_conjecture_impl": ["claim", "confidence", "conjecture_id", "context_nodes", "status"],
     "engram_epistemic._add_definition_impl": ["context_nodes", "definition", "definition_id", "status", "term"],
-    "engram_epistemic._add_lesson_impl": ["claim", "context_nodes", "importance_anchored", "incident_nodes", "lesson_id", "prevention_type", "reasoning_class", "reasoning_type", "scaffolding_nudge", "status", "tripwire_priority"],
+    # `similar_existing_incomplete` is here because these tests run with embeddings off (#5473).
+    "engram_epistemic._add_lesson_impl": ["claim", "context_nodes", "importance_anchored", "incident_nodes", "lesson_id", "prevention_type", "reasoning_class", "reasoning_type", "scaffolding_nudge", "similar_existing_incomplete", "status", "tripwire_priority"],
     "engram_tasks._add_goal_impl": ["claim", "context_nodes", "goal_id", "motivation", "status"],
     "engram_tasks._add_task_impl(implements_ids)": ["description", "implements", "importance_base", "scope", "status", "task_id", "task_status"],
     "engram_tasks._report_feeling_impl": ["categorical_tag", "claim", "context_fingerprint", "context_nodes", "feeling_id", "intensity_hint", "no_confidence", "nudge_source", "status"],
