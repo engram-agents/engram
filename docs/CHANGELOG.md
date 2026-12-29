@@ -115,8 +115,9 @@ with an `-alpha` suffix during the alpha phase.
   report of `engram_surface`, the `ab_test_enabled` and `ab_test_tier2` fields of `engram_diagnose` and the
   `memory.test` config block are gone; a config that still has the block loads as before and nothing reads it. The graph viewer labels its two tiers
   "top by importance" and "the rest" instead of "searchable" and "archive". The review's report shows only a few entries
-  per list, most important first (same-source sources: those with a note at or above the floor first), so old notes
-  appear there only when few newer ones qualify; the totals count them.
+  per list, so old notes appear there only when few others outrank them: weakly grounded, single-source and uncited
+  nodes are listed most important first, and same-source sources with a note at or above the floor first. The
+  single-source and same-source totals count every one; the weakly grounded and uncited totals stop at 10 and 15.
 
 - The recall of a very long prompt searches only its beginning. The recall daemon and the prompt hook's keyword
   fallback cut the search text to at most 64,000 characters and 130,362 bytes of arguments. Text in a script such as
