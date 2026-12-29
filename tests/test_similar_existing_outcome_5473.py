@@ -324,11 +324,11 @@ def test_cell9_no_log_line_holds_the_claim(server, graph, caplog, monkeypatch, n
     lines = [r.getMessage() for r in caplog.records]
     for line in lines:
         assert MARKER not in line, line
+        assert LEAK not in line, line
     if name in ("cell4", "cell5"):
-        # one line for the keyword half: the exception's type, nothing of its text
+        # one line for the keyword half, with the exception's type
         failed = [m for m in lines if "keyword" in m.lower()]
         assert len(failed) == 1, lines
-        assert LEAK not in failed[0]
         assert "Error" in failed[0]
 
 
