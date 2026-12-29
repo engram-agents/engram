@@ -165,7 +165,6 @@ def _check(env, expected_uncited: set[str], monkeypatch, *, floor: float = 0.0):
     """Old literal == new production code, and both equal the case table."""
     core, stats, lifecycle, conn = env
     conn.commit()
-    monkeypatch.setattr(core, "_get_tier_threshold", lambda *_a, **_k: floor)
     old_n = _old_count(core, conn)
     new_n = _new_count(stats)
     old_ids = _old_reflect_ids(core, conn, floor)
@@ -271,7 +270,6 @@ def _check_with_limit(env, monkeypatch):
     """Case I: 22 uncited observations, floor 0.5 drops two, LIMIT 15 cuts to 15."""
     core, stats, lifecycle, conn = env
     conn.commit()
-    monkeypatch.setattr(core, "_get_tier_threshold", lambda *_a, **_k: 0.5)
     old_ids = _old_reflect_ids(core, conn, 0.5)
     new_ids = _new_reflect_ids(lifecycle, monkeypatch)
     assert new_ids == old_ids

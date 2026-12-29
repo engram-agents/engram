@@ -400,9 +400,6 @@ def _compute_importance(*args, **kwargs):
 def _importance_base_for_node(*args, **kwargs):
     return core._importance_base_for_node(*args, **kwargs)
 
-def _get_tier_threshold(*args, **kwargs):
-    return core._get_tier_threshold(*args, **kwargs)
-
 def _node_to_dict(*args, **kwargs):
     return core._node_to_dict(*args, **kwargs)
 
@@ -726,9 +723,6 @@ def _percentile(*args, **kwargs):
 # Impls + helpers moved to engram_query.py (family C).
 # Compat forwarders preserve bare-name call sites throughout server.py
 # (tests accessing server._search_nodes, server._build_tiered_results, etc.).
-def _get_min_queryable_importance(*args, **kwargs):
-    return _query_mod._get_min_queryable_importance(*args, **kwargs)
-
 def _refresh_recall(*args, **kwargs):
     return _query_mod._refresh_recall(*args, **kwargs)
 
@@ -1009,7 +1003,6 @@ NXDOMAIN_ERRNOS = _observation_mod.NXDOMAIN_ERRNOS
 
 
 
-# _get_min_queryable_importance moved to engram_query.py (family C, #872 wave 8)
 # _refresh_recall moved to engram_query.py (family C, #872 wave 8)
 
 
@@ -3012,9 +3005,7 @@ def engram_query(payload_json: str) -> str:
     when you just want ambient relevance hints without refreshing recall.
 
     Searches every current node (superseded, retracted and evidence nodes stay
-    excluded); a result below the tier-2 importance floor carries
-    below_tier_floor: true. The floor hides nothing: the automatic hints
-    search the same nodes.
+    excluded).
 
     Args:
         payload_json: JSON object (as a string) with these fields:
@@ -4472,7 +4463,8 @@ def engram_stats(payload_json: str = "{}") -> str:
             open_questions_count, open_questions_recent: open question summary.
             open_predictions_count, open_predictions_recent: open predictions.
             weakest_nodes: 5 lowest-confidence current non-evidence nodes.
-            memory: current_turn + tier thresholds.
+            memory: current_turn, importance_anchor (the importance that
+                normalises importance in the ranking).
             confidence: distribution stats per type, quote_type, reasoning_type,
                 source_class.
             version: live build identity — alpha_sha, alpha_branch, alpha_dirty,

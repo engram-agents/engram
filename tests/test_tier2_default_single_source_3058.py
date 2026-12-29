@@ -4,8 +4,8 @@ Contract (stated by the spec, written before the implementation):
 
   T1  with a config whose ``memory`` block lacks ``tier2_max_nodes``, on a graph
       of 1,500 searchable nodes with distinct importance scores,
-      ``core._get_tier_threshold(conn, 2)`` is 0.0 (1,500 is above the old
-      default 1000 and below the new 10000).
+      ``core._importance_anchor(conn)`` is the smallest importance (1,500 is
+      above the old default 1000 and below the new 10000).
   T2  no ``.py``/``.json``/``.js``/``.example`` under src/engram carries a numeric
       default of the key, in the shapes ``.get("tier2_max_nodes", <digits>)``,
       ``"tier2_max_nodes": <digits>`` or ``TIER2_MAX = <digits>``, except the
@@ -91,7 +91,7 @@ def test_t1_threshold_default_is_above_old_1000():
     _insert_many(core, 1500)
     conn = core._get_db()
     try:
-        assert core._get_tier_threshold(conn, 2) == 0.0
+        assert core._importance_anchor(conn) == 0.1
     finally:
         conn.close()
 

@@ -750,9 +750,10 @@ _embedder = EmbeddingManager()
 
 DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 
-# The one shipped default of memory.tier2_max_nodes (#3058): the importance floor that
-# sets the ranking scale, the "queryable" count and the order of reflect's same-source list. Defined in engram_restamp (imported above; it cannot import
-# this module), re-exported here; every reader of the default uses this name.
+# The one shipped default of memory.tier2_max_nodes (#3058). The setting sets the anchor
+# that normalises importance in the ranking; it limits nothing (#5501). Defined in
+# engram_restamp (imported above; it cannot import this module), re-exported here; every
+# reader of the default uses this name.
 DEFAULT_TIER2_MAX_NODES = _restamp.DEFAULT_TIER2_MAX_NODES
 
 
@@ -9409,7 +9410,7 @@ def _importance_base_for_node(
 # the ONE definition of "not searchable" (Lei 2026-10-08, tracker #2005 §4).
 # Node types in that set are reached by TRAVERSAL (cites edges, engram_inspect,
 # engram_get_subgraph, engram_list), never by SEARCH (FTS or semantic), and they
-# do not consume tier-2 slots -- the budget counts searchable nodes only.
+# take no part in the importance anchor or the searchable count.
 # Do NOT hand-write ``type != 'evidence'`` elsewhere.
 
 
@@ -9421,57 +9422,48 @@ def _count_searchable(conn: sqlite3.Connection) -> int:
     ).fetchone()["c"]
 
 
-def _get_tier_threshold(conn: sqlite3.Connection, tier: int) -> float:
-    """Compute the importance_score threshold for a visibility tier.
+def _importance_anchor(conn: sqlite3.Connection) -> float:
+    """The anchor that normalises importance in the ranking.
 
-    Instead of a fixed threshold, we compute dynamically based on target
-    node counts. Returns the score at the Nth percentile, where N is the
-    target count for this tier.
+    The smallest positive importance among the N most important searchable
+    notes (all of them when there are at most N), where N is
+    memory.tier2_max_nodes. The setting has this one job: it sets the anchor
+    that normalises importance in the ranking; it limits nothing (#3058, #5501).
+    Notes less important than the anchor are searched and returned like any
+    other: their importance amplifier is smaller, and relevance can still rank
+    them first. Taking the smallest importance of the whole graph instead would
+    change how much importance weighs as the graph grows past N.
 
-    Tier 1 (working memory): RETIRED — tier1_max_nodes config key removed.
-                             Callers use tier=2 instead.
-    Tier 2 (queryable): the importance floor such that about tier2_max_nodes
-                        searchable nodes sit at or above it. It hides nothing
-                        (#5501): the auto-surface, engram_query and reflect
-                        read every current node, and nothing marks, moves or
-                        decays a node because of the cap. The floor sets the
-                        ranking scale (_get_min_queryable_importance) and
-                        engram_query's below_tier_floor marker, orders reflect's
-                        same-source list (sources at or above it first), bounds
-                        the "queryable" counts (checkpoint, reflect, stats,
-                        diagnose)
-                        and _compute_recall_set_continuity's set.
-    Tier 3 (total): no threshold, everything visible
+    Only the searchable population (_searchable_where_sql: current and not a
+    SEARCH_EXCLUDED_TYPES type, i.e. evidence today) is counted and ranked.
 
-    Only the SEARCHABLE population (_searchable_where_sql: current and not a
-    SEARCH_EXCLUDED_TYPES type, i.e. evidence today) is counted and ranked --
-    excluded types neither consume tier-2 slots nor shift the cutoff.
+    Returns 1.0 (no-op normalisation) for an empty or degenerate graph rather
+    than dividing by zero. The idx_nodes_importance index makes this O(log n).
     """
-    if tier >= 3:
-        return 0.0  # no filter
-
-    mem = _get_memory_config()
-    # Tier 1 is retired; fall through to tier-2 handling for any legacy callers.
-    max_nodes = mem.get("tier2_max_nodes", DEFAULT_TIER2_MAX_NODES)
-
-    # Count active current searchable nodes
+    max_nodes = _get_memory_config().get("tier2_max_nodes", DEFAULT_TIER2_MAX_NODES)
     total = conn.execute(
         f"SELECT COUNT(*) as c FROM nodes WHERE {_searchable_where_sql()}"
     ).fetchone()["c"]
-
-    if total <= max_nodes:
-        return 0.0  # graph is small enough, show everything
-
-    # Find the importance_score cutoff that keeps only the top N nodes
+    cutoff = 0.0
+    if total > max_nodes:
+        # the importance of the Nth most important searchable note
+        row = conn.execute(
+            f"""SELECT importance_score FROM nodes
+               WHERE {_searchable_where_sql()}
+               ORDER BY importance_score DESC
+               LIMIT 1 OFFSET ?""",
+            (max_nodes - 1,),
+        ).fetchone()
+        cutoff = (row["importance_score"] or 0.0) if row else 0.0
     row = conn.execute(
-        f"""SELECT importance_score FROM nodes
-           WHERE {_searchable_where_sql()}
-           ORDER BY importance_score DESC
-           LIMIT 1 OFFSET ?""",
-        (max_nodes - 1,),
+        "SELECT MIN(importance_score) FROM nodes "
+        f"WHERE {_searchable_where_sql()} AND importance_score > 0 "
+        "  AND importance_score >= ?",
+        (max(0.0, cutoff),),
     ).fetchone()
-
-    return row["importance_score"] if row else 0.0
+    if row is None or row[0] is None or row[0] <= 0:
+        return 1.0
+    return row[0]
 
 
 def _add_history_row(conn: sqlite3.Connection, timestamp: str, turn: int,
@@ -13702,7 +13694,7 @@ def _similar_existing_matches(
     empty list rather than blocking creation.
 
     Both paths share the type_filter and apply NO importance floor (#3058):
-    an old near-duplicate below the tier-2 floor must still be found, so the
+    an old near-duplicate of low importance must still be found, so the
     FTS path has no importance clause and _semantic_search has none either.
     Uniform across observation and lesson callers.
 

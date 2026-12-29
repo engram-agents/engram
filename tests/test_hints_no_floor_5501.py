@@ -1,11 +1,11 @@
 """Contract tests for #5501: the automatic hints and the nightly review search every current note.
 
-  T1  over the limit, a matching note below the floor is in the hints (keyword only; meaning only)
+  T1  over the limit, a matching note below the anchor is in the hints (keyword only; meaning only)
   T2  under the limit: ids, order and composite score are those of the code before the change
   T3  over the limit, with more matches than the keyword cap and the meaning overfetch: a note
       found the same way keeps its composite score, and two such notes keep their order
   T4  the same prompt twice gives the same hints
-  T5  no hint row carries below_tier_floor; engram_query still does
+  T5  a note under the importance anchor is a hint like any other
   T6  reflect over the limit lists old notes and counts `searchable` as the checkpoint does;
       under the limit its report is unchanged
   T8  same-source review: sources are ordered by the highest importance among their observations,
@@ -182,7 +182,7 @@ def _floor_store(core, low_claim, low_theta):
         _insert(core, conn, f"n_high_{i}", f"kitchen recipe number {i}", 5.0, theta=1.5, side=2)
     _insert(core, conn, "n_low", low_claim, 0.1, theta=low_theta)
     conn.commit()
-    assert core._get_tier_threshold(conn, 2) > 0.1, "premise: the graph is over the limit"
+    assert core._importance_anchor(conn) > 0.1, "premise: the graph is over the limit"
     conn.close()
 
 
@@ -231,7 +231,7 @@ def test_t3_over_the_limit_a_note_found_the_same_way_keeps_score_and_order(width
     core, qry = _fresh(max_nodes=MAX_NODES_BIG, width=width)
     _big_store(core)
     conn = core._get_db()
-    assert core._get_tier_threshold(conn, 2) >= 2.0, "premise: the graph is over the limit"
+    assert core._importance_anchor(conn) >= 2.0, "premise: the graph is over the limit"
     found = qry._search_nodes(conn, QUERY, return_debug=True)["debug"]
     assert found["fts_candidate_count"] == 900, "premise: more keyword matches than the fetch"
     assert found["semantic_candidate_count"] == 300, "premise: more meaning matches than the overfetch"
@@ -258,21 +258,13 @@ def test_t4_the_same_prompt_twice_gives_the_same_hints(width):
 
 # ── T5 ──────────────────────────────────────────────────────────────────────
 
-def test_t5_no_hint_carries_the_marker_and_engram_query_still_does():
+def test_t5_a_note_under_the_anchor_is_a_hint():
     core, qry = _fresh(max_nodes=3)
     _floor_store(core, "lantern quartz harbor ledger", low_theta=0.2)
     reply = _hints(qry)
     assert "n_low" in reply["matched_ids"], reply
-    assert "below_tier_floor" not in json.dumps(reply)
-    conn = core._get_db()
-    plain = qry._search_nodes(conn, QUERY)
-    marked = qry._search_nodes(conn, QUERY, mark_below_tier_floor=True)
-    conn.close()
-    assert [n["id"] for n in plain["results"]] == ["n_low"]
-    assert "below_tier_floor" not in plain["results"][0]
-    assert marked["results"][0]["below_tier_floor"] is True
     asked = json.loads(qry._query_impl(query=QUERY, refresh_recall=False))
-    assert asked["results"][0]["below_tier_floor"] is True, asked
+    assert asked["results"][0]["id"] == "n_low", asked
 
 
 # ── T6 ──────────────────────────────────────────────────────────────────────
@@ -324,7 +316,7 @@ def test_t6_reflect_over_the_limit_lists_old_notes():
     core, _qry = _fresh(max_nodes=8)
     _reflect_store(core)
     conn = core._get_db()
-    assert core._get_tier_threshold(conn, 2) > 0.2, "premise: the graph is over the limit"
+    assert core._importance_anchor(conn) > 0.2, "premise: the graph is over the limit"
     conn.close()
     view = _reflect(core)
     assert view["weakly_grounded"] == ["n_old_dv"], view
@@ -392,7 +384,7 @@ def _sources_over_the_limit(recent_importances):
     for ev in RECENT_SOURCES:
         _source(core, conn, ev, *recent_importances)
     conn.commit()
-    assert core._get_tier_threshold(conn, 2) == 5.0, "premise: only the definitions reach the floor"
+    assert core._importance_anchor(conn) == 5.0, "premise: only the definitions reach the anchor"
     conn.close()
 
 

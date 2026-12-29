@@ -448,7 +448,7 @@ def _stats_impl(mode: str = "all", sections=None) -> str:
         if _want("memory"):
             result["memory"] = {
                 "current_turn": core._get_current_turn(),
-                "tier2_threshold": core._get_tier_threshold(conn, 2),
+                "importance_anchor": core._importance_anchor(conn),
                 # #3075 C5 round 2 (Borges's design ruling): the numeric
                 # embedding_coverage percentage alone is NOT a substitute for
                 # this explicit count+cause (Lei's ruling) — read from the
@@ -991,7 +991,7 @@ def _diagnose_impl() -> str:
             "searchable": core._count_searchable(conn),
             "total_current": total_current,
         }
-        memory["importance_anchor"] = round(core._get_tier_threshold(conn, 2), 4)
+        memory["importance_anchor"] = round(core._importance_anchor(conn), 4)
 
         # Importance score distribution
         imp_rows = conn.execute(
