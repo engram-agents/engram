@@ -42,6 +42,72 @@ INTERNAL_THRESHOLD = 3  # our_side and above
 # Person impl
 # ---------------------------------------------------------------------------
 
+# The helpers below are used by the body and by the owner path (#2652), for its vector text and its reply.
+
+_ROLE_DEPRECATION = ("'role' is deprecated — use 'relation' instead. "
+                     "Value accepted and stored as 'relation'.")
+
+
+def _person_relation(relation, role) -> str:
+    """Prefer an explicit `relation`, fall back to the deprecated `role`."""
+    return relation.strip() if relation and relation.strip() else (
+        role.strip() if role and role.strip() else ""
+    )
+
+
+def _person_claim(name, relation, role) -> str:
+    """The claim a person node stores, and so the text its vector is made from."""
+    resolved_relation = _person_relation(relation, role)
+    return f"{name.strip()} — {resolved_relation}" if resolved_relation else name.strip()
+
+
+def _person_aliases(aliases) -> list:
+    """`aliases` as a list: a list or a CSV string is accepted."""
+    if isinstance(aliases, list):
+        return [str(a).strip() for a in aliases if str(a).strip()]
+    if aliases:
+        return [s.strip() for s in core._as_csv(aliases).split(",") if s.strip()]
+    return []
+
+
+def _person_tier_refusal(trust_tier) -> "str | None":
+    """The reply that refuses `trust_tier` at creation, or None. It looks at the value only."""
+    if trust_tier is None:
+        return None
+    if not isinstance(trust_tier, str):
+        return json.dumps({"error": "trust_tier must be a string."})
+    tier = trust_tier.strip()
+    if not tier:
+        return None
+    if tier not in TIER_RANK:
+        return json.dumps({
+            "error": f"Invalid trust_tier '{tier}'. "
+                     f"Must be one of: {', '.join(sorted(TIER_RANK, key=lambda t: TIER_RANK[t], reverse=True))}"
+        })
+    # alpha#1825: one gate for trust_tier. A tier at/above the
+    # internal-circle threshold cannot be granted at creation time —
+    # that would bypass the primary-user approval gate enforced by
+    # engram_set_trust_tier. No node is created on this path.
+    if TIER_RANK[tier] >= INTERNAL_THRESHOLD:
+        if tier == "self":
+            remedy = (
+                "add_person(is_self=True), then "
+                "engram_set_trust_tier(tier='self')"
+            )
+        else:
+            remedy = "create the person, then engram_set_trust_tier"
+        return json.dumps({
+            "error": (
+                f"trust_tier '{tier}' is at or above the "
+                f"internal-circle threshold (rank {INTERNAL_THRESHOLD}) "
+                f"and cannot be granted at creation time — it would "
+                f"bypass the primary-user approval gate enforced by "
+                f"engram_set_trust_tier. No node was created. "
+                f"Remedy: {remedy}."
+            )
+        })
+    return None
+
 def _add_person_impl(
     name: str = "",
     # Typed relational fields (shared human + agent)
@@ -133,10 +199,7 @@ def _add_person_impl(
     if not name or not name.strip():
         return json.dumps({"error": "name is required and cannot be empty."})
 
-    # Resolve relation: prefer explicit 'relation', fall back to deprecated 'role'.
-    resolved_relation = relation.strip() if relation and relation.strip() else (
-        role.strip() if role and role.strip() else ""
-    )
+    resolved_relation = _person_relation(relation, role)
 
     conn = core._get_db()
     try:
@@ -149,19 +212,17 @@ def _add_person_impl(
                     "error": f"Self-anchor person node already exists: {existing['id']}. Only one self-node is permitted.",
                     "existing_self_id": existing["id"],
                 })
+        # Before `_next_id`, so a refusal uses no id.
+        refusal = _person_tier_refusal(trust_tier)
+        if refusal is not None:
+            return refusal
         node_id = core._next_id(conn, "person")
         now = core._now()
 
         # claim: human-readable summary from typed fields.
-        claim_text = f"{name.strip()} — {resolved_relation}" if resolved_relation else name.strip()
+        claim_text = _person_claim(name, relation, role)
 
-        # Parse aliases — accept list or CSV string.
-        if isinstance(aliases, list):
-            alias_list = [str(a).strip() for a in aliases if str(a).strip()]
-        elif aliases:
-            alias_list = [s.strip() for s in core._as_csv(aliases).split(",") if s.strip()]
-        else:
-            alias_list = []
+        alias_list = _person_aliases(aliases)
 
         # Build typed metadata — no free-form description/logical_chain bins.
         meta_dict = {
@@ -175,33 +236,6 @@ def _add_person_impl(
         if pronouns and pronouns.strip():
             meta_dict["pronouns"] = pronouns.strip()
         if trust_tier and trust_tier.strip():
-            if trust_tier.strip() not in TIER_RANK:
-                return json.dumps({
-                    "error": f"Invalid trust_tier '{trust_tier.strip()}'. "
-                             f"Must be one of: {', '.join(sorted(TIER_RANK, key=lambda t: TIER_RANK[t], reverse=True))}"
-                })
-            # alpha#1825: one gate for trust_tier. A tier at/above the
-            # internal-circle threshold cannot be granted at creation time —
-            # that would bypass the primary-user approval gate enforced by
-            # engram_set_trust_tier. No node is created on this path.
-            if TIER_RANK[trust_tier.strip()] >= INTERNAL_THRESHOLD:
-                if trust_tier.strip() == "self":
-                    remedy = (
-                        "add_person(is_self=True), then "
-                        "engram_set_trust_tier(tier='self')"
-                    )
-                else:
-                    remedy = "create the person, then engram_set_trust_tier"
-                return json.dumps({
-                    "error": (
-                        f"trust_tier '{trust_tier.strip()}' is at or above the "
-                        f"internal-circle threshold (rank {INTERNAL_THRESHOLD}) "
-                        f"and cannot be granted at creation time — it would "
-                        f"bypass the primary-user approval gate enforced by "
-                        f"engram_set_trust_tier. No node was created. "
-                        f"Remedy: {remedy}."
-                    )
-                })
             meta_dict["trust_tier"] = trust_tier.strip()
         if location_contact and location_contact.strip():
             meta_dict["location_contact"] = location_contact.strip()
@@ -251,7 +285,9 @@ def _add_person_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
@@ -291,10 +327,7 @@ def _add_person_impl(
             "context_nodes": context,
         }
         if role and not relation:
-            result["deprecation_warning"] = (
-                "'role' is deprecated — use 'relation' instead. "
-                "Value accepted and stored as 'relation'."
-            )
+            result["deprecation_warning"] = _ROLE_DEPRECATION
         _emb_block = core._embedding_response_block(_emb_outcome)  # #345 PR3 B4
         if _emb_block:
             result["embedding_failure"] = _emb_block  # R1: renamed key

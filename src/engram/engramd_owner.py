@@ -2768,6 +2768,7 @@ TOOL_WRITE_ALLOWS = {
     "engram_add_axiom": _NEW_NODE,
     "engram_add_definition": _NEW_NODE,
     "engram_add_goal": _NEW_NODE,
+    "engram_add_person": _NEW_NODE,
     "engram_goal_tension": _NEW_NODE_NO_REWARD,
     "engram_add_trust_signal": _NEW_NODE_NO_REWARD,
     "engram_focus": _FOCUS + _RESTAMP,

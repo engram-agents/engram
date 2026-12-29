@@ -5210,24 +5210,7 @@ def engram_activate_goal(payload_json: str) -> str:
     return _tool_write("engram_activate_goal", payload_json)
 
 
-_ADD_PERSON_FIELDS = frozenset({
-    # Required
-    "name",
-    # Typed relational fields (shared human + agent; mutable-with-trace)
-    "relation", "pronouns", "aliases", "location_contact",
-    # Accepted at creation, but NOT mutable-with-trace via engram_update_person
-    # (alpha#1825 — one gate for trust_tier). Internal-circle tiers are
-    # refused here too; see engram_add_person's capability text.
-    "trust_tier",
-    # Agent-specific identity fields (immutable)
-    "lineage", "architecture", "first_session_date",
-    # Immutable identity
-    "birthday",
-    # Structural flags
-    "context_ids", "is_self",
-    # Deprecated alias for relation (accepted, flagged in response)
-    "role",
-})
+_ADD_PERSON_FIELDS = _tool_writes._ADD_PERSON_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_person
@@ -5321,15 +5304,10 @@ def engram_add_person(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_PERSON_FIELDS)}"
         })
 
-    # PR #68 fairy round-1 blocker: is_self is the only non-string field, and a
-    # JSON-string "false" or "true" is truthy in Python — silently creates a
-    # spurious self-anchor. Reject non-bool explicitly before splat.
-    if "is_self" in params and not isinstance(params["is_self"], bool):
-        return json.dumps({
-            "error": "is_self must be a JSON boolean (true/false), not a string or other type."
-        })
-
-    return _attach_walguard_banner(_trust_mod._add_person_impl(**params))
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_person", payload_json)
+    # The body function holds the is_self check, so the owner runs it too.
+    return _tool_writes.engram_add_person(payload_json, _attach_walguard_banner)
 
 
 _UPDATE_PERSON_FIELDS = _tool_writes._UPDATE_PERSON_FIELDS  # defined in engram_tool_writes.py (#5437)

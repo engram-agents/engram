@@ -2,7 +2,7 @@
 the six focus tools that write (#5449, unit S-4.2; flag `engramd.focus_via_owner`), and of the node-creating tools
 (unit S-4.3 of #2652; flag `engramd.creates_via_owner`; `engram_ask`, `engram_goal_tension`,
 `engram_add_conjecture`, `engram_contradict`, `engram_add_axiom`, `engram_add_definition`,
-`engram_add_goal` and `engram_add_trust_signal` so far).
+`engram_add_goal`, `engram_add_trust_signal` and `engram_add_person` so far).
 
 The decorated wrappers stay in `server.py` with the same name, signature and docstring. Each calls `run_body` here
 (flag `engramd.updates_via_owner` OFF, the default) or asks the engramd owner to run it (flag ON). The owner calls
@@ -45,7 +45,7 @@ CREATED_ID_KEYS = {"engram_ask": "question_id", "engram_goal_tension": "tension_
                    "engram_add_conjecture": "conjecture_id", "engram_contradict": "contradiction_id",
                    "engram_add_axiom": "axiom_id",
                    "engram_add_definition": "definition_id", "engram_add_goal": "goal_id",
-                   "engram_add_trust_signal": "trust_signal_id"}
+                   "engram_add_trust_signal": "trust_signal_id", "engram_add_person": "person_id"}
 
 _DEACTIVATE_GOAL_FIELDS = frozenset({"goal_id", "reason"})
 _ACTIVATE_GOAL_FIELDS = frozenset({"goal_id", "reason"})
@@ -77,6 +77,24 @@ _ADD_DEFINITION_FIELDS = frozenset({"term", "definition", "context_ids", "recall
 _ADD_GOAL_FIELDS = frozenset({"claim", "motivation", "context_ids"})
 _ADD_TRUST_SIGNAL_FIELDS = frozenset({
     "subject_pn", "source_obs_id", "kind", "polarity", "weight", "claim"})
+_ADD_PERSON_FIELDS = frozenset({
+    # Required
+    "name",
+    # Typed relational fields (shared human + agent; mutable-with-trace)
+    "relation", "pronouns", "aliases", "location_contact",
+    # Accepted at creation, but NOT mutable-with-trace via engram_update_person
+    # (alpha#1825 — one gate for trust_tier). Internal-circle tiers are
+    # refused here too; see engram_add_person's capability text.
+    "trust_tier",
+    # Agent-specific identity fields (immutable)
+    "lineage", "architecture", "first_session_date",
+    # Immutable identity
+    "birthday",
+    # Structural flags
+    "context_ids", "is_self",
+    # Deprecated alias for relation (accepted, flagged in response)
+    "role",
+})
 
 
 # --- the bodies -------------------------------------------------------------------------------------------
@@ -377,6 +395,20 @@ def engram_add_trust_signal(payload_json, finish):
     return finish(_trust_mod._add_trust_signal_impl(**params))
 
 
+def engram_add_person(payload_json, finish):
+    params, err = _checked(payload_json, _ADD_PERSON_FIELDS)
+    if err:
+        return err
+    # PR #68 fairy round-1 blocker: is_self is the only non-string field, and a
+    # JSON-string "false" or "true" is truthy in Python — silently creates a
+    # spurious self-anchor. Reject non-bool explicitly before splat.
+    if "is_self" in params and not isinstance(params["is_self"], bool):
+        return json.dumps({
+            "error": "is_self must be a JSON boolean (true/false), not a string or other type."
+        })
+    return finish(_trust_mod._add_person_impl(**params))
+
+
 def _filled(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -438,6 +470,13 @@ def new_node_fields(tool: str, params: dict) -> "dict | None":
         claim = _trust_mod._trust_claim(params.get("claim"))
         if isinstance(claim, str):
             return {"node_type": "trust_signal", "claim": claim}
+    if tool == "engram_add_person":
+        # Whether a self-anchor already exists is a look in the store: such a call is embedded, then refused.
+        relation, role = params.get("relation"), params.get("role")
+        if (_filled(params.get("name")) and all(not value or isinstance(value, str) for value in (relation, role))
+                and isinstance(params.get("is_self", False), bool)
+                and _trust_mod._person_tier_refusal(params.get("trust_tier")) is None):
+            return {"node_type": "person", "claim": _trust_mod._person_claim(params["name"], relation, role)}
     return None
 
 
@@ -504,6 +543,8 @@ def run_body(tool: str, payload_json: str, finish=None) -> str:
         return engram_add_goal(payload_json, finish)
     if tool == "engram_add_trust_signal":
         return engram_add_trust_signal(payload_json, finish)
+    if tool == "engram_add_person":
+        return engram_add_person(payload_json, finish)
     raise KeyError(tool)
 
 
@@ -541,6 +582,7 @@ RETRY_CLASSES = {
     "engram_add_definition": "appends",  # a second run creates a second definition
     "engram_add_goal": "appends",  # a second run creates a second goal
     "engram_add_trust_signal": "appends",  # a second run creates a second trust signal
+    "engram_add_person": "appends",  # a second run creates a second person
 }
 
 _LIST_FOCUSED, _FOCUS_SETS = "engram_list_focused", "engram_focus_sets"
@@ -589,7 +631,7 @@ _CREATED_TEXT_FIELDS = {"engram_ask": "question", "engram_goal_tension": "descri
                         "engram_add_conjecture": "claim", "engram_contradict": "description",
                         "engram_add_axiom": "claim",
                         "engram_add_definition": "term", "engram_add_goal": "claim",
-                        "engram_add_trust_signal": "claim"}
+                        "engram_add_trust_signal": "claim", "engram_add_person": "name"}
 
 
 def search_step(tool: str) -> str:
@@ -773,6 +815,10 @@ REPLY_FIELDS = {
     "engram_add_trust_signal": _fields(
         "status trust_signal_id embedding_failure",
         "embedding_failure.detail embedding_failure.message"),
+    "engram_add_person": _fields(
+        "status person_id embedding_failure",
+        "name relation aliases context_nodes deprecation_warning embedding_failure.detail "
+        "embedding_failure.message"),
 }
 
 # --- the focus replies ------------------------------------------------------------------------------------
@@ -1047,6 +1093,12 @@ def echo_values(tool: str, params: dict) -> dict:
     if tool == "engram_add_goal":
         return {"claim": params.get("claim"), "motivation": params.get("motivation"),
                 "context_nodes": _derive_mod._ask_context_ids(params.get("context_ids", ""))}
+    if tool == "engram_add_person":
+        return {"name": params.get("name", "").strip(),
+                "relation": _trust_mod._person_relation(params.get("relation"), params.get("role")),
+                "aliases": _trust_mod._person_aliases(params.get("aliases")),
+                "context_nodes": _derive_mod._ask_context_ids(params.get("context_ids", "")),
+                "deprecation_warning": _trust_mod._ROLE_DEPRECATION}
     if tool in ("engram_register_exemplar", "engram_lesson_register_incident"):
         return {"edge.note": params.get("note") or None}
     return {}

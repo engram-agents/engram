@@ -67,7 +67,7 @@ FOCUS_WRITE_OPS = frozenset({
 #: flag. A create hands out an id, so a replay of a row with no read-back verdict still answers with its reply.
 CREATE_WRITE_OPS = frozenset({"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict",
                               "engram_add_axiom", "engram_add_definition", "engram_add_goal",
-                              "engram_add_trust_signal"})
+                              "engram_add_trust_signal", "engram_add_person"})
 
 #: The tool ops whose call carries a vector block (`embedding`) and runs under the index-table guard. Every create op
 #: does; an op that is not a create may be added here.
