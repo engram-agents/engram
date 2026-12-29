@@ -181,7 +181,7 @@ def test_probe_none_when_embed_returns_nothing(server, monkeypatch, empty):
 
 
 @pytest.mark.parametrize("where", ["embed", "is_available", "config"])
-def test_probe_never_raises(server, monkeypatch, where):
+def test_probe_none_when_something_else_raises(server, monkeypatch, where):
     fake = _use(server, monkeypatch, FakeEmbedder())
 
     def boom(*args, **kwargs):
@@ -192,6 +192,34 @@ def test_probe_never_raises(server, monkeypatch, where):
     else:
         setattr(fake, where, boom)
     assert server.core._similarity_probe_vector(CLAIM) is None
+
+
+def _model(server):
+    return server.core._get_embedding_config().get(
+        "model", server.core.DEFAULT_EMBEDDING_MODEL
+    )
+
+
+def test_probe_returns_the_lent_vector(server):
+    with server.core.lend_vectors({CLAIM: Y}, _model(server)):
+        assert server.core._similarity_probe_vector(CLAIM) == Y
+
+
+def test_probe_none_when_the_lender_has_no_embedder(server):
+    with server.core.lend_vectors({}, _model(server), available=False):
+        assert server.core._similarity_probe_vector(CLAIM) is None
+
+
+def test_probe_raises_when_the_vector_was_not_lent(server):
+    with server.core.lend_vectors({}, _model(server)):
+        with pytest.raises(server.core.VectorNotLent):
+            server.core._similarity_probe_vector(CLAIM)
+
+
+def test_probe_raises_when_the_lent_vectors_are_of_another_model(server):
+    with server.core.lend_vectors({CLAIM: Y}, "another-model"):
+        with pytest.raises(server.core.LentVectorError):
+            server.core._similarity_probe_vector(CLAIM)
 
 
 # -- the two callers ---------------------------------------------------------
@@ -236,23 +264,34 @@ def _lesson(server, incident, claim, **extra):
     return r
 
 
-def _write_observation_case(server, monkeypatch, fail_on=None):
+def _break_is_available(fake):
+    def boom():
+        raise RuntimeError("injected is_available failure")
+
+    fake.is_available = boom
+
+
+def _write_observation_case(server, monkeypatch, fail_on=None, unavailable_raises=False):
     fake = _use(server, monkeypatch, FakeEmbedder(MARKERS))
     semantic = _observe(server, "a", "ledger drifted overnight")["observation_id"]
     keyword = _observe(server, "b", KEYWORD_CLAIM)["observation_id"]
     fake.calls.clear()
     fake.fail_on = fail_on
+    if unavailable_raises:
+        _break_is_available(fake)
     reply = _observe(server, "c", CLAIM, recall_summary=SUMMARY)
     return fake, reply, semantic, keyword
 
 
-def _write_lesson_case(server, monkeypatch, fail_on=None):
+def _write_lesson_case(server, monkeypatch, fail_on=None, unavailable_raises=False):
     fake = _use(server, monkeypatch, FakeEmbedder(MARKERS))
     incident = _observe(server, "i", "an incident happened")["observation_id"]
     semantic = _lesson(server, incident, "ledger drifted overnight")["lesson_id"]
     keyword = _lesson(server, incident, KEYWORD_CLAIM)["lesson_id"]
     fake.calls.clear()
     fake.fail_on = fail_on
+    if unavailable_raises:
+        _break_is_available(fake)
     reply = _lesson(server, incident, CLAIM, recall_summary=SUMMARY)
     return fake, reply, semantic, keyword
 
@@ -285,3 +324,14 @@ def test_caller_keeps_keyword_matches_when_the_probe_raises(
     assert reply["status"] == "created"
     assert [e["id"] for e in reply[key]] == [keyword]
     assert len(_claim_embeds(fake)) == embeds
+
+
+# Accepted difference from the search that embedded for itself: there a raising
+# is_available() emptied the whole similar block.
+@pytest.mark.parametrize("write, key, embeds", CALLERS)
+def test_caller_keeps_keyword_matches_when_is_available_raises(
+    server, monkeypatch, write, key, embeds
+):
+    _fake, reply, _semantic, keyword = write(server, monkeypatch, unavailable_raises=True)
+    assert reply["status"] == "created"
+    assert [e["id"] for e in reply[key]] == [keyword]
