@@ -1697,7 +1697,7 @@ def _preflight_file_evidence(url: str, quoted_text: str, *, content_hash: str = 
 _LIFETIME_VALUES = ("LASTING", "STATE", "LOG")
 # Shared by the single reply and the batch reply.
 _LIFETIME_ASK = (
-    "Say LASTING, STATE or LOG on the next note "
+    "Say LASTING, STATE or LOG on the next observation "
     '(engram-observe skill, "How to label a note").'
 )
 _LIFETIME_MISSING_LINE = "lifetime not given. " + _LIFETIME_ASK

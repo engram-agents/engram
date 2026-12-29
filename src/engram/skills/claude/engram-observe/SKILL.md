@@ -249,7 +249,11 @@ mechanically — if a returned confidence feels wrong against them, that is
 usually a signal to re-check which `quote_type` you chose, not to force the
 number.
 
-### A.6 — Set `lifetime` on every note: LASTING, STATE or LOG
+### A.6 — Set `lifetime` on every observation: LASTING, STATE or LOG
+
+The field is optional and goes in the payload (in a batch, on each item). Only observations take it:
+`engram_derive` refuses the whole write if given it. Any letter case is accepted; another value is
+refused; the stored value cannot be changed later.
 
 ### How to label a note
 
@@ -374,5 +378,5 @@ description; the third is also named in the description of each write tool that 
   under 140, or tighten this one; the sleep cycle's summary pass also picks it up.
 - **`lifetime_missing`** — appears when an observation is written without `lifetime`; a batch carries
   it once, on the batch reply, naming the items. Advisory only; the node is created. Nothing to do
-  for this note: the stored value cannot be set later by an edit. Give `lifetime` on the next one
+  for this observation: the stored value cannot be set later by an edit. Give `lifetime` on the next one
   ("How to label a note", above).
