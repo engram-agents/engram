@@ -9409,8 +9409,8 @@ def _importance_base_for_node(
 # the ONE definition of "not searchable" (Lei 2026-10-08, tracker #2005 §4).
 # Node types in that set are reached by TRAVERSAL (cites edges, engram_inspect,
 # engram_get_subgraph, engram_list), never by SEARCH (FTS or semantic), and they
-# do not consume tier-2 slots -- the tier budget exists purely for search
-# efficiency. Do NOT hand-write ``type != 'evidence'`` elsewhere.
+# do not consume tier-2 slots -- the budget counts searchable nodes only.
+# Do NOT hand-write ``type != 'evidence'`` elsewhere.
 
 
 def _get_tier_threshold(conn: sqlite3.Connection, tier: int) -> float:
@@ -13625,7 +13625,6 @@ def _semantic_search(
     top_k: int = 10,
     min_similarity: float = 0.3,
     type_filter: set = None,
-    importance_threshold: float = 0.0,
     include_superseded: bool = False,
     *,
     strict: bool = False,
@@ -13634,7 +13633,7 @@ def _semantic_search(
 
     Fast path: sqlite-vec vec0 KNN on the vec_nodes virtual table
     (SIMD cosine distance). Joined back to nodes for metadata + filtered
-    by is_current, importance_threshold, type_filter, min_similarity.
+    by is_current, type_filter, min_similarity. There is no importance floor.
     KNN is applied before filtering, so overfetch (top_k * OVERFETCH) to
     allow post-filtering without starving the result set, and widen the
     overfetch (bounded) when the filters still leave fewer than top_k.
@@ -13669,7 +13668,7 @@ def _semantic_search(
             try:
                 # vec0 has no metadata column to pre-filter on (a type/current
                 # column would need a vec_nodes schema migration), so the KNN
-                # runs BEFORE the is_current / importance / type filters.
+                # runs BEFORE the is_current / type filters.
                 # Fetch k = max(top_k*4, 40) first, then WIDEN (x4 per round, at
                 # most _KNN_MAX_ROUNDS rounds, k capped at _KNN_MAX_K) while the
                 # filters left fewer than top_k results AND the KNN still has
@@ -13713,19 +13712,18 @@ def _semantic_search(
                             where_parts.append("is_current = 1")
                         where_parts.append("(status IS NULL OR status != 'retracted')")
                         where_parts.append(_not_search_excluded_sql())
-                        where_parts.append("COALESCE(importance_score, 0) >= ?")
                         where_clause = " AND ".join(where_parts)
                         meta_rows = conn.execute(
                             f"SELECT id, type, claim, confidence, quote_type, importance_score "
                             f"FROM nodes WHERE {where_clause}",
-                            ids + [importance_threshold],
+                            ids,
                         ).fetchall()
                         meta = {r["id"]: r for r in meta_rows}
 
                         for node_id, sim in keep:
                             r = meta.get(node_id)
                             if r is None:
-                                continue  # filtered out (non-current / retracted / excluded type / below threshold)
+                                continue  # filtered out (non-current / retracted / excluded type)
                             if type_filter and r["type"] not in type_filter:
                                 continue
                             scored.append({
@@ -13769,8 +13767,7 @@ def _semantic_search(
                      FROM nodes
                      WHERE (status IS NULL OR status != 'retracted')
                      AND embedding IS NOT NULL
-                     AND {excluded}
-                     AND COALESCE(importance_score, 0) >= ?"""
+                     AND {excluded}"""
         else:
             sql = """SELECT id, type, claim, confidence, is_current, embedding,
                             importance_score, quote_type
@@ -13778,10 +13775,9 @@ def _semantic_search(
                      WHERE is_current = 1
                      AND (status IS NULL OR status != 'retracted')
                      AND embedding IS NOT NULL
-                     AND {excluded}
-                     AND COALESCE(importance_score, 0) >= ?"""
+                     AND {excluded}"""
         rows = conn.execute(
-            sql.format(excluded=_not_search_excluded_sql()), (importance_threshold,)
+            sql.format(excluded=_not_search_excluded_sql())
         ).fetchall()
 
         scored = []
@@ -13835,8 +13831,8 @@ def _similar_existing_matches(
 
     Both paths share the type_filter and apply NO importance floor (#3058):
     an old near-duplicate below the tier-2 floor must still be found, so the
-    FTS path has no importance clause and the semantic path passes
-    importance_threshold=0.0. Uniform across observation and lesson callers.
+    FTS path has no importance clause and _semantic_search has none either.
+    Uniform across observation and lesson callers.
 
     Args:
         conn: sqlite connection.
@@ -13912,7 +13908,6 @@ def _similar_existing_matches(
                 top_k=int(_th["dedup_top_k"]),
                 min_similarity=float(_th["dedup_min_similarity"]),
                 type_filter=type_filter,
-                importance_threshold=0.0,
             )
             extras_cols: list[str] = list(extra_columns)
             if extra_metadata_keys:

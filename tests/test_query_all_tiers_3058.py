@@ -6,8 +6,8 @@ Contract C1-C9 (stated by the spec, written before the implementation):
   C1  query, keyword path: a below-floor current node is returned and carries
       below_tier_floor=true (compact shape and return_debug shape).
   C2  semantic path: _search_nodes, with or without the marker (#5501), calls
-      _semantic_search with importance_threshold=0.0; default passes the floor.
-  C3  surface keeps the floor (result and semantic threshold).
+      _semantic_search with no importance floor.
+  C3  surface reaches below the floor too, unmarked (#5501).
   C4  ordering above the floor is unchanged by mark_below_tier_floor; no marker.
       Also pins the importance normalisation anchor at the floor.
   C5  no marker when the floor is 0.
@@ -163,9 +163,9 @@ def _spy_semantic(server):
 
 
 def test_c2_semantic_threshold_zero_when_floor_off():
-    """C2 (#3058, #5501): every _search_nodes call passes
-    importance_threshold=0.0 to _semantic_search, whatever the (stubbed 0.5)
-    floor and whether the marker is asked for."""
+    """C2 (#3058, #5501): no _search_nodes call passes an importance floor to
+    _semantic_search, whatever the (stubbed 0.5) floor and whether the marker
+    is asked for."""
     server = fresh_server()
     _seed_low_high(server)
     original = _stub_floor(server, FLOOR)
@@ -173,11 +173,11 @@ def test_c2_semantic_threshold_zero_when_floor_off():
     try:
         conn = server._get_db()
         server._search_nodes(conn, "zorblax", mark_below_tier_floor=True)
-        assert calls[-1]["importance_threshold"] == 0.0, calls
+        assert "importance_threshold" not in calls[-1], calls
         server._search_nodes(conn, "zorblax")
-        assert calls[-1]["importance_threshold"] == 0.0, calls
+        assert "importance_threshold" not in calls[-1], calls
         server._search_nodes(conn, "zorblax", mark_below_tier_floor=False)
-        assert calls[-1]["importance_threshold"] == 0.0, calls
+        assert "importance_threshold" not in calls[-1], calls
         conn.close()
     finally:
         restore()
@@ -192,7 +192,7 @@ def test_c2_engram_query_end_to_end_passes_zero():
     calls, restore = _spy_semantic(server)
     try:
         _query(server, query="zorblax", refresh_recall=False)
-        assert calls and calls[-1]["importance_threshold"] == 0.0, calls
+        assert calls and "importance_threshold" not in calls[-1], calls
     finally:
         restore()
         server.core._get_tier_threshold = original
@@ -219,7 +219,7 @@ def test_c3_surface_reaches_below_floor_unmarked():
     try:
         server.engram_surface(payload_json=json.dumps(
             {"query": "zorblax quartz lantern"}))
-        assert calls and calls[-1]["importance_threshold"] == 0.0, calls
+        assert calls and "importance_threshold" not in calls[-1], calls
     finally:
         restore()
         server.core._get_tier_threshold = original
@@ -344,7 +344,7 @@ def test_c6_exclusions_unchanged_below_the_floor():
 
 def test_c7_dedup_reaches_below_floor_duplicates():
     """C7 (#3058): _similar_existing_matches finds a below-floor current node
-    of the requested type by keyword, and passes importance_threshold=0.0 to
+    of the requested type by keyword, and passes no importance floor to
     _semantic_search (floor stubbed to 0.5)."""
     server = fresh_server()
     conn = server._get_db()
@@ -370,7 +370,7 @@ def test_c7_dedup_reaches_below_floor_duplicates():
             conn, "quokka telemetry anomaly",
             type_filter={"observation_factual"},
         )
-        assert calls and calls[-1]["importance_threshold"] == 0.0, calls
+        assert calls and "importance_threshold" not in calls[-1], calls
     finally:
         restore()
         server.core._get_tier_threshold = original

@@ -364,7 +364,6 @@ def _pattern_open_question_answerable(
             conn, q_claim, top_k=5,
             min_similarity=threshold,
             type_filter={"derivation"},
-            importance_threshold=0.0,
         )
         # min_confidence is a CB-only predicate (#2252 stage 1.7): ask "is
         # this claim-bearing" before applying the threshold, rather than
@@ -988,7 +987,6 @@ def _pattern_recent_resolution_echo(
             conn, resolution_claim, top_k=5,
             min_similarity=threshold,
             type_filter={"question"},
-            importance_threshold=0.0,
         )
         for m in matches:
             if m["id"] == resolved_id or m["id"] in seen_questions:
@@ -2043,7 +2041,6 @@ def _search_nodes(
                 top_k=max(top_k * core.TIER1_MULTIPLIER, 100),
                 min_similarity=core.FTS_SIM_FLOOR,
                 type_filter=type_filter,
-                importance_threshold=0.0,
                 include_superseded=include_superseded,
                 strict=True,
             )

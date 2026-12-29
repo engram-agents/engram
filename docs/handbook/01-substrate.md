@@ -118,7 +118,7 @@ Columns: `nodes.importance_base`, `nodes.importance_score`, `nodes.recall_turn`,
 
 **files** — `engram_core.py` (core mechanics: `_compute_importance()` :1900, `_importance_base_for_node()` :1907, `_get_tier_threshold()` :1919, `_stamp_new_node()` :1959; `_get_memory_config()` :1747). `engram_query.py` (`_refresh_recall()` :576; threshold in `_search_nodes()` :1150).
 
-**key constants** — Default decay_base=1.014 (lei 2026-05-19 calibration). Tier 2 max nodes 1000 (defaults in `engram_core.py:1753`). Decay formula preserves semantic memory indefinitely but down-weights old observations (asymptotic forgetting curve).
+**key constants** — Default decay_base=1.014 (lei 2026-05-19 calibration). Tier 2 max nodes 10000 (`DEFAULT_TIER2_MAX_NODES` in `engram_restamp.py`). Decay formula preserves semantic memory indefinitely but down-weights old observations (asymptotic forgetting curve).
 
 **tests** — Implicit in all recall-related tests; explicit decay testing in integration suites.
 
