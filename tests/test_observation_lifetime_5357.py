@@ -57,7 +57,7 @@ RULE = (
     "still true beyond one change or one piece of our work, how something works, "
     "a rule, decision or preference in force with no end named, a finding of a "
     "measurement or study, a fact about the world outside our work, or a moment "
-    "between people. STATE: how things stand until the next step or a named end "
+    "between people, kept for its own sake. STATE: how things stand until the next step or a named end "
     "outdates it; also a rule with a named end, and what a change that is not "
     "merged does. LOG: everything else, something in our own work that happened "
     "and is over; also what one merged change does, and its tests and reviews, "
@@ -224,8 +224,11 @@ def test_c2_batch_with_only_bad_items_writes_no_evidence(new_server, source):
     server = new_server()
     r = _batch(server, [_item(source, 0, lifetime=7)], url=source, title="Lifetime test source")
     assert r["created"] == 0, r
+    assert r["results"][0]["error"].startswith("Invalid lifetime 7."), r
     assert "lifetime_missing" not in r, r
     assert _counts(server) == (0, 0, 0)
+    again = _batch(server, [_item(source, 0)], url=source, title="Lifetime test source")
+    assert again["created"] == 1, again
 
 
 # ── 3: what counts as missing ───────────────────────────────────────────────
@@ -482,6 +485,13 @@ def test_c12_the_other_client_says_what_the_doubt_is_between(tool):
     assert "in doubt between LASTING and the others, LASTING" in described
 
 
+@pytest.mark.parametrize("tool", TOOLS)
+def test_c12_the_moment_clause_is_the_skills(new_server, tool):
+    clause = "a moment between people, kept for its own sake"
+    assert f"\n   - {clause}\n" in SKILL.read_text()
+    assert clause in _flat_doc(new_server(), tool)
+
+
 def _skill_part(start, end):
     text = SKILL.read_text()
     a = text.index(start)
@@ -509,13 +519,26 @@ def test_c12_the_skill_reply_key_entry_says_observation():
 def test_c12_derive_refuses_the_whole_write_if_given_the_field(new_server, source):
     server = new_server()
     first = _add(server, source, 0, lifetime="LOG")["observation_id"]
-    before = _sql(server, "SELECT COUNT(*) AS c FROM nodes")[0]["c"]
-    r = json.loads(server.engram_derive(payload_json=json.dumps({
+    call = {
         "claim": "A derived claim about the quarry.", "supporting_ids": first,
-        "logic_chain": "It follows.", "reasoning_type": "deductive_modus_ponens",
-        "lifetime": "LOG"})))
-    assert "lifetime" in r.get("error", ""), r
-    assert _sql(server, "SELECT COUNT(*) AS c FROM nodes")[0]["c"] == before
+        "logical_chain": "It follows from the survey.",
+        "reasoning_type": "deductive_modus_ponens",
+    }
+
+    def derive(payload):
+        return json.loads(server.engram_derive(payload_json=json.dumps(payload)))
+
+    def nodes():
+        return _sql(server, "SELECT COUNT(*) AS c FROM nodes")[0]["c"]
+
+    before = nodes()
+    r = derive({**call, "lifetime": "LOG"})
+    assert r.get("error", "").startswith("Unknown fields in payload_json: ['lifetime']."), r
+    assert nodes() == before
+    # The same call without the field is accepted, so the field alone refused it.
+    accepted = derive(call)
+    assert "error" not in accepted, accepted
+    assert nodes() == before + 1
 
 
 # -- 13: the value survives -------------------------------------------------
