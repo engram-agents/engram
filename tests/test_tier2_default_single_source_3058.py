@@ -9,10 +9,7 @@ Contract (stated by the spec, written before the implementation):
   T2  no ``.py``/``.json``/``.js``/``.example`` under src/engram carries a numeric
       default of the key, in the shapes ``.get("tier2_max_nodes", <digits>)``,
       ``"tier2_max_nodes": <digits>`` or ``TIER2_MAX = <digits>``, except the
-      sandbox literal (exempt, by file AND enclosing function) and the three parity
-      files (viz config.py, config.json.example, graph.js), each of which must EQUAL
-      DEFAULT_TIER2_MAX_NODES.
-  T4  the viz literal equals ``engram_core.DEFAULT_TIER2_MAX_NODES``.
+      parity file config.json.example, which must EQUAL DEFAULT_TIER2_MAX_NODES.
 """
 
 from __future__ import annotations
@@ -111,15 +108,9 @@ _SHAPES = (
     re.compile(r"""^\s*(?:(?:let|var|const)\s+)?TIER2_MAX\s*=\s*(\d+)"""),  # JS statement `[let] TIER2_MAX = N`
 )
 _SUFFIXES = {".py", ".json", ".js", ".example"}
-# Exempt: (relative path, enclosing function name) -- by function name, never by line.
-_EXEMPT = {
-    ("engram_core.py", "_sandbox"),   # the sandbox keeps its own literal (see its comment)
-}
 # Parity: each file's literal must EQUAL DEFAULT_TIER2_MAX_NODES.
 _PARITY = (
-    "viz/data/config.py",
     "templates/config.json.example",
-    "viz/static/graph.js",
 )
 
 
@@ -160,29 +151,24 @@ def _numeric_default_hits(root=None):
 
 
 def _classify(hits):
-    exempt, parity, stray = [], [], []
+    parity, stray = [], []
     for h in hits:
-        rel, _, fn, _ = h
-        if (rel, fn) in _EXEMPT:
-            exempt.append(h)
-        elif rel in _PARITY:
+        if h[0] in _PARITY:
             parity.append(h)
         else:
             stray.append(h)
-    return exempt, parity, stray
+    return parity, stray
 
 
 def test_t2_no_stray_numeric_default_literals():
-    _, _, stray = _classify(_numeric_default_hits())
+    _, stray = _classify(_numeric_default_hits())
     assert not stray, "numeric tier2_max_nodes default(s) outside the constant:\n" + \
         "\n".join(f"  {f}:{l} (in {fn}) = {v}" for f, l, fn, v in stray)
 
 
 def test_t2_scan_discriminates():
-    """The scanner does see the allowlisted sandbox literal and each parity file."""
-    hits = _numeric_default_hits()
-    exempt, parity, _ = _classify(hits)
-    assert ("engram_core.py", "_sandbox") in {(f, fn) for f, _, fn, _ in exempt}, exempt
+    """The scanner does see each parity file, and each shape."""
+    parity, _ = _classify(_numeric_default_hits())
     assert {f for f, _, _, _ in parity} == set(_PARITY), parity
     assert _SHAPES[0].search('x = mem.get("tier2_max_nodes", 1000)')
     assert _SHAPES[1].search('{"tier2_max_nodes": 2000}')
@@ -195,19 +181,19 @@ def test_t2_scan_discriminates():
 
 def test_t2_planted_json_shape_is_caught(tmp_path):
     (tmp_path / "planted.json").write_text('{"memory": {"tier2_max_nodes": 500}}\n')
-    _, _, stray = _classify(_numeric_default_hits(tmp_path))
+    _, stray = _classify(_numeric_default_hits(tmp_path))
     assert stray == [("planted.json", 1, None, 500)], stray
 
 
 def test_t2_planted_js_shape_is_caught(tmp_path):
     (tmp_path / "planted.js").write_text("// x\nlet TIER2_MAX = 500;\n")
-    _, _, stray = _classify(_numeric_default_hits(tmp_path))
+    _, stray = _classify(_numeric_default_hits(tmp_path))
     assert stray == [("planted.js", 2, None, 500)], stray
 
 
 def test_t2_planted_example_shape_is_caught(tmp_path):
     (tmp_path / "planted.json.example").write_text('{\n  "tier2_max_nodes": 500\n}\n')
-    _, _, stray = _classify(_numeric_default_hits(tmp_path))
+    _, stray = _classify(_numeric_default_hits(tmp_path))
     assert stray == [("planted.json.example", 2, None, 500)], stray
 
 
@@ -220,20 +206,3 @@ def test_t2_parity_file_equals_constant(rel):
     assert values[0] == core.DEFAULT_TIER2_MAX_NODES, (
         f"{rel}: tier2 default literal is {values[0]}, "
         f"DEFAULT_TIER2_MAX_NODES is {core.DEFAULT_TIER2_MAX_NODES}")
-
-
-# ---------------------------------------------------------------------------
-# T4
-# ---------------------------------------------------------------------------
-
-def test_t4_viz_default_matches_core_constant(tmp_path):
-    core, _ = _fresh()
-    from viz import agents as viz_agents
-    from viz.data import config as viz_config_data
-    saved = viz_agents.AGENTS
-    try:
-        viz_agents.AGENTS = {}
-        cfg = viz_config_data._resolve_agent_config("nonexistent")
-    finally:
-        viz_agents.AGENTS = saved
-    assert cfg["tier2_max_nodes"] == core.DEFAULT_TIER2_MAX_NODES
