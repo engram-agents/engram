@@ -174,6 +174,11 @@ def _derive_impl(
         })
     if warrant and not isinstance(warrant, str):
         return json.dumps({"error": f"warrant must be a string, got {type(warrant).__name__}"})
+    # Refused before the store is opened: unchecked, the node is written and the call then fails (#5520).
+    if not isinstance(claim, str) or not claim.strip():
+        return json.dumps({"error": "claim is required and cannot be empty."})
+    if not isinstance(logical_chain, str):
+        return json.dumps({"error": f"logical_chain must be a string, got {type(logical_chain).__name__}"})
 
     _recall_summary, _recall_keywords, _needs_tightening, _summary_missing, _recall_error = (
         core._validate_recall_fields(recall_summary, recall_keywords)
@@ -195,6 +200,10 @@ def _derive_impl(
     ids = [s.strip() for s in core._as_csv(supporting_ids).split(",") if s.strip()]
     if not ids:
         return json.dumps({"error": "At least one supporting node ID is required."})
+    repeated = list(dict.fromkeys(s for s in ids if ids.count(s) > 1))
+    if repeated:  # one edge per premise: a second one breaks the edges UNIQUE constraint and raises
+        return json.dumps({"error": f"supporting_ids names the same node more than once: {', '.join(repeated)}. "
+                                    "Give each supporting node once."})
     ctx = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
 
     conn = core._get_db()
