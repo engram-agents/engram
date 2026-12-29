@@ -20,14 +20,19 @@ Anti-patterns guarded:
     config.json mode == 'multi' — baton is symmetric for any agent once a
     forum is configured, regardless of host topology.)
   - No LLM calls, no DB — one forum API call (+ optional gh calls) only.
-    Per-gh-call timeout 4s; worst case one gh call per in-court baton on a
-    full cache miss (N_batons calls). The 30s-TTL status cache makes the
-    steady-state cost ~0 — most prompts hit cache and call gh zero times.
+    The harness kills the hook at its registered timeout and discards the
+    output, so the whole run has one budget of 3.5s, counted from import.
+    Uncached anchors are fetched concurrently (8 at a time, each once) on
+    daemon threads; each gh or baton call gets min(4s, time left). A status
+    that was not refreshed is marked " · not refreshed", or reads "status not
+    fetched in time" when nothing is cached. What was fetched is saved before
+    the auto-archive pass, which stops when the time is used up. Most prompts
+    hit the 30s-TTL status cache and call gh zero times.
   - Missing/malformed project files are silently skipped (hook must
     not crash on corrupted state).
-  - gh absent / auth failure / timeout: degrades gracefully to today's
-    behavior (turn_reason only). The live-status block is wrapped in
-    try/except so it can NEVER crash the hook.
+  - gh absent or auth failure: degrades gracefully to turn_reason only (or
+    to the cached status, marked as not refreshed). The live-status block is
+    wrapped in try/except so it can NEVER crash the hook.
 
 Part of the baton turn-state system (PR baton). Mirrors the structure
 of engram-inter-agent-prompt-hook.py.
@@ -38,14 +43,19 @@ CLI:          tools/baton.py
 
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+
+# The total time budget of one run is counted from here.
+_START = time.monotonic()
 
 # Pure-API (UCS invariant): this hook reads coordination state ONLY via the
 # forum HTTP API — no local-filesystem fallback. forum_api ships in tools/.
@@ -120,6 +130,19 @@ _CACHE_TTL = 30
 
 # Per-gh-call timeout in seconds — quick-fail so the hook stays fast
 _GH_TIMEOUT = 4
+
+# Total seconds for one run; stays at least 1s under the registered hook timeout.
+_TOTAL_BUDGET = 3.5
+# Extra wait for calls that end exactly at the deadline, so their gh child is killed.
+_COLLECT_GRACE = 0.1
+# A call ending this close to the deadline, or later, did not arrive in time.
+_LATE_MARGIN = 0.05
+_MAX_CONCURRENT_FETCHES = 8
+
+# The hook's own text about a status that was not refreshed. Added at render time,
+# outside the sanitising and the length cap of the status itself.
+_STALE_MARKER = " · not refreshed"
+_NOT_IN_TIME_TEXT = "status not fetched in time"
 
 # #3568 F1: the GitHub owner of a project anchor comes from the anchor itself
 # (project/<owner>/<N>), else from $BATON_GH_OWNER if set and non-empty, else there is
@@ -403,6 +426,19 @@ def _cache_set(cache: dict, anchor: str, render: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Time budget
+# ---------------------------------------------------------------------------
+
+def _deadline() -> float:
+    """The time.monotonic() value at which this run's budget ends."""
+    return _START + _TOTAL_BUDGET
+
+
+def _time_left() -> float:
+    return _deadline() - time.monotonic()
+
+
+# ---------------------------------------------------------------------------
 # Live GitHub status fetch
 # ---------------------------------------------------------------------------
 
@@ -428,11 +464,14 @@ def _fetch_pr_status(pr_num: str, repo: Optional[str] = None) -> Optional[str]:
     if repo:
         cmd += ["--repo", repo]
     try:
+        limit = min(_GH_TIMEOUT, _time_left())
+        if limit <= 0:
+            return None
         result = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            timeout=_GH_TIMEOUT,
+            timeout=limit,
         )
         if result.returncode != 0:
             return None
@@ -467,6 +506,9 @@ def _fetch_project_status(project_num: str, owner: str) -> Optional[str]:
     Returns strings like ``"2 Done · 1 In Progress · 2 Blocked"``.
     """
     try:
+        limit = min(_GH_TIMEOUT, _time_left())
+        if limit <= 0:
+            return None
         result = subprocess.run(
             [
                 "gh", "project", "item-list", project_num,
@@ -475,7 +517,7 @@ def _fetch_project_status(project_num: str, owner: str) -> Optional[str]:
             ],
             capture_output=True,
             text=True,
-            timeout=_GH_TIMEOUT,
+            timeout=limit,
         )
         if result.returncode != 0:
             return None
@@ -571,6 +613,96 @@ def _get_live_status(anchor: str, cache: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Concurrent status fetch
+# ---------------------------------------------------------------------------
+
+def _needs_fetch(anchor: str, cache: dict) -> bool:
+    """True when _get_live_status would call gh for this anchor."""
+    try:
+        if _cache_get(cache, anchor) is not None:
+            return False
+        if anchor.startswith("pr/"):
+            return _parse_pr_anchor(anchor) is not None
+        parsed = _parse_project_anchor(anchor)
+        if parsed is None:
+            return False
+        return bool(parsed[0] or os.environ.get("BATON_GH_OWNER", "").strip())
+    except Exception:
+        return False  # a malformed cache entry: _get_live_status degrades it
+
+
+def _fetch_worker(jobs: "queue.Queue", results: "queue.Queue") -> None:
+    """Fetch anchors from `jobs` until none or no time is left.
+
+    Works only on a private one-entry cache and only returns results: the
+    shared cache belongs to the main thread, which may have stopped listening.
+    """
+    while _time_left() > 0:
+        try:
+            anchor, private = jobs.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            render = _get_live_status(anchor, private)
+        except Exception:
+            render = ""
+        late = _time_left() <= _LATE_MARGIN
+        results.put((anchor, render, private.get(anchor), late))
+
+
+def _fetch_statuses(anchors: list, cache: dict) -> dict:
+    """Return {anchor: (render, stale)} for the in-court anchors.
+
+    A render of None means the status did not arrive in time and nothing is
+    cached. Entries that were really re-fetched are merged into `cache`; a stale
+    entry is left as it was. Anchors that need no gh call are answered inline.
+    """
+    statuses: dict = {}
+    pending: dict = {}  # anchor -> the cache entry as it was, or None
+    jobs: "queue.Queue" = queue.Queue()
+    results: "queue.Queue" = queue.Queue()
+    for anchor in dict.fromkeys(anchors):
+        if not _needs_fetch(anchor, cache):
+            statuses[anchor] = (_get_live_status(anchor, cache), False)
+            continue
+        entry = cache.get(anchor)
+        pending[anchor] = entry
+        jobs.put((anchor, {anchor: dict(entry)} if isinstance(entry, dict) else {}))
+
+    # Daemon threads: a worker stuck in a call must not keep the process alive.
+    try:
+        for _ in range(min(_MAX_CONCURRENT_FETCHES, len(pending))):
+            threading.Thread(
+                target=_fetch_worker, args=(jobs, results), daemon=True
+            ).start()
+    except RuntimeError:
+        pass  # no more threads: what no worker takes reads as not in time
+
+    arrived: dict = {}
+    while len(arrived) < len(pending):
+        wait = _deadline() + _COLLECT_GRACE - time.monotonic()
+        try:
+            anchor, render, new_entry, late = results.get(timeout=max(wait, 0))
+        except queue.Empty:
+            break
+        arrived[anchor] = (render, new_entry, late)
+
+    for anchor, entry in pending.items():
+        old = entry.get("render", "") if isinstance(entry, dict) else ""
+        if anchor in arrived:
+            render, new_entry, late = arrived[anchor]
+            if new_entry is not None and new_entry != entry:
+                cache[anchor] = new_entry
+                statuses[anchor] = (render, False)
+                continue
+            if not (late and render in ("", old)):
+                statuses[anchor] = (render, bool(old) and render == old)
+                continue
+        statuses[anchor] = (old, True) if old else (None, False)
+    return statuses
+
+
+# ---------------------------------------------------------------------------
 # Forum API (pure-API coordination reads — UCS invariant)
 # ---------------------------------------------------------------------------
 
@@ -654,7 +786,9 @@ def _my_batons(projects: list, agent_name: str) -> list:
 # Auto-archive pass
 # ---------------------------------------------------------------------------
 
-def _auto_archive_merged_pr_batons(projects: list, cache: dict) -> None:
+def _auto_archive_merged_pr_batons(
+    projects: list, cache: dict, deadline: Optional[float] = None
+) -> None:
     """Scan ALL open PR-batons and close any whose cached GitHub status is terminal.
 
     Handles two terminal GitHub PR states:
@@ -671,6 +805,11 @@ def _auto_archive_merged_pr_batons(projects: list, cache: dict) -> None:
 
     Instrumentation: every outcome (success, failure, skip) is written to
     stderr (the hook log channel).  Stdout is reserved for prompt context.
+
+    ``deadline`` is a time.monotonic() value. Each close gets
+    min(_GH_TIMEOUT, time left); with no time left nothing more is closed, one
+    stderr line counts the batons left for a later prompt. None means no
+    deadline: every close gets _GH_TIMEOUT.
 
     Cache-only mode: this function skips any PR-baton whose anchor is not
     already present in the 30s-TTL cache.  With 430+ baton files, making a
@@ -714,6 +853,7 @@ def _auto_archive_merged_pr_batons(projects: list, cache: dict) -> None:
         return
 
     skipped_bare = 0  # #1918: batons with an unqualified pr/<N> anchor
+    out_of_time = 0  # terminal batons left because the budget ran out
 
     for p in projects:
         # Skip already-closed batons (idempotency gate). The fetched list is
@@ -768,13 +908,20 @@ def _auto_archive_merged_pr_batons(projects: list, cache: dict) -> None:
             continue
 
         # Live PR is terminal — close the baton
+        limit = _GH_TIMEOUT
+        if deadline is not None:
+            limit = min(_GH_TIMEOUT, deadline - time.monotonic())
+            if limit <= 0:
+                out_of_time += 1
+                continue
+
         pid = project_id
         try:
             result = subprocess.run(
                 [_baton_which, "close", pid, "--status", close_status],
                 capture_output=True,
                 text=True,
-                timeout=_GH_TIMEOUT,
+                timeout=limit,
             )
             if result.returncode != 0:
                 stderr_snippet = (result.stderr or "")[:200]
@@ -793,6 +940,13 @@ def _auto_archive_merged_pr_batons(projects: list, cache: dict) -> None:
                 f"baton auto-archive: close {pid} raised: {e!r}",
                 file=sys.stderr,
             )
+
+    if out_of_time:
+        print(
+            f"baton auto-archive: out of time budget; {out_of_time} terminal "
+            f"baton(s) left for a later prompt",
+            file=sys.stderr,
+        )
 
     # #1918: ONE counted line per run for the batons refused above.
     if skipped_bare:
@@ -936,6 +1090,15 @@ def main() -> None:
         # one framed data block. The count header above and the decision prompt
         # below are this hook's own text and stay OUTSIDE it.
         data_lines: list = []
+        statuses: dict = {}
+        if gh_ok:
+            try:
+                statuses = _fetch_statuses(
+                    [b["github_anchor"] for b in my_batons if b["github_anchor"]],
+                    cache,
+                )
+            except Exception:
+                statuses = {}
         for b in my_batons:
             pid = _forum_field(b["project_id"], 80)
             turn_since = b["turn_since"]
@@ -955,13 +1118,16 @@ def main() -> None:
 
             # Live GitHub status clause (best-effort; never blocks or raises)
             live_clause = ""
-            if gh_ok and github_anchor:
+            if github_anchor in statuses:
                 try:
-                    live_status = _get_live_status(github_anchor, cache)
-                    if live_status:
+                    live_status, stale = statuses[github_anchor]
+                    if live_status is None:
+                        live_clause = f" [{_NOT_IN_TIME_TEXT}]"
+                    elif live_status:
                         shown = (live_status if live_status in _FIXED_NOTICES
                                  else _forum_field(live_status, 80))
-                        live_clause = f" [{shown}]"
+                        marker = _STALE_MARKER if stale else ""
+                        live_clause = f" [{shown}{marker}]"
                 except Exception:
                     pass
 
@@ -988,6 +1154,13 @@ def main() -> None:
         context = "\n".join(lines)
         _emit_context(context)
 
+    # ── Persist what was fetched, before the archive pass can use up the time ──
+    if gh_ok and cache:
+        try:
+            _save_cache(cache)
+        except Exception:
+            pass
+
     # ── Auto-archive pass: runs even when my_batons is empty ─────────────────
     # Terminal PR-batons (MERGED or CLOSED) may have any turn value, so they
     # are not reliably caught by the in-court scan above.  This second scan
@@ -995,17 +1168,7 @@ def main() -> None:
     # GitHub status is a terminal state (MERGED → "merged"; CLOSED → "cancelled").
     # Guard: skip when gh is unavailable (no live status reachable anyway).
     if gh_ok:
-        _auto_archive_merged_pr_batons(projects, cache)
-
-    # ── Persist cache after auto-archive pass ────────────────────────────────
-    # Single save here, after both the in-court rendering pass and the
-    # auto-archive pass have completed.  Covers archive-pass cache additions
-    # on both the in-court and zero-in-court paths.
-    if gh_ok and cache:
-        try:
-            _save_cache(cache)
-        except Exception:
-            pass
+        _auto_archive_merged_pr_batons(projects, cache, deadline=_deadline())
 
 
 if __name__ == "__main__":
