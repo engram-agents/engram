@@ -1323,6 +1323,13 @@ def _evidence_url_error(url: str, source_repo: str = "", repo_path: str = "") ->
     return None
 
 
+def _roll_back_own(conn) -> None:
+    """Roll back this call's transaction. On a connection the owner lent, the owner rolls back
+    (its `rollback()` raises): the caller's refusal must still be the answer."""
+    with contextlib.suppress(core.LentConnectionRollback):
+        conn.rollback()
+
+
 def _evidence_reuse_reply(evidence_id: str, yellow_warning: Optional[str]) -> dict:
     """The reply for a url that already has an evidence row."""
     reuse = {
@@ -1523,7 +1530,7 @@ def _add_evidence_impl(
         node_id, created, _emb_outcome = _insert_evidence_row(conn, plan)
         if not created:
             # Another writer added this url after the plan's look-up: reuse its row.
-            conn.rollback()
+            _roll_back_own(conn)
             return json.dumps(_evidence_reuse_reply(node_id, plan["yellow_card_warning"]))
         conn.commit()
 
@@ -2225,6 +2232,7 @@ def _add_observation_impl(
             # No row to read: on this path ev_url is the url, byte for byte, and
             # a new row's metadata is empty. The row is read again after the
             # insert (it may be a row another writer added in the meantime).
+            # Do not read `ev` before that.
             ev = None
             ev_url = url
         else:
@@ -2323,7 +2331,7 @@ def _add_observation_impl(
             try:
                 evidence_id, _evidence_created, _ev_emb_outcome = _insert_evidence_row(conn, _ev_plan)
             except core.PreparedVectorRefused as refused:
-                conn.rollback()
+                _roll_back_own(conn)
                 return json.dumps({"error": f"nothing was written: {refused.detail}"})
             # The row that is really there (this call's, or one another writer
             # added after the plan's look-up) decides what is merged below.
@@ -2440,7 +2448,7 @@ def _add_observation_impl(
             with core.prepared_embedding(_obs_block):
                 _emb_outcome = core._stamp_new_node(conn, node_id, confidence=confidence, surprise=0.0)
         except core.PreparedVectorRefused as refused:
-            conn.rollback()
+            _roll_back_own(conn)
             return json.dumps({"error": f"nothing was written: {refused.detail}"})
 
         result = {

@@ -48,6 +48,13 @@ INTERP = "Reads as a rise in the quantity."
 _WRITE_VERBS = ("BEGIN", "INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER")
 
 
+# accents, CJK, and characters outside the basic plane
+FANCY = {"title": "Caf\u00e9 \u5b9e\u8df5\u51fa\u771f\u77e5 \U0001f331",
+         "claim": "The caf\u00e9 page says \u5b9e\u8df5\u51fa\u771f\u77e5 grew \U0001f331 by nine percent.",
+         "recall_summary": "Caf\u00e9 \u5b9e\u8df5 \U0001f331",
+         "recall_keywords": ["caf\u00e9", "\u5b9e\u8df5", "\U0001f331"]}
+
+
 def _nid(prefix: str, number: int) -> str:
     return f"{prefix}_{number:04d}"
 
@@ -233,6 +240,9 @@ class Env:
         cfg["embedding"] = {"model": "another-embedding-model"}
         self.core.CONFIG_PATH.write_text(json.dumps(cfg))
 
+    def restore_flag(self):
+        return [tuple(r) for r in self.query("SELECT * FROM embedding_restore_state")]
+
     # --- calls ------------------------------------------------------------
     def payload(self, **over):
         p = dict(url=URL, title=TITLE, quoted_text=QUOTE, interpretation=INTERP,
@@ -261,6 +271,7 @@ def env(tmp_path, monkeypatch):
     core._get_db().close()  # create the store outside any recording
     e = Env(server, core, obs, Rec(), monkeypatch, tmp_path)
     e.arm_dns()
+    e.arm_embedder()  # never the real model: a cell that needs another behaviour arms its own
     return e
 
 
@@ -331,6 +342,16 @@ def test_vector_texts_are_the_stored_rows_texts_after_normalising_keywords(env):
     ev = env.node(r["evidence_id"])
     assert ev["source_title"] == TITLE
     assert json.loads(ev["embedding"]) == _vec(TITLE)
+
+
+def test_non_ascii_texts_are_the_stored_rows_texts_control(env):
+    env.arm_embedder()
+    r = env.observe(**FANCY)
+    assert r.get("status") == "created", r
+    assert "embedding_failure" not in r and "evidence_embedding_failure" not in r
+    assert json.loads(env.node(r["evidence_id"])["embedding"]) == _vec(FANCY["title"])
+    expected = f"{FANCY['claim']}\n{FANCY['recall_summary']} {' '.join(FANCY['recall_keywords'])}"
+    assert json.loads(env.node(r["observation_id"])["embedding"]) == _vec(expected)
 
 
 # ---------------------------------------------------------------------------
@@ -414,6 +435,19 @@ def test_no_embedder_call_between_the_first_write_and_the_commit(env):
     first_write = env.rec.first_write()
     assert env.rec.index_of("embed", lambda e: e[1] == TITLE) < first_write
     assert env.rec.index_of("embed", lambda e: e[1].startswith(CLAIM)) < first_write
+
+
+def test_no_embedder_call_inside_the_write_window_for_a_known_url(env):
+    first = env.observe()
+    assert first.get("status") == "created", first
+    env.arm_embedder()
+    env.arm_trace()
+    env.rec.events.clear()
+    second = env.observe(claim="Another claim about the same page content here.")
+    assert second.get("status") == "created" and second["evidence_id"] == first["evidence_id"], second
+    assert env.rec.index_of("embed") is not None, "the stub was really used"
+    assert env.rec.first_write() is not None
+    assert env.rec.embeds_inside_a_write_window() == []
 
 
 def test_reused_evidence_prepares_no_evidence_vector(env):
@@ -504,11 +538,57 @@ def test_evidence_vector_failure_has_its_own_key(env):
     assert env.node(r["observation_id"])["embedding"] is not None
 
 
+def test_evidence_vector_fails_then_the_observation_is_refused_leaves_nothing(env):
+    """The restore flag is written in the SHARED transaction. A flag helper that commits would
+    leave the evidence row, the flag and the used ids behind."""
+    env.arm_embedder(fail_for=lambda text: text == TITLE)
+    env.add_trigger_refusing_observations()
+    before = (env.sequences(), env.history_count(), env.restore_flag())
+    with pytest.raises(sqlite3.IntegrityError, match="boom"):
+        env.observe_impl()
+    assert env.evidence_rows() == []
+    assert (env.sequences(), env.history_count(), env.restore_flag()) == before
+
+
+def test_a_refusal_survives_a_lent_connection_that_refuses_rollback(env):
+    """The owner rolls a lent connection back itself; any other rollback error still shows."""
+    class Lent:
+        error = env.core.LentConnectionRollback("the owner rolls back")
+
+        def rollback(self):
+            raise self.error
+
+    lent = Lent()
+    env.obs._roll_back_own(lent)
+    lent.error = sqlite3.OperationalError("disk")
+    with pytest.raises(sqlite3.OperationalError):
+        env.obs._roll_back_own(lent)
+
+
+def test_embedder_unavailable_writes_both_rows_without_a_failure_control(env):
+    env.mp.setattr(env.core._embedder, "is_available", lambda: False)
+    before = env.restore_flag()
+    r = env.observe()
+    assert r.get("status") == "created", r
+    assert "embedding_failure" not in r and "evidence_embedding_failure" not in r
+    assert env.node(r["evidence_id"])["embedding"] is None
+    assert env.node(r["observation_id"])["embedding"] is None
+    assert env.restore_flag() == before
+
+
+def test_an_empty_vector_keeps_its_detail_text_control(env):
+    env.arm_embedder()
+    env.mp.setattr(env.core._embedder, "embed", lambda text, model: None)
+    r = env.observe()
+    assert r.get("status") == "created", r
+    assert r["embedding_failure"]["detail"] == "embed() returned empty/None"
+
+
 # ---------------------------------------------------------------------------
 # 8. a row with the same url added by ANOTHER connection after the first look-up
 # ---------------------------------------------------------------------------
 
-def _add_row_from_another_connection(env, ev_id):
+def _add_row_from_another_connection(env, ev_id, metadata='{"evidence_type": "web_page"}'):
     def on_dns(_host):
         conn = sqlite3.connect(str(env.core.DB_PATH))
         try:
@@ -516,7 +596,7 @@ def _add_row_from_another_connection(env, ev_id):
                 "INSERT INTO nodes (id, type, created_at, source_url, source_title, source_domain, metadata) "
                 "VALUES (?, 'evidence', ?, ?, ?, ?, ?)",
                 (ev_id, "2026-01-01T00:00:00Z", URL, "Other writer title", "one-txn.example.org",
-                 json.dumps({"evidence_type": "web_page"})))
+                 metadata))
             conn.commit()
         finally:
             conn.close()
@@ -541,6 +621,16 @@ def test_same_url_added_concurrently_is_reused_not_duplicated(env):
     assert env.node(ev_id)["embedding"] is None, "the prepared evidence vector is stored nowhere"
     assert env.query("SELECT count(*) AS n FROM nodes WHERE type = 'evidence' AND embedding IS NOT NULL")[0]["n"] == 0
     assert env.sequences().get("ev") == before_seq.get("ev"), "no evidence id was used"
+
+
+def test_metadata_lands_on_a_concurrently_added_row_that_has_none(env):
+    ev_id = _nid("ev", 900)
+    env.arm_dns(on_dns=_add_row_from_another_connection(env, ev_id, metadata=None))
+    r = env.observe_impl(evidence_type="pdf", original_url="https://one-txn.example.org/first")
+    assert r.get("status") == "created" and r["evidence_id"] == ev_id, r
+    assert "evidence_type_conflict" not in r
+    meta = json.loads(env.node(ev_id)["metadata"])
+    assert meta["evidence_type"] == "pdf" and meta["original_url"] == "https://one-txn.example.org/first"
 
 
 def test_add_evidence_alone_reuses_a_concurrently_added_row(env):
