@@ -880,3 +880,71 @@ def test_two_checkpoints_that_enter_together_start_one_snapshot(env, gate):
     assert _wait_for(env.jobs), "the one step never queued its job"
     time.sleep(0.2)
     assert len(env.jobs()) == 1
+
+
+# ---------------------------------------------------------------------------
+# A failed commit phase is said; no WAL RESTART on a store marked degraded
+# ---------------------------------------------------------------------------
+
+
+def test_failed_commit_phase_is_in_the_reply_and_in_the_record_the_skill_reads(env):
+    env.use_async_path()
+
+    def full(*args, **kwargs):
+        raise OSError("queue write failed")
+
+    env.monkeypatch.setattr(env.worker, "enqueue_job", full)
+    reply = env.nap()
+    assert "queue write failed" in reply["version_control"]["commit_error"]
+    record = _record(env)
+    assert "queue write failed" in record.get("commit_error", ""), f"the record drops it: {record}"
+    assert record["backup_ok"] is True, "the capture is on disk: the verdict does not change"
+
+
+def test_record_of_a_good_commit_phase_has_no_commit_error(env):
+    env.use_async_path()
+    env.nap()
+    assert "commit_error" not in _record(env)
+
+
+def test_nap_skill_prints_commit_error_even_when_the_backup_is_ok():
+    skill = (SRC / "skills" / "claude" / "engram-nap" / "SKILL.md").read_text(encoding="utf-8")
+    verdict = next(p for p in skill.split("\n\n") if "read the backup verdict" in p)
+    assert "`commit_error`" in verdict
+    assert "Whatever `backup_ok` says" in verdict
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["healthy-control", "marked-during-capture"])
+@pytest.mark.parametrize("path", ["async", "sync"])
+def test_no_wal_restart_once_the_store_is_marked_degraded(env, path, marked):
+    import engram_backup
+    import engram_walguard
+
+    if path == "async":
+        env.use_async_path()
+        module, seam = env.worker, "write_durable_snapshot"
+    else:
+        env.use_sync_path()
+        module, seam = engram_backup, "dump_stripped"
+    real_capture, captures = getattr(module, seam), []
+
+    def capture(*args, **kwargs):
+        result = real_capture(*args, **kwargs)
+        captures.append(1)
+        if marked:
+            engram_walguard.write_degraded_marker(env.home, {"reason": "appeared during the capture"})
+        return result
+
+    env.monkeypatch.setattr(module, seam, capture)
+    real_get_db, statements = env.core._get_db, []
+
+    def traced(*args, **kwargs):
+        conn = real_get_db(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    env.monkeypatch.setattr(env.core, "_get_db", traced)
+    env.nap()
+    assert captures, "the capture never ran"
+    restarts = [s for s in statements if "wal_checkpoint(RESTART)" in s]
+    assert len(restarts) == (0 if marked else 1), restarts
