@@ -104,6 +104,40 @@ def test_non_string_logical_chain_is_refused_and_writes_nothing(env, monkeypatch
                     f"logical_chain must be a string, got {type_name}")
 
 
+@pytest.mark.parametrize(
+    "shape,repeated",
+    [("{a},{a}", "a"), ("{a}, {a} ", "a"), ("{a},{b},{a}", "a"), ("{b},{a},{b},{a},{b}", "ba")],
+    ids=["twice", "spaced", "apart", "two-repeated"],
+)
+def test_repeated_premise_is_refused_and_writes_nothing(env, monkeypatch, shape, repeated):
+    server, core, premises, events = env
+    a, b = premises.split(",")
+    named = ", ".join({"a": a, "b": b}[k] for k in repeated)
+    _assert_refused(
+        (server, core, shape.format(a=a, b=b), events), monkeypatch,
+        "A and B give C.", "A and B give C.",
+        f"supporting_ids names the same node more than once: {named}. Give each supporting node once.",
+    )
+
+
+def test_context_id_given_twice_still_creates_one_edge(env):
+    server, core, premises, _events = env
+    a, b = premises.split(",")
+    payload = json.loads(_payload(a, "A gives C.", "A, therefore C."))
+    payload["context_ids"] = f"{b},{b}"
+    reply = json.loads(server.engram_derive(payload_json=json.dumps(payload)))
+    assert reply.get("status") == "created", reply
+    conn = core._get_db()
+    try:
+        edges = conn.execute(
+            "SELECT target_id FROM edges WHERE source_id = ? AND relation = 'about'",
+            (reply["derivation_id"],),
+        ).fetchall()
+    finally:
+        conn.close()
+    assert [e["target_id"] for e in edges] == [b]
+
+
 @pytest.mark.parametrize("chain", ["", _OMIT], ids=["empty", "missing"])
 def test_empty_or_missing_logical_chain_still_creates(env, chain):
     server, core, premises, events = env
