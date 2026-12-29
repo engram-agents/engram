@@ -377,8 +377,8 @@ def _same_source_ids(monkeypatch):
     return [r["evidence_id"] for r in full["same_source_review"]], [r["evidence_id"] for r in shown]
 
 
-OLD_SOURCES = [f"ev_{i:04d}" for i in range(12)]
-RECENT_SOURCES = ["ev_0100", "ev_0101", "ev_0102", "ev_0103", "ev_0104"]  # later ids than every old one
+OLD_SOURCES = [f"src_{i:04d}" for i in range(12)]
+RECENT_SOURCES = ["src_0100", "src_0101", "src_0102", "src_0103", "src_0104"]  # later ids than every old one
 
 
 def _sources_over_the_limit(recent_importances):
@@ -412,15 +412,15 @@ def test_t8_over_the_limit_old_sources_stand_alone_when_no_recent_one_qualifies(
 
 
 # Recorded from the code before the change: plain string order, whatever the length of the id.
-PINNED_SOURCE_ORDER = ["Ev_3", "ev_0001", "ev_009", "ev_10", "ev_100", "ev_1000", "ev_11", "ev_2",
-                       "ev_9", "ev_99999", "ev_a"]
+PINNED_SOURCE_ORDER = ["Src_3", "src_0001", "src_009", "src_10", "src_100", "src_1000", "src_11", "src_2",
+                       "src_9", "src_99999", "src_a"]
 
 
 def test_t8_under_the_limit_the_order_is_that_of_the_old_code(monkeypatch):
     core, _qry = _fresh(max_nodes=10000)
     conn = core._get_db()
-    inserted = ["ev_009", "ev_100", "ev_99999", "ev_1000", "ev_10", "ev_2", "Ev_3", "ev_9", "ev_11",
-                "ev_0001", "ev_a"]
+    inserted = ["src_009", "src_100", "src_99999", "src_1000", "src_10", "src_2", "Src_3", "src_9", "src_11",
+                "src_0001", "src_a"]
     for k, ev in enumerate(inserted):
         _source(core, conn, ev, 1.0 + k, 0.5 + k)
     conn.commit()
