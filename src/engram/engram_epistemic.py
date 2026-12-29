@@ -1247,6 +1247,8 @@ def _add_lesson_impl(
                 "error": f"Incident nodes must be claim-bearing. "
                          f"Cannot cite: {', '.join(wrong_type)}.",
             })
+        # One edge per incident. After the refusals, which name a repeated bad id as often as it was given.
+        ids = list(dict.fromkeys(ids))
 
         # `generalized_by` validation (#2753 epic WS1, D4) — STRICT,
         # fail-before-insert: unlike incident_ids/context_ids (which either

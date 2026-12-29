@@ -282,10 +282,10 @@ def _add_task_impl(
                 "SELECT id, claim, is_current FROM nodes WHERE id = ?", (goal_id,)
             ).fetchone()
             if not goal:
-                conn.rollback()
+                # No rollback() in these refusals: nothing is committed, so closing (direct) or the owner's
+                # abort (lent) discards the staged row and the id, and a lent connection refuses a rollback.
                 return json.dumps({"error": f"Goal '{goal_id}' not found."})
             if not goal["id"].startswith("gl_"):
-                conn.rollback()
                 return json.dumps({"error": f"'{goal_id}' is not a goal node."})
             if not goal["is_current"]:
                 non_current_goal_id = goal_id
@@ -312,7 +312,6 @@ def _add_task_impl(
                 "SELECT id, type, is_current, metadata FROM nodes WHERE id = ?", (parent_task_id,)
             ).fetchone()
             if not parent or parent["type"] != "task":
-                conn.rollback()
                 return json.dumps({"error": f"Parent task '{parent_task_id}' not found or not a task."})
             if not parent["is_current"]:
                 non_current_parent_task_id = parent_task_id

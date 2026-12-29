@@ -14482,7 +14482,8 @@ def _rebuild_incidents_cache() -> dict:
                FROM edges e
                JOIN nodes n ON n.id = e.target_id
                WHERE e.relation = 'exemplifies' AND n.type = 'lesson'
-                 AND n.is_current = 1"""
+                 AND n.is_current = 1
+               ORDER BY e.id"""
         ).fetchall()
 
         index: dict[str, dict] = {}
