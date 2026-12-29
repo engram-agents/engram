@@ -999,6 +999,9 @@ def _focus_ids(params: dict) -> list:
 # list twice over: a linked id given again fails its insert and is in NO list, a missing or not-current one is in its
 # list again. So the row holds one letter per POSITION, with a letter of its own for the dropped one ("d").
 _SUPPORT_LISTS = {"supporting_nodes": "l", "missing_supporting_ids": "m", "non_current_supporting_ids": "n"}
+_DROPPED = "d"
+#: The closed table of the stored letters, for the write and the read.
+_SUPPORT_LETTERS = frozenset(_SUPPORT_LISTS.values()) | {_DROPPED}
 #: The creating tools whose stored form holds position letters.
 CODED_CREATES = frozenset({"engram_add_cornerstone"})
 
@@ -1006,6 +1009,22 @@ CODED_CREATES = frozenset({"engram_add_cornerstone"})
 def _csv_ids(value) -> list:
     """An id field, split as the bodies split one."""
     return [s.strip() for s in core._as_csv(value).split(",") if s.strip()]
+
+
+def _checked_letters(codes) -> str:
+    """`codes` if it is a string of letters of the closed table; ValueError otherwise. The text holds no letter."""
+    if not isinstance(codes, str) or not _SUPPORT_LETTERS.issuperset(codes):
+        raise ValueError("engram_add_cornerstone: the stored letters are not a string of the known letters")
+    return codes
+
+
+def _rebuilt_support_lists(params: dict, codes) -> dict:
+    """The three supporting lists from the call's ids and the stored letters. Exactly one letter per id of the call:
+    anything else is refused, never rebuilt as far as it goes."""
+    ids = _csv_ids(params.get("supporting_ids"))
+    if len(_checked_letters(codes)) != len(ids):
+        raise ValueError("engram_add_cornerstone: the stored letters are not one for each id of the call")
+    return {key: _at(ids, codes, letter) for key, letter in _SUPPORT_LISTS.items()}
 
 
 def _supporting_codes(params: dict, reply: dict) -> str:
@@ -1021,7 +1040,7 @@ def _supporting_codes(params: dict, reply: dict) -> str:
             codes += "l"
             placed.add(node_id)
         else:
-            codes += "d"
+            codes += _DROPPED
     if any(_at(ids, codes, letter) != reply.get(key, []) for key, letter in _SUPPORT_LISTS.items()):
         raise ValueError("engram_add_cornerstone: the reply's id lists are not those of the call")
     return codes
@@ -1244,7 +1263,7 @@ def minimal_form(tool: str, reply: dict, indexes: "dict | None" = None) -> dict:
         else:
             form[key] = value
     if tool in CODED_CREATES:
-        form[_STORED_CODES_KEY] = indexes
+        form[_STORED_CODES_KEY] = _checked_letters(indexes)  # inside the write's transaction: nothing is stored
     return form
 
 
@@ -1422,8 +1441,7 @@ def render(tool: str, form: dict, params: dict, post_results: list, stored: dict
     if "context_nodes" in echoed:  # #5524: these come from the params, so the new node's own id is taken out again
         echoed["context_nodes"] = core._without_self_id(echoed["context_nodes"], form.get(CREATED_ID_KEYS[tool]))
     if tool in CODED_CREATES:
-        ids = _csv_ids(params.get("supporting_ids"))
-        echoed.update({key: _at(ids, form[_STORED_CODES_KEY], letter) for key, letter in _SUPPORT_LISTS.items()})
+        echoed.update(_rebuilt_support_lists(params, form.get(_STORED_CODES_KEY)))
     reply: dict = {}
     for key, value in form.items():
         if key == _STORED_CODES_KEY:

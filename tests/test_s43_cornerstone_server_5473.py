@@ -13,7 +13,7 @@ import threading
 import pytest
 
 from _owner_platform import requires_linux_owner
-from _s41_harness import (ABSENT, OpenSpy, asked_owner, cache_bytes, ledger_rows, normalised, query, served,
+from _s41_harness import (ABSENT, OpenSpy, asked_owner, cache_bytes, execute, ledger_rows, normalised, query, served,
                           store_rows, tool_writes)
 from _s43_harness import (BLOCK_EPOCH, BLOCK_SHA, BLOCK_SKIPPED, BLOCK_VECTOR, CITE_SENTENCE, CORNERSTONE, CS_ID,
                           CS_PAYLOADS, CS_REFUSALS, FLAG_KEY, PARAM_BLOCK, SEARCH_TOOL, all_utility, block_reward,
@@ -411,3 +411,41 @@ def test_c6_ids_as_a_list_and_as_text_give_one_reply_fresh_and_on_replay(env, mo
         assert normalised(fresh, home) == normalised(off, off_home)
         replies[kind] = normalised(fresh, home)
     assert replies["list"] == replies["text"], replies
+
+
+# --- what the agent sees when the stored letters are wrong -------------------------------------------------------
+
+
+def _says_committed_and_no_repeat(reply: str) -> None:
+    said = json.loads(reply)
+    assert said["status"] == "rejected" and said["reason"] == "committed_reply_unbuildable", said
+    assert "the write is already committed" in said["error"], said
+    assert f"{SEARCH_TOOL}, using the title text, before repeating" in said["remedy"], said
+    assert "a repeat creates a second one" in said["remedy"], said
+    assert "supporting" not in reply, said
+
+
+def test_a_replay_with_bad_stored_letters_tells_the_agent_the_write_is_committed(env, monkeypatch):
+    """Wrong build: a shortened list in a reply that reads as a success."""
+    env.embedder(monkeypatch)
+    with env.on() as o, env.pinned_request_id("cell-letters-server"):
+        env.embedder(monkeypatch)
+        assert json.loads(on_call(env, o, env.text(cs_full)))["status"] == "created"
+        [row] = ledger_rows(env.home, CORNERSTONE)
+        [column] = [c for c, v in row.items() if isinstance(v, str) and '"$ids"' in v]
+        assert '"$ids":"lmndlmnmd"' in row[column], row[column]
+        execute(env.home, f"UPDATE owner_write_ledger SET {column} = replace({column}, 'lmndlmnmd', 'lmndlmnm') "
+                          "WHERE method = ?", (CORNERSTONE,))
+        reply = on_call(env, o, env.text(cs_full))
+    _says_committed_and_no_repeat(reply)
+    assert len(cs_nodes(env)) == 1
+
+
+def test_a_fresh_answer_with_a_wrong_letter_count_tells_the_agent_the_write_is_committed(env, monkeypatch):
+    """The fresh answer is rendered from the stored form too. Wrong build: the count not checked there."""
+    env.embedder(monkeypatch)
+    monkeypatch.setattr(tool_writes(), "id_codes", lambda *a, **k: "l")
+    with env.on() as o:
+        reply = on_call(env, o, env.text(cs_full))
+    _says_committed_and_no_repeat(reply)
+    assert len(cs_nodes(env)) == 1

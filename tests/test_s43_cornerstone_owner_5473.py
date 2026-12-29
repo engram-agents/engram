@@ -544,3 +544,78 @@ def test_the_body_calls_nothing_outside_the_lent_connection(env, monkeypatch):
     assert answer["status"] == "ok", answer
     assert ran == [CORNERSTONE], ran
     assert violations == [], violations
+
+
+# --- the stored letters are checked (security read on #5473, comment 8202147445) --------------------------------
+
+LIST_KEYS = ("supporting_nodes", "missing_supporting_ids", "non_current_supporting_ids")
+#: (name, what the stored letters are changed into)
+BAD_LETTERS = [
+    ("one_too_few", lambda codes: codes[:-1]),
+    ("one_too_many", lambda codes: codes + "l"),
+    ("unknown_letter", lambda codes: "x" + codes[1:]),
+    ("a_list_of_the_letters", lambda codes: list(codes)),
+    ("a_number", lambda codes: 5),
+    ("null", lambda codes: None),
+    ("absent", None),
+]
+
+
+def _rewrite_row(env, change) -> str:
+    """Change the stored form of the one cornerstone row in the store. Returns the letters it held."""
+    [row] = ledger_rows(env.home, CORNERSTONE)
+    [column] = [c for c, v in row.items() if isinstance(v, str) and '"$ids"' in v]
+    stored = json.loads(row[column])
+    held = stored["result"]["form"]["$ids"]
+    if change is None:
+        del stored["result"]["form"]["$ids"]
+    else:
+        stored["result"]["form"]["$ids"] = change(held)
+    execute(env.home, f"UPDATE owner_write_ledger SET {column} = ? WHERE method = ?",
+            (json.dumps(stored, separators=(",", ":")), CORNERSTONE))
+    return held
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("change", [c for _, c in BAD_LETTERS], ids=[n for n, _ in BAD_LETTERS])
+def test_a_replay_of_a_row_with_bad_letters_is_refused_and_rebuilds_no_list(env, change):
+    """Wrong build: ids paired with letters as far as both go, so ids silently leave a replayed reply."""
+    env.arm()
+    payload = cs_full(env.ids)
+    with env.owner() as o:
+        assert reply_of(cs_send(env, o, payload, "cell-letters"))["status"] == "created"
+        assert _rewrite_row(env, change) == "lmndlmnmd"
+        after = store_rows(env.home)
+        replay = cs_send(env, o, payload, "cell-letters")
+    assert replay["status"] == "rejected" and replay["reason"] == "committed_reply_unbuildable", replay
+    assert replay["commit"] == "committed", replay
+    said = json.dumps(replay)
+    assert not any(key in said for key in LIST_KEYS), said
+    assert not any(env.ids[key] in said for key in ("o0", "o1", "o4")) and "lmnd" not in said, said
+    assert len(cs_nodes(env)) == 1 and store_rows(env.home) == after
+
+
+@requires_linux_owner
+def test_control_a_replay_of_the_row_rewritten_unchanged_gives_the_first_answer(env):
+    """CONTROL for the cell above: the rewrite itself changes nothing."""
+    env.arm()
+    payload = cs_full(env.ids)
+    with env.owner() as o:
+        fresh = cs_send(env, o, payload, "cell-letters")
+        _rewrite_row(env, lambda codes: codes)
+        replay = cs_send(env, o, payload, "cell-letters")
+    assert replay["status"] == "ok" and replay["result"]["reply"] == fresh["result"]["reply"], replay
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("letters", ["lmndlmnmx", "x", 5, ["l"], None],
+                         ids=["unknown_letter", "only_unknown", "a_number", "a_list", "null"])
+def test_a_letter_outside_the_table_is_never_stored(env, monkeypatch, letters):
+    """Wrong build: the letters checked only on the way back. The write fails as a whole."""
+    env.arm()
+    before = store_rows(env.home)
+    monkeypatch.setattr(tool_writes(), "id_codes", lambda *a, **k: letters)
+    with env.owner() as o:
+        answer = cs_send(env, o, cs_full(env.ids), "cell-write-letters")
+    assert answer["status"] != "ok", answer
+    _nothing_written(env, before)
