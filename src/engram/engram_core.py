@@ -9441,9 +9441,7 @@ def _importance_anchor(conn: sqlite3.Connection) -> float:
     than dividing by zero. The idx_nodes_importance index makes this O(log n).
     """
     max_nodes = _get_memory_config().get("tier2_max_nodes", DEFAULT_TIER2_MAX_NODES)
-    total = conn.execute(
-        f"SELECT COUNT(*) as c FROM nodes WHERE {_searchable_where_sql()}"
-    ).fetchone()["c"]
+    total = _count_searchable(conn)
     cutoff = 0.0
     if total > max_nodes:
         # the importance of the Nth most important searchable note
