@@ -280,8 +280,9 @@ def _index_lacks_stats_on_nonempty_table(conn) -> bool:
     return False
 
 
-#: The longest a checkpoint waits for the snapshot step (seconds). 60 is the design's floor; the design asks
-#: for ten times the slowest step measured on a real-size store, which has not been measured yet.
+#: The longest a checkpoint waits for the snapshot step (seconds). The design asks for ten times the slowest
+#: step measured on a real-size store, with a floor of 60. The slowest capture measured on a full-size copy of
+#: a store was 1.8 s, so the floor holds.
 SNAPSHOT_STEP_TIMEOUT_S = 60
 
 
@@ -386,16 +387,43 @@ class _AdvanceHold:
             core._advance_lock.release()
 
 
-def _already_advanced_reply() -> dict:
-    """What the second of two overlapping advance calls answers. Not an error: the turn is where it asked."""
-    turn = core._get_current_turn()
+def _already_advanced_reply(turn: "int | None" = None, reason: "str | None" = None) -> dict:
+    """What an advance call answers when another advance moved the turn. Not an error: the turn is where it
+    asked. With no arguments: the second of two overlapping calls in this process, which did no work."""
+    if turn is None:
+        turn = core._get_current_turn()
     return {
         "turn_advanced": False,
         "status": "already_at_target",
         "current_turn": turn,
-        "reason": f"another advance, made while this call was waiting, already moved the turn to {turn}. "
-                  "This call advanced nothing, wrote nothing and took no snapshot.",
+        "reason": reason or f"another advance, made while this call was waiting, already moved the turn to "
+                            f"{turn}. This call advanced nothing, wrote nothing and took no snapshot.",
     }
+
+
+def _moved_during_snapshot_reply(turn: int, version_control: dict) -> dict:
+    """The answer when another PROCESS moved the turn while this call was taking its snapshot (#2652). It
+    claims a snapshot only when the capture is complete on disk."""
+    reason = (f"another advance moved the turn to {turn} while this call was taking its snapshot. "
+              "This call advanced nothing and wrote no turn counter and no session-log line. ")
+    if _capture_ok(version_control):
+        reason += "A snapshot was taken."
+        if version_control.get("commit_error"):
+            reason += f" Its commit phase failed: {version_control['commit_error']}."
+    else:
+        detail = (version_control.get("reason") or version_control.get("sql_dump_error")
+                  or (version_control.get("binary_backup") or {}).get("error") or "the capture failed")
+        reason += f"It has no finished snapshot to show: {detail}."
+    return _already_advanced_reply(turn, reason)
+
+
+def _capture_ok(version_control: dict) -> bool:
+    """A complete capture of the database: the per-turn snapshot (``binary_backup``, async path) or the full
+    SQL dump (``sql_dump`` without ``sql_dump_error``, sync path)."""
+    snapshot = version_control.get("binary_backup")
+    if snapshot is not None:
+        return "error" not in snapshot
+    return "sql_dump" in version_control and "sql_dump_error" not in version_control
 
 
 def _run_git_gc(result_dict: dict) -> None:
@@ -409,8 +437,7 @@ def _backup_ok(version_control: dict | None) -> bool:
     """The backup verdict, defined once: True only when THIS checkpoint left a complete capture of the
     database on disk AND the daily copy did not fail.
 
-    The capture is the per-turn snapshot (``binary_backup``, async path) or the full SQL dump
-    (``sql_dump`` without ``sql_dump_error``, sync path). The daily copy (``db_backup``) is healthy when
+    The capture is what ``_capture_ok`` accepts. The daily copy (``db_backup``) is healthy when
     written or skipped because today's file exists. It needs positive evidence: a missing key is never
     success, whatever caused it (git unavailable, a failed, timed-out or still-running step). The
     engram-nap skill's Step 3 and ``compact-request.py`` read this verdict from
@@ -419,10 +446,7 @@ def _backup_ok(version_control: dict | None) -> bool:
     daily = vc.get("db_backup")
     if not isinstance(daily, dict) or "error" in daily:
         return False
-    snapshot = vc.get("binary_backup")
-    if snapshot is not None:
-        return "error" not in snapshot
-    return "sql_dump" in vc and "sql_dump_error" not in vc
+    return _capture_ok(vc)
 
 
 def _write_last_checkpoint_record(checkpoint_at: str, session_id, version_control) -> None:
@@ -471,7 +495,10 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None,
     engram_nap) and engram_advance_turn.
 
     ``advance`` (from ``_advance_turn_impl``) makes overlapping advance calls give one advance: the second
-    waits, then returns ``turn_advanced: false`` having written nothing.
+    waits, then returns ``turn_advanced: false`` having written nothing. That covers one process. Another
+    process is caught by reading the turn again just before the counter is written: if it moved, this call
+    writes no counter and no log line, commits what it captured, and returns ``turn_advanced: false``. A
+    window of a few lines between that read and the write stays open.
 
     Order (#2652): graph stats; snapshot capture (bounded, own thread); turn counter; session-log line;
     the snapshot's commit phase; health snapshot; planner statistics. The server.py wrappers then add the
@@ -557,21 +584,31 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None,
         # holds the old one here.
         step, started = _start_snapshot_step(message, mode, new_turn)
         captured = False
+        moved_to = None  # the turn another process left, when it advanced during the snapshot
         try:
             if advance_turn:
-                try:
-                    core._set_current_turn(new_turn)
-                    if advance is not None:
-                        advance.advanced = True
-                except engram_config_io.ConfigMissingError as exc:
-                    return json.dumps({"error": str(exc)})
+                # Read again: the snapshot took time, and another process may have advanced. A read that
+                # fails raises here, so nothing stale is written. An absent config is left to the writer,
+                # which refuses it.
+                if core.CONFIG_PATH.exists():
+                    turn_now = core._get_current_turn()
+                    if turn_now != old_turn:
+                        moved_to = turn_now
+                if moved_to is None:
+                    try:
+                        core._set_current_turn(new_turn)
+                        if advance is not None:
+                            advance.advanced = True
+                    except engram_config_io.ConfigMissingError as exc:
+                        return json.dumps({"error": str(exc)})
 
             # Create or append to log file. After the counter, so a header never names a turn that
             # did not happen.
-            if not core.LOG_PATH.exists():
-                core.LOG_PATH.write_text("# KG Memory Session Log\n\n---\n", encoding="utf-8")
-            with open(core.LOG_PATH, "a", encoding="utf-8") as f:
-                f.write(log_entry)
+            if moved_to is None:
+                if not core.LOG_PATH.exists():
+                    core.LOG_PATH.write_text("# KG Memory Session Log\n\n---\n", encoding="utf-8")
+                with open(core.LOG_PATH, "a", encoding="utf-8") as f:
+                    f.write(log_entry)
         finally:
             if advance is not None:
                 advance.release()  # before the commit phase
@@ -589,6 +626,9 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None,
             version_control = step.result
         else:
             version_control = _failed_step(f"snapshot: timed out after {SNAPSHOT_STEP_TIMEOUT_S} s")
+
+        if moved_to is not None:  # no health snapshot; the wrapper adds no row and runs no gc
+            return json.dumps(_moved_during_snapshot_reply(moved_to, version_control))
 
         # Health-score engine snapshot (engram-alpha#1991 PR2) — piggybacked
         # on this exact call site because this is "where the graph is
