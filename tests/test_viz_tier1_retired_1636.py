@@ -3,12 +3,13 @@
 Contract:
 C1. graph.js has no "Tier 1 (working" text; each of the two tier-label sites
     (the ``tierLabel`` / ``tierColor`` consts) has no ``tier === 1`` branch and
-    still yields Tier 2 (searchable) / Tier 3 (archive) with the existing
+    still yields Tier 2 (top by importance) / Tier 3 (the rest) (#5501) with the existing
     colours; ``tierCounts`` is ``{2: 0, 3: 0}``; the stats panel emits exactly
-    two tier rows (Tier 2 (search), Tier 3 (archive)) and none for tier 1.
+    two tier rows (the same two labels) and none for tier 1.
 C2. Handbook section 5 (docs/handbook/01-substrate.md) has no ``tier1_max_nodes``
     and no "Tier 1 (working memory" text, says tier 1 is retired (#1220) and
-    that two tiers remain; the ``_get_tier_threshold()`` bullet names
+    that two tiers remain, that tier 2 is a count and a ranking scale and that
+    every current note is searched (#5501); the ``_get_tier_threshold()`` bullet names
     tier2_max_nodes only; the config-keys line and key-constants line no longer
     list tier 1.
 C3. ``computeTiers`` never assigns tier 1, so the removed UI cannot become
@@ -63,17 +64,17 @@ def test_c1_no_tier1_working_text():
 def test_c1_label_site_has_only_tiers_2_and_3(site):
     label, color = _label_sites()[site]
     assert "tier === 1" not in label and "tier === 1" not in color
-    assert "Tier 2 (searchable)" in label and "Tier 3 (archive)" in label
+    assert "Tier 2 (top by importance)" in label and "Tier 3 (the rest)" in label
     assert "#f0ad4e" in color and "#e05252" in color
     assert "#5cb85c" not in color
 
 
 @pytest.mark.parametrize("site", [0, 1])
-def test_c1_label_site_maps_tier2_to_searchable_and_tier3_to_archive(site):
+def test_c1_label_site_maps_tier2_to_top_and_tier3_to_rest(site):
     # The cell above only checks both strings are present; a mutant that gives tier 2 the
     # Tier 3 label (or swaps the colours) would pass it. Pin the mapping itself.
     label, color = _label_sites()[site]
-    assert re.search(r"tier === 2 \? 'Tier 2 \(searchable\)' : 'Tier 3 \(archive\)'", label), label
+    assert re.search(r"tier === 2 \? 'Tier 2 \(top by importance\)' : 'Tier 3 \(the rest\)'", label), label
     assert re.search(r"tier === 2 \? '#f0ad4e' : '#e05252'", color), color
 
 
@@ -85,8 +86,8 @@ def test_c1_stats_panel_has_exactly_two_tier_rows():
     block = _stats_block()
     rows = re.findall(r'<div class="stat-row">.*?</div>', block)
     assert len(rows) == 2, rows
-    assert "Tier 2 (search)" in rows[0] and "tierCounts[2]" in rows[0]
-    assert "Tier 3 (archive)" in rows[1] and "tierCounts[3]" in rows[1]
+    assert "Tier 2 (top by importance)" in rows[0] and "tierCounts[2]" in rows[0]
+    assert "Tier 3 (the rest)" in rows[1] and "tierCounts[3]" in rows[1]
     assert "tierCounts[1]" not in block
 
 
@@ -102,7 +103,8 @@ def test_c2_no_tier1_working_memory_text():
 def test_c2_says_retired_and_two_tiers():
     s = _section5()
     assert "#1220" in s and "retired" in s
-    assert "searchable" in s and "archive" in s
+    assert "a count and a ranking scale" in s
+    assert "search every current node" in s
     assert "Two-tier" in s or "two tiers" in s.lower()
 
 
@@ -119,7 +121,7 @@ def test_c2_config_keys_line_has_no_tier1():
 
 def test_c2_key_constants_line_has_no_tier1_max():
     line = next(l for l in _section5().splitlines() if l.startswith("**key constants**"))
-    assert "Tier 2 max nodes 1000" in line
+    assert "Tier 2 max nodes 10000 " in line
     assert "Tier 1 max" not in line
 
 

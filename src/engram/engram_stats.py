@@ -1648,7 +1648,6 @@ def _diagnose_impl() -> str:
 
         # ── Config Summary (the dream-mode context-hunger observation: prevent doc-config drift) ──────────
         mem = core._get_memory_config()
-        test_config = mem.get("test", {})
         # Utility scoring stats
         util_rows = conn.execute(
             "SELECT COUNT(*) as c, AVG(utility_score) as avg_u, MAX(utility_score) as max_u "
@@ -1659,8 +1658,6 @@ def _diagnose_impl() -> str:
             "tier2_max_nodes": mem.get("tier2_max_nodes", core.DEFAULT_TIER2_MAX_NODES),
             "decay_base": mem.get("decay_base", 1.014),
             "current_turn": mem.get("current_turn", 0),
-            "ab_test_enabled": test_config.get("enabled", False),
-            "ab_test_tier2": test_config.get("tier2_max_nodes") if test_config.get("enabled") else None,
             "utility_scoring": {
                 "alpha_by_action": core.USE_ALPHA,
                 "util_beta": core.UTIL_BETA,

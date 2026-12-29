@@ -3012,8 +3012,9 @@ def engram_query(payload_json: str) -> str:
     when you just want ambient relevance hints without refreshing recall.
 
     Searches every current node (superseded, retracted and evidence nodes stay
-    excluded); a result below the auto-surface importance floor carries
-    below_tier_floor: true.
+    excluded); a result below the tier-2 importance floor carries
+    below_tier_floor: true. The floor hides nothing: the automatic hints
+    search the same nodes.
 
     Args:
         payload_json: JSON object (as a string) with these fields:
@@ -3773,7 +3774,7 @@ def engram_checkpoint(payload_json: str) -> str:
         advance), changes summary, graph stats, and memory tiers.
         `diagnostic_snapshot.recall_set_continuity` carries the Recall-Set
         Continuity metric (v1, #1630) — Jaccard similarity of the tier2
-        (searchable, which strictly contains tier1) node-ID set against the
+        ("queryable": at or above the importance floor) node-ID set against the
         prior checkpoint's snapshot: {jaccard, set_size, prior_snapshot_turn,
         prior_checkpoint_mode} plus a `reason` key when jaccard is null (no
         prior checkpoint to compare, or the prior snapshot predates this
@@ -3857,7 +3858,7 @@ def engram_checkpoint(payload_json: str) -> str:
         conn2 = core._get_db()
         try:
             # Recall-Set Continuity (v1, #1630): Jaccard similarity of the
-            # tier1+tier2 (searchable) node-ID set between consecutive
+            # tier1+tier2 ("queryable") node-ID set between consecutive
             # diagnostic_history checkpoints (nap AND sleep — see
             # _compute_recall_set_continuity docstring for the cadence
             # decision). Computed HERE (nap wrapper), not inside
