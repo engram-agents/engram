@@ -65,6 +65,7 @@ Caller (server.py) uses the alias form::
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import errno
 import hashlib
@@ -1322,6 +1323,161 @@ def _evidence_url_error(url: str, source_repo: str = "", repo_path: str = "") ->
     return None
 
 
+def _roll_back_own(conn) -> None:
+    """Roll back this call's transaction. On a connection the owner lent, the owner rolls back
+    (its `rollback()` raises): the caller's refusal must still be the answer."""
+    with contextlib.suppress(core.LentConnectionRollback):
+        conn.rollback()
+
+
+def _evidence_reuse_reply(evidence_id: str, yellow_warning: Optional[str]) -> dict:
+    """The reply for a url that already has an evidence row."""
+    reuse = {
+        "status": "already_exists",
+        "evidence_id": evidence_id,
+        "message": f"Evidence node {evidence_id} already registered for this URL.",
+    }
+    if yellow_warning:
+        reuse["yellow_card_warning"] = yellow_warning
+    return reuse
+
+
+def _evidence_plan(
+    url: str = "",
+    title: str = "",
+    domain: str = "",
+    source_date: str = "",
+    content_snippet: str = "",
+    source_repo: str = "",
+    repo_path: str = "",
+) -> dict:
+    """Everything an evidence write decides before it writes (#5473). WRITES NOTHING.
+
+    The checks run in the order the evidence write always had: required fields,
+    then the reuse look-up (a url that has a row is not validated again), then the
+    url checks (scheme, host, DNS), then the trust pool. The DNS look-up happens
+    here, so it is never inside a write transaction.
+
+    Returns a dict with ``status``:
+      "error"  -> ``error`` is the bare error text (no "Failed to create evidence
+                  node:" prefix);
+      "reuse"  -> ``evidence_id`` of the row the first look-up found, and ``reply``;
+      "new"    -> the values the row will hold (``url``, ``title``, ``domain``,
+                  ``source_date``, ``content_snippet``), ``in_trust_pool``,
+                  ``trust_pool``, and ``embedding_block`` (None: the caller may set
+                  it to a block made with ``core.prepare_write_embedding``).
+    "reuse" and "new" carry ``yellow_card_warning`` (text or None).
+
+    The look-up here is only a saving: ``_insert_evidence_row`` looks the url up
+    again inside the write transaction, and that answer decides.
+    """
+    _fields_err = _evidence_fields_error(url, title)
+    if _fields_err:
+        return {"status": "error", "error": _fields_err}
+    conn = core._get_db()
+    try:
+        # Compute domain + yellow-card match early so every success return path
+        # can surface the warning (short-circuit reuse returns included).
+        if not domain:
+            domain = _extract_domain(url)
+        _yellow_match = _check_yellow_card(domain)
+        _yellow_text = _format_yellow_warning(_yellow_match) if _yellow_match else None
+
+        # Check for existing URL — same URL → same evidence node, always.
+        # Per-observation versioning (the evidence-block refactor derivation) means content changes don't fork
+        # evidence; the new revision is recorded on the observation citing it.
+        existing = conn.execute(
+            "SELECT id FROM nodes WHERE source_url = ? AND type = 'evidence'"
+            " ORDER BY created_at DESC LIMIT 1",
+            (url,)
+        ).fetchone()
+    finally:
+        conn.close()
+    if existing:
+        return {
+            "status": "reuse",
+            "evidence_id": existing["id"],
+            "yellow_card_warning": _yellow_text,
+            "reply": _evidence_reuse_reply(existing["id"], _yellow_text),
+        }
+
+    # Item-independent url validation (no writes): one helper, shared with
+    # the batch's up-front check.
+    _url_err = _evidence_url_error(url, source_repo=source_repo, repo_path=repo_path)
+    if _url_err:
+        return {"status": "error", "error": _url_err}
+
+    # Check trust pool (domain already computed above for yellow-card)
+    config = core._config_io.read_config_json(core.CONFIG_PATH)
+    trust_pool = config.get("trust_pool", [])
+    in_trust_pool = any(domain.endswith(tp) for tp in trust_pool)
+    return {
+        "status": "new",
+        "url": url,
+        "title": title,
+        "domain": domain,
+        "source_date": source_date,
+        "content_snippet": content_snippet,
+        "in_trust_pool": in_trust_pool,
+        "trust_pool": trust_pool,
+        "yellow_card_warning": _yellow_text,
+        "embedding_block": None,
+    }
+
+
+def _insert_evidence_row(conn: sqlite3.Connection, plan: dict) -> tuple:
+    """Write the evidence row a "new" plan describes, in the caller's transaction (#5473).
+
+    Neither commits nor reads back: the caller owns both. Returns
+    ``(evidence_id, created, outcome)``.
+
+    Python's sqlite3 opens a transaction only at the first DML, so a SELECT before
+    it is outside any transaction. The write transaction is therefore opened HERE
+    (``BEGIN IMMEDIATE``, when the connection is not in one already) and the url is
+    looked up again INSIDE it: that answer decides, not the plan's. A row another
+    writer added since the plan is reused: ``created`` is False, nothing is
+    written, and the plan's prepared vector is stored nowhere. A store that stays
+    busy fails at the BEGIN instead of at the INSERT: same exception class,
+    nothing written.
+
+    The block in ``plan["embedding_block"]`` (if any) is lent to this one
+    ``_stamp_new_node`` call only.
+    """
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    url = plan["url"]
+    existing = conn.execute(
+        "SELECT id FROM nodes WHERE source_url = ? AND type = 'evidence'"
+        " ORDER BY created_at DESC LIMIT 1",
+        (url,)
+    ).fetchone()
+    if existing:
+        return existing["id"], False, None
+
+    node_id = core._next_id(conn, "evidence")
+    now = core._now()
+
+    # Auto-tag source_type from URL pattern (orthogonal to source_class).
+    # Used by the dedup heuristic to grade action_hints by artifact kind.
+    source_type = core._infer_source_type(url)
+
+    core._refuse_ncb_confidence("evidence", None)  # #2252 Stage 1.3 write-path guard
+    conn.execute(
+        """INSERT INTO nodes (id, type, created_at, source_url, source_title,
+           source_domain, source_date, source_accessed, content_snippet, metadata,
+           source_type)
+           VALUES (?, 'evidence', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (node_id, now, url, plan["title"], plan["domain"], plan["source_date"] or None, now,
+         plan["content_snippet"] or None, "{}",
+         source_type),
+    )
+
+    block = plan.get("embedding_block")
+    with (core.prepared_embedding(block) if block is not None else contextlib.nullcontext()):
+        outcome = core._stamp_new_node(conn, node_id, confidence=0.5, surprise=0.0)
+    return node_id, True, outcome
+
+
 def _add_evidence_impl(
     url: str = "",
     title: str = "",
@@ -1357,66 +1513,25 @@ def _add_evidence_impl(
 
     Returns:
         JSON with the evidence node ID and trust pool status.
+
+    Built from ``_evidence_plan`` (every check, no write) and ``_insert_evidence_row``
+    (the write); this wrapper owns the commit and the read-back (#5473).
     """
-    _fields_err = _evidence_fields_error(url, title)
-    if _fields_err:
-        return json.dumps({"error": _fields_err})
+    plan = _evidence_plan(
+        url=url, title=title, domain=domain, source_date=source_date,
+        content_snippet=content_snippet, source_repo=source_repo, repo_path=repo_path)
+    if plan["status"] == "error":
+        return json.dumps({"error": plan["error"]})
+    if plan["status"] == "reuse":
+        return json.dumps(plan["reply"])
+    domain = plan["domain"]
     conn = core._get_db()
     try:
-        # Compute domain + yellow-card match early so every success return path
-        # can surface the warning (short-circuit reuse returns included).
-        if not domain:
-            domain = _extract_domain(url)
-        _yellow_match = _check_yellow_card(domain)
-
-        # Check for existing URL — same URL → same evidence node, always.
-        # Per-observation versioning (the evidence-block refactor derivation) means content changes don't fork
-        # evidence; the new revision is recorded on the observation citing it.
-        existing = conn.execute(
-            "SELECT id FROM nodes WHERE source_url = ? AND type = 'evidence'"
-            " ORDER BY created_at DESC LIMIT 1",
-            (url,)
-        ).fetchone()
-        if existing:
-            reuse = {
-                "status": "already_exists",
-                "evidence_id": existing["id"],
-                "message": f"Evidence node {existing['id']} already registered for this URL.",
-            }
-            if _yellow_match:
-                reuse["yellow_card_warning"] = _format_yellow_warning(_yellow_match)
-            return json.dumps(reuse)
-
-        # Item-independent url validation (no writes): one helper, shared with
-        # the batch's up-front check.
-        _url_err = _evidence_url_error(url, source_repo=source_repo, repo_path=repo_path)
-        if _url_err:
-            return json.dumps({"error": _url_err})
-
-        # Check trust pool (domain already computed above for yellow-card)
-        config = core._config_io.read_config_json(core.CONFIG_PATH)
-        trust_pool = config.get("trust_pool", [])
-        in_trust_pool = any(domain.endswith(tp) for tp in trust_pool)
-
-        node_id = core._next_id(conn, "evidence")
-        now = core._now()
-
-        # Auto-tag source_type from URL pattern (orthogonal to source_class).
-        # Used by the dedup heuristic to grade action_hints by artifact kind.
-        source_type = core._infer_source_type(url)
-
-        core._refuse_ncb_confidence("evidence", None)  # #2252 Stage 1.3 write-path guard
-        conn.execute(
-            """INSERT INTO nodes (id, type, created_at, source_url, source_title,
-               source_domain, source_date, source_accessed, content_snippet, metadata,
-               source_type)
-               VALUES (?, 'evidence', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (node_id, now, url, title, domain, source_date or None, now,
-             content_snippet or None, "{}",
-             source_type),
-        )
-
-        _emb_outcome = core._stamp_new_node(conn, node_id, confidence=0.5, surprise=0.0)
+        node_id, created, _emb_outcome = _insert_evidence_row(conn, plan)
+        if not created:
+            # Another writer added this url after the plan's look-up: reuse its row.
+            _roll_back_own(conn)
+            return json.dumps(_evidence_reuse_reply(node_id, plan["yellow_card_warning"]))
         conn.commit()
 
         # Durability dual read-back (alpha#2193; supersedes the single
@@ -1438,18 +1553,18 @@ def _add_evidence_impl(
             "evidence_id": node_id,
             "domain": domain,
             "source_date": source_date or None,
-            "in_trust_pool": in_trust_pool,
+            "in_trust_pool": plan["in_trust_pool"],
         }
         _emb_block = core._embedding_response_block(_emb_outcome)  # #345 PR3 B4
         if _emb_block:
             result["embedding_failure"] = _emb_block  # R1: renamed key
-        if trust_pool and not in_trust_pool:
+        if plan["trust_pool"] and not plan["in_trust_pool"]:
             result["warning"] = (
                 f"Domain '{domain}' is NOT in the trusted source pool. "
                 "Consider whether this source meets your quality standards."
             )
-        if _yellow_match:
-            result["yellow_card_warning"] = _format_yellow_warning(_yellow_match)
+        if plan["yellow_card_warning"]:
+            result["yellow_card_warning"] = plan["yellow_card_warning"]
         return json.dumps(result)
     finally:
         conn.close()
@@ -1573,6 +1688,80 @@ def _log_anchoring_advisory(entry: dict) -> None:
         pass
 
 
+def _anchoring_measurement(
+    claim: str, quoted_text: str, interpretation: str,
+    quote_type: str, source_class: str, confidence: Optional[float],
+) -> tuple:
+    """The pure part of the anchoring advisory (#2602 facet 2, split in #5473):
+    anchor_claim, quote-claim similarity (one embedder call) and the lengths.
+    Writes nothing and needs no node id, so a write path can run it BEFORE its
+    first write.
+
+    Returns ``(advisory, log_entry)``. ``log_entry`` is the line
+    `_write_anchoring_log` writes once the node is committed; its ``ts`` and
+    ``node_id`` are None until then. May raise: the callers turn that into an
+    "unavailable" advisory.
+    """
+    result = _anchor_claim(claim, quoted_text)
+    similarity, similarity_reason = _quote_claim_similarity(quoted_text, claim)
+    body_to_quote_ratio = (len(claim or "") + len(interpretation or "")) / max(len(quoted_text or ""), 1)
+
+    advisory: dict = {
+        "hard_tokens": result.hard_tokens,
+        "anchored": result.anchored,
+        "ratio": result.ratio,
+        "unanchored": result.unanchored[:20],
+        "body_to_quote_ratio": body_to_quote_ratio,
+        "quote_claim_similarity": similarity,
+    }
+    if similarity is None and similarity_reason:
+        advisory["similarity_status"] = f"unavailable: {similarity_reason}"
+    if quote_type == "hard_data" and result.unanchored:
+        advisory["hint"] = (
+            f"hard_data: {len(result.unanchored)} claim token(s) absent from the "
+            "quote — widen the quote, move the fact to `interpretation`, or "
+            "downgrade quote_type. Advisory only (#2602 facet 2)."
+        )
+    # Strictly below the floor, and only for a real measurement: a None
+    # similarity (embedder unavailable) must never read as a low one.
+    low_similarity = similarity is not None and similarity < LOW_QUOTE_CLAIM_SIMILARITY
+    if low_similarity:
+        # Floor, not round: {:.2f} would show 0.1996 as "0.20 is below 0.2".
+        shown_similarity = math.floor(similarity * 100) / 100
+        advisory["low_similarity_hint"] = (
+            f"quote-claim similarity {shown_similarity:.2f} is below "
+            f"{LOW_QUOTE_CLAIM_SIMILARITY:g}: the quote may not carry this "
+            "claim. Widen the quote, narrow the claim to what the quote says, "
+            "or move the rest into a derivation with its own premises. "
+            "Advisory only (#4050)."
+        )
+
+    log_entry = {
+        "ts": None,
+        "node_id": None,
+        "quote_type": quote_type,
+        "source_class": source_class,
+        "confidence": confidence,
+        "hard_tokens": result.hard_tokens,
+        "anchored": result.anchored,
+        "ratio": result.ratio,
+        "unanchored": result.unanchored[:20],
+        "quote_len": len(quoted_text or ""),
+        "claim_len": len(claim or ""),
+        "interp_len": len(interpretation or ""),
+        "body_to_quote_ratio": body_to_quote_ratio,
+        "quote_claim_similarity": similarity,
+        "low_similarity": low_similarity,
+    }
+    return advisory, log_entry
+
+
+def _write_anchoring_log(node_id: str, log_entry: dict) -> None:
+    """The write half of the anchoring advisory: fill in ``node_id`` and ``ts`` and
+    append the line. Call it only for a node that is committed."""
+    _log_anchoring_advisory({**log_entry, "ts": core._now(), "node_id": node_id})
+
+
 def _build_anchoring_advisory(
     node_id: str, claim: str, quoted_text: str, interpretation: str,
     quote_type: str, source_class: str, confidence: Optional[float],
@@ -1583,59 +1772,16 @@ def _build_anchoring_advisory(
     Loud, never fatal — any exception here becomes an
     {"status": "unavailable", "reason": ...} advisory rather than failing
     the write (a broken advisory must never block an observation).
+
+    Measures and logs in one call, for a caller whose node is already written
+    (`engram_requote`). The observation write path calls
+    `_anchoring_measurement` before its first write and `_write_anchoring_log`
+    after the commit instead (#5473).
     """
     try:
-        result = _anchor_claim(claim, quoted_text)
-        similarity, similarity_reason = _quote_claim_similarity(quoted_text, claim)
-        body_to_quote_ratio = (len(claim or "") + len(interpretation or "")) / max(len(quoted_text or ""), 1)
-
-        advisory: dict = {
-            "hard_tokens": result.hard_tokens,
-            "anchored": result.anchored,
-            "ratio": result.ratio,
-            "unanchored": result.unanchored[:20],
-            "body_to_quote_ratio": body_to_quote_ratio,
-            "quote_claim_similarity": similarity,
-        }
-        if similarity is None and similarity_reason:
-            advisory["similarity_status"] = f"unavailable: {similarity_reason}"
-        if quote_type == "hard_data" and result.unanchored:
-            advisory["hint"] = (
-                f"hard_data: {len(result.unanchored)} claim token(s) absent from the "
-                "quote — widen the quote, move the fact to `interpretation`, or "
-                "downgrade quote_type. Advisory only (#2602 facet 2)."
-            )
-        # Strictly below the floor, and only for a real measurement: a None
-        # similarity (embedder unavailable) must never read as a low one.
-        low_similarity = similarity is not None and similarity < LOW_QUOTE_CLAIM_SIMILARITY
-        if low_similarity:
-            # Floor, not round: {:.2f} would show 0.1996 as "0.20 is below 0.2".
-            shown_similarity = math.floor(similarity * 100) / 100
-            advisory["low_similarity_hint"] = (
-                f"quote-claim similarity {shown_similarity:.2f} is below "
-                f"{LOW_QUOTE_CLAIM_SIMILARITY:g}: the quote may not carry this "
-                "claim. Widen the quote, narrow the claim to what the quote says, "
-                "or move the rest into a derivation with its own premises. "
-                "Advisory only (#4050)."
-            )
-
-        _log_anchoring_advisory({
-            "ts": core._now(),
-            "node_id": node_id,
-            "quote_type": quote_type,
-            "source_class": source_class,
-            "confidence": confidence,
-            "hard_tokens": result.hard_tokens,
-            "anchored": result.anchored,
-            "ratio": result.ratio,
-            "unanchored": result.unanchored[:20],
-            "quote_len": len(quoted_text or ""),
-            "claim_len": len(claim or ""),
-            "interp_len": len(interpretation or ""),
-            "body_to_quote_ratio": body_to_quote_ratio,
-            "quote_claim_similarity": similarity,
-            "low_similarity": low_similarity,
-        })
+        advisory, log_entry = _anchoring_measurement(
+            claim, quoted_text, interpretation, quote_type, source_class, confidence)
+        _write_anchoring_log(node_id, log_entry)
         return advisory
     except Exception as exc:  # noqa: BLE001 — advisory must never fail a write
         logging.warning("anchoring advisory failed for %s: %s", node_id, exc)
@@ -1914,9 +2060,12 @@ def _add_observation_impl(
 
     # standpoint_author_id stable-ID gate (#1827 layer 1 — upgraded from the
     # #1348 warn-not-reject advisory). Runs HERE, before evidence resolution,
-    # so a reject leaves ZERO rows — the evidence auto-create below commits on
-    # its own connection, and a gate that fired after it persisted an orphan
-    # evidence node on every reject (PR #1979 review blocker). The existence
+    # so a reject leaves ZERO rows and costs no DNS look-up or vector work. (It
+    # was once load-bearing for another reason: the evidence auto-create
+    # committed on its own connection, so a gate that fired after it persisted an
+    # orphan evidence node on every reject, PR #1979 review blocker. Since #5473
+    # the evidence row shares the observation's transaction, so a late refusal
+    # would roll it back; deciding early is still the cheaper path.) The existence
     # lookup + repair hint need a DB read; they use a tightly-scoped early
     # connection rather than the main `conn` (opened later). Two failure modes:
     #   1. display-name shape (raw strings like "John Smith", "Lei").
@@ -2007,13 +2156,12 @@ def _add_observation_impl(
         })
 
     # #3765: the database trigger is THE guard against a U+0000 in claim /
-    # recall_summary, but on this path the evidence auto-create below commits on
-    # its own connection, so a refusal at the observation INSERT would leave an
-    # orphan evidence node (and its sequence / edit_history rows). Same shape
-    # as the standpoint gate above and the #3399 preflight below: decide it
-    # BEFORE the evidence write. Same message as the trigger's. Only on the
-    # auto-create path: a call citing an existing evidence_id writes no
-    # evidence, so there the trigger alone is the guard.
+    # recall_summary. Since #5473 a refusal at the observation INSERT rolls the
+    # evidence row back with it (one transaction); this check still decides it
+    # first, so the refusal costs no DNS look-up, vector or write. Same shape
+    # as the standpoint gate above and the #3399 preflight below. Same message
+    # as the trigger's. Only on the auto-create path: a call citing an existing
+    # evidence_id writes no evidence, so there the trigger alone is the guard.
     if not evidence_id and url and core._text_has_nul(claim, recall_summary):
         return json.dumps({"error": core._TEXT_NUL_GUARD_MSG})
 
@@ -2029,17 +2177,18 @@ def _add_observation_impl(
         )
 
     # Every rejection that depends only on the cited file is decided HERE,
-    # before the evidence write (#3399). _add_evidence_impl commits its row on
-    # its own connection (and reads it back on a second one), so the evidence
-    # write cannot share a transaction with the observation insert below: a
-    # rejection decided after it would leave an orphan evidence row. The same
-    # checks used to run after it; their results are reused further down.
+    # before any write (#3399). The evidence row is written later, inside the
+    # observation's own transaction (#5473), so a rejection decided after it
+    # would roll back instead of leaving an orphan; deciding it here still keeps
+    # the order of the checks and spends no DNS look-up or vector on a refusal.
+    # The same checks used to run after the evidence write; their results are
+    # reused further down.
     #
     # Invariant this relies on: on this path ev["source_url"] == url byte for
-    # byte. _add_evidence_impl's reuse lookup is `source_url = ?` on the raw
-    # url, with no normalisation, and it INSERTs that same raw url when it
-    # creates the row. So verifying the quote against `url` here, before the
-    # write, is identical to verifying it against the row's source_url after.
+    # byte. The reuse lookup is `source_url = ?` on the raw url, with no
+    # normalisation, and the INSERT stores that same raw url when it creates the
+    # row. So verifying the quote against `url` here, before the write, is
+    # identical to verifying it against the row's source_url after.
     _pre_quote_checked = False
     _pre_ver = None
     if not evidence_id and url and url.startswith("file://"):
@@ -2058,72 +2207,47 @@ def _add_observation_impl(
             return json.dumps({"error": _short_err})
 
     _yellow_forward = None
+    _ev_plan = None
     if not evidence_id and url:
-        # Auto-create or reuse evidence node
-        ev_result = json.loads(_add_evidence_impl(
+        # Plan the evidence node: every check, the reuse look-up, the DNS
+        # look-up. Writes nothing (#5473): a NEW row is written further down, in
+        # the same transaction as the observation, and nothing earlier writes.
+        _ev_plan = _evidence_plan(
             url=url, title=title, domain=domain, source_date=source_date,
             source_repo=source_repo, repo_path=repo_path,
-        ))
-        if ev_result.get("error"):
-            return json.dumps({"error": f"Failed to create evidence node: {ev_result['error']}"})
-        evidence_id = ev_result["evidence_id"]
-        _yellow_forward = ev_result.get("yellow_card_warning")
-        if _evidence_created_out is not None:
-            _evidence_created_out["created"] = ev_result.get("status") == "created"
+        )
+        if _ev_plan["status"] == "error":
+            return json.dumps({"error": f"Failed to create evidence node: {_ev_plan['error']}"})
+        _yellow_forward = _ev_plan["yellow_card_warning"]
+        if _ev_plan["status"] == "reuse":
+            evidence_id = _ev_plan["evidence_id"]
+    # True when the url has no evidence row yet: the row is written below, in this
+    # call's one transaction. `evidence_id` stays empty until then.
+    _new_evidence = _ev_plan is not None and _ev_plan["status"] == "new"
+    _evidence_created = False
 
     conn = core._get_db()
     try:
-        # Validate evidence exists
-        ev = conn.execute(
-            "SELECT id, source_url, metadata FROM nodes WHERE id = ? AND type = 'evidence'",
-            (evidence_id,),
-        ).fetchone()
-        if not ev:
-            return json.dumps(
-                {"error": f"Evidence node '{evidence_id}' not found."}
-            )
-
-        # evidence_type / original_url passthrough onto the evidence node's
-        # metadata (#2606 facet 1 units 2+3), whether that node was just
-        # created above or is being reused (evidence_id-cite path or
-        # url-match reuse inside _add_evidence_impl). First-capture-wins: a
-        # value already present is never overwritten; a caller naming a
-        # DIFFERING value surfaces as a *_conflict key in the response rather
-        # than silently resolving one way or the other. Absent/empty
-        # arguments never touch the evidence node -- an evidence node created
-        # without a snapshot must not grow a spurious key.
-        # #3413: parse silently here (an early return below discards the
-        # write); the replacement of a non-object blob is logged and warned
-        # at the WRITE, where it actually happens.
-        _ev_metadata = core._metadata_dict(ev["metadata"])
-        _ev_metadata_changed = False
-        _evidence_type_conflict = None
-        _original_url_conflict = None
-
-        if evidence_type:
-            _existing_evidence_type = _ev_metadata.get("evidence_type")
-            if _existing_evidence_type is None:
-                _ev_metadata["evidence_type"] = evidence_type
-                _ev_metadata_changed = True
-            elif _existing_evidence_type != evidence_type:
-                _evidence_type_conflict = {
-                    "existing": _existing_evidence_type,
-                    "attempted": evidence_type,
-                }
-
-        if original_url:
-            _existing_original_url = _ev_metadata.get("original_url")
-            if _existing_original_url is None:
-                _ev_metadata["original_url"] = original_url
-                _ev_metadata_changed = True
-            elif _existing_original_url != original_url:
-                _original_url_conflict = {
-                    "existing": _existing_original_url,
-                    "attempted": original_url,
-                }
+        if _new_evidence:
+            # No row to read: on this path ev_url is the url, byte for byte, and
+            # a new row's metadata is empty. The row is read again after the
+            # insert (it may be a row another writer added in the meantime).
+            # Do not read `ev` before that.
+            ev = None
+            ev_url = url
+        else:
+            # Validate evidence exists
+            ev = conn.execute(
+                "SELECT id, source_url, metadata FROM nodes WHERE id = ? AND type = 'evidence'",
+                (evidence_id,),
+            ).fetchone()
+            if not ev:
+                return json.dumps(
+                    {"error": f"Evidence node '{evidence_id}' not found."}
+                )
+            ev_url = ev["source_url"] or ""
 
         # Verify quoted_text exists in the evidence source (file:// only)
-        ev_url = ev["source_url"] or ""
         # (The url path already ran both this and the version capture below
         # before the evidence write — #3399 — and reuses their results.)
         if not _pre_quote_checked:
@@ -2166,6 +2290,102 @@ def _add_observation_impl(
             type_filter={"observation_factual", "observation_predictive"},
             extra_columns=("evidence_id", "recall_summary", "recall_keywords"),
         )
+
+        # ---- Everything that needs a model runs BEFORE the first write (#5473).
+        # The write transaction below holds the store's write lock from its
+        # BEGIN to its COMMIT, so no model call may sit inside it: the anchoring
+        # measurement here, and the vectors of the two rows about to be written.
+        # (The polarity check and the prediction's own vector stay where they
+        # were.)
+        #
+        # Anchoring (#2602 facet 2): the measurement needs no node id. Its log
+        # line is written after the commit, for a committed observation only.
+        try:
+            _anchoring_advisory, _anchoring_log_entry = _anchoring_measurement(
+                claim, quoted_text, interpretation, quote_type, source_class, confidence)
+        except Exception as exc:  # noqa: BLE001 — advisory must never fail a write
+            logging.warning("anchoring advisory failed: %s", exc)
+            _anchoring_advisory = {"status": "unavailable", "reason": str(exc)[:200]}
+            _anchoring_log_entry = None
+
+        # Vectors, made from the text each row WILL hold (the store step checks
+        # that they are of the stored text and refuses by name when not): the
+        # observation always, the evidence row only when the plan says it is new.
+        # `recall_keywords` is the stored JSON, so the row holds it even when its
+        # text cannot be encoded (same split as the server's create block).
+        if _new_evidence:
+            _ev_plan["embedding_block"] = core.prepare_write_embedding(
+                core._embedding_text_from_fields("evidence", None, source_title=title))
+        _stored_keywords = json.dumps(_recall_keywords) if _recall_keywords else None
+        _obs_text_fields = dict(
+            claim=claim, recall_summary=_recall_summary or None,
+            recall_keywords=_stored_keywords)
+        _obs_block = core.prepare_write_embedding(
+            core._embedding_text_from_fields(node_type, **_obs_text_fields),
+            row_text=core._embedding_text_from_fields(
+                node_type, **{**_obs_text_fields, "recall_keywords": None}))
+
+        # ---- First write. A NEW evidence row, the observation, its edge, the
+        # history rows and the id counters all go into ONE transaction: a refusal
+        # or an exception from here to the commit leaves nothing.
+        _ev_emb_outcome = None
+        if _new_evidence:
+            try:
+                evidence_id, _evidence_created, _ev_emb_outcome = _insert_evidence_row(conn, _ev_plan)
+            except core.PreparedVectorRefused as refused:
+                _roll_back_own(conn)
+                return json.dumps({"error": f"nothing was written: {refused.detail}"})
+            # The row that is really there (this call's, or one another writer
+            # added after the plan's look-up) decides what is merged below.
+            ev = conn.execute(
+                "SELECT id, source_url, metadata FROM nodes WHERE id = ? AND type = 'evidence'",
+                (evidence_id,),
+            ).fetchone()
+            if not ev:
+                return json.dumps(
+                    {"error": f"Evidence node '{evidence_id}' not found."}
+                )
+
+        # evidence_type / original_url passthrough onto the evidence node's
+        # metadata (#2606 facet 1 units 2+3), whether that node was just
+        # created or is being reused (evidence_id-cite path or url-match
+        # reuse). First-capture-wins: a
+        # value already present is never overwritten; a caller naming a
+        # DIFFERING value surfaces as a *_conflict key in the response rather
+        # than silently resolving one way or the other. Absent/empty
+        # arguments never touch the evidence node -- an evidence node created
+        # without a snapshot must not grow a spurious key.
+        # #3413: parse silently here (an early return below discards the
+        # write); the replacement of a non-object blob is logged and warned
+        # at the WRITE, where it actually happens.
+        # Read from the row as it is NOW: for a url that had no row at plan
+        # time, after the insert and inside the write transaction (#5473).
+        _ev_metadata = core._metadata_dict(ev["metadata"])
+        _ev_metadata_changed = False
+        _evidence_type_conflict = None
+        _original_url_conflict = None
+
+        if evidence_type:
+            _existing_evidence_type = _ev_metadata.get("evidence_type")
+            if _existing_evidence_type is None:
+                _ev_metadata["evidence_type"] = evidence_type
+                _ev_metadata_changed = True
+            elif _existing_evidence_type != evidence_type:
+                _evidence_type_conflict = {
+                    "existing": _existing_evidence_type,
+                    "attempted": evidence_type,
+                }
+
+        if original_url:
+            _existing_original_url = _ev_metadata.get("original_url")
+            if _existing_original_url is None:
+                _ev_metadata["original_url"] = original_url
+                _ev_metadata_changed = True
+            elif _existing_original_url != original_url:
+                _original_url_conflict = {
+                    "existing": _existing_original_url,
+                    "attempted": original_url,
+                }
 
         node_id = core._next_id(conn, node_type)
         now = core._now()
@@ -2223,8 +2443,15 @@ def _add_observation_impl(
         # Edge: observation cites evidence
         core._insert_cites_edge(conn, node_id, evidence_id, now)
 
-        # Stamp importance
-        _emb_outcome = core._stamp_new_node(conn, node_id, confidence=confidence, surprise=0.0)
+        # Stamp importance. The observation's prepared vector is lent to this one
+        # call only: the prediction's stamp below runs with nothing lent and
+        # makes its own.
+        try:
+            with core.prepared_embedding(_obs_block):
+                _emb_outcome = core._stamp_new_node(conn, node_id, confidence=confidence, surprise=0.0)
+        except core.PreparedVectorRefused as refused:
+            _roll_back_own(conn)
+            return json.dumps({"error": f"nothing was written: {refused.detail}"})
 
         result = {
             "status": "created",
@@ -2262,10 +2489,8 @@ def _add_observation_impl(
 
         # Advisory hard-token anchoring (#2602 facet 2) — attaches to every
         # write, all quote types; never refuses, never changes confidence.
-        result["anchoring_advisory"] = _build_anchoring_advisory(
-            node_id, claim, quoted_text, interpretation, quote_type,
-            source_class, confidence,
-        )
+        # Measured before the first write; its log line is written after the commit.
+        result["anchoring_advisory"] = _anchoring_advisory
 
         # recall_summary over the 140 target (#3537) — say so in the response.
         _overrun = core._recall_summary_overrun_note(len(_recall_summary or ""))
@@ -2491,7 +2716,8 @@ def _add_observation_impl(
         # in the SAME transaction as the observation insert above -- an
         # early return before this point (a validation failure) leaves both
         # un-committed together, so the evidence node's metadata never
-        # changes for an observation that itself was never created.
+        # changes for an observation that itself was never created (and a new
+        # evidence row never outlives a refused observation, #5473).
         if _ev_metadata_changed:
             # A non-object blob read as {} above, so the dict being written
             # REPLACES it: the write-side helper logs that and hands back the
@@ -2500,9 +2726,10 @@ def _add_observation_impl(
                 ev["metadata"], evidence_id, "engram_add_observation")
             if _ev_replaced_warning:
                 result["warnings"] = result.get("warnings", []) + [_ev_replaced_warning]
-            # #4166: guarded write. The evidence row was read at the top of
-            # this call, before this connection's first DML (the id
-            # allocation), so another writer could have changed it since.
+            # #4166: guarded write. For an existing row the evidence row was
+            # read at the top of this call, before this connection's first DML,
+            # so another writer could have changed it since; for a new one it
+            # was read inside the write transaction, where nobody else can.
             # `metadata IS ?` is bound to the RAW column value read; on a
             # mismatch roll back the whole call (the observation insert too)
             # and refuse.
@@ -2520,11 +2747,33 @@ def _add_observation_impl(
 
         conn.commit()
 
+        # After the one commit, and only now (#5473): whether THIS call created
+        # the evidence row (the batch reads it), and the anchoring line for the
+        # committed observation. A failure to log never fails the write.
+        if _evidence_created_out is not None and _ev_plan is not None:
+            _evidence_created_out["created"] = _evidence_created
+        if _anchoring_log_entry is not None:
+            try:
+                _write_anchoring_log(node_id, _anchoring_log_entry)
+            except Exception as exc:  # noqa: BLE001 — logging must never fail a write
+                logging.warning("anchoring log failed for %s: %s", node_id, exc)
+
         # Durability dual read-back (alpha#2193; supersedes the single
         # same-connection read of #2074/#1947). Same-conn alone is BLIND to
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
-        # See core.verify_write_durability.
+        # See core.verify_write_durability. A row this call created is read
+        # back first (evidence rows never populate `claim` (#2234), so
+        # `source_url` stands in as the always-populated column); evidence that
+        # was only reused is not read back.
+        if _evidence_created:
+            _ev_verdict, _ev_durability = core.verify_write_durability(
+                conn, evidence_id, claim_field="source_url")
+            if _ev_verdict != core.DURABILITY_DURABLE:
+                _ev_failure = core.durability_failure_response(
+                    _ev_verdict, _ev_durability, "evidence_id", evidence_id, "#2234")
+                _ev_failure["observation_id"] = node_id
+                return json.dumps(_ev_failure)
         _verdict, _durability = core.verify_write_durability(conn, node_id)
         if _verdict != core.DURABILITY_DURABLE:
             return json.dumps(core.durability_failure_response(
@@ -2671,6 +2920,18 @@ def _add_observation_impl(
                 f"{prediction_id}: " + _pred_emb_block["message"]
             )
             _stripped["prediction_embedding_failure"] = _pred_emb_block
+        # #5473: an evidence row created by THIS call whose vector failed gets
+        # its own key, same shape and stripping as the prediction's. Not for a
+        # reused row: its vector is not this call's to report.
+        _ev_emb_block = (
+            core._embedding_response_block(_ev_emb_outcome)
+            if _ev_emb_outcome is not None else None
+        )
+        if _ev_emb_block and _evidence_created:
+            _ev_emb_block = dict(_ev_emb_block)
+            _ev_emb_block["node_id"] = evidence_id
+            _ev_emb_block["message"] = f"{evidence_id}: " + _ev_emb_block["message"]
+            _stripped["evidence_embedding_failure"] = _ev_emb_block
         return json.dumps(_stripped)
     finally:
         conn.close()
@@ -2747,11 +3008,12 @@ def _add_observation_batch_impl(
         return json.dumps({"error": "observations_json must be a JSON array."})
 
     # The shared evidence row is NOT written here (#3399). A url batch hands
-    # url+title to the single-observation path per item; that path decides every
-    # rejection before ITS evidence write and reuses the row by source_url, so
-    # the only writer of the row is an item that passed. No per-item rejection,
-    # present or future, can orphan it. A caller-supplied evidence_id is cited
-    # as-is and never written or deleted here.
+    # url+title to the single-observation path per item. That path writes the row
+    # in the SAME transaction as the item's observation (#5473) and reuses it by
+    # source_url, so an item that is refused or fails leaves no row: the first
+    # item that commits creates it, the later items reuse it. No per-item
+    # rejection, present or future, can orphan it. A caller-supplied evidence_id
+    # is cited as-is and never written or deleted here.
     resolved_evidence_id = evidence_id
     evidence_created = False
     _batch_yellow = None

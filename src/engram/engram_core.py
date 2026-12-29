@@ -10537,11 +10537,12 @@ def prepare_write_embedding(text: str, row_text: "str | None" = None) -> dict:
             if not _embedder.is_available() or not text:
                 return EmbeddingOutcome(status="skipped", node_id="")
             vector = _embedder.embed(text, epoch.model)
-            if not vector:
-                raise RuntimeError("embed() returned empty/None")
         except Exception as exc:
-            logging.getLogger(__name__).warning("embedding computation FAILED before an owner create: %r", exc)
+            logging.getLogger(__name__).warning("embedding computation FAILED before the write: %r", exc)
             return EmbeddingOutcome(status="failed", node_id="", detail=repr(exc), stage="embed")
+        if not vector:  # same detail text as `_compute_and_store_embedding`
+            logging.getLogger(__name__).warning("embed() returned empty/None before the write")
+            return EmbeddingOutcome(status="failed", node_id="", detail="embed() returned empty/None", stage="embed")
         produced.update(vector=vector, epoch=epoch)
         return EmbeddingOutcome(status="embedded", node_id="")
 
