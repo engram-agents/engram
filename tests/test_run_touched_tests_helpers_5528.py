@@ -336,3 +336,69 @@ def test_h11_a_helper_with_a_syntax_error_does_not_crash_the_selection(tmp_path)
     assert "tests/test_b.py" not in selected
     # the broken helper itself changed: its importer is still selected
     assert "tests/test_b.py" in _select(["tests/_bad.py"], repo)
+
+
+# ---------------------------------------------------------------------------
+# H12 - conftest.py is not a node; nothing is kept between two selections
+# ---------------------------------------------------------------------------
+
+
+def test_h12_a_test_that_imports_from_conftest_does_not_inherit_its_imports(tmp_path):
+    repo = _repo(tmp_path, {
+        "m.py": "M = 1\n",
+        "tests/conftest.py": "import m\nfix = 1\n",
+        "tests/_h.py": "import m\n",
+        "tests/test_b.py": "from conftest import fix\n",
+        "tests/test_c.py": "import _h\n",
+    })
+    selected = _select(["m.py"], repo)
+    assert "tests/test_c.py" in selected
+    assert "tests/test_b.py" not in selected
+
+
+def test_h12_a_second_selection_in_one_process_reads_the_tree_again(tmp_path):
+    repo = _repo(tmp_path, {
+        "m.py": "M = 1\n",
+        "tests/_h.py": "import os\n",
+        "tests/test_b.py": "import _h\n",
+    })
+    assert "tests/test_b.py" not in _select(["m.py"], repo)
+    (tmp_path / "tests" / "_h.py").write_text("import m\n", encoding="utf-8")
+    assert "tests/test_b.py" in _select(["m.py"], repo)
+
+
+def test_h12_a_changed_helper_counts_its_importers_in_layer_1(tmp_path):
+    repo = _repo(tmp_path, {
+        "tests/_h.py": "H = 1\n",
+        "tests/test_b.py": "import _h\n",
+        "tests/test_c.py": "import _h\n",
+    })
+    detail: dict = {}
+    with mock.patch.object(_runner, "guard_set", return_value=([], [])):
+        _runner.select_tests(["tests/_h.py"], repo, detail=detail)
+    assert detail["layers"]["l1_import_graph"] == 2
+    assert detail["unreferenced"] == []
+
+
+# ---------------------------------------------------------------------------
+# H13 - the changed-helper rule in the forum universe; the text of a file that
+# does not parse still counts for layer 3
+# ---------------------------------------------------------------------------
+
+
+def test_h13_a_changed_forum_helper_selects_its_importers(tmp_path):
+    repo = _repo(tmp_path, {
+        "src/forum/tests/_h.py": "H = 1\n",
+        "src/forum/tests/test_b.py": "from forum.tests._h import H\n",
+        "src/forum/tests/test_c.py": "c = 1\n",
+    })
+    assert _forum(["src/forum/tests/_h.py"], repo) == ["src/forum/tests/test_b.py"]
+
+
+def test_h13_a_helper_that_does_not_parse_still_names_a_file(tmp_path):
+    repo = _repo(tmp_path, {
+        "thing.sh": "#!/bin/sh\n",
+        "tests/_bad.py": 'ARTIFACT = "thing.sh"\ndef (:\n',
+        "tests/test_b.py": "import _bad\n",
+    })
+    assert "tests/test_b.py" in _select(["thing.sh"], repo)
