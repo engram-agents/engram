@@ -16628,7 +16628,10 @@ def _create_derivation(
     if block is not None:
         return (block, None)
 
-    structure_warnings = _validate_reasoning_structure(conn, reasoning_type, supporting_ids)
+    # Under an owner write the reply's warnings are computed after the commit (`engram_tool_writes`), so they are
+    # not walked here, with the write lock held.
+    structure_warnings = [] if in_owner_write() else _validate_reasoning_structure(conn, reasoning_type,
+                                                                                  supporting_ids)
 
     confidence = _compute_confidence(
         conn, "derivation", supporting_ids=supporting_ids,

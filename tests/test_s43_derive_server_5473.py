@@ -954,6 +954,33 @@ def test_c6_a_fresh_call_emits_the_tool_event_once_and_a_replay_none(env, monkey
     assert store_rows(home) == store and ledger_rows(home, DERIVE) == rows
 
 
+def test_c6_a_failing_warnings_walk_after_the_commit_keeps_the_reply_and_the_event(env, monkeypatch):
+    """Only the walk made after the commit raises: the node exists, so the agent gets its id, the event is made, and
+    the warnings say they could not be computed. Wrong builds: `committed_reply_unbuildable`, which loses the id; the
+    key left out, which reads as no warnings."""
+    real = env.core._validate_reasoning_structure
+
+    def walk(*args, **kwargs):
+        if env.core.in_owner_write():
+            return real(*args, **kwargs)
+        raise RuntimeError("cell: the walk failed")
+
+    text = env.text(dv_plain)
+    env.embedder(monkeypatch)
+    events = _recorded(env, monkeypatch)
+    with env.on() as o:
+        monkeypatch.setattr(env.core, "_validate_reasoning_structure", walk)
+        events.clear()
+        reply = json.loads(on_call(env, o, text))
+    assert reply.get("status") == "created", reply
+    [(node_id, _claim, _emb)] = derivations(env)
+    assert reply[DV_ID] == node_id
+    [warning] = reply["structure_warnings"]
+    assert "could not be computed" in warning, warning
+    [event] = [g for g in events if g[0] == "emit" and g[1] == TOOL_EVENT]
+    assert event[2]["result_node_id"] == node_id and event[2]["premise_validation_warnings"] == [warning], event
+
+
 @pytest.mark.parametrize("name,payload,status,prepare,targets", DV_BLOCKED, ids=BLOCKED_IDS)
 def test_c6_a_blocked_call_emits_the_blocked_event_once_per_call(env, monkeypatch, name, payload, status, prepare,
                                                                  targets):
@@ -1059,9 +1086,10 @@ def test_pin7_a_replay_after_a_premise_changed_is_not_blocked_and_shows_current_
 
 
 def test_c6_a_replay_whose_warnings_cannot_be_computed_says_committed_and_emits_nothing(env, monkeypatch):
-    """The replay computes `structure_warnings` again and that raises. The owner answers
-    `committed_reply_unbuildable`, committed, never `internal_error`; the first write stays as it was. Wrong builds:
-    the warnings stored and not computed again; the raise let out as `internal_error`; a second node; a tool event."""
+    """The replay computes `structure_warnings` again and that raises. The write is committed, so the owner still
+    answers the created reply with the same id, and the warnings say they could not be computed; the first write stays
+    as it was. Wrong builds: the warnings stored and not computed again; `committed_reply_unbuildable` or
+    `internal_error`, which lose the id; a second node; a tool event."""
     env.embedder(monkeypatch)
     with env.on() as o, env.pinned_request_id("cell-unbuildable"):
         for key in ("o0", "o1"):
@@ -1091,9 +1119,11 @@ def test_c6_a_replay_whose_warnings_cannot_be_computed_says_committed_and_emits_
         replay = on_call(env, o, env.text(dv_plain))
     assert raised, "the replay did not compute the warnings again"
     [answer] = answers
-    assert isinstance(answer, env.ec.Rejected), answer
-    assert (answer.reason, answer.commit) == ("committed_reply_unbuildable", "committed"), answer
-    assert '"created"' not in replay and "already committed" in replay and SEARCH_TOOL in replay, replay
+    assert isinstance(answer, env.ec.Ok), answer
+    said = json.loads(replay)
+    assert said["status"] == "created" and said[DV_ID] == fresh[DV_ID], said
+    [warning] = said["structure_warnings"]
+    assert "could not be computed" in warning, warning
     assert events == [], events
     assert store_rows(env.home) == stored and ledger_rows(env.home, DERIVE) == rows
     assert len(derivations(env)) == 1

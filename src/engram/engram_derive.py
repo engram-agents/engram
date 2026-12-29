@@ -439,7 +439,9 @@ def _derive_impl(
         }
         if success["bumped_count"]:
             result["utility_bumped_count"] = success["bumped_count"]
-        if success["structure_warnings"]:
+        # Under an owner write the list is empty here and the key only holds its place in the reply: the owner
+        # fills it after the commit, or leaves it out.
+        if success["structure_warnings"] or core.in_owner_write():
             result["structure_warnings"] = success["structure_warnings"]
         # Success path with use_stale=True: the premises were clean, so the
         # flag changed nothing — but say so LOUDLY rather than accepting a

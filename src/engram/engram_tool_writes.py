@@ -1031,8 +1031,12 @@ def _derive_store_values(conn, form: dict, params: dict) -> dict:
                 (node_id, cid)).fetchone()],
     }
     if "structure_warnings" in form:
-        warnings = core._validate_reasoning_structure(
-            conn, form["reasoning_type"], _derive_mod._derive_ids(params.get("supporting_ids", "")))
+        try:
+            warnings = core._validate_reasoning_structure(
+                conn, form["reasoning_type"], _derive_mod._derive_ids(params.get("supporting_ids", "")))
+        except Exception as exc:  # noqa: BLE001 -- committed: advice that cannot be had must not cost the reply its id
+            _LOG.warning("%s: the structure warnings could not be computed", node_id, exc_info=True)
+            warnings = [f"Structure warnings could not be computed ({type(exc).__name__}); the derivation was created."]
         if warnings:
             out["structure_warnings"] = warnings
     if "built_on_contested" in form:

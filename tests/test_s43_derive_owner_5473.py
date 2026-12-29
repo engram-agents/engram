@@ -30,7 +30,7 @@ from _s43_harness import (ARCH, BLOCK_EPOCH, BLOCK_FAILURE, BLOCK_SHA, BLOCK_VEC
                           REGISTRY, UNBLOCK_SESSION, block_reward, block_vector_store, cj_keywords, cj_summary,
                           derivations, dv_block, dv_edges, dv_full, dv_other, dv_plain, dv_send, dv_text,
                           dv_utility, edges_from, env, failure_block, fake_vector, flag_row, leftover_flag, mark,
-                          open_contradiction, params, reply_of, sha, skip_settle_once, vec_rows)
+                          open_contradiction, params, reply_of, retract_row, sha, skip_settle_once, vec_rows)
 from test_s41_owner_5437 import _CHILD, with_fault
 from test_s43_ask_owner_5473 import BODY_WRITES, INDEX_WRITES, VERBS, _indexed, index_rows
 from test_s43_goal_tension_owner_5473 import (BAD_PARAMS, RESENT_BLOCKS, _bad_vector, _class_of, _failure_with,
@@ -408,6 +408,19 @@ def test_c5_the_owner_stops_at_the_refusal_and_returns_the_targets(env, monkeypa
     assert not [found for found in lists if set(found) <= premises and found != wanted], (wanted, lists)
     assert calls == [] and not (env.home / "unblock-runs.json").exists(), calls
     _nothing_written(env, before)
+
+
+@requires_linux_owner
+def test_c5_the_targets_are_sorted_whatever_the_citation_order(env):
+    """Two marked premises cited in reverse id order. Wrong build: the targets in the order they were cited."""
+    env.arm()
+    low, high = sorted((env.ids["o0"], env.ids["o1"]))
+    retract_row(env.home, env.ids["o7"])
+    for node_id in (low, high):
+        mark(env.home, node_id, env.ids["o7"], "retract")
+    with env.owner() as o:
+        answer = dv_send(env, o, {**dv_plain(env.ids), "supporting_ids": f"{high},{low}"}, "cell-target-order")
+    assert answer["result"]["unblock_targets"] == [low, high], answer
 
 
 # --- the vector (C2, C7, C8) ---------------------------------------------------------------------------------
@@ -944,6 +957,25 @@ def test_pin7_structure_warnings_are_computed_again_and_never_stored(env):
     assert ARCH not in repr(rows), rows
     assert same == fresh
     assert any("cell-arch-later" in w for w in later["structure_warnings"]), later
+
+
+@requires_linux_owner
+def test_pin7_the_owner_walks_the_structure_once_and_outside_the_write(env, monkeypatch):
+    """The reply's warnings are computed after the commit, so a walk inside the write is thrown away while the write
+    lock is held. Wrong builds: the walk kept inside the owner write; the reply's key lost with it."""
+    env.arm()
+    real = env.core._validate_reasoning_structure
+    inside = []
+
+    def spy(*args, **kwargs):
+        inside.append(env.core.in_owner_write())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(env.core, "_validate_reasoning_structure", spy)
+    with env.owner() as o:
+        reply = reply_of(dv_send(env, o, dv_plain(env.ids), "cell-one-walk"))
+    assert inside == [False], inside
+    assert reply["structure_warnings"], reply
 
 
 @requires_linux_owner
