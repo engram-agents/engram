@@ -388,3 +388,26 @@ def test_c8_a_cornerstone_filed_on_can_be_outgrown_as_one_filed_off(env, monkeyp
         assert new_id and edges_from(env.home, new_id) and edges_into(env.home, new_id), said
         results.append((normalised(grown, env.home), store_rows(env.home), rows, edges))
     assert results[0] == results[1]
+
+
+# --- C6: a list and a text ---------------------------------------------------------------------------------------
+
+
+def test_c6_ids_as_a_list_and_as_text_give_one_reply_fresh_and_on_replay(env, monkeypatch):
+    """Wrong build: the replay, or the owner path, reading a list another way than the body does."""
+    supporting = [env.ids["o0"], "cell-gone", env.ids["o4"], env.ids["o0"], "cell-gone"]
+    parents = [env.ids["goal"], env.ids["cornerstone"], env.ids["goal"]]
+    forms = {"list": (supporting, parents), "text": (", ".join(supporting), ", ".join(parents))}
+    replies = {}
+    for kind, (sids, pids) in forms.items():
+        text = json.dumps({**cs_plain(env.ids), "supporting_ids": sids, "generalized_by": pids})
+        with monkeypatch.context() as m:
+            off, _store, off_home, _fake = off_arm(env, m, text)
+        with env.on() as o, env.pinned_request_id(f"cell-c6-{kind}"):
+            home = env.home
+            fresh = on_call(env, o, text)
+            replay = on_call(env, o, text)
+        assert replay == fresh
+        assert normalised(fresh, home) == normalised(off, off_home)
+        replies[kind] = normalised(fresh, home)
+    assert replies["list"] == replies["text"], replies
