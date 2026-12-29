@@ -2159,12 +2159,12 @@ def _tool_write_unknown(tool: str, reason: str, what: str, detail: str, who: str
     })
 
 
-def _tool_write_via_owner(tool: str, payload_json: str) -> str:
+def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None) -> str:
     """Flag ON: ask the owner to run `tool`. Order: (1) the ping, whose `store_path` must be this process's store;
     (2) ONE tool op with a fresh request_id, sent once more with the SAME id when its ack was lost (the owner's
     ledger replays a write that had committed). Every failure is a typed reply, never an exception, and this process
     never opens the store. A resend that is refused or unanswered leaves the first send's outcome unknown, and the
-    reply says so."""
+    reply says so. A caller that passes `acks` gets `(result, resent)` appended when the owner answered ok."""
     try:
         import engramd_client as ec
     except Exception as exc:
@@ -2216,8 +2216,8 @@ def _tool_write_via_owner(tool: str, payload_json: str) -> str:
             ["This is a client-side bug: report the Detail line."],
         )
     if isinstance(answer, ec.Ok):
-        if tool == "engram_contradict":
-            _emit_contradict_event_for_owner_write(payload_json, answer.result, resent)
+        if acks is not None:
+            acks.append((answer.result, resent))
         return _tool_write_reply(tool, payload_json, answer.result)
     if isinstance(answer, ec.Unavailable):
         return _tool_write_unavailable(
@@ -7377,8 +7377,18 @@ def engram_contradict(payload_json: str) -> str:
         })
 
     if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
-        return _tool_write_via_owner("engram_contradict", payload_json)
-    return _attach_walguard_banner(_contradict_impl(**params))
+        acks = []
+        reply = _tool_write_via_owner("engram_contradict", payload_json, acks)
+        for result, resent in acks:  # called here, not in the shared helper: only this tool has this event
+            _emit_contradict_event_for_owner_write(payload_json, result, resent)
+        return reply
+    created: list = []
+    try:
+        reply = _contradict_impl(**params, created=created)
+    finally:  # `created` holds an id only once the write has read back
+        for node_id in created:
+            _derive_mod._emit_contradict_event(params["node_id_a"], params["node_id_b"], node_id)
+    return _attach_walguard_banner(reply)
 
 
 

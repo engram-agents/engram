@@ -419,8 +419,8 @@ def _contradiction_claim(description: str, root_cause) -> str:
 
 
 def _emit_contradict_event(node_id_a: str, node_id_b: str, node_id: str) -> None:
-    """The `engram.tool.engram_call` event of one created contradiction. The direct path calls it from the body;
-    with `engramd.creates_via_owner` ON the server calls it, once for the agent's call. Never raises."""
+    """The `engram.tool.engram_call` event of one created contradiction. Only the server calls it, once for the
+    agent's call, with `engramd.creates_via_owner` OFF or ON; the body never does. Never raises."""
     # --- engram.tool.engram_call event (DESIGN.md §4.2) ---
     # target_id captures both conflicting nodes; the new contradiction node
     # id is emitted as result_node_id. Includes both node IDs since
@@ -470,6 +470,7 @@ def _contradict_impl(
     node_id_b: str = "",
     description: str = "",
     root_cause: str = "",
+    created: list | None = None,
 ) -> str:
     """Internal implementation — see engram_contradict MCP tool for the public
     payload schema. Kept callable with named kwargs for in-server callers.
@@ -488,6 +489,8 @@ def _contradict_impl(
         node_id_b: ID of the second conflicting node.
         description: Clear description of the contradiction — what conflicts and why.
         root_cause: Optional analysis of the root cause: do the sources cite different evidence, or interpret the same evidence differently?
+        created: If given, the new node id is appended once the write has
+            read back. This function emits no tool event; the caller does.
 
     Returns:
         JSON with the new contradiction node ID and linked claims.
@@ -615,9 +618,9 @@ def _contradict_impl(
                 ),
             })
 
-        # Under an owner write the event is the server's: the owner is not the process that was called.
-        if not core.in_owner_write():
-            _emit_contradict_event(node_id_a, node_id_b, node_id)
+        # The event is the caller's: the owner runs this body too, and it is not the process that was called.
+        if created is not None:
+            created.append(node_id)
 
         _result = {
             "status": "created",
