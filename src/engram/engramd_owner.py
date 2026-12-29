@@ -3360,8 +3360,9 @@ def _fill_embeddings_allows(action_code, arg1, arg2, db_name, trigger_or_view) -
 def _fill_vec_phase_allows(action_code, arg1, arg2, db_name, trigger_or_view) -> bool:
     """The admissions that hold ONLY while the vec mirror runs (the guard's `vec_phase`; the guard consults this after
     `_fill_embeddings_allows` has said no). MEASURED by Borges on Linux (PR #3900, SQLite 3.53.0, sqlite_vec 0.1.9) as
-    the complete set of authorizer calls outside the `vec_nodes` name family made by the mirror's exact sequence
-    (SAVEPOINT, DELETE, INSERT, ROLLBACK TO, RELEASE) on `vec0(node_id TEXT PRIMARY KEY, embedding float[384])`:
+    the complete set of authorizer calls outside the `vec_nodes` name family made by the mirror's sequence at that time
+    (SAVEPOINT, DELETE, INSERT, ROLLBACK TO, RELEASE; since #5530 the DELETE is a SELECT, and a present row takes an
+    UPDATE in place of the INSERT) on `vec0(node_id TEXT PRIMARY KEY, embedding float[384])`:
       - SQLITE_READ on table `x`, column `node_id`: vec0's constructor declares its schema under the name `x`.
       - SQLITE_FUNCTION `max`.
     Nothing else: not column `embedding` of `x` (not requested in the census; this Mac cannot load vec0, so it was

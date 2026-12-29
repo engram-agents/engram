@@ -1315,7 +1315,7 @@ def test_pin10_a_mirror_row_already_under_the_new_id_refuses_the_create(env):
 @requires_linux_owner
 def test_pin10_a_create_holds_the_write_lock_when_the_mirror_step_looks(env, monkeypatch):
     """The mirror step looks at `vec_nodes` and then writes; nothing may come between. The create has written `nodes`
-    by then, so its connection is inside a transaction (not in autocommit mode) when the step runs."""
+    by then, so a second connection cannot begin a write when the step runs."""
     env.arm()
     if not env.core._VEC_BACKEND_AVAILABLE:
         pytest.skip("no vector extension on this seat")
@@ -1323,13 +1323,21 @@ def test_pin10_a_create_holds_the_write_lock_when_the_mirror_step_looks(env, mon
     real = env.core._put_vec_row
 
     def watch(conn, node_id, serialized):
-        seen.append(conn.in_transaction)
+        other = sqlite3.connect(str(env.home / "knowledge.db"), timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            seen.append("free")
+            other.rollback()
+        except sqlite3.OperationalError as exc:
+            seen.append(str(exc))
+        finally:
+            other.close()
         return real(conn, node_id, serialized)
 
     monkeypatch.setattr(env.core, "_put_vec_row", watch)
     with env.owner() as o:
         assert reply_of(send(env, o, full(env.ids), "cell-lock"))["status"] == "created"
-    assert seen and all(seen), seen
+    assert seen and set(seen) == {"database is locked"}, seen
 
 
 @requires_linux_owner

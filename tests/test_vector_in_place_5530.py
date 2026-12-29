@@ -739,7 +739,7 @@ def _run_fill_vec_mirror(home, present: bool) -> list:
     return log
 
 
-def _run_regenerate_loop(home, present: bool) -> list:
+def _run_regenerate_loop(home, present: bool, server_core=core) -> list:
     spec = importlib.util.spec_from_file_location("engram_regenerate_embeddings_5530_test", str(TOOL_PATH))
     tool = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tool)
@@ -749,7 +749,7 @@ def _run_regenerate_loop(home, present: bool) -> list:
     conn.execute("UPDATE nodes SET embedding = NULL WHERE id = 't0'")
     conn.commit()
     server = types.SimpleNamespace(
-        core=core,
+        core=server_core,
         _embedding_text_for_node=lambda c, nid: f"text of {nid}",
         _embedder=types.SimpleNamespace(embed_batch=lambda texts, model: [NEW for _ in texts]))
     log: list = []
@@ -777,14 +777,41 @@ def test_h2_no_delete_on_vec_nodes_is_left_in_the_callers(home, caller, present)
         assert [e for e in log if e[0] == S.SQLITE_UPDATE and e[1] == "vec_nodes"] == []
 
 
-# ---- the write lock: each caller is inside a transaction when the helper runs --------------------------------------
+def test_h2_the_regenerate_loop_does_not_run_without_the_helper(home):
+    """The loop drops every exception of the mirror step, so a server module that has no helper must stop the run
+    before the first node, not leave the index empty in silence."""
+    with pytest.raises(AttributeError, match="_put_vec_row"):
+        _run_regenerate_loop(home, True, server_core=types.SimpleNamespace())
+    conn = connect(home)
+    try:
+        assert conn.execute("SELECT embedding FROM nodes WHERE id = 't0'").fetchone()[0] is None
+    finally:
+        conn.close()
 
-def _watching(monkeypatch) -> list:
+
+# ---- the write lock: no other connection can write when the helper runs --------------------------------------------
+
+def _write_lock_is_held(home) -> bool:
+    """True iff a second connection cannot begin a write. An open transaction that has only read does not stop it."""
+    other = sqlite3.connect(str(home / "knowledge.db"), timeout=0)
+    try:
+        other.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as exc:
+        assert "locked" in str(exc), exc
+        return True
+    else:
+        other.rollback()
+        return False
+    finally:
+        other.close()
+
+
+def _watching(monkeypatch, home) -> list:
     seen: list = []
     real = core._put_vec_row
 
     def watch(conn, node_id, serialized):
-        seen.append(conn.in_transaction)
+        seen.append(_write_lock_is_held(home))
         return real(conn, node_id, serialized)
 
     monkeypatch.setattr(core, "_put_vec_row", watch)
@@ -793,16 +820,16 @@ def _watching(monkeypatch) -> list:
 
 @pytest.mark.parametrize("caller", [_run_store_embedding_vector, _run_regenerate_loop],
                          ids=["store_embedding_vector", "regenerate_loop"])
-def test_h5_the_in_process_callers_are_not_in_autocommit_mode_when_the_helper_runs(home, monkeypatch, caller):
-    seen = _watching(monkeypatch)
+def test_h5_the_in_process_callers_hold_the_write_lock_when_the_helper_runs(home, monkeypatch, caller):
+    seen = _watching(monkeypatch, home)
     caller(home, True)
     assert seen and all(seen), seen
 
 
 @requires_linux_owner
 @pytest.mark.parametrize("which", ["publish", "fill"])
-def test_h5_the_owner_ops_hold_a_transaction_when_the_helper_runs(home, monkeypatch, which):
-    seen = _watching(monkeypatch)
+def test_h5_the_owner_ops_hold_the_write_lock_when_the_helper_runs(home, monkeypatch, which):
+    seen = _watching(monkeypatch, home)
     make_store(home, total=3, target=0 if which == "publish" else None)
     o = start(home)
     try:

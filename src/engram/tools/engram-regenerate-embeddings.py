@@ -237,6 +237,9 @@ def _backfill_embeddings_core(conn, server, model_name: str, vec_available: bool
     rows = conn.execute(
         "SELECT id FROM nodes WHERE is_current=1 AND embedding IS NULL ORDER BY id"
     ).fetchall()
+    # Resolved here, not in the loop: there every exception is dropped, so a server module without the helper would
+    # fill nodes.embedding and leave the index empty without a word.
+    put_vec_row = server.core._put_vec_row if vec_available else None
 
     for batch_start in range(0, len(rows), BATCH_SIZE):
         batch_ids = [r["id"] for r in rows[batch_start: batch_start + BATCH_SIZE]]
@@ -277,7 +280,7 @@ def _backfill_embeddings_core(conn, server, model_name: str, vec_available: bool
             if vec_available and len(vector) == 384:
                 try:
                     import sqlite_vec as _sv2
-                    server.core._put_vec_row(
+                    put_vec_row(
                         conn, node_id, _sv2.serialize_float32(vector)
                     )
                 except Exception:

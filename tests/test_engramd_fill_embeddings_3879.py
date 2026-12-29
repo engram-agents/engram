@@ -832,7 +832,7 @@ def test_vec_mirror_only_the_changed_rows_are_mirrored_with_serialize_float32_by
         assert (r["filled"], r["skipped_not_null"], r["skipped_not_current_or_missing"]) == (2, 1, 1)
         assert r["vec_mirrored"] is True
         rows = _vec_rows(db)
-        assert rows["e001"] == [struct_serializer(vec(0))]  # DELETE + INSERT replaced the stale row
+        assert rows["e001"] == [struct_serializer(vec(0))]  # the stale row was replaced
         assert rows["e003"] == [struct_serializer(vec(3))]
         assert rows["e002"] == [b"untouched"]  # a skipped row is never mirrored (nor touched)
         assert "nope" not in rows
