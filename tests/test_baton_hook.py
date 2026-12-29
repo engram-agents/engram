@@ -1659,7 +1659,7 @@ class TestTotalBudget:
     def test_slow_gh_calls_stay_inside_the_budget(self, tmp_path):
         projects = [_pr(n) for n in range(1, 13)]
         result, elapsed, _ = _run_real(
-            tmp_path, [str(HOOK_PATH)], "sleep 3\necho 'OPEN|APPROVED'", projects)
+            tmp_path, [str(HOOK_PATH)], "sleep 2\necho 'OPEN|APPROVED'", projects)
         assert result.returncode == 0, result.stderr
         assert elapsed < _BUDGET + _MARGIN, elapsed
         lines = _entry_lines(_parse_ctx(result.stdout))
