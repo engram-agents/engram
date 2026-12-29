@@ -739,7 +739,8 @@ def ping_rejected(ec):
 
 
 ENTRY_REASONS = sorted(BODY_REASONS)
-REFUSED_REASONS = ENTRY_REASONS + ["busy", "bad_dimension", "non_finite", "unusable_norm", "tool_body_rolled_back"]
+REFUSED_REASONS = ENTRY_REASONS + ["busy", "bad_dimension", "non_finite", "unusable_norm", "tool_body_rolled_back",
+                                   "request_too_large", "request_not_serializable"]
 
 #: name -> (script for entry 2's sends, ping answer or None, word, reason, sends to entry 2, goes on after it).
 #: `reason` is what `outcome["reason"]` holds: the closed reason the loop prints, or None.
@@ -759,7 +760,9 @@ ROWS = {
     "unverified_ok_not_a_dict": ([ok_raw("fine")], None, "unverified", None, 1, True),
     **{f"refused_{r}": ([refuse(r)], None, "refused", r, 1, True) for r in REFUSED_REASONS},
     "unavailable_down": ([timeout("down")], None, "unavailable", None, 1, False),
-    "unavailable_permission": ([timeout("permission")], None, "unavailable", None, 1, False),
+    # reasons the client gives before it has sent a byte; the last two when the owner takes no new connection
+    **{f"unavailable_{r}": ([timeout(r)], None, "unavailable", None, 1, False)
+       for r in ("permission", "path_too_long", "local", "busy", "busy_or_stuck")},
     "unavailable_ping_gone": ([], ping_unavailable, "unavailable", None, 0, False),
     "unavailable_ping_raises": ([], RuntimeError("cell"), "unavailable", None, 0, False),
     "unavailable_ping_refused": ([], ping_rejected, "unavailable", None, 0, False),
@@ -767,6 +770,8 @@ ROWS = {
     **{f"not_served_{r}": ([refuse(r)], None, "not_served", r, 1, False) for r in NOT_SERVED},
     "unknown_both_sends_lost": ([timeout(), timeout()], None, "unknown", None, 2, False),
     "unknown_resend_refused": ([timeout(), refuse("busy")], None, "unknown", None, 2, False),
+    "unknown_resend_owner_busy": ([timeout(), timeout("busy")], None, "unknown", None, 2, False),
+    "unknown_resend_too_large": ([timeout(), refuse("request_too_large")], None, "unknown", None, 2, False),
     "unknown_resend_owner_gone": ([timeout(), timeout("down")], None, "unknown", None, 2, False),
     "unknown_protocol": ([timeout("protocol"), timeout("protocol")], None, "unknown", None, 2, False),
     "unknown_internal_error": ([refuse("internal_error")], None, "unknown", None, 1, False),
@@ -1353,3 +1358,46 @@ def test_s7_the_transports_own_text_names_the_node_and_carries_no_words_of_the_e
     assert PLANT not in text, text
     if name not in ("internal_error", "timeout"):
         assert e["node_id"] in text, text
+
+
+def test_s1_every_reason_placed_as_not_reached_is_one_the_client_gives_as_unavailable(env):
+    """The set holds reasons of `Unavailable` only, and exactly those the client gives before anything is sent. The
+    others (no answer in time, a broken exchange, a fault inside the client) may come after the send. Mutants: a
+    `Rejected` reason in the set, where it is never looked up; `busy` left out, so that a call that never connected
+    reads as an unknown outcome."""
+    maybe_sent = {"timeout", "protocol", "internal"}
+    assert env.srv._UNAVAILABLE_NOT_REACHED == set(env.ec.UNAVAILABLE_REASONS) - maybe_sent
+
+
+def test_s1_a_request_the_client_itself_refuses_as_too_large_is_that_entrys_error(env, monkeypatch):
+    """The REAL client, with its size limit lowered for the second entry's write only: it refuses before it opens a
+    socket. The entry says so and that nothing was sent, and the batch goes on. Mutant: the reason not placed, which
+    reads "it may have been written" and stops."""
+    entries = three(env)
+    with on(env) as o:
+        env.embedder(monkeypatch)
+        real = env.ec.write
+
+        def write(method, params, **kw):
+            with monkeypatch.context() as m:
+                if entries[1]["node_id"] in params["payload_json"]:
+                    m.setattr(env.ec, "MAX_REQUEST_BYTES", 100)
+                return real(method, params, **kw)
+
+        monkeypatch.setattr(env.ec, "write", write)
+        reply = call(env, entries)
+        assert [m for m, _ in o.seen].count(TOOL) == 2, o.seen
+    assert [i["node_id"] for i in reply["ok"]] == [entries[0]["node_id"], entries[2]["node_id"]], reply
+    [row] = reply["errors"]
+    assert row["node_id"] == entries[1]["node_id"] and row["reason"] == "request_too_large", row
+    assert "nothing was sent" in row["error"] and UNKNOWN_SAID not in row["error"], row
+
+
+def test_s1_an_owner_too_busy_to_connect_to_is_not_said_to_be_down(env, monkeypatch):
+    """A busy owner is up: the words must not only say "start the owner"."""
+    entries = three(env)
+    with on(env):
+        env.embedder(monkeypatch)
+        Wire(env, monkeypatch, {entries[1]["node_id"]: [timeout("busy")]})
+        reply = call(env, entries)
+    assert "busy" in reply["errors"][0]["error"] and FLAG_KEY in reply["errors"][0]["error"], reply

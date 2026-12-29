@@ -2168,9 +2168,8 @@ def _tool_write_unknown(tool: str, reason: str, what: str, detail: str, who: str
 #: (`refused`); nothing was sent or it surely did not arrive (`unavailable`); the owner cannot serve this tool here at
 #: all (`not_served`); sent, and nothing says what was done (`unknown`).
 WRITE_OUTCOMES = ("written", "unverified", "refused", "unavailable", "not_served", "unknown")
-#: The `Unavailable` reasons that mean the request never reached the owner's operation.
-_UNAVAILABLE_NOT_REACHED = frozenset({"down", "permission", "path_too_long", "local", "invalid_timeout",
-                                      "request_not_serializable", "request_too_large"})
+#: The `Unavailable` reasons the client gives before it has sent anything: the request never reached the owner.
+_UNAVAILABLE_NOT_REACHED = frozenset({"down", "permission", "path_too_long", "local", "busy", "busy_or_stuck"})
 
 
 def _done(outcome, word, text, reason=None):

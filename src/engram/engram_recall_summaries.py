@@ -109,7 +109,8 @@ ENTRY_REFUSALS = {
                     "write the summary of its current successor instead"),
     "malformed_metadata": ("the node's metadata is not a JSON object; nothing was written",
                            "repair the node's metadata, then repeat the call"),
-    "recipe_changed": ("the vector is not of the text of the node as written; nothing was written", _SAME_BUILD),
+    "recipe_changed": ("the vector is not of the text of the node as written; nothing was written",
+                       "repeat the call, in case the node changed while it ran; if it persists, " + _SAME_BUILD),
     "epoch_changed": ("the vector was made by another embedding model or dimension than this store's; nothing was "
                       "written",
                       "reconnect the MCP server and restart the owner so both read the same embedding config, then "
@@ -135,7 +136,7 @@ def entry_refusal(reason: str, subject: "str | None" = None) -> "core.PreparedVe
 
 
 #: Refusals of one entry that the server or the owner's own checks make, besides `ENTRY_REFUSALS`: the vector rules of the
-#: owner's parameter check, a busy owner, and a write the owner rolled back. Each has ONE fixed detail and remedy.
+#: owner's parameter check, a busy owner, a write the owner rolled back, and a request the client would not send. Each has ONE fixed detail and remedy.
 LOOP_REFUSALS = {
     "bad_dimension": ENTRY_REFUSALS["invalid_vector"],
     "non_finite": ENTRY_REFUSALS["invalid_vector"],
@@ -145,6 +146,11 @@ LOOP_REFUSALS = {
     "busy": ("the owner was busy and nothing was written for this entry", "repeat the call for this entry"),
     "tool_body_rolled_back": ("the owner rolled the write back; nothing was written",
                               "repeat the call for this entry"),
+    # the client's own checks, before it opens a socket
+    "request_too_large": ("the entry is larger than one request to the owner may be; nothing was sent",
+                          "shorten the entry, then repeat the call for it"),
+    "request_not_serializable": ("the entry could not be made into a request; nothing was sent",
+                                 "correct the entry, then repeat the call for it"),
 }
 #: Every reason that refuses ONE entry and lets the batch go on.
 REFUSED_REASONS = frozenset(ENTRY_REFUSALS) | frozenset(LOOP_REFUSALS)
@@ -155,8 +161,9 @@ _RESTART = "restart the owner on the current build"
 #: What the entry that stopped the batch says, by its closed reason, and what the entries after it say. The last four
 #: of the first group are not stops: they are the words of an entry that was sent and not confirmed or not known.
 STOP_WORDS = {
-    "unavailable": ("the engramd owner could not be reached, so this entry was not written and nothing after it was "
-                    "attempted; start the owner and repeat the call for this entry and the ones after it, or " + _FLAG_OFF),
+    "unavailable": ("the engramd owner could not be reached (it is not running, or too busy to answer), so this entry "
+                    "was not written and nothing after it was attempted; start the owner if it is not running, and "
+                    "repeat the call for this entry and the ones after it, or " + _FLAG_OFF),
     "owner_store_mismatch": ("the owner on this home's socket serves another store, so nothing was sent; start the owner "
                              "of THIS home and repeat the call for this entry and the ones after it, or " + _FLAG_OFF),
     "unknown_operation": ("the running owner does not know this tool and nothing after this entry was attempted; "
