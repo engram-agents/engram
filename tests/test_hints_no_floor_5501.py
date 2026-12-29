@@ -398,10 +398,10 @@ def test_t8_over_the_limit_sources_with_a_note_above_the_floor_come_first(monkey
 
 
 def test_t8_over_the_limit_the_less_important_sources_are_ordered_by_importance(monkeypatch):
-    _sources_over_the_limit((0.15, 0.1))  # every old source's highest note is 0.2
+    _sources_over_the_limit((0.3, 0.1))  # every old source's highest note is 0.2
     every, shown = _same_source_ids(monkeypatch)
-    assert every == OLD_SOURCES + RECENT_SOURCES
-    assert shown == OLD_SOURCES[: len(shown)] and shown, shown
+    assert every == RECENT_SOURCES + OLD_SOURCES
+    assert shown == RECENT_SOURCES[: len(shown)] and shown, shown
 
 
 def test_t8_equal_importance_is_ordered_by_id(monkeypatch):

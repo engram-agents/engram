@@ -10,6 +10,10 @@ C2. Handbook section 5 (docs/handbook/01-substrate.md) has no ``tier1_max_nodes`
     current note is searched (#5501); the ``_importance_anchor()`` bullet names
     tier2_max_nodes only; the config-keys line and key-constants line no longer
     list tier 1.
+C3. graph.css dims the label and status ring of a superseded or retracted note
+    with its circle (#5501; the removed tier code used to do it): the label at
+    the circle's opacity, the ring no brighter, neither !important, so the
+    subgraph dimming still wins.
 
 Not touched (same word, other concepts): the retrieval-pipeline Tier 1, the
 recall-summary Tier 1, trust tiers, edge tiers.  These are source-text cells.
@@ -17,8 +21,11 @@ recall-summary Tier 1, trust tiers, edge tiers.  These are source-text cells.
 import re
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 GRAPH_JS = (ROOT / "src/engram/viz/static/graph.js").read_text(encoding="utf-8")
+GRAPH_CSS = (ROOT / "src/engram/viz/static/graph.css").read_text(encoding="utf-8")
 HANDBOOK = (ROOT / "docs/handbook/01-substrate.md").read_text(encoding="utf-8")
 
 
@@ -65,3 +72,20 @@ def test_c2_key_constants_line_has_no_tier1_max():
     line = next(l for l in _section5().splitlines() if l.startswith("**key constants**"))
     assert "`tier2_max_nodes` default 10000 " in line
     assert "Tier 1 max" not in line
+
+
+# ---- C3 ----
+
+def _opacity(selector):
+    m = re.search(rf"(?<![^\s,}}]){re.escape(selector)}(?=\s*[,{{])[^{{}}]*\{{([^}}]*)\}}", GRAPH_CSS)
+    assert m, f"no rule for {selector}"
+    value = re.search(r"(?<![\w-])opacity:\s*([\d.]+)\s*([^;}]*)", m.group(1))
+    assert value and "!important" not in value.group(2), (selector, m.group(1))
+    return float(value.group(1))
+
+
+@pytest.mark.parametrize("state", ["superseded", "retracted"])
+def test_c3_label_and_ring_are_dimmed_with_the_circle(state):
+    circle = _opacity(f".node-circle.{state}")
+    assert _opacity(f".node-circle.{state} ~ .node-label") == circle
+    assert _opacity(f".node-circle.{state} ~ .status-ring") <= circle

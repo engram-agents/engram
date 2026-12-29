@@ -9435,24 +9435,22 @@ def _importance_anchor(conn: sqlite3.Connection) -> float:
     change how much importance weighs as the graph grows past N.
 
     Only the searchable population (_searchable_where_sql: current and not a
-    SEARCH_EXCLUDED_TYPES type, i.e. evidence today) is counted and ranked.
+    SEARCH_EXCLUDED_TYPES type, i.e. evidence today) is ranked.
 
     Returns 1.0 (no-op normalisation) for an empty or degenerate graph rather
     than dividing by zero. The idx_nodes_importance index makes this O(log n).
     """
     max_nodes = _get_memory_config().get("tier2_max_nodes", DEFAULT_TIER2_MAX_NODES)
-    total = _count_searchable(conn)
-    cutoff = 0.0
-    if total > max_nodes:
-        # the importance of the Nth most important searchable note
-        row = conn.execute(
-            f"""SELECT importance_score FROM nodes
-               WHERE {_searchable_where_sql()}
-               ORDER BY importance_score DESC
-               LIMIT 1 OFFSET ?""",
-            (max_nodes - 1,),
-        ).fetchone()
-        cutoff = (row["importance_score"] or 0.0) if row else 0.0
+    # The importance of the Nth most important searchable note; no row when
+    # there are fewer than N, and then every note is at or above the cutoff.
+    row = conn.execute(
+        f"""SELECT importance_score FROM nodes
+           WHERE {_searchable_where_sql()}
+           ORDER BY importance_score DESC
+           LIMIT 1 OFFSET ?""",
+        (max_nodes - 1,),
+    ).fetchone()
+    cutoff = (row["importance_score"] or 0.0) if row else 0.0
     row = conn.execute(
         "SELECT MIN(importance_score) FROM nodes "
         f"WHERE {_searchable_where_sql()} AND importance_score > 0 "

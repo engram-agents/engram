@@ -338,6 +338,16 @@ def test_c4_over_the_limit_the_anchor_is_the_nth_importance():
     assert diagnosed == round(stats, 4)
 
 
+def test_c4_an_empty_score_at_the_nth_place_counts_as_no_cutoff():
+    server, core = _fresh(2)
+    conn = core._get_db()
+    for i, importance in enumerate((2.0, None, None)):
+        _insert(conn, f"n_{i}", f"note {i}", importance)
+    conn.commit()
+    conn.close()
+    assert _anchors(server) == (2.0, 2.0)
+
+
 @pytest.mark.parametrize("limit", [UNDER, OVER], ids=["under", "over"])
 def test_c4_on_an_empty_graph_the_anchor_is_one(limit):
     server, _core = _fresh(limit)
