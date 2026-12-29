@@ -210,24 +210,42 @@ def test_pin6_a_refusal_is_the_same_on_and_off_and_leaves_no_row(env, monkeypatc
     assert len(ledger_rows(home, CONTRADICT)) == 1
 
 
+#: what a definite failure must not say: that the outcome is open, or that the agent should read back or send again.
+NOT_DEFINITE = ("pending", "unverified", "indeterminate", "unknown", "durability", "may have", "may or may not",
+                "cannot be confirmed", "re-verif", "read it back", "read the current state", "search for it",
+                "engram_inspect", "engram_query", "retry", "resend", "try again", "call again", "send it again",
+                "repeat the call", "then repeat")
+
+
 @pytest.mark.parametrize("fail", [0, -1], ids=["good_vector", "embedder_down"])
-def test_pin6_one_node_named_twice_writes_nothing_with_the_flag_on(env, monkeypatch, fail):
-    """Today this raises before the embedder is reached, and nothing stays. With the flag ON: no "created", no node,
-    edge, reward, flag, ledger row or tool event, and no embedder call. What the call answers is not settled and not
-    asserted. Wrong builds: one side of the contradiction kept; the server embedding (and reporting) before it sees
-    that the two ids are one."""
+def test_pin6_one_node_named_twice_is_a_definite_failure_with_the_flag_on(env, monkeypatch, fail):
+    """The design seat's ruling: today's missing refusal stays as it is with the flag OFF (its own issue), and with the
+    flag ON the agent gets a DEFINITE failure: nothing was written, with no word that the outcome is open and no
+    invitation to read back or send again ("do not retry" is allowed). No node, edge, reward, flag, ledger row or
+    tool event.
+
+    Named wrong builds: the owner's catch-all answer reaching the agent as "the outcome is unknown ... may have
+    committed"; and today's `<op>_write_failed` answer passed through with its remedy "retry with the SAME
+    request_id", which the agent cannot do and which would fail again. Also: one side of the contradiction kept.
+
+    Where the refusal is made (the owner, or the server comparing the two ids) is left open, and so is whether the
+    server embeds first: with the flag ON it embeds before the owner can refuse anything."""
     with env.on() as o:
         home = env.home
         leftover_flag(home)
-        fake = env.embedder(monkeypatch, fail=fail)
+        env.embedder(monkeypatch, fail=fail)
         events = _recorded(env, monkeypatch)
         before = store_rows(home)
-        o.seen.clear()
-        with contextlib.suppress(Exception):
-            assert '"created"' not in env.call(CONTRADICT, env.text(ct_twice))
-        assert CONTRADICT in served(o), served(o)
+        reply = json.loads(env.call(CONTRADICT, env.text(ct_twice)))  # a reply, not an exception
+        assert reply.get("status") in (None, "rejected"), reply
+        assert not set(reply) & {CT_ID, "commit", "durability", "attempted", "conflicts"}, reply
+        said = json.dumps(reply).lower()
+        assert "nothing was written" in said, reply
+        for allowed in ("do not retry", "do not resend"):
+            said = said.replace(allowed, "")
+        assert not [w for w in NOT_DEFINITE if w in said], ([w for w in NOT_DEFINITE if w in said], reply)
         assert store_rows(home) == before and ledger_rows(home, CONTRADICT) == []
-        assert fake.embeds == [] and fake.revives == [] and events == [], (fake.embeds, events)
+        assert events == [], events
         on_call(env, o, env.text(ct_plain))  # the flag is honoured at all
 
 

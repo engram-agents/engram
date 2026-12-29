@@ -267,9 +267,10 @@ def test_pin6_a_refusal_on_the_wire_is_todays_and_leaves_nothing(env, name, payl
 @requires_linux_owner
 @pytest.mark.parametrize("block", ["good", "embedder_down", "skipped"])
 def test_pin6_one_node_named_twice_writes_nothing_on_the_wire(env, block):
-    """The server cannot be trusted to filter it: a direct call is not "created" and leaves no node, edge, reward,
-    flag, id or ledger row, and the same id then succeeds. The wording of the answer is not asserted. Wrong builds:
-    `INSERT OR IGNORE` for the second edge (a contradiction with one side); the node committed before the edges."""
+    """The server cannot be trusted to filter it: a direct call is refused (`rejected`, never `ok`, no `commit`) and
+    leaves no node, edge, reward, flag, id or ledger row, and the same id then succeeds. Wrong builds: the answer
+    `internal_error`, which the server must read as outcome-unknown; `INSERT OR IGNORE` for the second edge (a
+    contradiction with one side); the node committed before the edges. What the agent is told is the server cell's."""
     env.arm()
     leftover_flag(env.home)
     before = store_rows(env.home)
@@ -277,8 +278,8 @@ def test_pin6_one_node_named_twice_writes_nothing_on_the_wire(env, block):
     sent = {"good": None, "embedder_down": failure_block(), "skipped": {"skipped": True}}[block]
     with env.owner() as o:
         answer = ct_send(env, o, payload, "cell-twice", block=sent)
-        assert answer.get("reason") != "unknown_operation", answer
-        assert answer["status"] != "ok" or reply_of(answer).get("status") != "created", answer
+        assert answer["status"] == "rejected" and not answer.get("commit"), answer
+        assert answer["reason"] not in ("unknown_operation", "internal_error"), answer
         _nothing_written(env, before)
         assert reply_of(ct_send(env, o, ct_full(env.ids), "cell-twice"))["status"] == "created"
 
