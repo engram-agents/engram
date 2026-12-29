@@ -533,3 +533,174 @@ def block_reward(home, node_id) -> None:
     """The reward's own UPDATE fails, on either path: a trigger on the cited node's utility."""
     execute(home, f"CREATE TRIGGER cell_block_reward BEFORE UPDATE OF utility_score ON nodes "
                   f"WHEN OLD.id = '{node_id}' BEGIN SELECT RAISE(ABORT, '{PLANT}-reward'); END")
+
+
+# --- the fourth tool: `engram_contradict` ---------------------------------------------------------------------
+# Additions only: nothing above this line changes meaning. It differs from the three tools above: the claim joins two
+# of the call's texts, both named nodes are read, checked and rewarded, the reply carries their claims, and the body
+# emits a tool event.
+
+CONTRADICT = "engram_contradict"  # owner method name = tool name
+CT_ID = "contradiction_id"
+NOT_CURRENT_NO_SUCCESSOR = ("It has no current successor (retracted, or the supersede chain ends non-current) — filing "
+                            "a contradiction against a retracted node has no epistemic effect.")
+_CT_A_REQUIRED = "node_id_a is required and cannot be empty."
+_CT_B_REQUIRED = "node_id_b is required and cannot be empty."
+
+
+def ct_text(payload: dict) -> str:
+    """The claim today's body stores, written here by hand and not taken from the product: the description, and the
+    root cause joined on when it is truthy. Nothing is stripped; a root cause that is no string is formatted in."""
+    text = payload["description"]
+    if payload.get("root_cause"):
+        text += f"\n\nRoot cause analysis: {payload['root_cause']}"
+    return text
+
+
+def ct_plain(i) -> dict:
+    return {"node_id_a": i["o0"], "node_id_b": i["o1"], "description": f"{PLANT}-desc the two counts differ"}
+
+
+def ct_full(i) -> dict:
+    """Both texts, padded: the body strips neither."""
+    return {"node_id_a": i["o0"], "node_id_b": i["o1"], "description": f"  {PLANT}-desc the two counts differ  ",
+            "root_cause": f"  {PLANT}-cause they count different runs\n  "}
+
+
+def ct_other(i) -> dict:
+    return {**ct_full(i), "description": f"{PLANT}-desc another conflict"}
+
+
+#: `root_cause` in each of the shapes the body tells apart, and a claim-bearing side that is no observation.
+CT_PAYLOADS = [
+    ("plain", ct_plain),
+    ("full", ct_full),
+    ("empty_root_cause", lambda i: {**ct_plain(i), "root_cause": ""}),
+    ("null_root_cause", lambda i: {**ct_plain(i), "root_cause": None}),
+    ("blank_root_cause", lambda i: {**ct_plain(i), "root_cause": "  "}),
+    ("reversed_sides", lambda i: {**ct_full(i), "node_id_a": i["o1"], "node_id_b": i["o0"]}),
+    ("derivation_side", lambda i: {**ct_full(i), "node_id_a": i["derivation"]}),
+]
+
+
+def _ct_missing(node_id: str) -> str:
+    return f"Node '{node_id}' not found."
+
+
+def _ct_wrong_type(node_id: str, node_type: str) -> str:
+    return ("Protocol violation: contradictions can only link claim-bearing nodes (observations, derivations, "
+            f"theories, axioms, conjectures). Node '{node_id}' is type '{node_type}'. Extract observations from "
+            "evidence sources first, then flag contradictions between those observations.")
+
+
+def _ct_not_current(node_id: str, hint: str = NOT_CURRENT_NO_SUCCESSOR) -> str:
+    return f"Node '{node_id}' is not current (superseded or retracted). {hint}"
+
+
+def _ct_successor(node_id: str) -> str:
+    return f"Its current successor is '{node_id}' — contradict that node instead."
+
+
+def mark_superseded(home, old: str, new: str) -> None:
+    execute(home, "UPDATE nodes SET is_current = 0, superseded_by = ? WHERE id = ?", (new, old))
+
+
+def _no_prepare(home, i) -> None:
+    return None
+
+
+#: (name, payload, today's exact error, prepare(home, ids)). `o4` is not current in every arm. The `order_` rows
+#: carry two faults and fix the ORDER of the checks: the three required fields, both nodes exist (a then b), both are
+#: claim-bearing (a then b), both are current (a then b).
+CT_REFUSALS = [
+    ("a_absent", lambda i: {k: v for k, v in ct_full(i).items() if k != "node_id_a"}, lambda i: _CT_A_REQUIRED),
+    ("a_empty", lambda i: {**ct_full(i), "node_id_a": ""}, lambda i: _CT_A_REQUIRED),
+    ("a_blank", lambda i: {**ct_full(i), "node_id_a": "   "}, lambda i: _CT_A_REQUIRED),
+    ("a_null", lambda i: {**ct_full(i), "node_id_a": None}, lambda i: _CT_A_REQUIRED),
+    ("a_zero", lambda i: {**ct_full(i), "node_id_a": 0}, lambda i: _CT_A_REQUIRED),
+    ("b_empty", lambda i: {**ct_full(i), "node_id_b": ""}, lambda i: _CT_B_REQUIRED),
+    ("b_blank", lambda i: {**ct_full(i), "node_id_b": " \n "}, lambda i: _CT_B_REQUIRED),
+    ("description_absent", lambda i: {k: v for k, v in ct_full(i).items() if k != "description"},
+     lambda i: _D_REQUIRED),
+    ("description_blank", lambda i: {**ct_full(i), "description": "   "}, lambda i: _D_REQUIRED),
+    ("a_missing", lambda i: {**ct_full(i), "node_id_a": "no-such-a"}, lambda i: _ct_missing("no-such-a")),
+    ("b_missing", lambda i: {**ct_full(i), "node_id_b": "no-such-b"}, lambda i: _ct_missing("no-such-b")),
+    ("a_padded", lambda i: {**ct_full(i), "node_id_a": f" {i['o0']} "}, lambda i: _ct_missing(f" {i['o0']} ")),
+    ("a_wrong_type", lambda i: {**ct_full(i), "node_id_a": i["person"]},
+     lambda i: _ct_wrong_type(i["person"], "person")),
+    ("b_wrong_type", lambda i: {**ct_full(i), "node_id_b": i["goal"]}, lambda i: _ct_wrong_type(i["goal"], "goal")),
+    ("a_retracted", lambda i: {**ct_full(i), "node_id_a": i["o4"]}, lambda i: _ct_not_current(i["o4"])),
+    ("b_retracted", lambda i: {**ct_full(i), "node_id_b": i["o4"]}, lambda i: _ct_not_current(i["o4"])),
+    ("a_superseded", lambda i: {**ct_full(i), "node_id_a": i["o2"]},
+     lambda i: _ct_not_current(i["o2"], _ct_successor(i["o3"])), lambda home, i: mark_superseded(home, i["o2"], i["o3"])),
+    ("b_superseded", lambda i: {**ct_full(i), "node_id_b": i["o2"]},
+     lambda i: _ct_not_current(i["o2"], _ct_successor(i["o3"])), lambda home, i: mark_superseded(home, i["o2"], i["o3"])),
+    ("chain_ends_not_current", lambda i: {**ct_full(i), "node_id_a": i["o2"]}, lambda i: _ct_not_current(i["o2"]),
+     lambda home, i: mark_superseded(home, i["o2"], i["o4"])),
+    ("same_retracted_node_twice", lambda i: {**ct_full(i), "node_id_a": i["o4"], "node_id_b": i["o4"]},
+     lambda i: _ct_not_current(i["o4"])),
+    ("same_wrong_type_node_twice", lambda i: {**ct_full(i), "node_id_a": i["person"], "node_id_b": i["person"]},
+     lambda i: _ct_wrong_type(i["person"], "person")),
+    ("order_a_before_b_required", lambda i: {**ct_full(i), "node_id_a": "", "node_id_b": ""},
+     lambda i: _CT_A_REQUIRED),
+    ("order_b_before_description", lambda i: {**ct_full(i), "node_id_b": "", "description": ""},
+     lambda i: _CT_B_REQUIRED),
+    ("order_description_before_lookup", lambda i: {**ct_full(i), "node_id_a": "no-such-a", "description": " "},
+     lambda i: _D_REQUIRED),
+    ("order_both_missing", lambda i: {**ct_full(i), "node_id_a": "no-such-a", "node_id_b": "no-such-b"},
+     lambda i: _ct_missing("no-such-a")),
+    ("order_existence_before_type", lambda i: {**ct_full(i), "node_id_a": i["person"], "node_id_b": "no-such-b"},
+     lambda i: _ct_missing("no-such-b")),
+    ("order_type_a_before_b", lambda i: {**ct_full(i), "node_id_a": i["person"], "node_id_b": i["goal"]},
+     lambda i: _ct_wrong_type(i["person"], "person")),
+    ("order_type_before_current", lambda i: {**ct_full(i), "node_id_a": i["o4"], "node_id_b": i["person"]},
+     lambda i: _ct_wrong_type(i["person"], "person")),
+    ("order_current_a_before_b", lambda i: {**ct_full(i), "node_id_a": i["o4"], "node_id_b": i["o2"]},
+     lambda i: _ct_not_current(i["o4"]), lambda home, i: mark_superseded(home, i["o2"], i["o3"])),
+]
+CT_REFUSALS = [row if len(row) == 4 else (*row, _no_prepare) for row in CT_REFUSALS]
+
+#: the refusals decided from the params alone: the server can know them without opening the store.
+CT_PARAM_ONLY_REFUSALS = ("a_absent", "a_empty", "a_blank", "a_null", "a_zero", "b_empty", "b_blank",
+                          "description_absent", "description_blank")
+
+
+def ct_refused(i) -> dict:
+    """One refusal that needs the store."""
+    return {**ct_full(i), "node_id_b": "no-such-b"}
+
+
+def ct_twice(i) -> dict:
+    """One node named twice. Today no check answers this: the second edge breaks the edges' uniqueness and the call
+    raises with nothing committed."""
+    return {**ct_full(i), "node_id_b": i["o0"]}
+
+
+def ct_block(env, payload: dict, **changes) -> dict:
+    """The params block of a good vector for `payload`, as the server computes it."""
+    text = ct_text(payload) if isinstance(payload.get("description"), str) else ""
+    return {BLOCK_VECTOR: fake_vector(text), BLOCK_SHA: sha(text), BLOCK_EPOCH: env.epoch(), **changes}
+
+
+def ct_send(env, owner, payload: dict, rid: str, block: "dict | None" = None) -> dict:
+    """One `engram_contradict` request on the owner's socket, as the server would send it."""
+    block = ct_block(env, payload) if block is None else block
+    return wire(owner, CONTRADICT, params(json.dumps(payload), block, rid), rid)
+
+
+def contradictions(home) -> list:
+    return query(home, "SELECT id, claim, embedding FROM nodes WHERE type = 'contradiction' ORDER BY id")
+
+
+def claim_of(home, node_id) -> str:
+    return query(home, "SELECT claim FROM nodes WHERE id = ?", (node_id,))[0][0]
+
+
+def ct_edges(a: str, b: str) -> list:
+    """What `edges_from` gives for a new contradiction between `a` and `b`."""
+    return sorted([(a, "contradicts"), (b, "contradicts")])
+
+
+def ct_utility(env) -> dict:
+    """The utility of the two sides `ct_full` names and of one node it does not."""
+    return {key: utility(env.home, env.ids[key]) for key in ("o0", "o1", "o2")}
