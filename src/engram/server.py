@@ -2159,12 +2159,12 @@ def _tool_write_unknown(tool: str, reason: str, what: str, detail: str, who: str
     })
 
 
-def _tool_write_via_owner(tool: str, payload_json: str) -> str:
+def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None) -> str:
     """Flag ON: ask the owner to run `tool`. Order: (1) the ping, whose `store_path` must be this process's store;
     (2) ONE tool op with a fresh request_id, sent once more with the SAME id when its ack was lost (the owner's
     ledger replays a write that had committed). Every failure is a typed reply, never an exception, and this process
     never opens the store. A resend that is refused or unanswered leaves the first send's outcome unknown, and the
-    reply says so."""
+    reply says so. A caller that passes `acks` gets `(result, resent)` appended when the owner answered ok."""
     try:
         import engramd_client as ec
     except Exception as exc:
@@ -2216,6 +2216,8 @@ def _tool_write_via_owner(tool: str, payload_json: str) -> str:
             ["This is a client-side bug: report the Detail line."],
         )
     if isinstance(answer, ec.Ok):
+        if acks is not None:
+            acks.append((answer.result, resent))
         return _tool_write_reply(tool, payload_json, answer.result)
     if isinstance(answer, ec.Unavailable):
         return _tool_write_unavailable(
@@ -2249,6 +2251,26 @@ def _tool_write_via_owner(tool: str, payload_json: str) -> str:
         return _tool_write_unknown(tool, "owner_answer_unusable", f"the answer to {tool} could not be used", detail,
                                    remedy_prefix=remedy + ". ")
     return _tool_write_rejected(tool, "owner_answer_unusable", detail, remedy)
+
+
+def _emit_contradict_event_for_owner_write(payload_json: str, result, resent: bool) -> None:
+    """The tool event of a contradiction the owner created: the owner's body emits none. Once per agent call that
+    ends in `created`; not for a write that did not read back, and not when the owner answers `duplicate` to a call
+    sent only once. The request id is new for every call, so a `duplicate` after our own resend is our own first
+    send, which emitted nothing. Never raises: the write has committed."""
+    if not isinstance(result, dict) or result.get("verdict") not in (None, "durable"):
+        return
+    if result.get("duplicate") and not resent:
+        return
+    try:
+        reply = json.loads(result["reply"])
+        if reply.get("status") != "created":
+            return  # a refusal
+        params, _ = _parse_payload(payload_json)
+        node_id_a, node_id_b, node_id = params["node_id_a"], params["node_id_b"], reply["contradiction_id"]
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return  # an answer with no usable reply: `_tool_write_reply` reports it
+    _derive_mod._emit_contradict_event(node_id_a, node_id_b, node_id)
 
 
 def _tool_write_reply(tool: str, payload_json: str, result) -> str:
@@ -7275,7 +7297,7 @@ def engram_derive(payload_json: str) -> str:
 
 
 # Set of legitimate field names for the engram_contradict payload.
-_CONTRADICT_FIELDS = frozenset({"node_id_a", "node_id_b", "description", "root_cause"})
+_CONTRADICT_FIELDS = _tool_writes._CONTRADICT_FIELDS  # defined in engram_tool_writes.py
 
 
 @mcp.tool(
@@ -7354,7 +7376,19 @@ def engram_contradict(payload_json: str) -> str:
                      f"Allowed: {sorted(_CONTRADICT_FIELDS)}"
         })
 
-    return _attach_walguard_banner(_contradict_impl(**params))
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        acks = []
+        reply = _tool_write_via_owner("engram_contradict", payload_json, acks)
+        for result, resent in acks:  # called here, not in the shared helper: only this tool has this event
+            _emit_contradict_event_for_owner_write(payload_json, result, resent)
+        return reply
+    created: list = []
+    try:
+        reply = _contradict_impl(**params, created=created)
+    finally:  # `created` holds an id only once the write has read back
+        for node_id in created:
+            _derive_mod._emit_contradict_event(params["node_id_a"], params["node_id_b"], node_id)
+    return _attach_walguard_banner(reply)
 
 
 

@@ -405,11 +405,72 @@ def _derive_impl(
         conn.close()
 
 
+#: The `root_cause` the success reply shows when the call gave none; the owner path refills it
+#: (`engram_tool_writes.echo_values`).
+_ROOT_CAUSE_NOT_ANALYZED = "Not analyzed yet"
+
+
+def _contradiction_claim(description: str, root_cause) -> str:
+    """The claim a contradiction stores, and so the text of its vector: the description, with `root_cause` joined on
+    when it is truthy. Nothing is stripped."""
+    if root_cause:
+        return f"{description}\n\nRoot cause analysis: {root_cause}"
+    return description
+
+
+def _emit_contradict_event(node_id_a: str, node_id_b: str, node_id: str) -> None:
+    """The `engram.tool.engram_call` event of one created contradiction. Only the server calls it, once for the
+    agent's call, with `engramd.creates_via_owner` OFF or ON; the body never does. Never raises."""
+    # --- engram.tool.engram_call event (DESIGN.md §4.2) ---
+    # target_id captures both conflicting nodes; the new contradiction node
+    # id is emitted as result_node_id. Includes both node IDs since
+    # contradictions link two targets (not a single "target").
+    # alpha #2574 WS5: see _derive_impl's blocked-path site (above, this
+    # file) for the full protection/outcome-recording rationale.
+    _site = "server.engram_contradict"
+    try:
+        _had_emitter = Emitter.get() is not None
+        _uid = emit_if_initialized(
+            event_type="engram.tool.engram_call",
+            level=1,
+            data={
+                "tool_name": "engram_contradict",
+                "target_id": node_id_a,
+                "target_id_b": node_id_b,
+                "action_type": "contradict",
+                "result_status": "created",
+                "result_node_id": node_id,
+            },
+            site="server.engram_contradict",
+        )
+        write_telemetry_record(
+            manifest_id=_site,
+            event_type="engram.tool.engram_call",
+            fields={
+                "outcome": (
+                    "delivered" if _uid is not None
+                    else "dropped" if _had_emitter
+                    else "no_emitter"
+                )
+            },
+        )
+    except Exception:
+        try:
+            write_telemetry_record(
+                manifest_id=_site,
+                event_type="engram.tool.engram_call",
+                fields={"outcome": "init_failed"},
+            )
+        except Exception:
+            pass
+
+
 def _contradict_impl(
     node_id_a: str = "",
     node_id_b: str = "",
     description: str = "",
     root_cause: str = "",
+    created: list | None = None,
 ) -> str:
     """Internal implementation — see engram_contradict MCP tool for the public
     payload schema. Kept callable with named kwargs for in-server callers.
@@ -428,6 +489,8 @@ def _contradict_impl(
         node_id_b: ID of the second conflicting node.
         description: Clear description of the contradiction — what conflicts and why.
         root_cause: Optional analysis of the root cause: do the sources cite different evidence, or interpret the same evidence differently?
+        created: If given, the new node id is appended once the write has
+            read back. This function emits no tool event; the caller does.
 
     Returns:
         JSON with the new contradiction node ID and linked claims.
@@ -491,9 +554,7 @@ def _contradict_impl(
                              f"(superseded or retracted). {hint}",
                 })
 
-        full_desc = description
-        if root_cause:
-            full_desc += f"\n\nRoot cause analysis: {root_cause}"
+        full_desc = _contradiction_claim(description, root_cause)
 
         node_id = core._next_id(conn, "contradiction")
         now = core._now()
@@ -524,7 +585,9 @@ def _contradict_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
@@ -555,48 +618,9 @@ def _contradict_impl(
                 ),
             })
 
-        # --- engram.tool.engram_call event (DESIGN.md §4.2) ---
-        # target_id captures both conflicting nodes; the new contradiction node
-        # id is emitted as result_node_id. Includes both node IDs since
-        # contradictions link two targets (not a single "target").
-        # alpha #2574 WS5: see _derive_impl's blocked-path site (above, this
-        # file) for the full protection/outcome-recording rationale.
-        _site = "server.engram_contradict"
-        try:
-            _had_emitter = Emitter.get() is not None
-            _uid = emit_if_initialized(
-                event_type="engram.tool.engram_call",
-                level=1,
-                data={
-                    "tool_name": "engram_contradict",
-                    "target_id": node_id_a,
-                    "target_id_b": node_id_b,
-                    "action_type": "contradict",
-                    "result_status": "created",
-                    "result_node_id": node_id,
-                },
-                site="server.engram_contradict",
-            )
-            write_telemetry_record(
-                manifest_id=_site,
-                event_type="engram.tool.engram_call",
-                fields={
-                    "outcome": (
-                        "delivered" if _uid is not None
-                        else "dropped" if _had_emitter
-                        else "no_emitter"
-                    )
-                },
-            )
-        except Exception:
-            try:
-                write_telemetry_record(
-                    manifest_id=_site,
-                    event_type="engram.tool.engram_call",
-                    fields={"outcome": "init_failed"},
-                )
-            except Exception:
-                pass
+        # The event is the caller's: the owner runs this body too, and it is not the process that was called.
+        if created is not None:
+            created.append(node_id)
 
         _result = {
             "status": "created",
@@ -606,7 +630,7 @@ def _contradict_impl(
                 "node_b": {"id": node_id_b, "claim": node_b["claim"]},
             },
             "description": description,
-            "root_cause": root_cause or "Not analyzed yet",
+            "root_cause": root_cause or _ROOT_CAUSE_NOT_ANALYZED,
         }
         _emb_block = core._embedding_response_block(_emb_outcome)  # #345 PR3 B4
         if _emb_block:
