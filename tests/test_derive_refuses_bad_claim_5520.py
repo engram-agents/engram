@@ -138,6 +138,39 @@ def test_context_id_given_twice_still_creates_one_edge(env):
     assert [e["target_id"] for e in edges] == [b]
 
 
+def test_premise_also_named_as_context_still_creates(env):
+    server, core, premises, _events = env
+    a, b = premises.split(",")
+    payload = json.loads(_payload(premises, "A and B give C.", "A and B, therefore C."))
+    payload["context_ids"] = a
+    reply = json.loads(server.engram_derive(payload_json=json.dumps(payload)))
+    assert reply.get("status") == "created", reply
+    conn = core._get_db()
+    try:
+        edges = conn.execute(
+            "SELECT target_id, relation FROM edges WHERE source_id = ?", (reply["derivation_id"],)
+        ).fetchall()
+    finally:
+        conn.close()
+    assert sorted((e["target_id"], e["relation"]) for e in edges) == sorted(
+        [(a, "derives_from"), (b, "derives_from"), (a, "about")])
+
+
+def test_claim_with_outer_spaces_is_stored_as_given(env):
+    server, core, premises, _events = env
+    claim = "  A and B give C. \n"
+    reply = json.loads(server.engram_derive(
+        payload_json=_payload(premises, claim, "A and B, therefore C.")))
+    assert reply.get("status") == "created", reply
+    assert reply["claim"] == claim
+    conn = core._get_db()
+    try:
+        row = conn.execute("SELECT claim FROM nodes WHERE id = ?", (reply["derivation_id"],)).fetchone()
+    finally:
+        conn.close()
+    assert row["claim"] == claim
+
+
 @pytest.mark.parametrize("chain", ["", _OMIT], ids=["empty", "missing"])
 def test_empty_or_missing_logical_chain_still_creates(env, chain):
     server, core, premises, events = env
