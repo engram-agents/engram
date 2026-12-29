@@ -948,3 +948,173 @@ def test_no_wal_restart_once_the_store_is_marked_degraded(env, path, marked):
     assert captures, "the capture never ran"
     restarts = [s for s in statements if "wal_checkpoint(RESTART)" in s]
     assert len(restarts) == (0 if marked else 1), restarts
+
+
+# ---------------------------------------------------------------------------
+# Two advances that overlap: one advance, one header
+# ---------------------------------------------------------------------------
+
+
+class _Overlap:
+    """Call A is held somewhere inside its advance; call B is made meanwhile. A
+    is let go only once B has read the turn, so B has seen the old state."""
+
+    def __init__(self, env):
+        self.env = env
+        self.b_read = threading.Event()
+        self.replies, self.errors = {}, {}
+        real = env.core._get_memory_config  # every read of the turn goes through it
+
+        def read(*args, **kwargs):
+            config = real(*args, **kwargs)
+            if threading.current_thread().name == "call-B":
+                self.b_read.set()
+            return config
+
+        env.monkeypatch.setattr(env.core, "_get_memory_config", read)
+
+    def thread(self, name):
+        def call():
+            try:
+                self.replies[name] = self.env.advance(f"overlap message {name}")
+            except Exception as exc:  # shown by the cell
+                self.errors[name] = f"{type(exc).__name__}: {exc}"
+
+        thread = threading.Thread(target=call, name=f"call-{name}", daemon=True)
+        thread.start()
+        return thread
+
+    def run(self, a_is_inside, let_a_go):
+        a = self.thread("A")
+        assert a_is_inside.wait(10), "call A never reached the point it is held at"
+        b = self.thread("B")
+        assert self.b_read.wait(10), "call B never read the turn"
+        let_a_go.set()
+        a.join(30)
+        b.join(30)
+        assert not a.is_alive() and not b.is_alive(), "a call did not answer"
+
+
+def _assert_b_did_nothing(env, overlap, gc_runs):
+    assert not overlap.errors, overlap.errors
+    a, b = overlap.replies["A"], overlap.replies["B"]
+    assert a["current_turn"] == NEW_TURN and a.get("turn_advanced") is not False
+    assert b.get("turn_advanced") is False, b
+    assert b["status"] == "already_at_target" and b["current_turn"] == NEW_TURN
+    assert "another advance" in b["reason"] and "took no snapshot" in b["reason"], b["reason"]
+    assert not {"error", "version_control", "diagnostic_snapshot"} & set(b), sorted(b)
+    assert env.counter() == NEW_TURN
+    assert env.headers() == [f"Turn {NEW_TURN}"]
+    assert "overlap message B" not in (env.home / "session_log.md").read_text(encoding="utf-8")
+    assert len(env.health_files()) == 1
+    assert env.diagnostic_rows() == [(NEW_TURN, "session")]
+    assert len(gc_runs) == 1
+
+
+def _count_gc(env):
+    runs = []
+
+    def gc(*args, **kwargs):
+        runs.append(1)
+        return {"ran": False}
+
+    env.monkeypatch.setattr(env.core, "_maybe_run_daily_git_gc", gc)
+    return runs
+
+
+@pytest.mark.parametrize("path", ["async", "sync"])
+def test_overlap_second_advance_during_the_snapshot_does_nothing(env, gate, path):
+    _hold_snapshot(env, gate, path)
+    env.set_bound(30)
+    env.core._get_db().close()
+    env.core._init_git()
+    gc_runs = _count_gc(env)
+    inside = threading.Event()
+    env.monkeypatch.setattr(gate, "calls", _Signalling(inside))
+    overlap = _Overlap(env)
+    overlap.run(inside, gate.release)
+    assert len(gate.calls) == 1, "the second call took a snapshot"
+    _assert_b_did_nothing(env, overlap, gc_runs)
+    if path == "async":
+        assert [j["turn"] for j in env.jobs()] == [NEW_TURN]
+
+
+def test_overlap_second_advance_after_the_counter_is_written_does_nothing(env):
+    """The other call is past the counter but not finished: the second one reads
+    the NEW turn, and must still not advance again."""
+    env.use_async_path()
+    env.core._get_db().close()
+    env.core._init_git()
+    gc_runs = _count_gc(env)
+    written, go_on = threading.Event(), threading.Event()
+    real = env.core._set_current_turn
+
+    def held_after_writing(turn):
+        real(turn)
+        written.set()
+        go_on.wait(30)
+
+    env.monkeypatch.setattr(env.core, "_set_current_turn", held_after_writing)
+    overlap = _Overlap(env)
+    overlap.run(written, go_on)
+    _assert_b_did_nothing(env, overlap, gc_runs)
+
+
+def test_overlap_second_advance_advances_when_the_first_one_failed(env, gate):
+    _hold_snapshot(env, gate, "async")
+    env.set_bound(30)
+    env.core._get_db().close()
+    env.core._init_git()
+    real = env.core._set_current_turn
+
+    def fails_for_a(turn):
+        if threading.current_thread().name == "call-A":
+            raise OSError("counter write failed for A")
+        real(turn)
+
+    env.monkeypatch.setattr(env.core, "_set_current_turn", fails_for_a)
+    inside = threading.Event()
+    env.monkeypatch.setattr(gate, "calls", _Signalling(inside))
+    overlap = _Overlap(env)
+    overlap.run(inside, gate.release)
+    assert "counter write failed for A" in overlap.errors.get("A", ""), (overlap.errors, overlap.replies)
+    b = overlap.replies["B"]
+    assert b["current_turn"] == NEW_TURN and b.get("turn_advanced") is not False, b
+    assert env.counter() == NEW_TURN
+    assert env.headers() == [f"Turn {NEW_TURN}"]
+
+
+def test_pin_advance_after_a_call_that_left_a_stuck_step_still_advances(env, gate):
+    _hold_snapshot(env, gate, "async")
+    env.set_bound(1)
+    env.advance()
+    reply = env.advance()
+    assert reply.get("turn_advanced") is not False, reply
+    assert env.counter() == NEW_TURN + 1
+    assert "previous snapshot still running" in _vc_text(reply)
+
+
+def test_pin_a_nap_does_not_wait_for_an_advance(env, gate):
+    _hold_snapshot(env, gate, "async")
+    env.set_bound(30)
+    env.core._get_db().close()
+    env.core._init_git()
+    advance = threading.Thread(target=env.advance, daemon=True)
+    advance.start()
+    assert _wait_for(lambda: gate.calls), "the advance never reached its snapshot"
+    reply = _within(10, env.nap)
+    assert "previous snapshot still running" in _vc_text(reply)
+    gate.release.set()
+    advance.join(30)
+
+
+class _Signalling(list):
+    """The gate's call list, saying when the first call arrives."""
+
+    def __init__(self, event):
+        super().__init__()
+        self.event = event
+
+    def append(self, item):
+        super().append(item)
+        self.event.set()
