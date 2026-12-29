@@ -13822,6 +13822,8 @@ def _similar_existing_matches(
             `semantic` (only the semantic half ran) or `none`. `reason` is None
             when `full`, else one of SIMILAR_NOT_RUN_REASONS; when both halves
             failed it is the semantic half's. It is right on every return path.
+            `full` means that both halves ran, not that every note could be found:
+            a note without a vector is out of reach of the semantic half.
 
     Returns:
         A plain list of dicts with keys {id, claim, confidence, match_type}
