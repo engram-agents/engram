@@ -2793,15 +2793,16 @@ TOOL_WRITE_ALLOWS = {
 
 
 #: What a create's own statements write in the text index and the vector mirror, as (verb, table, column, trigger).
-#: MEASURED on the owner path, never a table family by name (`nodes_fts_config` and `nodes_fts_vocab` are read only):
-#: a new node's rows; the `DELETE` pair on the text index is FTS5 merging its segments (from the sixteenth small one
-#: of a level); the chunk pair opens a vec0 chunk (the first vector, then every 1024th; no new table). A create only
-#: ever inserts into the mirror: a new id has no row there, so it never prepares an UPDATE, and neither an UPDATE nor
-#: a delete on a vector table is here. A mirror row already stored under the new id (a new node should never have
-#: one; a store edited from outside can) makes the mirror step prepare the UPDATE, which is denied, and the create is
-#: refused. Admitting the UPDATE would let a create overwrite any node's vector. The authorizer cannot tell FTS5's or vec0's own statement from the same statement
-#: written by a body, so these tables also need `_set_shadow_table_guard`. tests/test_s43_ask_owner_5473.py
-#: reddens if a SQLite or sqlite-vec build writes another set; re-measure there before widening this.
+#: MEASURED on the owner path, never a table family by name (`nodes_fts_config` and `nodes_fts_vocab` are read only): a
+#: new node's rows; the `DELETE` pair on the text index is FTS5 merging its segments (from the sixteenth small one of a
+#: level); the chunk pair opens a vec0 chunk (the first vector, then every 1024th; no new table). A create only ever
+#: inserts into the mirror: a new id has no row there, so it never prepares an UPDATE, and neither an UPDATE nor a
+#: delete on a vector table is here. A mirror row already stored under the new id (a new node should never have one; a
+#: store edited from outside can) makes the mirror step prepare the UPDATE, which is denied, and the create is refused.
+#: Admitting the UPDATE would let a create overwrite any node's vector. The authorizer cannot tell FTS5's or vec0's own
+#: statement from the same statement written by a body, so these tables also need `_set_shadow_table_guard`.
+#: tests/test_s43_ask_owner_5473.py reddens if a SQLite or sqlite-vec build writes another set; re-measure there before
+#: widening this.
 CREATE_INDEX_WRITES = frozenset(
     {("insert", "nodes_fts", None, "nodes_fts_insert"),
      ("insert", "nodes_fts_data", None, None), ("insert", "nodes_fts_idx", None, None),
