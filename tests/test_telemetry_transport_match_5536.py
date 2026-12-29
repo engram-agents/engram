@@ -103,7 +103,7 @@ def test_cellb_call_twice_in_the_same_function_fails_check_and_names_both_places
     res = _check_copy(root)
     assert res.returncode == 1, res.stdout + res.stderr
     assert "found 2" in res.stderr
-    places = [t for t in res.stderr.split() if t.startswith(EMITTER + ":")]
+    places = [t.rstrip(",") for t in res.stderr.split() if t.startswith(EMITTER + ":")]
     assert len(set(places)) == 2, res.stderr
     report = gate.run_gate(root, gate.load_manifest())
     assert len(report.transport_matches) == 2
