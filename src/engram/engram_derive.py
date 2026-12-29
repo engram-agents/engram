@@ -200,6 +200,10 @@ def _derive_impl(
     ids = [s.strip() for s in core._as_csv(supporting_ids).split(",") if s.strip()]
     if not ids:
         return json.dumps({"error": "At least one supporting node ID is required."})
+    repeated = list(dict.fromkeys(s for s in ids if ids.count(s) > 1))
+    if repeated:  # one edge per premise: a second one breaks the edges UNIQUE constraint and raises
+        return json.dumps({"error": f"supporting_ids names the same node more than once: {', '.join(repeated)}. "
+                                    "Give each supporting node once."})
     ctx = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
 
     conn = core._get_db()
