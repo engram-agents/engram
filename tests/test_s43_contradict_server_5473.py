@@ -162,6 +162,25 @@ def test_control_the_flag_off_tool_event_is_one_emit_and_one_record(env, monkeyp
                             "result_node_id": reply[CT_ID]}, events
 
 
+def test_the_flag_off_tool_event_is_still_emitted_when_the_call_raises_after_the_read_back(env, monkeypatch):
+    """The write has read back, then building the reply raises. Wrong build: the emit reached only when the body
+    returns (`else:` where `finally:` is)."""
+    env.arm()
+    env.set_flag(ABSENT)
+    env.embedder(monkeypatch)
+    events = _recorded(env, monkeypatch)
+
+    def broken(*a, **k):
+        raise RuntimeError("cell: the reply cannot be built")
+
+    monkeypatch.setattr(env.core, "_embedding_response_block", broken)
+    with pytest.raises(RuntimeError, match="cell: the reply cannot be built"):
+        env.call(CONTRADICT, env.text(ct_full))
+    [(node_id, _claim, _emb)] = contradictions(env.home)
+    assert [(g[0], g[1]) for g in events] == [("emit", TOOL_EVENT), ("record", TOOL_EVENT)], events
+    assert events[0][2]["result_node_id"] == node_id, events
+
+
 # --- 3a: old path and new path end equal (C2, C3, the reward) -----------------------------------------------------
 
 
@@ -764,9 +783,11 @@ UNKNOWN_OUTCOMES = {
 
 @pytest.mark.parametrize("kind", sorted(UNKNOWN_OUTCOMES))
 def test_a_an_unknown_outcome_of_a_create_names_the_search(env, monkeypatch, kind):
-    """Wrong builds: "read the current state back" with no way to; another tool's text field named."""
+    """No tool event: nothing says the write is `created`. Wrong builds: "read the current state back" with no way
+    to; another tool's text field named; an answer with no usable reply read tolerantly, emitting a null node id."""
     env.embedder(monkeypatch)
     with env.on() as o:
+        events = _recorded(env, monkeypatch)
         _answers(env, monkeypatch, *UNKNOWN_OUTCOMES[kind](env, o))
         o.seen.clear()
         reply = json.loads(env.call(CONTRADICT, env.text(ct_plain)))
@@ -776,6 +797,7 @@ def test_a_an_unknown_outcome_of_a_create_names_the_search(env, monkeypatch, kin
     assert SEARCH_TOOL in said and SEARCH_TEXT in said, said
     assert "nothing was written" not in said, said
     assert len(contradictions(env.home)) == 1
+    assert _calls(events) == [], events
 
 
 def test_a_a_replay_that_cannot_be_reproduced_names_the_search(env, monkeypatch):
