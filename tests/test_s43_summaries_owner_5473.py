@@ -804,8 +804,8 @@ UNDONE = {
 @pytest.mark.parametrize("name", sorted(UNDONE))
 def test_a_write_that_does_not_read_back_is_not_durable(env, monkeypatch, name):
     """The fresh connection sees one piece of the write changed: the answer is not `durable`, names the node and
-    carries no text of the entry. Mutants: the summary (or the keywords, the marks, the vector) left out of the
-    read-back; the summary put into the answer's subject."""
+    carries no text of the entry. Mutant: the summary (or the keywords, the marks, the vector) left out of the
+    read-back."""
     env.arm()
     node = env.ids["o0"]
     real, done = env.eo.EngramdOwner._ledger_fresh_connection, []

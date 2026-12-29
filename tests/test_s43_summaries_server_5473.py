@@ -1204,3 +1204,152 @@ def test_s8_the_other_tools_get_the_text_they_always_got_with_or_without_an_outc
             box = {}
             asked = env.srv._tool_write_via_owner("engram_add_edge", payload, None, box)
             assert plain == asked and box["word"] in WORDS, (name, plain, asked, box)
+
+# --- cells for mutants that survived the parent's own round ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("reason", ["busy", "not_found", "vec_unavailable"])
+def test_s1_an_indeterminate_commit_is_unknown_whatever_the_reason(env, monkeypatch, reason):
+    """A reason that would be a refusal or `not_served`, with the owner's own `commit: indeterminate`: the outcome is
+    unknown and the batch stops. Mutant: the reason decides before the commit does."""
+    entries = three(env)
+    with on(env):
+        env.embedder(monkeypatch)
+        wire = Wire(env, monkeypatch, {entries[1]["node_id"]: [refuse(reason, "indeterminate")]})
+        reply = call(env, entries)
+    assert [n for n, _, _ in wire.sends] == [e["node_id"] for e in entries[:2]], wire.sends
+    assert [r["reason"] for r in reply["errors"]] == ["outcome_unknown", "not_attempted"], reply
+    assert UNKNOWN_SAID in reply["errors"][0]["error"] and reply["needs_reembed"] == [], reply
+
+
+def ack_with(**changed):
+    """An ok whose reply is the good one with `changed` fields (a None takes the field out)."""
+    def answer(ec, rid, params):
+        result = ack(params)
+        body = {**json.loads(result["reply"]), **changed}
+        result["reply"] = json.dumps({k: v for k, v in body.items() if v is not None})
+        return ec.Ok(result, rid)
+    return answer
+
+
+@pytest.mark.parametrize("changed", [
+    {"node_id": "another-node"}, {"node_id": None}, {"status": "error"}, {"status": None},
+    {"embedding_refresh": "pending"},
+    {"embedding_refresh": "pending", "embedding_refresh_reason": f"{PLANT}-free-text"},
+    {"embedding_refresh": "pending", "embedding_refresh_reason": ["embed"]},
+], ids=["another_node", "no_node", "status_error", "no_status", "pending_without_reason", "pending_open_reason",
+        "pending_reason_a_list"])
+def test_s1_an_ack_that_does_not_fit_its_entry_is_unverified(env, monkeypatch, changed):
+    """The owner committed, and its reply is of another node, is no ok, or gives a pending reason outside the closed set:
+    that entry is `unverified`, never `ok`, none of the reply's words are passed on, and the batch goes on. Mutants: the
+    node, the status or the reason not looked at."""
+    entries = three(env)
+    with on(env):
+        env.embedder(monkeypatch)
+        Wire(env, monkeypatch, {entries[1]["node_id"]: [ack_with(**changed)]})
+        reply = call(env, entries)
+    assert [i["node_id"] for i in reply["ok"]] == [entries[0]["node_id"], entries[2]["node_id"]], reply
+    assert [(r["node_id"], r["reason"]) for r in reply["errors"]] == [(entries[1]["node_id"], "unverified")], reply
+    assert reply["needs_reembed"] == [entries[1]["node_id"]]
+    assert PLANT not in json.dumps(reply) and "another-node" not in json.dumps(reply), reply
+
+
+@pytest.mark.parametrize("node_type,column", [("evidence", "source_title"), ("prediction", "predicted_event")])
+def test_the_text_of_a_node_whose_words_are_not_its_claim_is_the_same_on_both_arms(env, monkeypatch, node_type, column):
+    """An evidence node is embedded by its title and a prediction by its event, so the read must bring both. Mutant:
+    either column left out (the vector is of another text)."""
+    words = f"the words of the {column}"
+
+    def prepare(env_):
+        execute(env_.home, f"UPDATE nodes SET type = ?, {column} = ? WHERE id = ?", (node_type, words, env_.ids["o0"]))
+
+    e = entry(env.ids["o0"])
+    off, on_ = both(env, monkeypatch, [e], prepare=prepare)
+    asked_for(on_, 1)
+    expected = f"{words}\n{e['recall_summary']} {' '.join(e['recall_keywords'])}"
+    assert on_["embeds"] == [expected] and off["embeds"] == [expected], (on_["embeds"], off["embeds"])
+    assert on_["reply"] == off["reply"] and on_["reply"]["applied"] == 1, on_["reply"]
+    assert on_["store"] == off["store"] and on_["vec"] == off["vec"]
+
+
+def test_a_lone_surrogate_in_a_keyword_ends_the_same_on_both_arms(env, monkeypatch):
+    """The row keeps the keywords as escaped JSON, so such a keyword can be stored; only the summary cannot. Mutant: the
+    keywords counted in the text a row must be able to hold."""
+    raw = json.dumps({"summaries": [entry(env.ids["o0"], keywords=["KW-HERE", "b", "c"])]}).replace(
+        "KW-HERE", "bad \\ud800 word")
+    assert "\\ud800" in raw
+    off, on_ = both(env, monkeypatch, None, raw=raw)
+    assert on_["reply"] == off["reply"] and on_["reply"]["applied"] == 1, (on_["reply"], off["reply"])
+    assert on_["store"] == off["store"] and on_["vec"] == off["vec"]
+
+
+def test_s2_an_unknown_outcome_does_not_put_the_node_into_needs_reembed(env, monkeypatch):
+    """Nobody knows whether that entry was written, so nothing is claimed about its vector; its own error says what to do.
+    Mutant: an unknown entry counted with the unverified ones."""
+    entries = three(env)
+    with on(env):
+        env.embedder(monkeypatch)
+        Wire(env, monkeypatch, {entries[1]["node_id"]: [timeout(), timeout()]})
+        reply = call(env, entries)
+    assert reply["errors"][0]["reason"] == "outcome_unknown" and reply["needs_reembed"] == [], reply
+
+@pytest.mark.parametrize("bad", [lambda n: (n, 1, "observation_factual", "claim", None),
+                                 lambda n: [n, 1, "observation_factual", "claim", None, None],
+                                 lambda n: (7, 1, "observation_factual", "claim", None, None)],
+                         ids=["five_columns", "a_list", "id_not_text"])
+def test_s5_a_read_whose_rows_have_another_shape_stops_before_any_write(env, monkeypatch, bad):
+    """Rows that are not the six columns the read asks for are no answer: nothing is written, and no entry is called
+    missing. Mutant: the shape not checked."""
+    entries = three(env)
+    with on(env):
+        env.embedder(monkeypatch)
+        wire = Wire(env, monkeypatch)
+        monkeypatch.setattr(env.srv, "_summaries_node_rows", lambda reader, ids: {n: bad(n) for n in ids})
+        reply = call(env, entries)
+    assert wire.sends == [] and reply["applied"] == 0 and reply["failed"] == 3, reply
+    assert [r["reason"] for r in reply["errors"]] == ["unavailable", "not_attempted", "not_attempted"], reply
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["answered", "raised"])
+def test_s5_the_read_connection_is_closed_before_the_first_write(env, monkeypatch, fails):
+    """The connection of a chunk's read is closed whether the read answered or raised. Mutant: the reader left open."""
+    seen = []
+    real = env.ec.OwnerReadConnection
+
+    class Watched(real):
+        def close(self):
+            seen.append("close")
+            return super().close()
+
+    with on(env):
+        env.embedder(monkeypatch)
+        monkeypatch.setattr(env.ec, "OwnerReadConnection", Watched)
+        if fails:
+            def raising(reader, ids):
+                raise RuntimeError("cell")
+            monkeypatch.setattr(env.srv, "_summaries_node_rows", raising)
+        real_write = env.ec.write
+
+        def write(*a, **k):
+            seen.append("write")
+            return real_write(*a, **k)
+
+        monkeypatch.setattr(env.ec, "write", write)
+        call(env, good_entries(env, 2))
+    assert seen == (["close"] if fails else ["close", "write", "write"]), seen
+
+
+@pytest.mark.parametrize("name", ["not_durable", "indeterminate", "committed_unverified", "internal_error", "timeout"])
+def test_s7_the_transports_own_text_names_the_node_and_carries_no_words_of_the_entry(env, monkeypatch, name):
+    """The loop drops the text `_tool_write_via_owner` returns and uses its own words, so no reply of the tool shows it.
+    It must still be clean, for a caller that does use it. Mutant: the summary put into the failure reply's subject."""
+    e = entry(env.ids["o0"], summary=f"{PLANT}-summary", keywords=[f"{PLANT}-a", f"{PLANT}-b", f"{PLANT}-c"])
+    script = {"not_durable": [ok_with(verdict="not_durable")], "indeterminate": [ok_with(verdict="indeterminate")],
+              "committed_unverified": [refuse("readback_mismatch", "committed_unverified")],
+              "internal_error": [refuse("internal_error")], "timeout": [timeout(), timeout()]}[name]
+    with on(env):
+        Wire(env, monkeypatch, {e["node_id"]: script})
+        text = env.srv._tool_write_via_owner(TOOL, json.dumps({"summaries": [e]}), [], {}, {"skipped": True})
+    assert PLANT not in text, text
+    if name not in ("internal_error", "timeout"):
+        assert e["node_id"] in text, text
