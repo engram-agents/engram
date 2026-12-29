@@ -86,7 +86,8 @@ with an `-alpha` suffix during the alpha phase.
   with 384-value vectors works with the flag on, and the owner needs Python 3.12 or newer for it. If the write committed but the reply could not give the new id, it
   says to search with `engram_query` before repeating the call. With the setting off these tools behave as before,
   with these differences that hold either way: `engram_add_person` refuses a `trust_tier` that is not a string
-  (`false`, `0`, `[]` and `{}` used to be taken as empty); `engram_add_trust_signal` treats a claim of white
+  (`false`, `0`, `[]` and `{}` used to be taken as empty), and answers a refused `trust_tier` before it looks at
+  the types of `aliases` and `pronouns`; `engram_add_trust_signal` treats a claim of white
   space only, or a number that is not finite, as missing; and a claim that is a decimal number of more than 15
   significant digits may be stored with another last digit than before [part of #5473].
 - The first install writes its six seed nodes itself, whatever `engramd.creates_via_owner` says, and takes the
