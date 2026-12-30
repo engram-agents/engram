@@ -62,15 +62,21 @@ Behaviors covered:
     39. baton close raises inside main() -> no crash; in-court baton still rendered.
 """
 
+import contextlib
+import copy
 import importlib
 import importlib.util
 import io
 import json
 import os
+import signal
+import subprocess
 import sys
+import threading
 import time
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -83,6 +89,19 @@ HOOK_PATH = (
 
 # #4029: in-process hook/tools loads run inside this window (sys.path / sys.modules restored).
 pytestmark = pytest.mark.usefixtures("isolate_hook_loads")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_gh(tmp_path_factory, monkeypatch):
+    """No test reaches the real gh or baton: fakes come first on PATH, and
+    BATON_GH_OWNER from the caller's environment is dropped."""
+    fakebin = tmp_path_factory.mktemp("fakebin")
+    for name in ("gh", "baton"):
+        exe = fakebin / name
+        exe.write_text("#!/bin/sh\nexit 1\n")
+        exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fakebin}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.delenv("BATON_GH_OWNER", raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1081,7 +1100,9 @@ class TestAutoArchiveIntegration:
         with patch.object(mod.shutil, "which", side_effect=self._which):
             with patch.object(mod, "subprocess") as mock_sub:
                 mock_sub.run.return_value = type("CP", (), {"returncode": 0})()
-                stdout, stderr, rc = _call_main(mod, projects=projects, gh_ok=True)
+                # A large budget, so the close gets the full per-call limit.
+                with patch.object(mod, "_TOTAL_BUDGET", 3600):
+                    stdout, stderr, rc = _call_main(mod, projects=projects, gh_ok=True)
 
         mock_sub.run.assert_called_once_with(
             ["baton", "close", "PR-2100", "--status", "merged"],
@@ -1524,3 +1545,405 @@ def test_1813_unchanged_cases_still_parse_correctly(engram_home):
     assert fields["colon_value"] == "a value: with a colon"
     assert fields["turn_reason"] == '""'
     assert fields["participants"] == "[borges, ariadne]"
+
+
+# ===========================================================================
+# Total time budget (part of #5026)
+# ===========================================================================
+
+_BUDGET = 3.5  # the total the hook is allowed, asserted against its constant below
+_MARGIN = 1.2  # interpreter start-up and scheduling on a busy host
+_ANCHOR = "pr/example-org/example-repo/{}"
+_MARKER = " · not refreshed"
+_NOT_IN_TIME = "status not fetched in time"
+
+
+def _pr(n: int, anchor_n: "int | None" = None, turn: str = "borges") -> dict:
+    """One PR baton; lower n is older, so it renders first."""
+    return _make_project_dict(
+        f"PR-{n}", turn=turn, turn_reason=f"reason {n}",
+        turn_since=datetime.now(timezone.utc) - timedelta(minutes=100 - n),
+        github=_ANCHOR.format(n if anchor_n is None else anchor_n),
+    )
+
+
+def _budget_mod(engram_home: Path):
+    _write_config(engram_home)
+    return _load_hook_module(engram_home)
+
+
+def _leave(mod, seconds: float):
+    """Patch the budget so that `seconds` are left from now."""
+    return patch.object(mod, "_TOTAL_BUDGET", time.monotonic() - mod._START + seconds)
+
+
+def _seed_stale(engram_home: Path, entries: dict) -> float:
+    stamp = time.time() - 3600
+    (engram_home / "baton-status-cache.json").write_text(json.dumps(
+        {k: {"fetched_at": stamp, "render": v} for k, v in entries.items()}))
+    return stamp
+
+
+def _disk_cache(engram_home: Path) -> dict:
+    path = engram_home / "baton-status-cache.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def _entry_lines(ctx: str) -> list:
+    return [ln for ln in ctx.splitlines() if ln.startswith("  - PR-")]
+
+
+def _hang(release: threading.Event):
+    """A fetch that ignores every limit until the test releases it."""
+    def _fetch(pr_num, repo=None):
+        release.wait(30)
+        return "LATE"
+    return _fetch
+
+
+class _ForumStub(BaseHTTPRequestHandler):
+    projects: list = []
+
+    def do_GET(self):  # noqa: N802
+        body = json.dumps({"projects": self.projects}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@contextlib.contextmanager
+def _forum(projects: list):
+    handler = type("_Stub", (_ForumStub,), {"projects": projects})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _run_real(tmp_path: Path, argv: list, gh_body: str, projects: list):
+    """Run a hook process against a stub forum, a fake gh and a temp home."""
+    home = tmp_path / "home"
+    home.mkdir()
+    fakebin = tmp_path / "bin"
+    fakebin.mkdir()
+    for name, body in (("gh", gh_body), ("baton", "exit 0")):
+        exe = fakebin / name
+        exe.write_text(f"#!/bin/sh\n{body}\n")
+        exe.chmod(0o755)
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("CLAUDE_PLUGIN_ROOT", "FORUM_URL", "BATON_GH_OWNER")
+        and not k.lower().endswith("_proxy")
+    }
+    env["ENGRAM_HOME"] = str(home)
+    env["PATH"] = f"{fakebin}{os.pathsep}/usr/bin{os.pathsep}/bin"
+    with _forum(projects) as url:
+        _write_config(home, forum_url=url)
+        start = time.monotonic()
+        result = subprocess.run(
+            [sys.executable, *argv], input="{}", capture_output=True,
+            text=True, env=env, timeout=45,
+        )
+        elapsed = time.monotonic() - start
+    return result, elapsed, home
+
+
+def _alive(pid: int) -> bool:
+    """True while the process runs. A zombie has exited, so it counts as gone."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return True  # no /proc here: signal 0 is all there is
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+class TestTotalBudget:
+    def test_slow_gh_calls_stay_inside_the_budget(self, tmp_path):
+        projects = [_pr(n) for n in range(1, 13)]
+        result, elapsed, _ = _run_real(
+            tmp_path, [str(HOOK_PATH)], "sleep 2\necho 'OPEN|APPROVED'", projects)
+        assert result.returncode == 0, result.stderr
+        assert elapsed < _BUDGET + _MARGIN, elapsed
+        lines = _entry_lines(_parse_ctx(result.stdout))
+        assert [ln.split()[1] for ln in lines] == [f"PR-{n}" for n in range(1, 13)]
+        fetched = [ln for ln in lines if "[OPEN · review:APPROVED]" in ln]
+        late = [ln for ln in lines if f"[{_NOT_IN_TIME}]" in ln]
+        assert fetched and len(late) >= 4 and len(fetched) + len(late) == 12, lines
+
+    def test_hung_gh_calls_stay_inside_the_budget(self, tmp_path):
+        projects = [_pr(n) for n in range(1, 13)]
+        # One project anchor, so that fetch's time limit is covered too.
+        projects[0]["github"] = "project/example-org/7"
+        pid_dir = tmp_path / "gh-pids"
+        pid_dir.mkdir()
+
+        def _pids():
+            return [int(p.name) for p in pid_dir.iterdir()]
+
+        try:
+            result, elapsed, home = _run_real(
+                tmp_path, [str(HOOK_PATH)],
+                f": > '{pid_dir}'/$$\nexec sleep 60", projects)
+            assert result.returncode == 0, result.stderr
+            assert elapsed < _BUDGET + _MARGIN, elapsed
+            lines = _entry_lines(_parse_ctx(result.stdout))
+            assert len(lines) == 12
+            assert all(f"[{_NOT_IN_TIME}]" in ln for ln in lines), lines
+            assert _disk_cache(home) == {}
+            assert _pids(), "no gh call recorded its pid"
+            until = time.monotonic() + 1
+            while any(map(_alive, _pids())) and time.monotonic() < until:
+                time.sleep(0.05)
+            left = [pid for pid in _pids() if _alive(pid)]
+            assert not left, f"gh children outlived the hook: {left}"
+        finally:
+            for pid in filter(_alive, _pids()):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+
+    def test_a_fetch_that_ignores_its_limit_does_not_keep_the_process_alive(
+            self, tmp_path):
+        driver = tmp_path / "driver.py"
+        driver.write_text(
+            "import importlib.util, time\n"
+            f"spec = importlib.util.spec_from_file_location('hook', {str(HOOK_PATH)!r})\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "mod._fetch_pr_status = lambda pr_num, repo=None: time.sleep(30)\n"
+            "mod.main()\n"
+        )
+        result, elapsed, _ = _run_real(
+            tmp_path, [str(driver)], "exit 1", [_pr(n) for n in range(1, 13)])
+        assert result.returncode == 0, result.stderr
+        assert elapsed < _BUDGET + _MARGIN, elapsed
+        assert len(_entry_lines(_parse_ctx(result.stdout))) == 12
+
+
+class TestStaleAndMissingStatus:
+    def test_failed_fetch_marks_stale_and_omits_uncached(self, engram_home):
+        mod = _budget_mod(engram_home)
+        stamp = _seed_stale(engram_home, {_ANCHOR.format(1): "OPEN · review:APPROVED"})
+        with patch.object(mod, "_fetch_pr_status", return_value=None):
+            stdout, _, _ = _call_main(mod, projects=[_pr(1), _pr(2)], gh_ok=True)
+        first, second = _entry_lines(_parse_ctx(stdout))
+        assert first.endswith(f"— reason 1 [OPEN · review:APPROVED{_MARKER}]"), first
+        assert "since " in first
+        assert second.endswith("— reason 2"), second
+        assert _disk_cache(engram_home)[_ANCHOR.format(1)]["fetched_at"] == stamp
+
+    def test_late_fetch_shows_stale_or_says_so(self, engram_home):
+        mod = _budget_mod(engram_home)
+        stamp = _seed_stale(engram_home, {_ANCHOR.format(1): "OPEN · review:APPROVED"})
+        release = threading.Event()
+        try:
+            with patch.object(mod, "_fetch_pr_status", side_effect=_hang(release)):
+                with _leave(mod, 0.4):
+                    stdout, _, _ = _call_main(mod, projects=[_pr(1), _pr(2)], gh_ok=True)
+        finally:
+            release.set()
+        first, second = _entry_lines(_parse_ctx(stdout))
+        assert first.endswith(f"[OPEN · review:APPROVED{_MARKER}]"), first
+        assert second.endswith(f"[{_NOT_IN_TIME}]"), second
+        cache = _disk_cache(engram_home)
+        assert cache == {_ANCHOR.format(1): {
+            "fetched_at": stamp, "render": "OPEN · review:APPROVED"}}
+
+    @pytest.mark.parametrize("old", ["OPEN", None], ids=["stale-entry", "no-entry"])
+    def test_a_late_worker_leaves_the_callers_cache_alone(self, engram_home, old):
+        mod = _budget_mod(engram_home)
+        anchor = _ANCHOR.format(1)
+        cache = {anchor: {"fetched_at": time.time() - 3600, "render": old}} if old else {}
+        before = copy.deepcopy(cache)
+        started, release, done = (threading.Event() for _ in range(3))
+        real_worker = mod._fetch_worker
+
+        def _fetch(pr_num, repo=None):
+            started.set()
+            release.wait(30)
+            return "LATE"
+
+        def _worker(jobs, results):
+            try:
+                real_worker(jobs, results)
+            finally:
+                done.set()
+
+        with patch.object(mod, "_fetch_pr_status", side_effect=_fetch):
+            with patch.object(mod, "_fetch_worker", _worker):
+                try:
+                    with _leave(mod, 0.4):
+                        statuses = mod._fetch_statuses([anchor], cache)
+                    assert started.is_set() and not done.is_set()
+                finally:
+                    release.set()
+                assert done.wait(10), "the worker did not finish"
+        assert statuses == {anchor: (old, bool(old))}
+        assert cache == before
+
+    def test_marker_is_not_cut_off_by_the_field_cap(self, engram_home):
+        mod = _budget_mod(engram_home)
+        _seed_stale(engram_home, {_ANCHOR.format(1): "x" * 200})
+        with patch.object(mod, "_fetch_pr_status", return_value=None):
+            stdout, _, _ = _call_main(mod, projects=[_pr(1)], gh_ok=True)
+        (line,) = _entry_lines(_parse_ctx(stdout))
+        assert line.endswith(f"\u2026{_MARKER}]"), line
+
+
+class TestFastCase:
+    def test_output_is_unchanged_when_every_call_is_fast(self, engram_home):
+        mod = _budget_mod(engram_home)
+        since = datetime.now(timezone.utc) - timedelta(minutes=30, seconds=5)
+        projects = [_make_project_dict(
+            "PR-1", turn="borges", turn_reason="look", turn_since=since,
+            github=_ANCHOR.format(1))]
+        with patch.object(mod, "_fetch_pr_status", return_value="OPEN"):
+            stdout, _, _ = _call_main(mod, projects=projects, gh_ok=True)
+        expected = "\n".join([
+            "\U0001f3be 1 baton in your court — YOUR MOVE on each "
+            "(a baton here = ACTION PENDING from you, NOT 'parked', NOT 'waiting on them'):",
+            *mod._forum_data_block(
+                [f"  - PR-1 (since {since.strftime('%H:%MZ')}, 30m ago) — look [OPEN]"],
+                "baton"),
+            "  ↳ For EACH above, decide which state it's in — then ACT, don't defer:",
+            "     • still working on it → keep it (no flip needed)",
+            "     • done, waiting on a peer → FLIP IT NOW to them: baton flip <id> <peer>",
+            "     • colleague-approved + CI green → FLIP IT NOW to the maintainer",
+            "     A baton left in your court un-flipped is a DROPPED baton: the peer/maintainer "
+            "gets NO signal until you flip. \"In your court\" means YOUR move — it is never \"parked.\"",
+        ])
+        assert _parse_ctx(stdout) == expected
+
+
+class TestConcurrentFetch:
+    def test_eight_at_a_time_and_each_anchor_once(self, engram_home):
+        mod = _budget_mod(engram_home)
+        lock = threading.Lock()
+        state = {"now": 0, "peak": 0}
+        calls: list = []
+
+        def _fetch(pr_num, repo=None):
+            with lock:
+                calls.append(pr_num)
+                state["now"] += 1
+                state["peak"] = max(state["peak"], state["now"])
+            time.sleep(0.2)
+            with lock:
+                state["now"] -= 1
+            return "OPEN"
+
+        projects = [_pr(n) for n in range(1, 21)] + [_pr(21, anchor_n=1)]
+        with patch.object(mod, "_fetch_pr_status", side_effect=_fetch):
+            stdout, _, _ = _call_main(mod, projects=projects, gh_ok=True)
+        assert sorted(calls, key=int) == [str(n) for n in range(1, 21)], calls
+        assert state["peak"] == 8, state
+        lines = _entry_lines(_parse_ctx(stdout))
+        assert len(lines) == 21 and all(ln.endswith("[OPEN]") for ln in lines), lines
+
+
+class TestCacheSavedEarly:
+    def test_entries_are_on_disk_when_the_archive_pass_starts(self, engram_home):
+        mod = _budget_mod(engram_home)
+        seen: dict = {}
+
+        def _archive(projects, cache, deadline=None):
+            seen.update(_disk_cache(engram_home))
+            raise RuntimeError("archive pass failed")
+
+        with patch.object(mod, "_fetch_pr_status", return_value="OPEN"):
+            with patch.object(mod, "_auto_archive_merged_pr_batons", side_effect=_archive):
+                with pytest.raises(RuntimeError):
+                    _call_main(mod, projects=[_pr(1)], gh_ok=True)
+        assert seen[_ANCHOR.format(1)]["render"] == "OPEN"
+        assert _disk_cache(engram_home)[_ANCHOR.format(1)]["render"] == "OPEN"
+
+
+class TestArchiveInsideBudget:
+    @staticmethod
+    def _which(name: str):
+        return name if name in ("baton", "gh") else None
+
+    @staticmethod
+    def _merged(n: int):
+        projects = [_pr(i, turn="maintainer") for i in range(1, n + 1)]
+        cache = {_ANCHOR.format(i): {"fetched_at": time.time(), "render": "MERGED"}
+                 for i in range(1, n + 1)}
+        return projects, cache
+
+    def _archive(self, mod, projects, cache, deadline, delay: float = 0.0):
+        timeouts: list = []
+
+        def _run(args, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            time.sleep(delay)
+            return type("CP", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+
+        err = io.StringIO()
+        with patch.object(mod.shutil, "which", side_effect=self._which):
+            with patch.object(mod, "subprocess") as sub:
+                sub.run.side_effect = _run
+                with redirect_stderr(err):
+                    mod._auto_archive_merged_pr_batons(projects, cache, deadline=deadline)
+        left = [ln for ln in err.getvalue().splitlines() if "time budget" in ln]
+        return timeouts, left
+
+    def test_no_time_left_closes_nothing_and_counts(self, engram_home):
+        mod = _budget_mod(engram_home)
+        timeouts, left = self._archive(mod, *self._merged(3), time.monotonic() - 1)
+        assert timeouts == []
+        assert len(left) == 1 and " 3 " in left[0], left
+
+    def test_pass_stops_when_time_runs_out(self, engram_home):
+        mod = _budget_mod(engram_home)
+        timeouts, left = self._archive(
+            mod, *self._merged(8), time.monotonic() + 0.5, delay=0.2)
+        assert 1 <= len(timeouts) < 8
+        assert all(0 < t <= 0.5 for t in timeouts), timeouts
+        assert len(left) == 1 and f" {8 - len(timeouts)} " in left[0], left
+
+    def test_close_limit_through_main_is_the_time_left(self, engram_home):
+        mod = _budget_mod(engram_home)
+        _write_baton_cache(engram_home, {_ANCHOR.format(1): "MERGED"})
+        with patch.object(mod.shutil, "which", side_effect=self._which):
+            with patch.object(mod, "subprocess") as sub:
+                sub.run.return_value = type("CP", (), {"returncode": 0})()
+                with _leave(mod, 2.0):
+                    _call_main(mod, projects=[_pr(1, turn="maintainer")], gh_ok=True)
+        assert 0 < sub.run.call_args.kwargs["timeout"] <= 2.0
+
+
+class TestBudgetAndRegistration:
+    def test_budget_fits_every_registered_timeout(self, engram_home):
+        mod = _budget_mod(engram_home)
+        assert mod._TOTAL_BUDGET == _BUDGET
+        src = Path(__file__).resolve().parents[1] / "src"
+        found: list = []
+
+        def _walk(node, path):
+            if isinstance(node, dict):
+                if "engram-baton-prompt-hook.py" in str(node.get("command", "")):
+                    found.append((path, node.get("timeout")))
+                for value in node.values():
+                    _walk(value, path)
+            elif isinstance(node, list):
+                for value in node:
+                    _walk(value, path)
+
+        for path in src.rglob("*.json"):
+            if "engram-baton-prompt-hook.py" in path.read_text(encoding="utf-8"):
+                _walk(json.loads(path.read_text(encoding="utf-8")), path.name)
+        assert found, "no registration of the baton hook found"
+        for name, timeout in found:
+            assert mod._TOTAL_BUDGET + 1 <= timeout, (name, timeout)
