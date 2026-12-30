@@ -1287,7 +1287,8 @@
       "path": "hooks/claude/engram-seat-stamp-hook.py",
       "tier": "essential",
       "dest": "hooks/engram-seat-stamp-hook.py",
-      "note": "engram#4766: refreshes the seat's local stamp. Shipped but registered in no hooks.json: the registration waits for the project owner."
+      "targets": ["claude-code"],
+      "note": "engram#4766: refreshes the seat's local stamp. Claude Code only: the hook knows a seat's session by variables that Claude Code sets, and Codex has no event named PostToolUseFailure or StopFailure in our list of its events. Without the file the build drops the four registrations too."
     },
     {
       "path": "hooks/claude/engram-state-start-hook.py",

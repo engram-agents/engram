@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""engram-seat-stamp-hook.py: refresh the seat's local stamp (#4766). NOT registered yet.
+"""engram-seat-stamp-hook.py: refresh the seat's local stamp (#4766).
 
 For Stop, PostToolUse, PostToolUseFailure (they refresh the stamp) and StopFailure (it adds a reason and refreshes
 nothing). Any other event, and any run that is not an interactive session, writes nothing. The rules are in

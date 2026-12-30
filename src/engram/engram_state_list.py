@@ -70,8 +70,9 @@ STATES = [
         "scope": "seat",
         "about": "When the seat's own session last finished a turn or got a tool result, with what it declared (its "
                  "state, cadence and return time), its session id and the kind of its last failure. Read it with "
-                 "`engram_seat_stamp.py`, which believes nothing it cannot check, and not with `read` here. The hook "
-                 "that writes it is not registered yet.",
+                 "`engram_seat_stamp.py`, which believes nothing it cannot check, and not with `read` here. It does "
+                 "not watch a seat overnight that is woken from outside (`cadence.morning_wake`); a missed wake shows at "
+                 "the waker, or at the morning roll when the waker is a person.",
         "writers": ["hooks/claude/engram-seat-stamp-hook.py"],
         "shape": "json",
         "where": "state/",

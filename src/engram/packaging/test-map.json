@@ -245,9 +245,10 @@
     {
       "path_prefix_or_glob": "hooks/claude/engram-seat-stamp-hook.py",
       "test_globs": [
-        "tests/test_seat_stamp_hook_4766.py"
+        "tests/test_seat_stamp_hook_4766.py",
+        "tests/test_seat_stamp_registered_4766.py"
       ],
-      "note": "engram#4766: refreshes the seat's local stamp; registered nowhere yet. Its tests run it as a process (hyphenated filename), so it is invisible to the layer-1 AST import graph."
+      "note": "engram#4766: refreshes the seat's local stamp. Its tests run it as a process (hyphenated filename), so it is invisible to the layer-1 AST import graph."
     },
     {
       "path_prefix_or_glob": "hooks/claude/engram-state-start-hook.py",
