@@ -359,7 +359,7 @@ def test_r8_null_author_and_missing_evidence_keep_their_keys(fx):
 
 AUTHOR_CASES = [
     "null", "namespaced", "current", "superseded", "missing", "not_a_person", "bad_near", "bad_far", "newline",
-    "bad_non_person_id",
+    "bad_non_person_id", "upper_case", "blank_before",
 ]
 
 
@@ -375,6 +375,9 @@ def expected_author(env, case):
         "bad_far": ("zzzzqqqq", {"shape_ok": False, "current": None, "hint": env.hint("zzzzqqqq")}),
         "newline": (f"{env.person}\n", {"shape_ok": True, "current": False, "hint": None}),
         "bad_non_person_id": (env.both, {"shape_ok": False, "current": None, "hint": env.hint(env.both)}),
+        # an id that is nearly right is a bad shape, as in the gate: never tidied up and then looked up
+        "upper_case": (env.person.upper(), {"shape_ok": False, "current": None, "hint": env.hint(env.person.upper())}),
+        "blank_before": (f" {env.person}", {"shape_ok": False, "current": None, "hint": env.hint(f" {env.person}")}),
     }[case]
 
 
@@ -857,6 +860,24 @@ def test_4_and_r4_a_stop_in_the_search_says_deadline_and_the_facts_arrive(fx, mo
 
 
 @requires_linux_owner
+@pytest.mark.parametrize("where", ["keyword_half", "word_splitting"])
+def test_4_a_stop_with_the_embedder_down_still_says_deadline(fx, monkeypatch, where):
+    """Two causes at once: no vector was lent, and the search was stopped. `no_query_vector` alone would tell the
+    writer that the keyword half is complete. Wrong build: the stop replaces only a reason that is not
+    `no_query_vector`."""
+    p = params(fx, author_id=fx.person, vectors=fx.vectors(available=False))
+    with fx.owner() as o:
+        untouched = result(ask(fx, o, p))
+    assert similar(untouched)["reason"] == "no_query_vector", "control: without the stop"
+    skew = Skew(fx.eo, monkeypatch)
+    put_in_stop(fx, monkeypatch, skew, where)
+    with fx.owner() as o:
+        body = result(ask(fx, o, p))
+    assert facts(body) == facts(untouched)
+    assert similar(body)["reason"] == "deadline" and similar(body)["ran"] != "full", similar(body)
+
+
+@requires_linux_owner
 def test_r3_a_stop_during_the_facts_is_the_deadline_refusal(fx, monkeypatch):
     """A statement of the FACTS stopped by the request deadline, also when the body swallows the interrupt:
     `deadline_exceeded` for the whole read, today's answer. Wrong build: the facts under the search's own list."""
@@ -1069,8 +1090,8 @@ def test_r10_a_param_block_with_two_faults_names_both_and_no_value(fx, caplog):
 
 @requires_linux_owner
 @pytest.mark.parametrize("change", [
-    {"extra": 1}, {"payload_json": "{}"}, {"request_id": "abc"},
-], ids=["unknown_key", "payload_json", "request_id"])
+    {"extra": 1}, {"payload_json": "{}"}, {"request_id": "abc"}, {"author": "x"}, {"claims": "x"},
+], ids=["unknown_key", "payload_json", "request_id", "start_of_a_known_key", "longer_than_a_known_key"])
 def test_15_an_unknown_key_is_refused_by_name(fx, change):
     with fx.owner() as o:
         reply = ask(fx, o, {**params(fx), **change})
@@ -1224,6 +1245,33 @@ def test_17_a_facts_body_that_raises_with_a_parameter_in_its_message_logs_no_tex
     assert "RuntimeError" in json.dumps(reply)
     assert_no_mark(caplog)
     assert "RuntimeError" in log_text(caplog), "the type is logged"
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("fact", ["evidence_by_id", "evidence_by_url", "author"])
+def test_r3_a_fact_that_cannot_be_read_refuses_the_read_and_is_never_null(fx, monkeypatch, fact):
+    """A database error while a fact is read is a refusal of the read, not a stop and not an empty answer: null means
+    "no such row", and a writer that is told so writes a second evidence row, or refuses a person who exists. Wrong
+    build: a look-up that catches the error and answers null (or false)."""
+    import engram_tool_reads as tool_reads
+    block, needle = (("_author_block", "type = 'person'") if fact == "author" else ("_evidence_block", "type = 'evidence'"))
+    evidence = {"url": "https://example.com/dup"} if fact == "evidence_by_url" else {"id": fx.ev}
+    p = params(fx, author_id=fx.person, evidence=evidence)
+    with fx.owner() as o:
+        untouched = result(ask(fx, o, p))
+    assert untouched["evidence"] is not None and untouched["author"]["current"] is True, "control: both rows are there"
+    real, seen = getattr(tool_reads, block), []
+
+    def broken(_conn):
+        seen.append(fact)
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    monkeypatch.setattr(tool_reads, block, lambda conn, arg: real(Proxy(conn, needle, broken), arg))
+    with fx.owner() as o:
+        reply = ask(fx, o, p)
+    assert seen == [fact], "the error was put into this look-up"
+    assert refused(reply, "tool_read_body_failed"), reply
+    assert "result" not in reply
 
 
 @requires_linux_owner
