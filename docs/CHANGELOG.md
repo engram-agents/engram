@@ -365,6 +365,10 @@ with an `-alpha` suffix during the alpha phase.
   when no distinctive keyword is found now sends each word once, and is skipped above 2,000 different words (the
   search by meaning still runs where embeddings are available). For prompts with repeated words, keyword hits get
   a lower score and can change order, so the memories recall returns can change (part of #5477).
+- A tool that takes `payload_json` now checks the value of `override_lesson`, the key a retry carries to pass a
+  lesson's tripwire: a string or a list of strings. Any other value was dropped without a word; it is now refused with
+  an error that names the field, and nothing is written to the graph. `engram_set_recall_summaries`, which reads its
+  own payload, applies the same rule and no longer keeps the key (part of #3944).
 
 ## [v0.5.8] - 2026-12-12
 
