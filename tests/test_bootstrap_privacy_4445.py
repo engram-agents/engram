@@ -935,11 +935,111 @@ def _require_acl_xattrs():
 
 
 def _setxattr_or_skip(path, name, blob):
+    """Write ``blob`` to xattr ``name`` on ``path`` and confirm a verbatim round trip.
+
+    Returns None on a successful verbatim round trip. Calls ``pytest.skip`` ONLY when the
+    platform lacks ``os.setxattr``/``os.getxattr``, when an ``OSError`` from the set or the
+    read-back has a cannot-carry errno (EOPNOTSUPP / ENOTSUP / ENOSYS / EPERM), or when the
+    read-back bytes are not ``blob`` verbatim. Raises ``OSError`` for every other failure,
+    so a broken setup errors instead of silently skipping the real-fs cell.
+    """
     _require_acl_xattrs()
+    cannot_carry = {
+        _errno.EOPNOTSUPP,
+        getattr(_errno, "ENOTSUP", _errno.EOPNOTSUPP),
+        _errno.ENOSYS,
+        _errno.EPERM,
+    }
     try:
-        os.setxattr(path, name, blob)
-    except OSError as e:
-        pytest.skip(f"filesystem does not support {name}: {e}")
+        os.setxattr(path, name, blob, follow_symlinks=False)
+        got = os.getxattr(path, name, follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno in cannot_carry:
+            code = _errno.errorcode.get(exc.errno, str(exc.errno))
+            pytest.skip(f"filesystem does not carry {name} ({code}: {exc})")
+        raise
+    if got != blob:
+        pytest.skip(
+            "filesystem accepted the blob but did not return it verbatim; "
+            "ACL preservation is not observable here"
+        )
+
+
+def test_c3_acl_setxattr_or_skip_guard_contract(monkeypatch):
+    """The guard skips ONLY on a missing xattr API, a cannot-carry errno (EOPNOTSUPP /
+    ENOTSUP / ENOSYS / EPERM), or a non-verbatim read-back; every other OSError is
+    raised so a broken setup errors instead of silently skipping the real-fs cell."""
+    blob = b"acl-blob"
+    store = {}
+    cannot_carry = [
+        _errno.EOPNOTSUPP,
+        getattr(_errno, "ENOTSUP", _errno.EOPNOTSUPP),
+        _errno.ENOSYS,
+        _errno.EPERM,
+    ]
+
+    def set_ok(path, name, value, **kwargs):
+        store[name] = bytes(value)
+
+    def get_ok(path, name, **kwargs):
+        return store[name]
+
+    def raising(err):
+        def boom(*args, **kwargs):
+            raise OSError(err, "injected")
+        return boom
+
+    def assert_oserror_not_skip(err):
+        try:
+            _setxattr_or_skip("p", ACCESS_XATTR, blob)
+        except pytest.skip.Exception as exc:
+            pytest.fail(f"errno {err} must raise OSError, not skip: {exc}")
+        except OSError as exc:
+            assert exc.errno == err, (err, exc)
+        else:
+            pytest.fail(f"errno {err} did not raise OSError")
+
+    # platform without os.setxattr / os.getxattr skips
+    monkeypatch.delattr(os, "setxattr", raising=False)
+    with pytest.raises(pytest.skip.Exception):
+        _setxattr_or_skip("p", ACCESS_XATTR, blob)
+    monkeypatch.setattr(os, "setxattr", set_ok, raising=False)
+    monkeypatch.delattr(os, "getxattr", raising=False)
+    with pytest.raises(pytest.skip.Exception):
+        _setxattr_or_skip("p", ACCESS_XATTR, blob)
+    monkeypatch.setattr(os, "getxattr", get_ok, raising=False)
+
+    # cannot-carry errnos from setxattr skip; EIO / EACCES propagate as OSError
+    for err in cannot_carry:
+        monkeypatch.setattr(os, "setxattr", raising(err), raising=False)
+        with pytest.raises(pytest.skip.Exception):
+            _setxattr_or_skip("p", ACCESS_XATTR, blob)
+    for err in (_errno.EIO, _errno.EACCES):
+        monkeypatch.setattr(os, "setxattr", raising(err), raising=False)
+        assert_oserror_not_skip(err)
+    monkeypatch.setattr(os, "setxattr", set_ok, raising=False)
+
+    # the read-back follows the same errno rule
+    for err in cannot_carry:
+        monkeypatch.setattr(os, "getxattr", raising(err), raising=False)
+        with pytest.raises(pytest.skip.Exception):
+            _setxattr_or_skip("p", ACCESS_XATTR, blob)
+    for err in (_errno.EIO, _errno.EACCES):
+        monkeypatch.setattr(os, "getxattr", raising(err), raising=False)
+        assert_oserror_not_skip(err)
+
+    # a read-back that is not the blob verbatim skips
+    monkeypatch.setattr(os, "getxattr", lambda p, n, **k: blob + b"\x00", raising=False)
+    with pytest.raises(pytest.skip.Exception):
+        _setxattr_or_skip("p", ACCESS_XATTR, blob)
+
+    # the happy path returns None
+    monkeypatch.setattr(os, "getxattr", get_ok, raising=False)
+    try:
+        result = _setxattr_or_skip("p", ACCESS_XATTR, blob)
+    except pytest.skip.Exception as exc:
+        pytest.fail(f"happy path must return None, not skip: {exc}")
+    assert result is None
 
 
 _NAMED_GROUP_DEFAULT = [
@@ -951,7 +1051,8 @@ _NAMED_GROUP_DEFAULT = [
 def test_c3_acl_default_named_group_tightened_real_fs(tmp_path):
     """#4776 C5: a default ACL with a named GROUP entry (and no named USER) is rewritten in
     place on the parent, the inherited children and their DEFAULT ACL too; the named group is
-    zeroed (entry kept), the unneeded mask goes to 0, and the modes read 0700 / 0600."""
+    zeroed (entry kept), the unneeded mask goes to 0, and the modes read 0700 / 0600. A file
+    created in diary afterwards inherits the rewritten default ACL and is still 0600."""
     _require_acl_xattrs()
     mod = _perms()
     home = tmp_path / "h"
@@ -989,6 +1090,20 @@ def test_c3_acl_default_named_group_tightened_real_fs(tmp_path):
     assert stat.S_IMODE(os.stat(f).st_mode) == 0o600
     assert "diary (both)" in res.acl_preserved
     assert "diary/f.txt (access)" in res.acl_preserved
+    # A file created inside diary afterwards inherits the REWRITTEN default ACL: still
+    # owner-only, the named group and mask entries inherited with perm 0.
+    old = os.umask(0o022)
+    try:
+        later = home / "diary" / "later.txt"
+        later.write_text("later")
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(os.stat(later).st_mode) == 0o600
+    later_entries = _entries(os.getxattr(later, ACCESS_XATTR))
+    later_perms = {(t, i): p for t, p, i in later_entries}
+    assert (G, 50) in later_perms, later_entries
+    assert later_perms[(G, 50)] == 0
+    assert later_perms[(MASK, 0xFFFFFFFF)] == 0
 
 
 def test_c3_acl_mask_without_named_entries_cleared_real_fs(tmp_path):
