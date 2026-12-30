@@ -423,13 +423,11 @@ def test_w5_refusal_visible_under_real_supervisor(tmp_path):
     seen (either order), a 25s hard cap, and the whole process group is killed
     after.
 
-    Why wait for both (engram-alpha#4143): the supervisor's ``_reader`` (child
-    stdout forwarding) and ``_watcher`` (prints EXITED after ``proc.wait()``)
-    are separate threads and the watcher does not wait for the reader to drain,
-    so EXITED can print BEFORE the child's last stdout line. Stopping at the
-    first EXITED made this test flaky under load. The supervisor restarts the
-    child with backoff (1s, 2s, 4s ...), so a lost first-cycle warning is
-    re-emitted well within the cap."""
+    Why read both, in either order: this cell is about the two lines being there.
+    Their ORDER (the refusal first) is held by test_monitor_supervisor.py (#4143);
+    the supervisor waits for the child's reader for a bounded time only, so under
+    heavy load the order can still turn. The supervisor restarts the child with
+    backoff (1s, 2s, 4s ...), so the pair comes again well within the cap."""
     cfg = _write_config(tmp_path, {"forum": {"url": "http://127.0.0.1:9"}})
     d = tmp_path / "copy"
     d.mkdir()

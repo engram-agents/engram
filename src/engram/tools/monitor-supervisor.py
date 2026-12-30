@@ -248,6 +248,9 @@ CHILD_NAMES = ("bell", "updates", "mention")
 # path.
 TERMINAL_EXIT_CODES: dict[str, frozenset[int]] = {"bell": frozenset({2})}
 
+# How long a dead child's watcher waits for that child's last stdout lines.
+READER_JOIN_TIMEOUT_SECONDS = 1.0
+
 # R4: capped exponential backoff. 1, 2, 4, 8, 16, 32, 60, 60, ... -- an
 # ambiguous-decision (the spec names the shape, not the exact cap): see the
 # handoff's ambiguous-decisions log.
@@ -518,8 +521,8 @@ class _Child:
         # and clipped, kept as evidence for a terminal-stop record. stderr never
         # sets it (an interpreter's traceback is not the child's last stdout).
         self.last_line: str | None = None
-        # The stdout reader thread, joined before a terminal stop is recorded so
-        # a line printed just before exit is not lost to a scheduling race.
+        # The stdout reader thread, joined before the exit is announced so a line
+        # printed just before exit is neither lost nor printed after it.
         self.stdout_reader: threading.Thread | None = None
         self.started_at: float | None = None
         # Set when this child exited with a code in TERMINAL_EXIT_CODES[name];
@@ -617,17 +620,17 @@ class Supervisor:
         if self.shutdown.is_set():
             return
         code = proc.returncode
+        # Join the stdout reader before either line below: the child's last line
+        # often says WHY it stopped, so it must come out first (and a terminal
+        # stop records it). The timeout bounds the wait when a grandchild keeps
+        # the pipe open (#4143).
+        if child.stdout_reader is not None:
+            child.stdout_reader.join(timeout=READER_JOIN_TIMEOUT_SECONDS)
         if code in TERMINAL_EXIT_CODES.get(name, ()):
             # Terminal exit: retrying cannot help (the bell's auth failure), and
             # a 60s restart loop would wake the agent forever. One line, record
             # the stop for `--check`, leave this child stopped; the supervisor
             # and every other child keep running. No EXITED line, no backoff.
-            # Join the stdout reader first: a line printed just before exit can
-            # otherwise be lost to scheduling, so the join narrows that race.
-            # No deterministic control pins it -- the terminal-stop cell stays
-            # green with the join removed if the reader happens to win.
-            if child.stdout_reader is not None:
-                child.stdout_reader.join(timeout=1.0)
             child.stopped_terminal = {
                 "code": code,
                 "at": time.time(),
