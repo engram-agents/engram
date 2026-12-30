@@ -430,17 +430,22 @@ def test_a_stored_sha_that_is_not_hex_never_reaches_git(world, monkeypatch):
     out = mod.audit_evidence(mod.read_audit_rows(world.db), [], [])
     assert {x["id"]: x["class"] for x in out["rows"]} == {i: U for i in ids}
     for argv, env in calls:
-        assert not any(s and s in arg for s in BAD_SHAS if s != "-p" for arg in argv[3:]), argv
-        assert argv[0] == "git" and argv[3] in ("rev-parse", "cat-file"), argv
+        assert argv[0] == "git", argv
+        if argv[1:] == ["--version"]:  # the can-git-run probe carries no store value
+            continue
+        rest = argv[3:] if argv[1] == "-C" else argv[2:]
+        assert argv[1] == "-C" or argv[1].startswith("--git-dir="), argv
+        assert rest[0] in ("rev-parse", "cat-file"), argv
+        assert not any(s and s in arg for s in BAD_SHAS if s != "-p" for arg in rest[1:]), argv
         assert env["GIT_NO_LAZY_FETCH"] == "1" and env["GIT_NO_REPLACE_OBJECTS"] == "1"
 
 
 def test_a_branch_named_like_a_hex_sha_is_not_the_pin(world):
     repo = world.trees / "proj"
     make_repo(repo, {"x.md": BODY})
-    git(repo, "branch", "beef")
+    git(repo, "branch", "beefbee")
     (repo / "x.md").unlink()
-    assert classed(world.row(world.add(repo / "x.md", git_sha="beef"))) == (U, R_NOREV)
+    assert classed(world.row(world.add(repo / "x.md", git_sha="beefbee"))) == (U, R_NOREV)
 
 
 # ---- read only ------------------------------------------------------------------------------
@@ -578,3 +583,256 @@ def test_the_audit_statement_is_registered_under_its_own_site(monkeypatch, tmp_p
     assert len(hits) == 1 and hits[0]["sites"] == [SITE], hits
     cfg = json.loads((REPO_ROOT / "tools" / "engramd_read_scan.config.json").read_text())
     assert SITE in cfg["roots"]
+
+
+# ---- review round: the pin names one file (content_hash) ------------------------------------
+
+def test_a_cross_repository_pin_never_verifies_a_root_file_of_the_same_name(world):
+    sha = make_repo(world.trees / "new" / "canonical", {"copy/README.md": CHANGED, "README.md": BODY})
+    for f in ("copy/README.md", "README.md"):
+        (world.trees / "new" / "canonical" / f).unlink()
+    nid = world.add(world.trees / "old" / "cited" / "README.md", git_sha=sha, content_hash=sha256(CHANGED))
+    assert classed(world.row(nid, "--search-root", str(world.trees / "new"))) == (U, R_ABSENT)
+
+
+def test_a_citation_through_a_directory_symlink_never_verifies_a_root_file(world):
+    repo = world.trees / "proj"
+    pinned = BODY + "the package copy\n"
+    write(repo / "pkg" / "README.md", pinned)
+    (repo / "current").symlink_to("pkg", target_is_directory=True)
+    sha = make_repo(repo, {"README.md": BODY})
+    (repo / "pkg" / "README.md").unlink()
+    (repo / "README.md").unlink()
+    nid = world.add(repo / "current" / "README.md", git_sha=sha, content_hash=sha256(pinned))
+    assert classed(world.row(nid)) == (U, R_ABSENT)
+
+
+# ---- review round: nothing under-reported silently ------------------------------------------
+
+def git_wrapper(world: World, script: str) -> Path:
+    exe = write(world.base / "fakegit", f"#!/bin/sh\n{script}\n")
+    exe.chmod(0o755)
+    return exe
+
+
+def cli_with(world: World, extra: dict, *args: str, timeout: int = 120):
+    return subprocess.run([sys.executable, str(TOOL_PATH), "--audit-evidence", *args], capture_output=True,
+                          text=True, env={**world.env(), **extra}, timeout=timeout)
+
+
+@pytest.mark.parametrize("how", ["missing", "fails"])
+def test_git_that_cannot_run_at_all_exits_3(world, how):
+    world.add(world.trees / "gone.md")
+    exe = world.base / "no-such-git" if how == "missing" else git_wrapper(world, "exit 1")
+    r = cli_with(world, {"ENGRAM_GIT_EXE": str(exe)})
+    assert (r.returncode, r.stdout) == (3, ""), (r.returncode, r.stdout, r.stderr)
+    errors = [line for line in r.stderr.splitlines() if line.startswith("ERROR")]
+    assert len(errors) == 1 and "GitUnavailable" in errors[0], r.stderr
+    assert r.stderr.strip().splitlines() == errors, r.stderr
+
+
+def test_a_git_call_that_cannot_spawn_is_counted(world):
+    world.add(world.trees / "gone.md", git_sha="ab" * 20)
+    exe = git_wrapper(world, 'if [ "$1" = --version ]; then rm "$0"; fi')
+    r = cli_with(world, {"ENGRAM_GIT_EXE": str(exe)})
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["git_errors"] >= 1
+
+
+def load_tool(world, monkeypatch, name):
+    monkeypatch.setenv("ENGRAM_HOME", str(world.home))
+    spec = importlib.util.spec_from_file_location(name, str(TOOL_PATH))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_a_git_call_that_times_out_is_counted_and_a_missing_object_is_not(world, monkeypatch):
+    repo = world.trees / "proj"
+    make_repo(repo, {"x.md": BODY})
+    (repo / "x.md").unlink()
+    world.add(repo / "x.md", git_sha="ab" * 20)
+    mod = load_tool(world, monkeypatch, "inspect_raw_2474_timeout")
+    rows = mod.read_audit_rows(world.db)
+    assert mod.audit_evidence(rows, [], [])["git_errors"] == 0  # "object not found" is an answer
+    real_run = subprocess.run
+
+    def slow(argv, *a, **k):
+        if "--version" in argv:
+            return real_run(argv, *a, **k)
+        raise subprocess.TimeoutExpired(argv, 60)
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    assert mod.audit_evidence(rows, [], [])["git_errors"] >= 1
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a non-root POSIX user")
+def test_unreadable_files_and_directories_are_counted_once_each(world):
+    locked = write(world.trees / "new" / "x.md")
+    closed = world.trees / "new" / "closed"
+    write(closed / "y.md")
+    world.add(world.trees / "old" / "x.md", content_hash="0" * 64)
+    world.add(world.trees / "old" / "x.md")
+    locked.chmod(0)
+    closed.chmod(0)
+    try:
+        out = world.audit("--map", f"{world.trees / 'old'}={world.trees / 'new'}",
+                          "--search-root", str(world.trees / "new"))
+    finally:
+        locked.chmod(0o644)
+        closed.chmod(0o755)
+    assert out["unreadable_paths"] == 2
+
+
+def test_a_directory_that_only_looks_like_a_bare_repository_is_searched(world):
+    top = world.trees / "root" / "data"
+    for d in ("objects", "refs"):
+        (top / d).mkdir(parents=True)
+    write(top / "HEAD", "not a ref\n")
+    inside = write(top / "objects" / "x.md")
+    row = world.row(world.add(world.trees / "old" / "x.md"), "--search-root", str(world.trees / "root"))
+    assert classed(row) == (C, R_NOPIN) and row["found_path"] == str(inside)
+
+
+def test_a_search_root_inside_a_repository_tries_that_repository(world):
+    repo = world.trees / "new" / "proj"
+    sha = make_repo(repo, {"docs/x.md": BODY, "sub/keep": "k\n"})
+    (repo / "docs" / "x.md").unlink()
+    nid = world.add(world.trees / "old" / "proj" / "docs" / "x.md", git_sha=sha)
+    row = world.row(nid, "--search-root", str(repo / "sub"))
+    assert classed(row) == (V, R_BLOB) and row["found_repo"] == str(repo)
+
+
+@pytest.mark.parametrize("target", ["other", "nonexistent"])
+def test_a_core_worktree_pointing_elsewhere_keeps_the_pin(world, target):
+    repo = world.trees / "proj"
+    sha = make_repo(repo, {"x.md": BODY})
+    (world.trees / "other").mkdir()
+    git(repo, "config", "core.worktree", str(world.trees / target))
+    (repo / "x.md").unlink()
+    row = world.row(world.add(repo / "x.md", git_sha=sha))
+    assert classed(row) == (V, R_BLOB) and row["found_repo"] == str(repo)
+
+
+def test_each_map_reports_how_many_dead_paths_it_matched(world):
+    world.add(world.trees / "old" / "x.md")
+    world.add(world.trees / "old" / "y.md", quote=None)
+    world.add(write(world.trees / "old" / "alive.md"))
+    out = world.audit("--map", f"{world.trees / 'old'}=/n1", "--map", f"{world.trees / 'typo'}=/n2")
+    assert [m["matched"] for m in out["maps"]] == [2, 0]
+
+
+def test_a_stored_sha_shorter_than_seven_is_not_a_pin(world):
+    repo = world.trees / "proj"
+    sha = make_repo(repo, {"x.md": BODY})
+    (repo / "x.md").unlink()
+    short, long_enough = world.add(repo / "x.md", git_sha=sha[:6]), world.add(repo / "x.md", git_sha=sha[:7])
+    assert world.row(short)["class"] == U
+    assert classed(world.row(long_enough)) == (V, R_BLOB)
+
+
+@pytest.mark.parametrize("how", ["garbage_store", "owner_down"])
+def test_the_audit_read_error_does_not_speak_of_a_node(world, how):
+    if how == "garbage_store":
+        world.db.write_bytes(b"not a database" * 100)
+    else:
+        set_flag(world, True)
+    r = world.cli("--audit-evidence")
+    assert r.returncode == 3 and "node not found" not in r.stderr, r.stderr
+
+
+# ---- review round: behaviour that had no discriminating cell --------------------------------
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell wrapper")
+@pytest.mark.parametrize("ignored", ["none", "GIT_NO_LAZY_FETCH", "GIT_ALLOW_PROTOCOL"])
+def test_a_partial_clone_never_runs_a_fetch_command(world, ignored):
+    """Either guard alone must hold: `ignored` stands for a git that does not honor that variable."""
+    repo = world.trees / "proj"
+    sha = make_repo(repo, {"x.md": BODY})
+    blob = git(repo, "rev-parse", f"{sha}:x.md")
+    (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    (repo / "x.md").unlink()
+    marker = world.base / "fetched"
+    for key, value in (("core.repositoryformatversion", "1"), ("extensions.partialClone", "origin"),
+                       ("remote.origin.promisor", "true"), ("remote.origin.url", f"ext::touch {marker}"),
+                       ("protocol.ext.allow", "always")):
+        git(repo, "config", key, value)
+    world.add(repo / "x.md", git_sha=sha)
+    before = _snapshot(world.home, world.trees)
+    unset = "" if ignored == "none" else f"unset {ignored}\n"
+    r = cli_with(world, {"ENGRAM_GIT_EXE": str(git_wrapper(world, unset + 'exec git "$@"'))})
+    assert r.returncode == 0, r.stderr
+    after = _snapshot(world.home, world.trees)
+    assert not marker.exists()
+    if ignored != "GIT_NO_LAZY_FETCH":  # without it git may still note the filter in the clone's config
+        assert after == before
+
+
+def test_an_inherited_git_dir_is_ignored(world):
+    repo = world.trees / "proj"
+    sha = make_repo(repo, {"x.md": BODY})
+    make_repo(world.trees / "decoy", {"o.md": "o\n"})
+    (repo / "x.md").unlink()
+    world.add(repo / "x.md", git_sha=sha)
+    r = cli_with(world, {"GIT_DIR": str(world.trees / "decoy" / ".git")})
+    assert json.loads(r.stdout)["rows"][0]["class"] == V, (r.stdout, r.stderr)
+
+
+def test_a_symlinked_file_under_a_root_is_not_read(world):
+    target = write(world.trees / "outside" / "x.md")
+    (world.trees / "root").mkdir()
+    (world.trees / "root" / "x.md").symlink_to(target)
+    nid = world.add(world.trees / "old" / "x.md", content_hash=sha256(BODY))
+    assert classed(world.row(nid, "--search-root", str(world.trees / "root"))) == (U, R_NOFILE)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+def test_a_fifo_at_a_mapped_path_does_not_hang(world):
+    (world.trees / "new").mkdir()
+    os.mkfifo(world.trees / "new" / "x.md")
+    world.add(world.trees / "old" / "x.md", content_hash=sha256(BODY))
+    r = cli_with(world, {}, "--map", f"{world.trees / 'old'}={world.trees / 'new'}", timeout=30)
+    assert json.loads(r.stdout)["rows"][0]["reason"] == R_NOFILE, (r.stdout, r.stderr)
+
+
+def test_a_crlf_blob_verifies_as_exact(world):
+    quote = "first line\nsecond line"
+    repo = world.trees / "proj"
+    sha = make_repo(repo, {"x.md": "first line\r\nsecond line\r\n"})
+    (repo / "x.md").unlink()
+    row = world.row(world.add(repo / "x.md", quote=quote, git_sha=sha))
+    assert (row["class"], row["match"]) == (V, "exact")
+
+
+def test_a_bare_repository_under_a_root(world):
+    sha = make_repo(world.trees / "src", {"x.md": BODY})
+    bare = world.trees / "root" / "proj.git"
+    git(world.trees, "clone", "-q", "--bare", str(world.trees / "src"), str(bare))
+    nid = world.add(world.trees / "old" / "x.md", git_sha=sha)
+    row = world.row(nid, "--search-root", str(world.trees / "root"))
+    assert classed(row) == (V, R_BLOB) and row["found_repo"] == str(bare)
+
+
+def test_a_mapped_path_contributes_to_the_blob_suffix_search(world):
+    repo = world.trees / "new" / "proj"
+    sha = make_repo(repo, {"docs/x.md": BODY})
+    (repo / "docs" / "x.md").unlink()
+    nid = world.add(world.trees / "was" / "olddir" / "x.md", git_sha=sha)
+    row = world.row(nid, "--map", f"{world.trees / 'was' / 'olddir'}={repo / 'docs'}")
+    assert classed(row) == (V, R_BLOB) and row["found_path"] == "docs/x.md"
+
+
+def test_a_map_prefix_ends_at_a_path_boundary(world):
+    write(world.trees / "newb" / "x.md")
+    nid = world.add(world.trees / "ab" / "x.md")
+    args = ("--map", f"{world.trees / 'a'}={world.trees / 'new'}")
+    assert classed(world.row(nid, *args)) == (U, R_NOFILE)
+    assert world.audit(*args)["maps"][0]["matched"] == 0
+
+
+@pytest.mark.parametrize("shallow", ["README.md", "zzz/README.md"], ids=["shallow_first", "deep_first"])
+def test_no_shorter_tail_fallback_among_root_files_in_either_walk_order(world, shallow):
+    write(world.trees / "new" / "docs" / "README.md", CHANGED)
+    write(world.trees / "new" / shallow)
+    nid = world.add(world.trees / "old" / "docs" / "README.md")
+    assert classed(world.row(nid, "--search-root", str(world.trees / "new"))) == (U, R_ABSENT)
