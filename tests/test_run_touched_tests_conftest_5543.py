@@ -257,6 +257,33 @@ def test_k2_banner_forum_helper_has_a_line_with_the_reason(tmp_path, capsys):
     assert "[forum] 2/2 forum test files selected:" in out
 
 
+def test_k2_two_forum_helpers_name_both_reasons_in_json_and_in_text(tmp_path, capsys):
+    repo = _forum_repo(tmp_path)
+    second = "src/forum/tests/second_plumbing.py"
+    (tmp_path / second).write_text("S = 1\n")
+    (tmp_path / F / "conftest.py").write_text(
+        "from forum.tests.auth_plumbing import w\nfrom forum.tests import second_plumbing\n")
+    changed = [FORUM_HELPER, second]
+    rc, d = _json_main(repo, changed, capsys)
+    assert rc == 0
+    assert d["forum_full_reasons"] == [_why(FORUM_HELPER, F), _why(second, F)]
+    with mock.patch.object(_runner, "guard_set", return_value=([], [])), \
+         mock.patch.object(_runner, "_changed_files", return_value=changed):
+        _runner.main(["--dry-run", "--base", "HEAD", "--repo-root", repo])
+    lines = capsys.readouterr().out.splitlines()
+    head = "[forum] every forum test is selected because of "
+    assert [ln for ln in lines if ln.startswith(head)] == [
+        head + _why(FORUM_HELPER, F), head + _why(second, F)]
+    assert "[forum] 2/2 forum test files selected:" in lines
+
+
+def test_k2_a_tests_helper_alone_selects_no_forum_test_when_asked_directly(tmp_path):
+    # The command line stops at exit 7 before this shows, so the function is asked.
+    repo = _forum_repo(tmp_path)
+    assert _runner.select_forum_tests(["tests/_a.py"], repo) == []
+    assert _runner.select_forum_tests([FORUM_HELPER], repo) == ALL_FORUM  # control
+
+
 def test_k2_banner_without_a_forum_helper_has_no_such_line(tmp_path, capsys):
     repo = _forum_repo(tmp_path)
     with mock.patch.object(_runner, "guard_set", return_value=([], [])), \
@@ -482,9 +509,12 @@ def test_k8_the_changed_broken_conftest_is_still_a_trigger(tmp_path):
     assert is_full and reasons == ["tests/conftest.py"]
 
 
-def test_k8_broken_helper_beside_a_good_one_walk_goes_on(tmp_path, capsys):
+# Both orders: the walk reads one helper before the other, and a walk that stops at
+# the bad one loses nothing when the bad one comes last.
+@pytest.mark.parametrize("first, second", [("_bad", "_good"), ("_good", "_bad")])
+def test_k8_broken_helper_beside_a_good_one_walk_goes_on(tmp_path, capsys, first, second):
     repo = _repo(tmp_path, {
-        "tests/conftest.py": "import _bad\nimport _good\n",
+        "tests/conftest.py": f"import {first}\nimport {second}\n",
         "tests/_bad.py": "def (:\n",
         "tests/_good.py": "import _deep\n",
         "tests/_deep.py": "D = 1\n",
@@ -498,6 +528,19 @@ def test_k8_broken_helper_beside_a_good_one_walk_goes_on(tmp_path, capsys):
     assert "Traceback" not in err
 
 
+def test_k8_helper_with_a_byte_that_is_not_utf8_is_still_followed(tmp_path, capsys):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": "import _latin\n",
+        "tests/_behind.py": "B = 1\n",
+    })
+    # A Latin-1 byte in a comment.  The other readers of this tool read such a
+    # file too, so its import must not drop out of the walk.
+    (tmp_path / "tests/_latin.py").write_bytes(b"# caf\xe9\nimport _behind\n")
+    _s, is_full, reasons = _sel(["tests/_behind.py"], repo)
+    assert is_full and reasons == [_why("tests/_behind.py")]
+    assert capsys.readouterr().err == ""
+
+
 def test_k8_the_broken_helper_itself_is_still_a_trigger(tmp_path, capsys):
     repo = _repo(tmp_path, {
         "tests/conftest.py": "import _bad\n",
@@ -508,14 +551,18 @@ def test_k8_the_broken_helper_itself_is_still_a_trigger(tmp_path, capsys):
     capsys.readouterr()
 
 
-def test_k8_helper_that_cannot_be_read_one_stderr_line_walk_goes_on(tmp_path, capsys):
+@pytest.mark.parametrize("first, second", [("_unreadable", "_good"), ("_good", "_unreadable")])
+def test_k8_helper_that_cannot_be_read_one_stderr_line_walk_goes_on(
+    tmp_path, capsys, first, second,
+):
     repo = _repo(tmp_path, {
-        "tests/conftest.py": "import _unreadable\nimport _good\n",
-        "tests/_good.py": "G = 1\n",
+        "tests/conftest.py": f"import {first}\nimport {second}\n",
+        "tests/_good.py": "import _deep\n",
+        "tests/_deep.py": "D = 1\n",
     })
     (tmp_path / "tests" / "_unreadable.py").mkdir()  # exists, but open() fails
-    _s, is_full, reasons = _sel(["tests/_good.py"], repo)
-    assert is_full and reasons == [_why("tests/_good.py")]
+    _s, is_full, reasons = _sel(["tests/_deep.py"], repo)
+    assert is_full and reasons == [_why("tests/_deep.py")]
     err = capsys.readouterr().err
     lines = [ln for ln in err.splitlines() if ln.strip()]
     assert len(lines) == 1
@@ -545,6 +592,19 @@ def test_k9_look_alike_import_is_not_a_trigger(tmp_path, line):
     })
     _s, is_full, reasons = _sel(["tests/_a.py"], repo)
     assert not is_full and reasons == []
+
+
+# Names that begin like the package (``tests``) or like the conftest are ordinary helpers.
+@pytest.mark.parametrize("stem", ["tests_common", "conftest_helpers"])
+def test_k9_helper_named_like_the_package_or_the_conftest_is_a_trigger(tmp_path, stem):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": f"import {stem}\n",
+        f"tests/{stem}.py": "import _deep\n",
+        "tests/_deep.py": "D = 1\n",
+    })
+    for rel in (f"tests/{stem}.py", "tests/_deep.py"):
+        _s, is_full, reasons = _sel([rel], repo)
+        assert is_full and reasons == [_why(rel)]
 
 
 def test_k9_a_file_in_a_sub_directory_is_not_a_trigger(tmp_path):
@@ -661,6 +721,7 @@ def test_k11_no_changed_file_under_the_two_directories_no_walk(tmp_path, capsys)
         "m.py": "M = 1\n",
     })
     capsys.readouterr()
-    _s, is_full, reasons = _sel(["m.py", "docs/notes.md", "src/forum/db.py"], repo)
+    _s, is_full, reasons = _sel(
+        ["m.py", "docs/notes.md", "src/forum/db.py", "tests/data.json", f"{F}/data.json"], repo)
     assert not is_full and reasons == []
     assert capsys.readouterr().err == ""
