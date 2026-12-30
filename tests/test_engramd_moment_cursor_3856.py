@@ -55,6 +55,8 @@ from test_engramd_use_reward_3822 import (  # noqa: E402
 from _s41_harness import EXPECTED as TOOL_WRITE_NAMES  # the fourteen tool writes (#5437), by name
 from _s42_harness import EXPECTED as FOCUS_WRITE_NAMES  # the six focus writes (#5449), by name
 
+pytestmark = pytest.mark.usefixtures("copied_store")
+
 LO, HI = -(2 ** 53), 2 ** 53  # [LO, HI)
 MOMENTS = [{"description": f"Moment {i}."} for i in range(3)]
 PN_A_META = {"name": "石磊", "aliases": ["Léa"], "nested": {"k": [1, {"z": None}]}, "special_moments": MOMENTS,

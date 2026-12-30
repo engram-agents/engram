@@ -80,6 +80,8 @@ from test_tripwire_owner_read_3665 import (  # noqa: E402,F401 -- fixtures and h
     spying_read,
 )
 
+pytestmark = pytest.mark.usefixtures("copied_store")
+
 FLAG_KEY = "session_start_reads_via_owner"
 NOTICE_KEY = "session-start-owner"
 STAMP_NAME = "probe-unknown-notice.json"

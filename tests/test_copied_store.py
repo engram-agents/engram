@@ -362,6 +362,7 @@ def test_5_a_store_another_connection_is_writing_raises_and_does_not_hang(monkey
     _setup(stores("prime"))
     monkeypatch.setattr(cs, "COPY_TIMEOUT_S", 0.3)
     conn = stores("busy")
+    conn.execute("PRAGMA busy_timeout = 100")
     writer = sqlite3.connect(str(tmp_path / "busy.db"))
     try:
         writer.execute("BEGIN IMMEDIATE")
@@ -432,7 +433,10 @@ def test_6_the_real_function_is_back_after_a_failing_test(tmp_path):
 def _uses_the_fixture(path: Path) -> bool:
     """True when a test file asks for `copied_store`: by `usefixtures`, `getfixturevalue` or as an
     argument. Read from the syntax tree, so a mention in a string or comment does not count."""
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+    source = path.read_text(encoding="utf-8")
+    if "copied_store" not in source:
+        return False
+    for node in ast.walk(ast.parse(source)):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             a = node.args
             if "copied_store" in [x.arg for x in a.posonlyargs + a.args + a.kwonlyargs]:

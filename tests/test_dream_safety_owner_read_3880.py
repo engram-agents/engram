@@ -55,6 +55,8 @@ if _SRC_ENGRAM not in sys.path:
 import engram_core  # noqa: E402
 import engramd_owner as eo  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("copied_store")
+
 TOOL_PATH = REPO_ROOT / "tools" / "dream_master_batch.py"
 FLAG_KEY = "dream_safety_reads_via_owner"
 SITE_PREFIX = "tools/dream_master_batch.py:"

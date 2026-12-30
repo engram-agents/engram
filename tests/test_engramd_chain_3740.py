@@ -56,6 +56,8 @@ import engram_core  # noqa: E402
 import engramd_client as ec  # noqa: E402
 import engramd_owner as eo  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("copied_store")
+
 
 # --- the fixture store ----------------------------------------------------------------
 

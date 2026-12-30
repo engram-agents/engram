@@ -48,7 +48,23 @@ import pytest
 
 #: The test files that use `copied_store`. Closed: a new file is added here on purpose, and never one
 #: that tests the set-up.
-COPY_FILES = ()
+COPY_FILES = (
+    "test_stop_hook_owner_read_3664.py",
+    "test_session_start_owner_read_3735.py",
+    "test_hook_fire_duration_5259.py",
+    "test_engramd_write_ledger_5298.py",
+    "test_engramd_use_reward_3822.py",
+    "test_surface_owner_read_3821.py",
+    "test_dream_safety_owner_read_3880.py",
+    "test_engramd_moment_cursor_3856.py",
+    "test_engramd_chain_3740.py",
+    "test_4651_a2_owner_op.py",
+    "test_utility_credit_owner_write_3822.py",
+    "test_tripwire_owner_read_3665.py",
+    "test_engramd_fill_embeddings_3879.py",
+    "test_session_start_checkpoint_u9b_3761.py",
+    "test_cohort_owner_read_3862.py",
+)
 
 #: Files that test the set-up itself, with what each of them needs the real set-up for.
 NEVER_COPY = {
@@ -92,7 +108,8 @@ NEVER_COPY = {
     "test_supersede_resolution_recompute_3586.py": "the reconcile pass the set-up runs",
 }
 
-#: How long a copy may wait for a store another connection holds.
+#: How long a copy keeps retrying a store another connection holds (the connection's own busy
+#: timeout comes on top, once).
 COPY_TIMEOUT_S = 5.0
 
 #: Per test file: stores copied, templates built, calls handed to the real function.

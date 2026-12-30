@@ -79,6 +79,8 @@ from test_tripwire_owner_read_3665 import (  # noqa: E402,F401 -- fixtures and h
     snapshot,
 )
 
+pytestmark = pytest.mark.usefixtures("copied_store")
+
 FLAG_KEY = "surface_reads_via_owner"
 NOTICE_KEY = "surface-owner"
 SID = "s-3821"

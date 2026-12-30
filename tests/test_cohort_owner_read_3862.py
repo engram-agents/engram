@@ -50,6 +50,8 @@ if _SRC_ENGRAM not in sys.path:
 import engram_core  # noqa: E402
 import engramd_owner as eo  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("copied_store")
+
 TOOL_PATH = REPO_ROOT / "tools" / "cohort_dispatch.py"
 FLAG_KEY = "cohort_dispatch_reads_via_owner"
 SITE = "tools/cohort_dispatch.py:_fetch_nodes"
