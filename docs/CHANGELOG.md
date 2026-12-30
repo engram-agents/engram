@@ -392,7 +392,6 @@ with an `-alpha` suffix during the alpha phase.
   new `summary.listed` says how many entries of each list the reply shows. With more than 5 feeling reports,
   `recent_feeling_reports` is an object `{shown, total, truncated, hint}`; otherwise it is a plain list. What
   "uncited" means is explained in `uncited_observations_note` (#5153).
-
 - A "blocking" lesson can now be passed. The retry that the refusal printed was refused again for an ENGRAM tool,
   whose arguments arrive as one string. The tripwire hook now refuses only where the retry works: an ENGRAM tool call
   with a `payload_json` object, on Claude Code. The override is read by parsing, from the top-level
@@ -402,6 +401,7 @@ with an `-alpha` suffix during the alpha phase.
   the nudges of a call that is let through. A refused call is now written to the prevention ledger, marked `denied`, and does not count towards
   auto-demotion. When a blocking lesson's pattern does not compile, or the check itself fails, a call that is let
   through now shows a notice instead of passing in silence (part of #3945).
+
 ## [v0.5.8] - 2026-12-12
 
 A patch release. The changes merged on `dev` since v0.5.7 ship with it. Read
