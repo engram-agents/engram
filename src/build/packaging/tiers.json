@@ -383,6 +383,11 @@
       "note": "engram#5368: the declared list of ENGRAM's internal state, plain literals only. Essential because engram_state.py imports it (a hard dependency)."
     },
     {
+      "path": "engram_vec_probe.py",
+      "tier": "essential",
+      "note": "engram#3142: the one classification and wording of why the sqlite-vec backend is off, plus a never-raising probe. Stdlib-only. Essential because engram_core imports it (a hard dependency); the session-start hook and the health-exam skill also run it."
+    },
+    {
       "path": "engram_search_rules.py",
       "tier": "essential",
       "note": "The one definition of 'not searchable' (SEARCH_EXCLUDED_TYPES + the SQL fragment builders; evidence is out of search, Lei 2026-10-08). Stdlib-only. Essential because engram_core imports it (a hard dependency) and the surface hook imports it to filter attached-pack FTS."

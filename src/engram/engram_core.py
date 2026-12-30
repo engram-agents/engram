@@ -47,6 +47,7 @@ import engram_restamp as _restamp  # noqa: E402
 import engram_config_io as _config_io  # noqa: E402
 import engram_regular_io as _regular_io  # noqa: E402
 import engram_home_resolver as _home_resolver  # noqa: E402  (#3863 step 2)
+import engram_vec_probe as _vec_probe  # noqa: E402  (#3142)
 from engram_confidence import (  # noqa: E402
     CONFIDENCE_MAP,
     PREDICTIVE_CONFIDENCE_CAP,
@@ -102,6 +103,28 @@ except Exception:  # pragma: no cover
 
 
 _VEC_BACKEND_AVAILABLE = _SQLITE_VEC_IMPORT_OK
+
+# #3142: taken (never released) by the first announcement that a load turned the
+# backend off, so a process prints that line once. A missing module already
+# printed above and never reaches the load.
+_vec_off_notice = threading.Lock()
+
+
+def _announce_vec_off(reason: str) -> None:
+    if not _vec_off_notice.acquire(blocking=False):
+        return
+    try:
+        # sys.stderr can be None, and print(file=None) would write to stdout
+        # (the MCP and hook channel).
+        if sys.stderr is not None:
+            print(
+                f"[engram] sqlite-vec turned off: {reason}. Semantic search "
+                "continues on the slower pure-Python cosine fallback.",
+                file=sys.stderr,
+                flush=True,
+            )
+    except Exception:
+        pass
 
 
 # #3898: where the embedder (and the polarity cross-encoder) run. SentenceTransformer
@@ -4332,19 +4355,18 @@ def _load_vec_extension(conn: sqlite3.Connection) -> bool:
 
     Must be called per-connection — extensions are not shared across SQLite
     connections. Flips the module-level _VEC_BACKEND_AVAILABLE flag to False
-    on any failure so subsequent connections skip the attempt.
+    on any failure so subsequent connections skip the attempt, and says why on
+    stderr once per process (#3142).
     """
     global _VEC_BACKEND_AVAILABLE
     if not _VEC_BACKEND_AVAILABLE or _sqlite_vec is None:
         return False
-    try:
-        conn.enable_load_extension(True)
-        _sqlite_vec.load(conn)
-        conn.enable_load_extension(False)
+    status, reason = _vec_probe.load_vec(conn, _sqlite_vec)
+    if status == _vec_probe.STATUS_OK:
         return True
-    except Exception:
-        _VEC_BACKEND_AVAILABLE = False
-        return False
+    _VEC_BACKEND_AVAILABLE = False
+    _announce_vec_off(reason)
+    return False
 
 
 def _assert_sqlite_version(conn: sqlite3.Connection):

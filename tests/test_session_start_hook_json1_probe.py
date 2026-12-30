@@ -111,7 +111,10 @@ def _factory(conn=None, raises=None):
 def mod(tmp_path, monkeypatch):
     home = tmp_path / "engram"
     (home / "sessions").mkdir(parents=True)
-    return _load_hook_module(monkeypatch, home)
+    module = _load_hook_module(monkeypatch, home)
+    # #3142: the sqlite-vec line depends on the host Python; keep it out of these cells.
+    monkeypatch.setattr(module, "_probe_vec", lambda: ("ok", ""))
+    return module
 
 
 # ---------------------------------------------------------------- J1 / ok

@@ -205,6 +205,33 @@ that changed the embedding model.
 
 ---
 
+## Step 4.5 — sqlite-vec backend
+
+sqlite-vec is the fast vector index for semantic search. A Python built without loadable SQLite
+extensions cannot load it. Run the probe with the venv python (stdlib only; it uses an in-memory
+connection and never opens `knowledge.db`):
+
+```bash
+"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/engram_vec_probe.py"; echo "exit $?"
+```
+
+**PASS:** `sqlite-vec probe: ok` (exit 0).
+
+**WARN (exit 1):** the backend is off. Semantic search still works, on the slower pure-Python fallback.
+The status names the cause:
+
+- `no_loader`: this Python's `sqlite3` has no `enable_load_extension` (built without loadable SQLite
+  extensions).
+- `no_module`: the `sqlite_vec` module cannot be imported in the venv.
+- `load_failed`: the module imports but loading it failed; the reason names the exception type.
+
+Report it to your user. Changing the venv's Python or packages is their decision.
+
+**UNKNOWN (exit 3, status `unknown`):** the probe could not tell. It is not a pass. Any other exit, or
+no `sqlite-vec probe:` line, means the probe did not run; report that too.
+
+---
+
 ## Step 5 — DB schema and migration integrity
 
 Call `engram_diagnose` to check for schema anomalies.
