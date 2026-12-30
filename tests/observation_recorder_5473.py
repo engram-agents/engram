@@ -320,7 +320,18 @@ def delta(before: dict, after: dict) -> dict:
 _TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\+00:00|Z)?")
 
 
+# A float that has ten digits or more after the point is rounded to nine significant digits: libm's `pow`, a vector
+# library and SQLite (3.52 and later prints a REAL with 17 digits) are not the same on every machine.
+_LONG_FLOAT = re.compile(r"(?<![\w.])-?\d+\.\d{10,}(?:[eE][-+]?\d+)?")
+
+
+def _round_float(value: float) -> float:
+    return float(f"{value:.9g}")
+
+
 class Norm:
+    """Replaces what depends on the machine or the moment: times, the folder of the test, long floats."""
+
     def __init__(self, env):
         self.times: dict = {}
         tmp = str(env.tmp)
@@ -333,9 +344,12 @@ class Norm:
         def tag(m):
             return f"<T{self.times.setdefault(m.group(0), len(self.times) + 1)}>"
 
-        return _TIME.sub(tag, text)
+        text = _TIME.sub(tag, text)
+        return _LONG_FLOAT.sub(lambda m: repr(_round_float(float(m.group(0)))), text)
 
     def walk(self, obj):
+        if isinstance(obj, float):
+            return _round_float(obj)
         if isinstance(obj, str):
             return self.s(obj)
         if isinstance(obj, dict):
@@ -374,7 +388,8 @@ def replay(case: Case, tmp_path, mp) -> dict:
         try:
             reply = case.call(env, ctx)
         except Exception as exc:  # noqa: BLE001 -- what came out is what is recorded
-            reply = f"RAISED {type(exc).__name__}: {exc}"
+            # the text of an encoding error differs between Python versions: its type is what is recorded
+            reply = f"RAISED {type(exc).__name__}" + ("" if isinstance(exc, UnicodeError) else f": {exc}")
     return observe_after(env, knobs, before, reply, err.getvalue())
 
 
