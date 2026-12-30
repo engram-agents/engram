@@ -65,13 +65,14 @@ import pytest
 
 SRC_ROOT = pathlib.Path(__file__).resolve().parent.parent / "src" / "engram"
 
-# The places a bare metadata parse is the point: the read helper and its
-# write-side twin. (The write twin parses a variable named `raw` today, which
+# The places a bare metadata parse is the point: the read helper and the
+# parse behind its write-side twin `_metadata_dict_for_write` (#5473 moved it
+# to `_metadata_replacement`). (That one parses a variable named `raw`, which
 # the scan does not even flag; it is exempt so that renaming it to `meta_raw`
 # cannot false-positive.)
 HELPER = {
     ("engram_core.py", "_metadata_dict"),
-    ("engram_core.py", "_metadata_dict_for_write"),
+    ("engram_core.py", "_metadata_replacement"),
 }
 
 # (relative path under src/engram, enclosing function) ->
@@ -606,27 +607,27 @@ def test_bare_parse_added_to_a_copy_of_engram_pkg_is_flagged(tmp_path):
 
 
 def test_renaming_the_write_helpers_raw_variable_does_not_false_positive(tmp_path):
-    """Friction fix: `_metadata_dict_for_write`'s own parse is exempt, so
+    """Friction fix: `_metadata_replacement`'s own parse is exempt, so
     renaming its `raw` argument to `meta_raw` (which the scan would flag as a
     metadata parse) keeps the guard green. A scratch copy of engram_core.py."""
     src = (SRC_ROOT / "engram_core.py").read_text(encoding="utf-8")
-    start = src.index("def _metadata_dict_for_write(")
+    start = src.index("def _metadata_replacement(")
     end = src.index("\ndef ", start + 10)
     body = src[start:end]
     assert "raw" in body
     renamed = src[:start] + body.replace("raw", "meta_raw") + src[end:]
     (tmp_path / "engram_core.py").write_text(renamed, encoding="utf-8")
     sites = find_metadata_parse_sites(tmp_path)
-    assert ("engram_core.py", "_metadata_dict_for_write") in {(r, f) for r, _l, f in sites}, \
+    assert ("engram_core.py", "_metadata_replacement") in {(r, f) for r, _l, f in sites}, \
         "the rename should make the scan SEE the parse (else this test proves nothing)"
     assert [s for s in unaccounted_sites(sites)
-            if s[2] == "_metadata_dict_for_write"] == []
+            if s[2] == "_metadata_replacement"] == []
     # control: the same renamed parse in a non-exempt function IS flagged
     (tmp_path / "engram_core.py").write_text(
-        renamed.replace("def _metadata_dict_for_write(", "def _metadata_dict_for_write_x("),
+        renamed.replace("def _metadata_replacement(", "def _metadata_replacement_x("),
         encoding="utf-8")
     flagged = [s for s in unaccounted_sites(find_metadata_parse_sites(tmp_path))
-               if s[2] == "_metadata_dict_for_write_x"]
+               if s[2] == "_metadata_replacement_x"]
     assert flagged
 
 

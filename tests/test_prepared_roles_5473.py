@@ -449,8 +449,9 @@ def rows_of(env):
 def test_the_body_stamps_each_of_its_three_rows_with_the_block_of_its_own_role(env):
     """R1 at the three real stamp sites (evidence insert, observation, prediction). Three blocks whose vectors
     are of no text; each row holds the vector of its own role. The prediction's text is never given to the
-    embedder (the body's own embedder calls are for the two rows it prepares itself). Wrong build: one of the
-    three stamps names the wrong role, or none."""
+    embedder by a stamp: the body's own embedder calls are its prepare step's, one per row it prepares (the
+    prediction's text is made once, there, before the write; the lent set still decides what is stored). Wrong
+    build: one of the three stamps names the wrong role, or none."""
     with lender(env, body_blocks()):
         reply = json.loads(env.obs._add_observation_impl(**env.payload(**predictive())))
     assert reply.get("status") == "created", reply
@@ -458,7 +459,7 @@ def test_the_body_stamps_each_of_its_three_rows_with_the_block_of_its_own_role(e
     assert vector_of[reply["evidence_id"]] == distinct("evidence")
     assert vector_of[reply["observation_id"]] == distinct("observation")
     assert vector_of[reply["prediction_id"]] == distinct("prediction")
-    assert EVENT not in embedded_texts(env)
+    assert embedded_texts(env).count(EVENT) == 1  # made once by the prepare step; the lent block is what is stored
 
 
 @pytest.mark.parametrize("missing", ROLES)
@@ -476,7 +477,7 @@ def test_a_missing_block_travels_up_as_an_exception_and_nothing_is_kept(env, mis
     assert caught.value.reason == "no_block_for_role"
     assert (env.sequences(), env.history_count()) == before
     assert rows_of(env) == []
-    assert EVENT not in embedded_texts(env)
+    assert embedded_texts(env).count(EVENT) == 1  # the prepare step's, before the write
 
 
 def test_two_blocks_swapped_inside_the_body_travel_up_and_nothing_is_kept(env):

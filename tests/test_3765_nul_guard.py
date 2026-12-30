@@ -225,7 +225,7 @@ def _setup_cornerstone(m):
 
 
 WRITERS = {
-    "_add_observation_impl": (_setup_evidence, lambda m, c, t: m["engram_observation"]._add_observation_impl(
+    "_observation_write_rows": (_setup_evidence, lambda m, c, t: m["engram_observation"]._add_observation_impl(
         evidence_id=c["ev"], quoted_text="a quote in the cited source", interpretation="interp", claim=t, quote_type="hard_data")),
     "_create_derivation": (_setup_ob, lambda m, c, t: m["engram_derive"]._derive_impl(
         claim=t, supporting_ids=c["ob"], logical_chain="because", reasoning_type="deductive_modus_ponens")),
@@ -269,7 +269,7 @@ LIVE_CLAIM_WRITER_SITES = frozenset({
     ("engram_epistemic.py", "_add_definition_impl"),
     ("engram_epistemic.py", "_add_lesson_impl"),
     ("engram_epistemic.py", "_goal_tension_impl"),
-    ("engram_observation.py", "_add_observation_impl"),
+    ("engram_observation.py", "_observation_write_rows"),
     ("engram_tasks.py", "_add_goal_impl"),
     ("engram_tasks.py", "_add_task_impl"),
     ("engram_tasks.py", "_report_feeling_impl"),
@@ -376,14 +376,14 @@ def test_cell2o_control_observation_by_url_with_clean_text_writes_evidence_and_o
 # The writers that also take a `recall_summary` at creation: a NUL there is
 # refused the same way (the trigger tests recall_summary as well as claim).
 RS_WRITERS = {
-    "_add_observation_impl": _setup_evidence,
+    "_observation_write_rows": _setup_evidence,
     "_create_derivation": WRITERS["_create_derivation"][0],
     "_add_definition_impl": WRITERS["_add_definition_impl"][0],
     "_add_conjecture_impl": WRITERS["_add_conjecture_impl"][0],
     "_add_lesson_impl": WRITERS["_add_lesson_impl"][0],
 }
 RS_CALLS = {
-    "_add_observation_impl": lambda m, c, t: m["engram_observation"]._add_observation_impl(
+    "_observation_write_rows": lambda m, c, t: m["engram_observation"]._add_observation_impl(
         evidence_id=c["ev"], quoted_text="a quote in the cited source", interpretation="interp",
         claim="a clean claim", quote_type="hard_data", recall_summary=t),
     "_create_derivation": lambda m, c, t: m["engram_derive"]._derive_impl(

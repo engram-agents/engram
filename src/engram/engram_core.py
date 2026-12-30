@@ -8928,11 +8928,29 @@ def _metadata_dict(raw) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
+CHANGED_CONCURRENTLY_REMEDY = "read the node back, then repeat the call: nothing was written"
+
+
+def changed_concurrently_text(kind: str, node_id: str) -> str:
+    """The error text of the `changed_concurrently` refusal for the node `node_id` (kind: "Node", "Task", ...)."""
+    return (f"{kind} '{node_id}' changed while this call was running "
+            f"(another write got there first). Nothing was changed. "
+            f"Re-read the node and retry.")
+
+
+def changed_concurrently_json(error: str) -> str:
+    """The reply of the `changed_concurrently` refusal, for the error text `error`."""
+    return json.dumps({
+        "error": error,
+        "refusal": "changed_concurrently",
+    })
+
+
 def changed_concurrently_refusal(conn, kind: str, node_id: str, *,
                                  message: "Optional[str]" = None, raise_on_lent: bool = False) -> str:
     """Roll back and build the `changed_concurrently` refusal (#4166/#4178).
 
-    The one place this refusal is constructed. Used when a guarded write
+    Its reply is built by `changed_concurrently_json`, the one place that does. Used when a guarded write
     (`UPDATE ... AND metadata IS ?`) matched no row: the node changed between
     this call's read and its write. Rolls back `conn` (the whole call is
     all-or-nothing), then returns the JSON refusal.
@@ -8946,20 +8964,13 @@ def changed_concurrently_refusal(conn, kind: str, node_id: str, *,
     `raise_on_lent` (#5473): on a connection the owner lent, raise `ChangedConcurrentlyRefused` with the same text
     instead of returning it, so that the owner answers the reason. The default leaves every other caller as it was.
     """
-    error = message if message is not None else (
-        f"{kind} '{node_id}' changed while this call was running "
-        f"(another write got there first). Nothing was changed. "
-        f"Re-read the node and retry.")
+    error = message if message is not None else changed_concurrently_text(kind, node_id)
     if raise_on_lent and isinstance(conn, LentConnection):
-        raise ChangedConcurrentlyRefused(
-            "changed_concurrently", error, "read the node back, then repeat the call: nothing was written")
+        raise ChangedConcurrentlyRefused("changed_concurrently", error, CHANGED_CONCURRENTLY_REMEDY)
     # A lent connection raises here and records the attempt; its lender rolls the whole call back.
     with contextlib.suppress(LentConnectionRollback):
         conn.rollback()
-    return json.dumps({
-        "error": error,
-        "refusal": "changed_concurrently",
-    })
+    return changed_concurrently_json(error)
 
 
 def person_relation(meta) -> str:
@@ -9042,6 +9053,47 @@ def person_term_matches(term, text_lower) -> bool:
     return person_term_position(term, text_lower) is not None
 
 
+def _metadata_replacement(raw) -> "tuple[dict, Optional[str]]":
+    """The dict a write starts from for the metadata blob `raw`, and what replacing it loses: (dict, kind).
+
+    `kind` is None when nothing is lost (a dict, a JSON object in a str, or no blob at all) and otherwise names what
+    the blob was, for `metadata_replaced_text`: "invalid JSON", or "of type <name>" for valid JSON that is not an
+    object (`null` is "of type null") or a value that is not a str.
+    """
+    if isinstance(raw, dict):
+        return raw, None
+    if not raw:
+        return {}, None
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError, RecursionError):
+            tname = "invalid JSON"
+        else:
+            if isinstance(parsed, dict):
+                return parsed, None
+            tname = "null" if parsed is None else type(parsed).__name__
+    else:
+        tname = type(raw).__name__
+    return {}, tname if tname == "invalid JSON" else f"of type {tname}"
+
+
+def metadata_replaced_text(node_id, kind: str, tool: str) -> str:
+    """The warning for a metadata blob of `kind` (see `_metadata_replacement`) replaced on write by `tool`."""
+    return (
+        f"engram: node {node_id} metadata was {kind}, not an object; "
+        f"replaced with a dict on write (tool={tool})"
+    )
+
+
+def report_metadata_replaced(node_id, kind: str, tool: str) -> str:
+    """Say once, on stderr, that a metadata blob of `kind` is replaced; returns the text for the reply's `warnings`.
+    stderr, never stdout: stdout is the MCP channel."""
+    text = metadata_replaced_text(node_id, kind, tool)
+    print(text, file=sys.stderr)
+    return text
+
+
 def _metadata_dict_for_write(raw, node_id, tool) -> "tuple[dict, Optional[str]]":
     """Write-side twin of `_metadata_dict` (#3413): returns (dict, warning).
 
@@ -9061,28 +9113,10 @@ def _metadata_dict_for_write(raw, node_id, tool) -> "tuple[dict, Optional[str]]"
     The caller adds `warning_text` to its response's `warnings` field when the
     tool has one. stderr, never stdout: stdout is the MCP channel.
     """
-    if isinstance(raw, dict):
-        return raw, None
-    if not raw:
-        return {}, None
-    if isinstance(raw, str):
-        try:
-            parsed = json.loads(raw)
-        except (ValueError, TypeError, RecursionError):
-            tname = "invalid JSON"
-        else:
-            if isinstance(parsed, dict):
-                return parsed, None
-            tname = "null" if parsed is None else type(parsed).__name__
-    else:
-        tname = type(raw).__name__
-    kind = tname if tname == "invalid JSON" else f"of type {tname}"
-    text = (
-        f"engram: node {node_id} metadata was {kind}, not an object; "
-        f"replaced with a dict on write (tool={tool})"
-    )
-    print(text, file=sys.stderr)
-    return {}, text
+    parsed, kind = _metadata_replacement(raw)
+    if kind is None:
+        return parsed, None
+    return parsed, report_metadata_replaced(node_id, kind, tool)
 
 
 # WARNING (#4019): this stamp is the host's wall clock, not an order. A time service can set the clock back or slow it
@@ -10556,7 +10590,8 @@ class PreparedVectorRefused(RuntimeError):
 class ChangedConcurrentlyRefused(PreparedVectorRefused):
     """The refusal `changed_concurrently`, raised (not returned as JSON) on a connection the owner lent: the owner
     answers its reason, and rolls the whole call back itself. Its `detail` is the text of that refusal, which names
-    the id of the changed row; no text of the row and no field of the call."""
+    the id of the changed row and nothing else: no text of the row, and no other field of the call (the id may be the
+    caller's own `evidence_id`)."""
 
 
 # A SET of blocks, keyed by role, for a call that makes more than one vector (#5473). Lent for the duration of a
