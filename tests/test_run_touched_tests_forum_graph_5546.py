@@ -391,6 +391,19 @@ def test_f10_one_memo_scope_keeps_two_checkouts_apart(tmp_path):
         assert _forum(["src/forum/extra.py"], b) == [f"{FT}/test_f.py"]
 
 
+def test_f10_a_later_selection_sees_a_file_that_changed_after_the_first(tmp_path):
+    # The kept graph ends with its scope, also when the scope ends in an error.
+    repo = _repo(tmp_path, {f"{FT}/test_f.py": "from forum.extra import E\n",
+                            "src/forum/extra.py": "E = 1\n"})
+    with pytest.raises(RuntimeError):
+        with _runner._scan_memo():
+            assert _forum(["src/forum/db.py"], repo) == []
+            raise RuntimeError
+    assert _runner._FORUM_MEMO is None and _runner._SCAN_MEMO is None
+    (Path(repo) / "src/forum/extra.py").write_text("from forum.db import D\n", encoding="utf-8")
+    assert _forum(["src/forum/db.py"], repo) == [f"{FT}/test_f.py"]
+
+
 # ---------------------------------------------------------------------------
 # F11, F12 - the real tree
 # ---------------------------------------------------------------------------

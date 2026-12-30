@@ -48,9 +48,10 @@ Three-layer union, deterministic, stateless (#4358):
     files it imports, through the helpers of its own tests directory, and then the
     files those import, transitively.  A changed source file selects every test
     that reaches it, in the forum universe and in tests/ (`_forum_graph_hits`).
-    Not followed: a forum module loaded by file path, by `importlib` or by
-    `__import__`, and a module used only as an attribute (`import forum`, then
-    `forum.db`, with nothing else importing `db`).
+    Not followed: a forum module loaded by file path, by `importlib`, by
+    `__import__` or by `pytest.importorskip`, one named only in a string (a patch
+    target such as `"forum.db.x"`), and a module used only as an attribute
+    (`import forum`, then `forum.db`, with nothing else importing `db`).
 
   Guard set (`guard_set`):
     The whole-tree guard tests of PR-MERGE-POLICY "Owner merge" item 4 are READ
@@ -654,18 +655,18 @@ def _compute_tests_dir_closure(
     repo_root: str,
     tests_dir: str,
     scan: dict[str, tuple[str, set[str]]],
-    forum_refs: dict[str, set[str]] | None = None,
+    forum_refs: dict[str, set[str]],
 ) -> dict[str, set[str]]:
     """The work of `_tests_dir_closure`.  Each node is read and parsed once;
     *scan* is filled with ``{path: (text, top-level imported stems)}`` so layers 1
-    and 3 do not read or parse it again.  If *forum_refs* is given it is filled
-    with ``{path: source files of the forum package the node imports}`` (#5546)."""
+    and 3 do not read or parse it again; *forum_refs* is filled with ``{path: source
+    files of the forum package the node imports}`` (#5546)."""
     nodes = _tests_dir_nodes(repo_root, tests_dir)
     if not nodes:
         return {}
     pkg = _tests_dir_package(tests_dir)
     by_path = set(nodes.values())
-    forum_nodes = _forum_source_nodes(repo_root) if forum_refs is not None else {}
+    forum_nodes = _forum_source_nodes(repo_root)
     pkg_parts = tuple(p for p in pkg.split(".") if p)
 
     def resolve(dotted: str) -> str | None:
@@ -687,10 +688,9 @@ def _compute_tests_dir_closure(
             scan[rel] = (text, set())
             continue
         scan[rel] = (text, {m.split(".")[0] for m in _iter_imports(tree)})
-        refs: set[str] = set()
+        refs = forum_refs[rel] = set()
         for node in ast.walk(tree):
-            if forum_nodes:
-                refs |= _forum_refs_of_node(node, pkg_parts, forum_nodes)
+            refs |= _forum_refs_of_node(node, pkg_parts, forum_nodes)
             names: list[str] = []
             if isinstance(node, ast.Import):
                 names = [a.name for a in node.names]
@@ -702,8 +702,6 @@ def _compute_tests_dir_closure(
                 hit = resolve(dotted)
                 if hit is not None and hit != rel:
                     out.add(hit)
-        if forum_nodes:
-            forum_refs[rel] = refs  # type: ignore[index]
 
     closure: dict[str, set[str]] = {}
     for rel in sorted(by_path):
