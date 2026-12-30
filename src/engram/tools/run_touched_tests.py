@@ -38,6 +38,20 @@ Three-layer union, deterministic, stateless (#4358):
   Layer 1 identity is (import root, stem): a changed .py maps to a module only
     when its directory is one of the module dirs (`_module_dirs`).
 
+  Layer 1, the forum package (#5546): the tests import `forum` as a package
+    (`from forum.db import x`, `from forum import db`), and a package name is no
+    module stem.  So the source files of `src/forum` (sub-packages included, not
+    `src/forum/tests`) are a graph of their own, keyed by repo-relative path.  A
+    dotted name resolves as Python loads it: `forum.coordination.store` loads
+    `src/forum/__init__.py`, `src/forum/coordination/__init__.py` and `store.py`.
+    Relative imports inside the package count at every level.  A test reaches the
+    files it imports, through the helpers of its own tests directory, and then the
+    files those import, transitively.  A changed source file selects every test
+    that reaches it, in the forum universe and in tests/ (`_forum_graph_hits`).
+    Not followed: a forum module loaded by file path, by `importlib` or by
+    `__import__`, and a module used only as an attribute (`import forum`, then
+    `forum.db`, with nothing else importing `db`).
+
   Guard set (`guard_set`):
     The whole-tree guard tests of PR-MERGE-POLICY "Owner merge" item 4 are READ
     from that document (no hand-copied list) and run in every non-full
@@ -118,6 +132,9 @@ ALWAYS_FULL_PATTERNS: list[str] = [
 ]
 
 FORUM_TESTS_DIR = "src/forum/tests"
+# The source files of the `forum` package (#5546): the tests import them as
+# `forum.X`, so layer 1 cannot find them by stem; they are a graph of their own.
+FORUM_SRC_DIR = "src/forum"
 
 # A full-suite trigger without --full: nothing runs, the triggering files are
 # named, the seat chooses what to run (PR-MERGE-POLICY: tests/ is not run per PR).
@@ -561,20 +578,45 @@ def _tests_dir_package(tests_dir: str) -> str:
 # One selection reads each file of a tests directory once (#5528).  Inside a
 # `_scan_memo()` scope the scan of a directory is kept, so layer 1, layer 3 and
 # the changed-module rule share it; outside a scope nothing is kept (stateless).
-_SCAN_MEMO: dict[tuple[str, str], tuple[dict, dict]] | None = None
+# The same scope keeps the forum source graph (#5546): the nodes, and the edges (each
+# source file read once).
+_SCAN_MEMO: dict[tuple[str, str], tuple[dict, dict, dict]] | None = None
+_FORUM_MEMO: dict[tuple[str, str], object] | None = None
 
 
 @contextlib.contextmanager
 def _scan_memo():
-    global _SCAN_MEMO
+    global _SCAN_MEMO, _FORUM_MEMO
     outer = _SCAN_MEMO
     if outer is None:
         _SCAN_MEMO = {}
+        _FORUM_MEMO = {}
     try:
         yield
     finally:
         if outer is None:
             _SCAN_MEMO = None
+            _FORUM_MEMO = None
+
+
+def _tests_dir_scan_all(
+    repo_root: str, tests_dir: str = TESTS_DIR
+) -> tuple[dict[str, set[str]], dict[str, tuple[str, set[str]]], dict[str, set[str]]]:
+    """``(closure, scan, forum_refs)`` of one tests directory.
+
+    *scan* is ``{path: (text, top-level imported stems)}`` for every node;
+    *forum_refs* is ``{path: source files of the forum package it imports}``
+    (`_forum_graph_hits`).  One read and one parse per node.
+    """
+    key = (os.path.abspath(repo_root), tests_dir)
+    if _SCAN_MEMO is not None and key in _SCAN_MEMO:
+        return _SCAN_MEMO[key]
+    scan: dict[str, tuple[str, set[str]]] = {}
+    forum_refs: dict[str, set[str]] = {}
+    closure = _compute_tests_dir_closure(repo_root, tests_dir, scan, forum_refs)
+    if _SCAN_MEMO is not None:
+        _SCAN_MEMO[key] = (closure, scan, forum_refs)
+    return closure, scan, forum_refs
 
 
 def _tests_dir_scan(
@@ -584,14 +626,7 @@ def _tests_dir_scan(
 
     *scan* is ``{path: (text, top-level imported stems)}`` for every node.
     """
-    key = (os.path.abspath(repo_root), tests_dir)
-    if _SCAN_MEMO is not None and key in _SCAN_MEMO:
-        return _SCAN_MEMO[key]
-    scan: dict[str, tuple[str, set[str]]] = {}
-    closure = _compute_tests_dir_closure(repo_root, tests_dir, scan)
-    if _SCAN_MEMO is not None:
-        _SCAN_MEMO[key] = (closure, scan)
-    return closure, scan
+    return _tests_dir_scan_all(repo_root, tests_dir)[:2]
 
 
 def _tests_dir_closure(
@@ -616,16 +651,22 @@ def _tests_dir_closure(
 
 
 def _compute_tests_dir_closure(
-    repo_root: str, tests_dir: str, scan: dict[str, tuple[str, set[str]]]
+    repo_root: str,
+    tests_dir: str,
+    scan: dict[str, tuple[str, set[str]]],
+    forum_refs: dict[str, set[str]] | None = None,
 ) -> dict[str, set[str]]:
     """The work of `_tests_dir_closure`.  Each node is read and parsed once;
     *scan* is filled with ``{path: (text, top-level imported stems)}`` so layers 1
-    and 3 do not read or parse it again."""
+    and 3 do not read or parse it again.  If *forum_refs* is given it is filled
+    with ``{path: source files of the forum package the node imports}`` (#5546)."""
     nodes = _tests_dir_nodes(repo_root, tests_dir)
     if not nodes:
         return {}
     pkg = _tests_dir_package(tests_dir)
     by_path = set(nodes.values())
+    forum_nodes = _forum_source_nodes(repo_root) if forum_refs is not None else {}
+    pkg_parts = tuple(p for p in pkg.split(".") if p)
 
     def resolve(dotted: str) -> str | None:
         rest = dotted[len(pkg) + 1 :] if dotted.startswith(pkg + ".") else dotted
@@ -646,7 +687,10 @@ def _compute_tests_dir_closure(
             scan[rel] = (text, set())
             continue
         scan[rel] = (text, {m.split(".")[0] for m in _iter_imports(tree)})
+        refs: set[str] = set()
         for node in ast.walk(tree):
+            if forum_nodes:
+                refs |= _forum_refs_of_node(node, pkg_parts, forum_nodes)
             names: list[str] = []
             if isinstance(node, ast.Import):
                 names = [a.name for a in node.names]
@@ -658,6 +702,8 @@ def _compute_tests_dir_closure(
                 hit = resolve(dotted)
                 if hit is not None and hit != rel:
                     out.add(hit)
+        if forum_nodes:
+            forum_refs[rel] = refs  # type: ignore[index]
 
     closure: dict[str, set[str]] = {}
     for rel in sorted(by_path):
@@ -760,6 +806,171 @@ def _closure_importers(closure: dict[str, set[str]]) -> dict[str, set[str]]:
         for m in mods:
             rev.setdefault(m, set()).add(test_file)
     return rev
+
+
+# ---------------------------------------------------------------------------
+# The forum package as a graph of source files (layer 1, #5546)
+# ---------------------------------------------------------------------------
+
+
+def _forum_memo_get(repo_root: str, kind: str):
+    if _FORUM_MEMO is None:
+        return None
+    return _FORUM_MEMO.get((os.path.abspath(repo_root), kind))
+
+
+def _forum_memo_put(repo_root: str, kind: str, value):
+    if _FORUM_MEMO is not None:
+        _FORUM_MEMO[(os.path.abspath(repo_root), kind)] = value
+    return value
+
+
+def _forum_source_nodes(repo_root: str) -> dict[str, str]:
+    """Source files of the ``forum`` package: dotted name -> repo-relative path.
+
+    Every ``*.py`` under ``src/forum`` found by walking the tree, sub-packages
+    included, except ``src/forum/tests``.  A package ``__init__.py`` is the
+    package's own name (``forum``, ``forum.coordination``).  The key is the dotted
+    name, the value the path: two files with the same stem in two directories are
+    two nodes.
+    """
+    got = _forum_memo_get(repo_root, "nodes")
+    if got is not None:
+        return got
+    base = os.path.join(os.path.abspath(repo_root), FORUM_SRC_DIR)
+    skip = os.path.join(os.path.abspath(repo_root), FORUM_TESTS_DIR)
+    top = os.path.basename(FORUM_SRC_DIR)
+    nodes: dict[str, str] = {}
+    if os.path.isdir(base):
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d != "__pycache__" and os.path.join(dirpath, d) != skip
+            )
+            for fn in sorted(filenames):
+                if not fn.endswith(".py"):
+                    continue
+                rel_in_pkg = os.path.relpath(os.path.join(dirpath, fn), base)
+                parts = rel_in_pkg[: -len(".py")].split(os.sep)
+                if parts[-1] == "__init__":
+                    parts = parts[:-1]
+                path = "/".join([FORUM_SRC_DIR] + rel_in_pkg.split(os.sep))
+                nodes[".".join([top] + parts)] = path
+    return _forum_memo_put(repo_root, "nodes", nodes)
+
+
+def _forum_resolve(dotted: str, nodes: dict[str, str]) -> set[str]:
+    """Files Python loads for ``import <dotted>``: every prefix of the name that is a
+    file of the package (``forum``, ``forum.coordination``, then the module)."""
+    parts = dotted.split(".")
+    out: set[str] = set()
+    for i in range(1, len(parts) + 1):
+        hit = nodes.get(".".join(parts[:i]))
+        if hit is not None:
+            out.add(hit)
+    return out
+
+
+def _forum_refs_of_node(
+    node: ast.AST,
+    pkg: tuple[str, ...],
+    nodes: dict[str, str],
+) -> set[str]:
+    """Source files one import statement loads; empty for any other node.
+
+    *pkg* is the package of the importing file (``("forum", "coordination")`` for
+    ``src/forum/coordination/dm.py``): a relative import of level N starts at
+    *pkg* with N-1 parts cut off, and one that leaves the top is dropped.  For
+    ``from P import a``: P, and ``P.a`` when it is a module.  A name under the
+    tests directory's own package (``forum.tests.x``) still loads the package
+    files on the way (``forum``), as Python does.
+    """
+    out: set[str] = set()
+    if isinstance(node, ast.Import):
+        for a in node.names:
+            out |= _forum_resolve(a.name, nodes)
+    elif isinstance(node, ast.ImportFrom):
+        base: list[str] = []
+        if node.level:
+            keep = len(pkg) - (node.level - 1)
+            if keep < 1:
+                return out
+            base = list(pkg[:keep])
+        if node.module:
+            base += node.module.split(".")
+        if not base:
+            return out
+        dotted = ".".join(base)
+        for name in [dotted] + [f"{dotted}.{a.name}" for a in node.names if a.name != "*"]:
+            out |= _forum_resolve(name, nodes)
+    return out
+
+
+def _forum_source_edges(repo_root: str) -> dict[str, set[str]]:
+    """Edges of the forum source graph: path -> the source files it imports directly.
+
+    Each file is read once.  A file that cannot be read or parsed has no imports.
+    """
+    got = _forum_memo_get(repo_root, "edges")
+    if got is not None:
+        return got
+    nodes = _forum_source_nodes(repo_root)
+    edges: dict[str, set[str]] = {path: set() for path in nodes.values()}
+    for dotted, path in nodes.items():
+        parts = dotted.split(".")
+        pkg = tuple(parts) if os.path.basename(path) == "__init__.py" else tuple(parts[:-1])
+        try:
+            with open(os.path.join(repo_root, path), encoding="utf-8", errors="replace") as f:
+                tree = ast.parse(f.read(), filename=path)
+        except (SyntaxError, ValueError, OSError):
+            continue
+        for node in ast.walk(tree):
+            edges[path] |= _forum_refs_of_node(node, pkg, nodes)
+        edges[path].discard(path)
+    return _forum_memo_put(repo_root, "edges", edges)
+
+
+def _forum_graph_hits(repo_root: str, tests_dir: str = TESTS_DIR) -> dict[str, set[str]]:
+    """Source file of the forum package -> the tests of *tests_dir* that reach it.
+
+    A test reaches the source files it imports, those imported by every module of
+    its own tests directory that it reaches (`_tests_dir_closure`), and then the
+    files those import, transitively (`_forum_source_edges`).  Cycles end.  Keys
+    are repo-relative paths.  Empty when there is no ``src/forum`` or the tests
+    directory imports none of it.
+    """
+    nodes = _forum_source_nodes(repo_root)
+    if not nodes:
+        return {}
+    closure, _scan, refs = _tests_dir_scan_all(repo_root, tests_dir)
+    if not any(refs.values()):
+        return {}
+    edges = _forum_source_edges(repo_root)
+    reach: dict[str, set[str]] = {}
+
+    def reach_of(start: str) -> set[str]:
+        if start not in reach:
+            seen = {start}
+            todo = [start]
+            while todo:
+                for nxt in edges.get(todo.pop(), ()):
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        todo.append(nxt)
+            reach[start] = seen
+        return reach[start]
+
+    hits: dict[str, set[str]] = {}
+    for test_file, mods in closure.items():
+        direct = set(refs.get(test_file, ()))
+        for m in mods:
+            direct |= refs.get(m, set())
+        needed: set[str] = set()
+        for src in direct:
+            needed |= reach_of(src)
+        for src in needed:
+            hits.setdefault(src, set()).add(test_file)
+    return hits
 
 
 # ---------------------------------------------------------------------------
@@ -1076,6 +1287,8 @@ def select_tests(
     with _scan_memo():
         import_graph = _build_import_graph(repo_root)
         importers = _closure_importers(_tests_dir_closure(repo_root))
+        # `forum.X` imports of tests/ (#5546)
+        forum_hits = _forum_graph_hits(repo_root)
         # Layer 3: name reference — always runs, for every changed file
         name_hits = _name_reference_hits(changed_files, repo_root)
     repo_norm = os.path.abspath(repo_root)
@@ -1141,6 +1354,17 @@ def select_tests(
             resolved = True
             if verbose:
                 print(f"  [L1-tests] {cf} → {len(holders)} test(s) import it")
+
+        # — A changed source file of the forum package: every test of tests/ that
+        # reaches it through `forum.X` imports.  Counted with layer 1 (#5546). —
+        forum_holders = forum_hits.get(cf, set())
+        if forum_holders:
+            l1_hits = l1_hits | forum_holders
+            selected |= forum_holders
+            l1_all |= forum_holders
+            resolved = True
+            if verbose:
+                print(f"  [L1-forum] {cf} → {len(forum_holders)} test(s) import it as forum.X")
 
         # — Layer 2: convention map —
         # Applied even when L1 found something (hook file may BOTH be imported
@@ -1232,11 +1456,13 @@ def select_forum_tests(changed_files: list[str], repo_root: str) -> list[str]:
     a node: a changed one asks for the full suite (`select_tests`).  Layer 1 uses
     the import roots ``src/forum/tests/conftest.py``
     puts on sys.path, falling back to ``src/forum`` when that conftest is absent
-    or yields nothing.  Bound: the forum tests mostly spell their imports
-    ``from forum import X``, which layer 1 cannot map to a module stem, so layer
-    3 (name reference) carries most of this selection.  Forum files are reported
-    on their own and never enter the tests/ pytest command: they run in the
-    forum's own environment.
+    or yields nothing.  The forum tests mostly spell their imports ``forum.X``
+    or ``from forum import X``: those follow the graph of the package's source
+    files (`_forum_graph_hits`, #5546), so a change to a source file selects every
+    test that imports it or any file that imports it.  Not followed: a forum
+    module loaded by file path or by ``importlib``.  Forum files are reported on
+    their own and never enter the tests/ pytest command: they run in the forum's
+    own environment.
     """
     tests_path = Path(repo_root) / FORUM_TESTS_DIR
     if not tests_path.is_dir() or not changed_files:
@@ -1245,10 +1471,12 @@ def select_forum_tests(changed_files: list[str], repo_root: str) -> list[str]:
         import_graph = _build_import_graph(repo_root, FORUM_TESTS_DIR)
         importers = _closure_importers(_tests_dir_closure(repo_root, FORUM_TESTS_DIR))
         name_hits = _name_reference_hits(changed_files, repo_root, FORUM_TESTS_DIR)
+        forum_hits = _forum_graph_hits(repo_root, FORUM_TESTS_DIR)
     module_dirs = {os.path.realpath(d) for d in _module_dirs(repo_root, FORUM_TESTS_DIR)}
     selected: set[str] = set()
     for cf in changed_files:
         selected |= importers.get(cf, set())
+        selected |= forum_hits.get(cf, set())
         if _in_module_dirs(cf, repo_root, module_dirs):
             stem = _path_to_module_stem(cf)
             if stem and stem in import_graph:

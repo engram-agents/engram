@@ -23,7 +23,7 @@ package count at every level.  Edges are followed transitively.  Selection only 
   F6  two dots: `coordination/dm.py` has `from ..db import x`.
   F7  the same stem in the package and in the sub-package: each change selects only
       its own importers.
-  F8  through a helper of src/forum/tests.
+  F8  through a helper of src/forum/tests; `forum.tests.x` still loads the package.
   F9  a cycle ends; a file with a syntax error does not crash the selection.
   F10 a tests/ file that imports `forum.db` is selected by `select_tests`.
   F11 the real tree: every forum test that imports a source file directly is selected
@@ -261,6 +261,18 @@ def test_f8_through_a_helper_of_the_forum_tests(tmp_path):
     assert f"{FT}/test_b.py" in got and f"{FT}/test_c.py" in got
     assert f"{FT}/test_zz_other.py" not in got
     assert f"{FT}/_h.py" not in got
+
+
+def test_f8_a_helper_imported_as_forum_tests_x_still_loads_the_package_init(tmp_path):
+    repo = _repo(tmp_path, {
+        "src/forum/__init__.py": "X = 1\n",
+        f"{FT}/__init__.py": "",
+        f"{FT}/_h.py": "H = 1\n",
+        f"{FT}/test_b.py": "from forum.tests._h import H\n",
+    })
+    got = _forum(["src/forum/__init__.py"], repo)
+    assert f"{FT}/test_b.py" in got
+    assert f"{FT}/test_zz_other.py" not in got
 
 
 def test_f8_through_two_helpers_and_a_source_file(tmp_path):
