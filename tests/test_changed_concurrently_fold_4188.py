@@ -3,7 +3,8 @@
 
 Contract:
   D1  no construction of the refusal exists under src/engram outside
-      engram_core.changed_concurrently_refusal (red on the base, which has
+      engram_core.changed_concurrently_json, which changed_concurrently_refusal
+      and the driver of add_observation call (#5473) (red on the base, which has
       six: three modules' local helpers, one inline dict in each of
       engram_revision / engram_observation (evidence), and the requote call).
       D1 detects only two LITERAL forms: a dict literal with a constant
@@ -115,7 +116,7 @@ def test_D1_exactly_one_definition_in_engram_core():
     """Detects only the two LITERAL forms named in _constructions(); other
     ways of building the refusal would not be seen."""
     found = _constructions()
-    assert found == [("engram_core.py", "changed_concurrently_refusal")], found
+    assert found == [("engram_core.py", "changed_concurrently_json")], found
 
 
 def test_R1_helper_rolls_back_exactly_once(env):
