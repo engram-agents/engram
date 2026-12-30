@@ -39,9 +39,11 @@ and must stay free of the MCP stack (a cell asserts it in a fresh interpreter). 
 owner runs the bare body and the wrapper in `server` records the timing around the whole call, owner hop included.
 """
 import json
+import re
 
 import engram_core as _core
 import engram_focus as _focus_mod
+import engram_observation as _observation_mod
 import engram_query as _query_mod
 import engram_stats as _stats_mod
 
@@ -87,6 +89,19 @@ def run_embedding_body(tool, payload_json):
         return engram_query(payload_json)
     if tool == "engram_query_pattern":
         return engram_query_pattern(payload_json)
+    raise KeyError(tool)
+
+
+# The owner's own read for the observation write (#5473, piece 3a): not a tool, so not a key of TOOL_READS. The owner
+# runs it through the same lane, lock, deadline and size rules as the tool reads (`engramd_owner.INTERNAL_READ_METHODS`).
+ADD_OBSERVATION_READ = "engram_add_observation_read"
+
+
+def run_internal_body(tool, claim, author_id, evidence, window, max_bytes):
+    """The owner's dispatch for its own reads. `window` is the owner's context manager for the search's own deadline;
+    `max_bytes` the reply size limit the owner enforces on every read. KeyError for any other name."""
+    if tool == ADD_OBSERVATION_READ:
+        return add_observation_read(claim, author_id, evidence, window, max_bytes)
     raise KeyError(tool)
 
 
@@ -217,6 +232,91 @@ _QUERY_PATTERN_FIELDS = frozenset({
     "pattern_name", "preset", "cosine_threshold_override",
     "top_k_override", "min_confidence_override", "summary_top_k",
 })
+
+
+def _author_block(conn, author_id):
+    """The author check the observation write makes, as three facts. None for no author. `current` is asked only for
+    a `pn_<digits>` id, with the query the write's gate uses; a namespaced id is outside the graph and a badly shaped
+    one is not looked up, so both give None. The hint is the gate's own sentence, built only for a bad shape; its
+    builder answers a database error with None, as it does for the write, so a null hint does not prove that nobody
+    is close."""
+    if author_id is None:
+        return None
+    if not _observation_mod._STABLE_ID_RE.match(author_id):
+        return {"shape_ok": False, "current": None,
+                "hint": _observation_mod._find_person_repair_hint(conn, author_id)}
+    current = None
+    if re.match(r"^pn_\d+$", author_id):
+        current = conn.execute(
+            "SELECT id FROM nodes WHERE id = ? AND type = 'person' AND is_current = 1", (author_id,)
+        ).fetchone() is not None
+    return {"shape_ok": True, "current": current, "hint": None}
+
+
+def _evidence_block(conn, evidence):
+    """The evidence row the write would use, or None. By id: the row of that id if it is an evidence node, current or
+    not. By url: the newest evidence row with exactly this url (a tie in `created_at` goes to the later row), the same
+    filter as the write's own look-up (the type, nothing else). The row's metadata is not sent: the write reads it
+    again under its own lock."""
+    if "id" in evidence:
+        row = conn.execute(
+            "SELECT id, source_url, source_type FROM nodes WHERE id = ? AND type = 'evidence'", (evidence["id"],)
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT id, source_url, source_type FROM nodes WHERE source_url = ? AND type = 'evidence'"
+            " ORDER BY created_at DESC, rowid DESC LIMIT 1", (evidence["url"],)
+        ).fetchone()
+    if row is None:
+        return None
+    return {"id": row["id"], "source_url": row["source_url"], "source_type": row["source_type"]}
+
+
+def _similar_block(conn, claim, window):
+    """The advisory list of similar observations, under the search's own deadline. It never costs the facts: any
+    failure of the search is a `ran` and a `reason`, except the three exceptions that are defects or write attempts
+    (a vector that was not lent, a vector the lender cannot use, a write on the read connection), which go on up.
+    A stop recorded by the search's own deadline always gives the reason `deadline`, whatever the helper says, and a
+    helper that still says `full` after a stop (the word splitting swallows one) is not trusted: its list is dropped.
+    A stop in the word splitting falls back to a query that needs every word of the claim, so with no semantic half a
+    `keywords` list with the reason `deadline` can be shorter than the write's own; what it holds are true matches."""
+    with window() as own:
+        if own is None:
+            return {"ran": "none", "reason": "deadline", "matches": []}
+        ran, reason, matches = "none", "search_failed", []
+        try:
+            probe_vector = _core._similarity_probe_vector(claim)
+            outcome = {}
+            matches = _core._similar_existing_matches(
+                conn, claim, probe_vector=probe_vector, outcome=outcome, **_observation_mod.SIMILAR_OBSERVATION_SEARCH)
+            ran, reason = outcome.get("ran", "none"), outcome.get("reason", "search_failed")
+            json.dumps(matches)  # a matched note with a value JSON cannot carry fails here, not in the whole reply
+        except (_core.VectorNotLent, _core.LentVectorError, _core.LentConnectionError):
+            raise
+        except Exception:  # noqa: BLE001 -- advisory: nothing it raises may cost the facts, or quote a parameter
+            ran, reason, matches = "none", "search_failed", []
+    if own:
+        reason = "deadline"
+        if ran in ("full", "none"):
+            ran, matches = "none", []
+    return {"ran": ran, "reason": reason, "matches": matches}
+
+
+def add_observation_read(claim, author_id, evidence, window, max_bytes):
+    """The body of `engram_add_observation_read`: the three facts an observation write needs from the store, in one read
+    (#5473). Author, then evidence, then the search, so a failure of the advisory search never costs the facts. A reply
+    that does not fit `max_bytes` loses its list, with the reason `too_large`, never its facts. Returns the JSON text."""
+    conn = _core._get_db()
+    reply = {
+        "author": _author_block(conn, author_id),
+        "evidence": _evidence_block(conn, evidence),
+        "similar": _similar_block(conn, claim, window),
+    }
+    text = json.dumps(reply)
+    if len(text.encode("utf-8", "surrogatepass")) > max_bytes:
+        reply["similar"] = {"ran": "none", "reason": "too_large", "matches": []}
+        text = json.dumps(reply)
+    return text
 
 
 def engram_stats(payload_json: str = "{}") -> str:

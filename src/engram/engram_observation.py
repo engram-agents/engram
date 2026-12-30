@@ -79,6 +79,7 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import types
 from datetime import date
 from datetime import datetime as _datetime
 from pathlib import Path
@@ -132,6 +133,13 @@ NXDOMAIN_ERRNOS = {
 # string such as orcid:…, doi-author:…, domain:handle).  Compiled once at
 # import time — same pattern as _LINEAGE_RE in engram_core.
 _STABLE_ID_RE = re.compile(r"^pn_\d+$|^[a-z][a-z0-9-]*:.+$")
+
+# What the similar-observation search asks the helper for: the node types it looks at and the columns each match
+# carries. The write and the owner's read of the same search both pass exactly this, so they cannot drift apart.
+SIMILAR_OBSERVATION_SEARCH = types.MappingProxyType({
+    "type_filter": frozenset({"observation_factual", "observation_predictive"}),
+    "extra_columns": ("evidence_id", "recall_summary", "recall_keywords"),
+})
 
 # Write-time quote floor (#4134, part of #4050): a quote under this many
 # STRIPPED CHARACTERS is a receipt, not evidence anyone can scan. Refused unless
@@ -2289,9 +2297,8 @@ def _add_observation_impl(
         similar_matches = core._similar_existing_matches(
             conn, claim,
             probe_vector=probe_vector,
-            type_filter={"observation_factual", "observation_predictive"},
-            extra_columns=("evidence_id", "recall_summary", "recall_keywords"),
             outcome=_similar_outcome,
+            **SIMILAR_OBSERVATION_SEARCH,
         )
 
         # ---- Everything that needs a model runs BEFORE the first write (#5473).
