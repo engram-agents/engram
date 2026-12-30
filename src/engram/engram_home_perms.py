@@ -7,12 +7,13 @@ session-transcript archives, database copies, evidence and logs:
 private to the owner. A default umask (022) leaves them world-readable, so this makes
 them owner-only, and runs again every session to catch children created loose later.
 
-Owner-only; named ACL grants such as the operator's are preserved and inherited: on a path
-carrying a named-user ACL (the cross-user viz operator account) the named entries and the mask
-stay, and a directory's DEFAULT ACL entry stays too, so files created later under an inherited
-operator grant remain operator-readable. That reaches memory text (the overflow files, logs,
-transcripts), not only the viz health snapshots. Only the owning-group and other entries are
-cleared. Details under "Owner-only EXCEPT" below.
+Owner-only; named-USER ACL grants such as the operator's are preserved and inherited: on a path
+carrying a named-user ACL (the cross-user viz operator account) the named USER entries and the
+mask stay, and a directory's DEFAULT ACL entry stays too, so files created later under an
+inherited operator grant remain operator-readable. That reaches memory text (the overflow files,
+logs, transcripts), not only the viz health snapshots. Named GROUP entries are cleared like the
+owning-group and other entries, and the mask is kept only when a named-USER entry is present.
+Details under "Owner-only EXCEPT" below.
 
 The root `home` is resolved once with realpath (ENGRAM_HOME may be a symlink to a bigger
 disk); a root that does not resolve to a directory is an `errors` entry. `home` must be an
@@ -34,19 +35,28 @@ Rules, per path, never following a symlink (a symlink is skipped, its target nev
     covers knowledge.db and its -wal/-shm/-journal, config.json, the ledgers and logs.
   * Never descended into or changed: `.git`, `marketplace`, `venv`, `tools`.
   * A path not owned by the current uid is skipped and listed in `errors`.
-  * Owner-only EXCEPT on paths carrying a named-user ACL (Linux). There the group-class bits
-    of the mode ARE the ACL mask, so `chmod 0700` would set `mask::---` and silently disable
-    every named-user entry (the viz operator account reads this home through such entries);
-    and clearing only the other bits would leave the owning group at the mask. So the ACL
-    xattr is rewritten in place (`os.setxattr`, never setfacl, which recalculates the mask
-    and can widen): the owning-group and other entries are cleared, the named entries and the
-    mask are preserved, and the path is NOT chmod'ed. A directory's DEFAULT ACL gets the same
-    rewrite (chmod never touches it, so files created later would otherwise inherit a group
-    entry). Such paths are reported in `acl_preserved` as `rel (access)`, `rel (default)` or
-    `rel (both)`. An ACL blob that does not parse is left alone and reported in `errors`.
-    A NAMED default entry (the viz operator's grant) is deliberately NOT removed: files created
-    later under it stay operator-readable by design, so "owner-only" covers what exists, not
-    what an inherited operator grant will create (measured on Linux by the security seat).
+  * Owner-only EXCEPT on paths carrying an ACL (Linux). There the group-class bits of the
+    mode ARE the ACL mask, so `chmod 0700` would set `mask::---` and silently disable every
+    named-USER entry (the viz operator account reads this home through such entries); and
+    clearing only the other bits would leave the owning group at the mask. So the ACL xattr
+    is rewritten in place (`os.setxattr`, never setfacl, which recalculates the mask and can
+    widen): USER_OBJ is unchanged; the owning-group (`GROUP_OBJ`) and `OTHER` entries and
+    every named GROUP entry (tag 0x08, kept in place) are set to 0; named USER entries are
+    preserved (the viz-operator exemption) and inherited; the MASK is kept only when a
+    named-USER entry is present, else it is set to 0; and the path is NOT chmod'ed. After a
+    tighten the only thing that can still grant a non-owner access is a named-USER entry
+    whose perm AND the mask are non-zero. A directory's DEFAULT ACL gets the same rewrite
+    (chmod never touches it, so files created later would otherwise inherit a group entry).
+    A mask line with no named entry therefore no longer shows in the mode. Such paths are
+    reported in `acl_preserved` as `rel (access)`, `rel (default)` or `rel (both)`. An ACL
+    blob that does not parse is left alone and reported in `errors`. A NAMED-USER default
+    entry (the viz operator's grant) is deliberately NOT removed: files created later under
+    it stay operator-readable by design, so "owner-only" covers what exists, not what an
+    inherited operator grant will create (measured on Linux by the security seat); a
+    named-GROUP entry (access or default) is cleared. A source checkout's ACL carried in by
+    `copystat` is normalised by this pass: `copy_exclusive` is unchanged, because the runtime
+    files are directly in `home`, which `tighten_data_home` covers, and it runs at bootstrap
+    end and every session start.
   * Idempotent: a path is stat'ed first and chmod is called only when the mode differs.
 """
 
@@ -109,16 +119,27 @@ def _parse_acl(blob) -> "list[tuple[int, int, int]] | None":
 
 
 def _tighten_acl_blob(blob: bytes) -> "bytes | None":
-    """A copy of the ACL xattr `blob` with ONLY the GROUP_OBJ and OTHER perms set to 0 and
-    every other byte identical (USER_OBJ, named entries and the MASK untouched, order kept);
-    None if it is already tight or does not parse (the caller tells them apart with
-    _parse_acl). Pure: nothing is written and setfacl is never involved."""
+    """A copy of the ACL xattr `blob` with: USER_OBJ unchanged; GROUP_OBJ, OTHER and every
+    named GROUP entry (tag 0x08) set to perm 0 (the named GROUP entry stays in place, tag, id
+    and order kept); named USER entries (tag 0x02, the viz-operator exemption) unchanged; the
+    MASK left unchanged when the blob carries at least one named USER entry, otherwise set to
+    perm 0. A blob with no MASK entry has no mask rule to apply; the other rules still apply.
+    Every other byte identical (order, ids, length, version); None if it is already tight
+    under this rule or does not parse (the caller tells them apart with _parse_acl); idempotent.
+    Pure: nothing is written and setfacl is never involved.
+
+    Invariant after a tighten: the only thing that can still grant a non-owner access is a
+    named-USER entry whose perm AND the mask are non-zero. Owning group, named groups and
+    other are 0; the mask is 0 whenever no named-user entry exists."""
     entries = _parse_acl(blob)
     if entries is None:
         return None
+    has_named_user = any(tag == _USER for tag, _perm, _eid in entries)
     out = bytearray(blob)
     for i, (tag, perm, _eid) in enumerate(entries):
-        if tag in (_GROUP_OBJ, _OTHER) and perm != 0:
+        if perm == 0:
+            continue
+        if tag in (_GROUP_OBJ, _GROUP, _OTHER) or (tag == _MASK and not has_named_user):
             out[4 + 8 * i + 2:4 + 8 * i + 4] = b"\x00\x00"
     return bytes(out) if bytes(out) != bytes(blob) else None
 
