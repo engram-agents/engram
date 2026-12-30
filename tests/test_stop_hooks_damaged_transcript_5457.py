@@ -132,3 +132,25 @@ def test_deference_hook_skips_the_line_and_reads_the_last_good_message(home, nam
 @pytest.mark.parametrize("name", _partly(""))
 def test_deference_hook_reads_what_is_readable_in_the_line(home, name):
     assert _deference_hits(home, [_line("assistant", "done"), _partly(ASK)[name]]) > 0
+
+
+# What may not be read out of a line. Each of these is a wrong version that every cell above let through.
+@pytest.mark.parametrize("content", [
+    [{"type": "text", "text": "ob_00@03"}],  # the bad byte is replaced; dropped, it would join an id nobody wrote
+    [{"type": "text", "text": ["ob_0003"]}],  # a text that is not a string is no text, not its printed form
+])
+def test_utility_hook_credits_no_id_that_the_text_does_not_hold(home, content):
+    line = _line("assistant", content).replace(b"@", b"\xe9")
+    assert _credited(home, _turn(line)) == {"ob_0001", "ob_0002"}
+
+
+def test_utility_hook_reads_a_message_that_is_a_plain_string(home):
+    assert _credited(home, _turn(_line("assistant", "plain ob_0003"))) == {"ob_0001", "ob_0002", "ob_0003"}
+
+
+def test_deference_hook_reads_a_message_that_is_a_plain_string(home):
+    assert _deference_hits(home, [_line("assistant", ASK)]) > 0
+
+
+def test_deference_hook_does_not_take_the_users_words_for_the_agents(home):
+    assert _deference_hits(home, [_line("assistant", "done"), _line("user", ASK)]) == 0
