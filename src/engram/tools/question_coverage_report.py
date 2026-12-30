@@ -39,6 +39,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+import engram_core as core  # noqa: E402
 from tools import _owner_read as owner_read  # noqa: E402
 
 DEFAULT_THRESHOLD = 0.7
@@ -47,14 +48,13 @@ CAVEAT = ("A word search can miss a part-answer that uses other words, and can f
           "mentions one of them. Read the edges examined, not only the candidates; this report never decides "
           "and never changes the store.")
 
-# One statement. The live-node test is the one the rule uses: current and not retracted.
+# Every `resolves` edge on a question. Whether the resolver is live is asked of engram_core, not restated here.
 _EDGES_SQL = (
     "SELECT e.id, e.source_id, e.target_id, e.metadata, e.created_at, r.confidence, r.claim "
     "FROM edges e "
     "JOIN nodes q ON q.id = e.target_id "
     "JOIN nodes r ON r.id = e.source_id "
     "WHERE e.relation = 'resolves' AND q.type = 'question' "
-    "AND r.is_current = 1 AND r.status != 'retracted' "
     "ORDER BY e.id"
 )
 
@@ -96,7 +96,7 @@ def scan(db_path, threshold: "float | None" = None) -> dict:
         threshold = _threshold_from_config(path.parent)
     conn = sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)
     try:
-        rows = conn.execute(_EDGES_SQL).fetchall()
+        rows = [row for row in conn.execute(_EDGES_SQL).fetchall() if core._is_live_node(conn, row[1])]
     finally:
         conn.close()
     without = 0
