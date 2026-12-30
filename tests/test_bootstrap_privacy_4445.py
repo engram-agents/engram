@@ -563,11 +563,13 @@ def test_c3_never_raises_on_missing_home(tmp_path):
     assert res.changed == []
 
 
-# ---- POSIX ACL cells (#4445 fold 4; ruled by the security seat on the issue) -----------------
-# Contract: on a path with an access ACL xattr, ONLY the GROUP_OBJ and OTHER entries go to 0;
-# USER_OBJ, named entries and the MASK are untouched; nothing calls chmod (the group bits of
-# the mode ARE the mask) and nothing calls setfacl. A directory's default ACL gets the same
-# rewrite. A blob that does not parse is left alone and reported in errors.
+# ---- POSIX ACL cells (#4445 fold 4; contract tightened for #4776) ---------------------------
+# Contract: on a path with an ACL xattr, USER_OBJ keeps its perm; GROUP_OBJ, OTHER and every
+# named GROUP entry (tag 0x08, kept in place) go to 0; named USER entries keep their perm (the
+# viz-operator exemption); the MASK is kept only when a named-USER entry is present, else it
+# goes to 0. Every other byte is unchanged; nothing calls chmod (the group bits of the mode ARE
+# the mask) and nothing calls setfacl. A directory's default ACL gets the same rewrite. A blob
+# that does not parse is left alone and reported in errors.
 
 U_OBJ, U, G_OBJ, G, MASK, OTHER = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20
 R, W, X = 4, 2, 1
@@ -621,15 +623,49 @@ def test_c3_acl_blob_group_and_other_zeroed_everything_else_identical():
             assert a == b, f"entry {b} must be untouched"
 
 
-def test_c3_acl_blob_order_preserved_and_named_group_entries_untouched():
+def test_c3_acl_blob_named_group_zeroed_and_mask_zeroed_without_named_user():
+    mod = _perms()
+    blob = _blob([(U_OBJ, R | W, 0xFFFFFFFF), (G_OBJ, R | X, 0xFFFFFFFF),
+                  (G, R | X, 50), (MASK, R | X, 0xFFFFFFFF), (OTHER, R | X, 0xFFFFFFFF)])
+    new = mod._tighten_acl_blob(blob)
+    assert new == _blob([(U_OBJ, R | W, 0xFFFFFFFF), (G_OBJ, 0, 0xFFFFFFFF),
+                         (G, 0, 50), (MASK, 0, 0xFFFFFFFF), (OTHER, 0, 0xFFFFFFFF)])
+    assert mod._tighten_acl_blob(new) is None
+    # a blob with no MASK entry: nothing to zero there, the other rules still apply
+    no_mask = _blob([(U_OBJ, R | W, 0xFFFFFFFF), (G_OBJ, R | X, 0xFFFFFFFF),
+                     (G, R | X, 50), (OTHER, R | X, 0xFFFFFFFF)])
+    new_nm = mod._tighten_acl_blob(no_mask)
+    assert new_nm == _blob([(U_OBJ, R | W, 0xFFFFFFFF), (G_OBJ, 0, 0xFFFFFFFF),
+                            (G, 0, 50), (OTHER, 0, 0xFFFFFFFF)])
+    assert mod._tighten_acl_blob(new_nm) is None
+
+
+def test_c3_acl_blob_named_group_zeroed_mask_kept_with_named_user():
+    mod = _perms()
+    blob = _blob([(U_OBJ, R | W, 0xFFFFFFFF), (U, R, 1000), (G_OBJ, R | X, 0xFFFFFFFF),
+                  (G, R | X, 50), (MASK, R | X, 0xFFFFFFFF), (OTHER, R | X, 0xFFFFFFFF)])
+    new = mod._tighten_acl_blob(blob)
+    assert new == _blob([(U_OBJ, R | W, 0xFFFFFFFF), (U, R, 1000), (G_OBJ, 0, 0xFFFFFFFF),
+                         (G, 0, 50), (MASK, R | X, 0xFFFFFFFF), (OTHER, 0, 0xFFFFFFFF)])
+    assert mod._tighten_acl_blob(new) is None
+
+
+def test_c3_acl_blob_order_preserved_and_named_group_entries_zeroed_and_mask_kept_with_a_named_user():
     mod = _perms()
     shuffled = [(OTHER, R, 0xFFFFFFFF), (G, R | X, 50), (MASK, R | X, 0xFFFFFFFF),
                 (G_OBJ, R | X, 0xFFFFFFFF), (U, R, 1000), (U_OBJ, R | W | X, 0xFFFFFFFF)]
     new = mod._tighten_acl_blob(_blob(shuffled))
+    assert new is not None
     got = _entries(new)
     assert [e[0] for e in got] == [e[0] for e in shuffled]
-    assert dict(((t, i), p) for t, p, i in got)[(G, 50)] == R | X
-    assert dict(((t, i), p) for t, p, i in got)[(MASK, 0xFFFFFFFF)] == R | X
+    assert [e[2] for e in got] == [e[2] for e in shuffled]
+    perms = dict(((t, i), p) for t, p, i in got)
+    assert perms[(G, 50)] == 0
+    assert perms[(U, 1000)] == R
+    assert perms[(MASK, 0xFFFFFFFF)] == R | X
+    assert perms[(G_OBJ, 0xFFFFFFFF)] == 0
+    assert perms[(OTHER, 0xFFFFFFFF)] == 0
+    assert perms[(U_OBJ, 0xFFFFFFFF)] == R | W | X
 
 
 def test_c3_acl_blob_already_tight_returns_none():
@@ -888,6 +924,147 @@ def test_c3_acl_effective_permissions_linux(tmp_path):
 def test_c3_acl_real_blob_fixtures(label, blob_hex, expect_hex):
     new = _perms()._tighten_acl_blob(bytes.fromhex(blob_hex))
     assert (new.hex() if new is not None else None) == expect_hex, label
+
+
+# ---- #4776: real-filesystem ACL cells (os.setxattr only, never the setfacl binary) -----------
+
+def _require_acl_xattrs():
+    if not (hasattr(os, "setxattr") and hasattr(os, "getxattr")):
+        pytest.skip("POSIX ACL xattrs need os.getxattr/os.setxattr")
+
+
+def _setxattr_or_skip(path, name, blob):
+    _require_acl_xattrs()
+    try:
+        os.setxattr(path, name, blob)
+    except OSError as e:
+        pytest.skip(f"filesystem does not support {name}: {e}")
+
+
+_NAMED_GROUP_DEFAULT = [
+    (U_OBJ, R | W | X, 0xFFFFFFFF), (G_OBJ, R | W | X, 0xFFFFFFFF),
+    (G, R | W | X, 50), (MASK, R | W | X, 0xFFFFFFFF), (OTHER, 0, 0xFFFFFFFF),
+]
+
+
+def test_c3_acl_default_named_group_tightened_real_fs(tmp_path):
+    """#4776 C5: a default ACL with a named GROUP entry (and no named USER) is rewritten in
+    place on the parent, the inherited children and their DEFAULT ACL too; the named group is
+    zeroed (entry kept), the unneeded mask goes to 0, and the modes read 0700 / 0600."""
+    _require_acl_xattrs()
+    mod = _perms()
+    home = tmp_path / "h"
+    home.mkdir()
+    _setxattr_or_skip(home, DEFAULT_XATTR, _blob(_NAMED_GROUP_DEFAULT))
+    old = os.umask(0o022)
+    try:
+        child = home / "diary"
+        child.mkdir()
+        f = child / "f.txt"
+        f.write_text("x")
+    finally:
+        os.umask(old)
+    before = {
+        (child, ACCESS_XATTR): _entries(os.getxattr(child, ACCESS_XATTR)),
+        (child, DEFAULT_XATTR): _entries(os.getxattr(child, DEFAULT_XATTR)),
+        (f, ACCESS_XATTR): _entries(os.getxattr(f, ACCESS_XATTR)),
+    }
+    for entries in before.values():
+        assert any(t == G and i == 50 and p != 0 for t, p, i in entries), entries
+    res = mod.tighten_data_home(home)
+    assert res.errors == [], res.errors
+    for (path, name), old_entries in before.items():
+        got = _entries(os.getxattr(path, name))
+        assert [e[0] for e in got] == [e[0] for e in old_entries]
+        assert [e[2] for e in got] == [e[2] for e in old_entries]
+        old_perm = {(t, i): p for t, p, i in old_entries}
+        new_perm = {(t, i): p for t, p, i in got}
+        assert new_perm[(U_OBJ, 0xFFFFFFFF)] == old_perm[(U_OBJ, 0xFFFFFFFF)]
+        assert new_perm[(G_OBJ, 0xFFFFFFFF)] == 0
+        assert new_perm[(G, 50)] == 0
+        assert new_perm[(MASK, 0xFFFFFFFF)] == 0
+        assert new_perm[(OTHER, 0xFFFFFFFF)] == 0
+    assert stat.S_IMODE(os.stat(child).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(f).st_mode) == 0o600
+    assert "diary (both)" in res.acl_preserved
+    assert "diary/f.txt (access)" in res.acl_preserved
+
+
+def test_c3_acl_mask_without_named_entries_cleared_real_fs(tmp_path):
+    """#4776 C6: the source-checkout ACL copystat carries in (`user::rw- group::rwx mask::rw-
+    other::r--`, no named entries) reads 0660 after the old tighten; the new rule clears the
+    mask too, so the mode is 0600."""
+    _require_acl_xattrs()
+    mod = _perms()
+    home = tmp_path / "h"
+    home.mkdir()
+    f = home / "config.json"
+    f.write_text("{}")
+    _setxattr_or_skip(f, ACCESS_XATTR, _blob([
+        (U_OBJ, R | W, 0xFFFFFFFF), (G_OBJ, R | W | X, 0xFFFFFFFF),
+        (MASK, R | W, 0xFFFFFFFF), (OTHER, R, 0xFFFFFFFF),
+    ]))
+    assert stat.S_IMODE(os.stat(f).st_mode) == 0o664
+    res = mod.tighten_data_home(home)
+    assert res.errors == [], res.errors
+    assert stat.S_IMODE(os.stat(f).st_mode) == 0o600
+    entries = _entries(os.getxattr(f, ACCESS_XATTR))
+    perms = dict(((t, i), p) for t, p, i in entries)
+    assert perms[(U_OBJ, 0xFFFFFFFF)] == R | W
+    assert perms[(G_OBJ, 0xFFFFFFFF)] == 0
+    assert perms[(MASK, 0xFFFFFFFF)] == 0
+    assert perms[(OTHER, 0xFFFFFFFF)] == 0
+    assert "config.json (access)" in res.acl_preserved
+    again = mod.tighten_data_home(home)
+    assert again.errors == [] and again.changed == []
+
+
+@pytest.mark.parametrize("umask", [0o022, 0o077])
+def test_c3_fresh_bootstrap_under_named_group_default_acl(tmp_path, umask, monkeypatch):
+    """#4776 C7: the issue's repro, self-contained: TMPDIR under a directory with a default ACL
+    holding a named GROUP entry, then a fresh bootstrap into it (the same command path as
+    test_c3_fresh_bootstrap_home_is_owner_only). Home dirs are 0700 and files 0600 under both
+    umask cases."""
+    acl_parent = tmp_path / "acl-parent"
+    acl_parent.mkdir()
+    _setxattr_or_skip(acl_parent, DEFAULT_XATTR, _blob(_NAMED_GROUP_DEFAULT))
+    work = acl_parent / "tmp"
+    work.mkdir()
+    entries = _entries(os.getxattr(work, ACCESS_XATTR))
+    assert any((t, i) == (G, 50) for t, _p, i in entries), entries
+    monkeypatch.setenv("TMPDIR", str(work))
+    r = _run(work, umask=umask)
+    assert r.returncode == 0, r.stdout + r.stderr
+    home = work / ".engram"
+    _assert_tight(home)
+    assert stat.S_IMODE(os.stat(home).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(home / "knowledge.db").st_mode) == 0o600
+    if (home / "config.json").exists():
+        assert stat.S_IMODE(os.stat(home / "config.json").st_mode) == 0o600
+
+
+def test_c3_acl_named_user_and_mask_preserved_real_fs(tmp_path):
+    """#4776 C8: the named-USER exemption survives end to end: `u:<operator>:r--` and its
+    `mask::r--` stay (and acl_preserved lists the path); the owning group and other are 0."""
+    _require_acl_xattrs()
+    mod = _perms()
+    home = tmp_path / "h"
+    home.mkdir()
+    d = home / "health-snapshots"
+    d.mkdir()
+    _setxattr_or_skip(d, ACCESS_XATTR, _blob([
+        (U_OBJ, R | W | X, 0xFFFFFFFF), (U, R, 65534), (G_OBJ, R | W | X, 0xFFFFFFFF),
+        (MASK, R, 0xFFFFFFFF), (OTHER, 0, 0xFFFFFFFF),
+    ]))
+    res = mod.tighten_data_home(home)
+    assert res.errors == [], res.errors
+    entries = _entries(os.getxattr(d, ACCESS_XATTR))
+    perms = dict(((t, i), p) for t, p, i in entries)
+    assert perms[(U, 65534)] == R
+    assert perms[(MASK, 0xFFFFFFFF)] == R
+    assert perms[(G_OBJ, 0xFFFFFFFF)] == 0
+    assert perms[(OTHER, 0xFFFFFFFF)] == 0
+    assert any(a.startswith("health-snapshots (") for a in res.acl_preserved), res.acl_preserved
 
 
 # ---- fold 5 (reviewer round 1) ---------------------------------------------------------------
