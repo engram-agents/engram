@@ -917,7 +917,7 @@ seat's run is:
 
 **The scope is the union, and what each half covers (ruled 2026-11-18).** A seat's per-PR run is
 item 1's selection, **plus** item 2's guard set, **plus** two halves the selection does not reach —
-a directory run of `src/forum/tests/` for a changed file under `src/forum/` (**until #4891 lands**;
+a directory run of `src/forum/tests/` for a changed file under `src/forum/` (**at least until #4891, #5546 and #5543 are all fixed on dev**;
 see the removal condition below), and the `tools/test_*.py` files that cover a changed file under
 `tools/`. That is the union for the shapes we have observed. `tests/` is **flat at the top level**
 (945 `test_*.py` files — the tool's universe, which is
@@ -963,9 +963,11 @@ different places.
 - **Borrowed path (forum).** `src/forum/tests/test_verify_probe_env_3597.py` gets the installer's
   path from `from forum.tests.test_installer import _INSTALLER` and never spells the filename, so
   the two files it imports from (`test_installer.py:29`, `test_deploy_shape_3568.py:44`) are
-  selected; a consumer that only imports their constant is not. The selection does not close
-  transitively over test-to-test imports; that is #4891, and the forum directory run is the cover
-  until it lands.
+  selected; a consumer that only imports their constant was not. Three gaps, one issue each: the
+  selection did not close transitively over test-to-test imports (#4891), it did not follow
+  `forum.X` imports of the package's source files (#5546), and it does not follow what the forum's
+  `conftest.py` imports, though a fixture there imports `forum.server` for every forum test
+  (#5543). The forum directory run is the cover until the removal condition below is met.
 - **Glob over a shipped directory (hooks).** `tests/test_hook_injection_bounds.py` globs
   `src/engram/hooks/claude/*.py`, and it names `engram-model-gate-pretool.py` **zero** times — that
   hook is what reddened `dev` after #4613. The seat that pressed that PR ran a hand-picked set
@@ -979,8 +981,9 @@ wider one": on #4890's 10 changed files, the selection listed
 directory — while the forum selection omitted `src/forum/tests/test_verify_probe_env_3597.py`, a
 red only that directory run caught. Each instrument caught what the other missed, on the same PR.
 
-**Re-read this clause when #4891 merges** — delete the forum-directory half then, if the selection
-selects a test that borrows an artifact's path by import. The guard-set half stays: it covers a
+**Re-read this clause when #4891, #5546 and #5543 are all fixed on dev** — delete the forum-directory
+half then, if a selection over forum files has been shown to lose nothing, a test that borrows an
+artifact's path by import included. The guard-set half stays: it covers a
 different shape, and no selection tool can see a glob.
 
 *Memory and disk caution:* the forum-directory run executes more of the tree than the selection does,
