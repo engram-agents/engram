@@ -393,7 +393,8 @@ seat can run it and any other seat can check that it ran.
    three-round cap was reached with the open findings listed in the PR body; or the
    last round returned REQUEST_CHANGES and **every** blocker in it is one of exactly
    two states of the branch that GitHub itself reports: a merge conflict with the
-   base, or no run of the required check on the head. A check that ran and failed
+   base, or no completed run of the required check on the head (none started, or the
+   only one was cancelled). A check that ran and failed
    never qualifies, whatever made it fail; neither does any blocker about code, tests
    or text: those need their round, or the cap with the open findings listed. This
    case has two moments. **Before the peer:** the round counts as converged, and the
@@ -401,9 +402,11 @@ seat can run it and any other seat can check that it ran.
    base, the required check has run green on that head, and the round's suggestions
    are folded or answered as in the second case. Nothing else may differ from the
    head that round read: only the rebase or merge itself, conflicts resolved by hand
-   in the changelog or another plain record, and the folds of that round's
-   suggestions. A conflict resolved by hand anywhere else (source, a test, a skill,
-   an agent spec, a workflow, this policy, `CLAUDE.md`), or any other commit (an edit
+   in a plain record, and the folds of that round's suggestions. A plain record is
+   prose that no test, tool, hook or agent reads, such as the changelog; a manifest,
+   a map, a config, a template or a ledger is not one. A conflict resolved by hand
+   anywhere else (source, a test, a skill, an agent spec, a workflow, `test-map.json`,
+   the tiers manifest, this policy, `CLAUDE.md`), or any other commit (an edit
    made to turn a first red run green, for one), is content no round has read, and
    the PR takes another round. The author says on the PR which of these happened and
    names every file with a conflict resolved by hand, or writes "none". **At the press:** the merge seat
