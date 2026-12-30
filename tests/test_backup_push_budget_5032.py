@@ -54,6 +54,7 @@ def home(tmp_path, monkeypatch):
     sh(h, "commit", "-q", "-m", "first")
     sh(h, "remote", "add", "origin", str(bare))
     monkeypatch.setattr(engram_core, "DATA_DIR", h)
+    monkeypatch.setattr(engram_core, "SNAPSHOT_PATH", h / "graph_snapshot.md")
     fake = tmp_path / "bin" / "git"
     fake.parent.mkdir()
 
