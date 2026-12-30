@@ -1,6 +1,5 @@
 """viz.data.graph — graph-read data assembly for /api/graph and
-/api/search (engram-alpha#2555 PR A, pure relocation of viz_server.py's
-``search_nodes``/``get_graph``, byte-identical function bodies).
+/api/search (moved out of viz_server.py by engram-alpha#2555 PR A).
 
 No HTTP, no HTML — unit-testable in isolation.
 """
@@ -38,7 +37,7 @@ def search_nodes(snapshot, query: str, limit: int = 20) -> dict:
     try:
         conn = snapshot.conn
         conn.row_factory = sqlite3.Row
-        words = json.dumps([_contains(w) for w in query.split()])  # one parameter, however many words
+        words = json.dumps([_contains(w) for w in dict.fromkeys(query.split())])  # each word once, one parameter
         rows = conn.execute(
             """SELECT id, type, claim, confidence, status
                FROM nodes

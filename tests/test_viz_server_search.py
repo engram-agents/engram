@@ -134,6 +134,7 @@ class TestSearchNodesWords(unittest.TestCase):
                 ("ob_nounder", "the contentXhash and contenthash", "2026-05-01T00:00:00Z"),
                 ("ob_percent", "about 40% of them", "2026-05-01T00:00:00Z"),
                 ("ob_backslash", "a path C:\\temp on disk", "2026-05-01T00:00:00Z"),
+                ("ob_noclaim", None, "2026-05-05T00:00:00Z"),
             ]
         ]
         self.snap = fx.open_own_snapshot(Path(self.tmpdir), rows)
@@ -156,6 +157,22 @@ class TestSearchNodesWords(unittest.TestCase):
 
     def test_words_apart_and_in_any_order(self):
         self.assertEqual(self._ids("merge scratch"), ["ob_newest", "ob_phrase", "ob_apart"])
+
+    def test_every_word_counts_not_only_the_first_two(self):
+        self.assertEqual(self._ids("merge scratch folder"), ["ob_apart"])
+        self.assertEqual(self._ids("merge scratch nowhere"), [])
+
+    def test_any_white_space_parts_the_words(self):
+        self.assertEqual(self._ids("folder\tmerge\u00a0scratch"), ["ob_apart"])
+
+    def test_a_repeated_word_is_looked_up_once(self):
+        seen = []
+        self.snap.conn.set_trace_callback(seen.append)
+        try:
+            self._ids("merge " * 50)
+        finally:
+            self.snap.conn.set_trace_callback(None)
+        self.assertEqual(sum(s.count('["%merge%"]') for s in seen), 1, seen)
 
     def test_the_whole_query_as_typed_comes_first(self):
         self.assertEqual(self._ids("  scratch merge "), ["ob_phrase", "ob_newest", "ob_apart"])
