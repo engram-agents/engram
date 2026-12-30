@@ -1,0 +1,542 @@
+"""Contract cells: a module that a directory's own conftest.py imports is a full-suite trigger (part of #5543).
+
+The fault: pytest loads a conftest by itself, so no test file names the link to a helper
+that only the conftest imports.  A change to such a helper (`tests/_owner_store.py`) is a
+change to every test of the directory, and the selector did not say so.
+
+The contract, by cell group:
+
+  K1  the real tree: `_hook_load_window.py`, `_owner_store.py` (tests/) and
+      `auth_plumbing.py` (the forum directory) are full-suite triggers, with the exact
+      reason; `engram_core.py`, `forum/server.py` and `tools/forum.py`, which the
+      conftests or their helpers import, are not; a helper that only tests import is not.
+  K2  through the command line, once per universe: exit 7 and the JSON `full_reasons`.
+  K3  a planted chain conftest -> _a -> _b: both are triggers, the reason names the
+      conftest and not the path between; `_c`, which only a test imports, is not.
+  K4  every import form, at top level and inside a function, in both directories.
+  K5  a cycle ends.
+  K6  a deleted helper that is still imported is a trigger; one nobody imports is not.
+  K7  a test file imported by the conftest is a trigger.
+  K8  no conftest: nothing; a conftest or helper that cannot be parsed or read: one
+      stderr line naming it, the walk goes on.
+  K9  names that only look alike, sub-directories: not triggers.
+  K10 a mixed list keeps both kinds of reason, in the order of the changed files; the
+      reasons of existing triggers are unchanged.
+  K11 cost: only the conftest and what it reaches are read; no walk when nothing under
+      the two directories changed.
+"""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+RUNNER_PATH = REPO_ROOT / "src" / "engram" / "tools" / "run_touched_tests.py"
+
+_spec = importlib.util.spec_from_file_location("run_touched_tests_5543", str(RUNNER_PATH))
+_runner = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_runner)
+
+T = "tests"
+F = "src/forum/tests"
+DIRS = {T: "tests", F: "forum.tests"}
+
+
+def _write(root: Path, files: dict[str, str]) -> Path:
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    return root
+
+
+def _repo(tmp_path: Path, files: dict[str, str]) -> str:
+    base = {
+        "pytest.ini": "[pytest]\n",
+        "tests/__init__.py": "",
+        "tests/test_zz_other.py": "z = 1\n",
+    }
+    base.update(files)
+    _write(tmp_path, base)
+    return str(tmp_path)
+
+
+def _sel(changed, repo):
+    """(selected, is_full, reasons) of select_tests, the guard set mocked out."""
+    with mock.patch.object(_runner, "guard_set", return_value=([], [])):
+        selected, is_full, reasons, _map = _runner.select_tests(changed, repo)
+    return selected, is_full, reasons
+
+
+def _why(path: str, tests_dir: str = T) -> str:
+    return f"{path} (imported by {tests_dir}/conftest.py)"
+
+
+# ---------------------------------------------------------------------------
+# K1 - the real tree
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("helper", ["_hook_load_window.py", "_owner_store.py"])
+def test_k1_real_tests_helper_of_the_conftest_is_a_full_trigger(helper):
+    rel = f"tests/{helper}"
+    selected, is_full, reasons = _sel([rel], str(REPO_ROOT))
+    assert is_full
+    assert selected == []
+    assert reasons == [_why(rel)]
+    assert _runner._trigger_universe(reasons[0]) == "tests/"
+
+
+def test_k1_real_forum_helper_of_the_conftest_is_a_full_trigger_in_the_forum_universe():
+    rel = "src/forum/tests/auth_plumbing.py"
+    _selected, is_full, reasons = _sel([rel], str(REPO_ROOT))
+    assert is_full
+    assert reasons == [_why(rel, F)]
+    assert _runner._trigger_universe(reasons[0]) == "src/forum/tests/"
+
+
+@pytest.mark.parametrize(
+    "path", ["src/engram/engram_core.py", "src/forum/server.py", "tools/forum.py"]
+)
+def test_k1_a_source_file_that_a_conftest_or_its_helper_imports_is_not_a_trigger(path):
+    assert (REPO_ROOT / path).exists()
+    _selected, is_full, reasons = _sel([path], str(REPO_ROOT))
+    assert not is_full
+    assert reasons == []
+
+
+def test_k1_a_helper_that_only_tests_import_is_not_a_trigger():
+    helper = "tests/_s43_harness.py"
+    stem = "_s43_harness"
+    assert (REPO_ROOT / helper).exists()
+    # precondition: no conftest of the tree names it, and no helper it reaches does
+    for conf in ("tests/conftest.py", "src/forum/tests/conftest.py"):
+        assert stem not in (REPO_ROOT / conf).read_text(encoding="utf-8")
+    for reached in ("tests/_hook_load_window.py", "tests/_owner_store.py",
+                    "src/forum/tests/auth_plumbing.py"):
+        assert stem not in (REPO_ROOT / reached).read_text(encoding="utf-8")
+    selected, is_full, reasons = _sel([helper], str(REPO_ROOT))
+    assert not is_full and reasons == []
+    assert "tests/test_bootstrap_owner_lock_5473.py" in selected  # selected as before: its importers
+
+
+# ---------------------------------------------------------------------------
+# K2 - through the command line
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "rel,tests_dir",
+    [("tests/_owner_store.py", T), ("src/forum/tests/auth_plumbing.py", F)],
+)
+def test_k2_json_exit_7_and_full_reasons(rel, tests_dir, capsys):
+    with mock.patch.object(_runner, "guard_set", return_value=([], [])), \
+         mock.patch.object(_runner, "_changed_files", return_value=[rel]):
+        rc = _runner.main(["--json", "--base", "HEAD", "--repo-root", str(REPO_ROOT)])
+    d = json.loads(capsys.readouterr().out)
+    assert rc == 7
+    assert d["full"] is True
+    assert d["full_reasons"] == [_why(rel, tests_dir)]
+    assert d["selected"] == []
+
+
+@pytest.mark.parametrize(
+    "rel,universe",
+    [("tests/_owner_store.py", "tests/"), ("src/forum/tests/auth_plumbing.py", "src/forum/tests/")],
+)
+def test_k2_banner_names_the_reason_and_the_universe(rel, universe, capsys):
+    with mock.patch.object(_runner, "guard_set", return_value=([], [])), \
+         mock.patch.object(_runner, "_changed_files", return_value=[rel]):
+        rc = _runner.main(["--dry-run", "--base", "HEAD", "--repo-root", str(REPO_ROOT)])
+    out = capsys.readouterr().out
+    assert rc == 7
+    tests_dir = F if universe.startswith("src/") else T
+    assert f"trigger: {_why(rel, tests_dir)}  [universe: {universe}]" in out
+
+
+# ---------------------------------------------------------------------------
+# K3 - planted chain
+# ---------------------------------------------------------------------------
+
+
+def test_k3_chain_conftest_a_b_both_are_triggers_c_is_not(tmp_path):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": "def fx():\n    import _a\n",
+        "tests/_a.py": "def f():\n    import _b\n",
+        "tests/_b.py": "B = 1\n",
+        "tests/_c.py": "C = 1\n",
+        "tests/test_t.py": "import _c\n",
+    })
+    for helper in ("_a", "_b"):
+        _s, is_full, reasons = _sel([f"tests/{helper}.py"], repo)
+        assert is_full
+        # the reason names the conftest, not the path between
+        assert reasons == [_why(f"tests/{helper}.py")]
+    selected, is_full, reasons = _sel(["tests/_c.py"], repo)
+    assert not is_full and reasons == []
+    assert selected == ["tests/test_t.py"]
+
+
+def test_k3_chain_in_the_forum_directory(tmp_path):
+    repo = _repo(tmp_path, {
+        "src/forum/tests/__init__.py": "",
+        "src/forum/tests/conftest.py": "from forum.tests._a import x\n",
+        "src/forum/tests/_a.py": "from . import _b\n",
+        "src/forum/tests/_b.py": "B = 1\n",
+        "src/forum/tests/_c.py": "C = 1\n",
+        "src/forum/tests/test_t.py": "from forum.tests import _c\n",
+    })
+    for helper in ("_a", "_b"):
+        rel = f"src/forum/tests/{helper}.py"
+        _s, is_full, reasons = _sel([rel], repo)
+        assert is_full and reasons == [_why(rel, F)]
+        assert _runner._trigger_universe(reasons[0]) == "src/forum/tests/"
+    _s, is_full, reasons = _sel(["src/forum/tests/_c.py"], repo)
+    assert not is_full and reasons == []
+
+
+# ---------------------------------------------------------------------------
+# K4 - every import form, in both directories, at top level and inside a function
+# ---------------------------------------------------------------------------
+
+FORMS = [
+    "import _a",
+    "from _a import x",
+    "from {pkg}._a import x",
+    "from {pkg} import _a",
+    "from ._a import x",
+    "from . import _a",
+]
+
+
+@pytest.mark.parametrize("inside_function", [False, True], ids=["top", "function"])
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("tests_dir", [T, F])
+def test_k4_import_forms(tmp_path, tests_dir, form, inside_function):
+    line = form.format(pkg=DIRS[tests_dir])
+    src = f"def fx():\n    {line}\n" if inside_function else f"{line}\n"
+    repo = _repo(tmp_path, {
+        f"{tests_dir}/__init__.py": "",
+        f"{tests_dir}/conftest.py": src,
+        f"{tests_dir}/_a.py": "x = 1\n",
+    })
+    rel = f"{tests_dir}/_a.py"
+    _s, is_full, reasons = _sel([rel], repo)
+    assert is_full, line
+    assert reasons == [_why(rel, tests_dir)]
+
+
+@pytest.mark.parametrize("tests_dir", [T, F])
+def test_k4_two_hops_with_a_different_form_per_hop(tmp_path, tests_dir):
+    pkg = DIRS[tests_dir]
+    repo = _repo(tmp_path, {
+        f"{tests_dir}/__init__.py": "",
+        f"{tests_dir}/conftest.py": f"from {pkg} import _a\n",
+        f"{tests_dir}/_a.py": "def f():\n    from ._b import y\n",
+        f"{tests_dir}/_b.py": "y = 1\n",
+    })
+    rel = f"{tests_dir}/_b.py"
+    _s, is_full, reasons = _sel([rel], repo)
+    assert is_full and reasons == [_why(rel, tests_dir)]
+
+
+# ---------------------------------------------------------------------------
+# K5 - a cycle ends
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tests_dir", [T, F])
+def test_k5_cycle_between_two_helpers_ends(tmp_path, tests_dir):
+    repo = _repo(tmp_path, {
+        f"{tests_dir}/__init__.py": "",
+        f"{tests_dir}/conftest.py": "import _a\n",
+        f"{tests_dir}/_a.py": "import _b\n",
+        f"{tests_dir}/_b.py": "import _a\n",
+        f"{tests_dir}/_free.py": "x = 1\n",
+    })
+    for helper in ("_a", "_b"):
+        rel = f"{tests_dir}/{helper}.py"
+        _s, is_full, reasons = _sel([rel], repo)
+        assert is_full and reasons == [_why(rel, tests_dir)]
+    _s, is_full, _r = _sel([f"{tests_dir}/_free.py"], repo)
+    assert not is_full
+
+
+def test_k5_a_helper_that_imports_the_conftest_itself_ends(tmp_path):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": "import _a\n",
+        "tests/_a.py": "import conftest\n",
+    })
+    _s, is_full, reasons = _sel(["tests/_a.py"], repo)
+    assert is_full and reasons == [_why("tests/_a.py")]
+
+
+# ---------------------------------------------------------------------------
+# K6 - a deleted helper
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tests_dir", [T, F])
+def test_k6_deleted_helper_that_the_conftest_still_imports_is_a_trigger(tmp_path, tests_dir):
+    repo = _repo(tmp_path, {
+        f"{tests_dir}/__init__.py": "",
+        f"{tests_dir}/conftest.py": "def fx():\n    from _gone import g\n",
+    })
+    rel = f"{tests_dir}/_gone.py"
+    assert not (tmp_path / rel).exists()
+    _s, is_full, reasons = _sel([rel], repo)
+    assert is_full and reasons == [_why(rel, tests_dir)]
+
+
+def test_k6_deleted_helper_that_another_helper_still_imports_is_a_trigger(tmp_path):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": "import _a\n",
+        "tests/_a.py": "import _gone\n",
+    })
+    _s, is_full, reasons = _sel(["tests/_gone.py"], repo)
+    assert is_full and reasons == [_why("tests/_gone.py")]
+
+
+def test_k6_deleted_file_that_nothing_imports_is_not_a_trigger(tmp_path):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": "import _a\n",
+        "tests/_a.py": "A = 1\n",
+    })
+    _s, is_full, reasons = _sel(["tests/_gone.py"], repo)
+    assert not is_full and reasons == []
+
+
+# ---------------------------------------------------------------------------
+# K7 - a test file that the conftest imports
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tests_dir", [T, F])
+def test_k7_test_file_imported_by_the_conftest_is_a_trigger(tmp_path, tests_dir):
+    repo = _repo(tmp_path, {
+        f"{tests_dir}/__init__.py": "",
+        f"{tests_dir}/conftest.py": "import test_shared\n",
+        f"{tests_dir}/test_shared.py": "S = 1\n",
+        f"{tests_dir}/test_other.py": "O = 1\n",
+    })
+    rel = f"{tests_dir}/test_shared.py"
+    _s, is_full, reasons = _sel([rel], repo)
+    assert is_full and reasons == [_why(rel, tests_dir)]
+    _s, is_full, _r = _sel([f"{tests_dir}/test_other.py"], repo)
+    assert not is_full
+
+
+# ---------------------------------------------------------------------------
+# K8 - no conftest; a conftest or helper that cannot be read or parsed
+# ---------------------------------------------------------------------------
+
+
+def test_k8_no_conftest_no_trigger_no_output(tmp_path, capsys):
+    repo = _repo(tmp_path, {"tests/_a.py": "A = 1\n"})
+    assert not (tmp_path / "tests/conftest.py").exists()
+    _s, is_full, reasons = _sel(["tests/_a.py"], repo)
+    assert not is_full and reasons == []
+    cap = capsys.readouterr()
+    assert cap.out == "" and cap.err == ""
+
+
+def test_k8_broken_conftest_one_stderr_line_names_it_no_traceback(tmp_path, capsys):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": "def (:\n",
+        "tests/_a.py": "A = 1\n",
+    })
+    _s, is_full, reasons = _sel(["tests/_a.py"], repo)
+    assert not is_full and reasons == []
+    err = capsys.readouterr().err
+    lines = [ln for ln in err.splitlines() if ln.strip()]
+    assert len(lines) == 1
+    assert "tests/conftest.py" in lines[0]
+    assert "Traceback" not in err
+
+
+def test_k8_the_changed_broken_conftest_is_still_a_trigger(tmp_path):
+    repo = _repo(tmp_path, {"tests/conftest.py": "def (:\n"})
+    _s, is_full, reasons = _sel(["tests/conftest.py"], repo)
+    assert is_full and reasons == ["tests/conftest.py"]
+
+
+def test_k8_broken_helper_beside_a_good_one_walk_goes_on(tmp_path, capsys):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": "import _bad\nimport _good\n",
+        "tests/_bad.py": "def (:\n",
+        "tests/_good.py": "import _deep\n",
+        "tests/_deep.py": "D = 1\n",
+    })
+    _s, is_full, reasons = _sel(["tests/_deep.py"], repo)
+    assert is_full and reasons == [_why("tests/_deep.py")]
+    err = capsys.readouterr().err
+    lines = [ln for ln in err.splitlines() if ln.strip()]
+    assert len(lines) == 1
+    assert "tests/_bad.py" in lines[0]
+    assert "Traceback" not in err
+
+
+def test_k8_the_broken_helper_itself_is_still_a_trigger(tmp_path, capsys):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": "import _bad\n",
+        "tests/_bad.py": "def (:\n",
+    })
+    _s, is_full, reasons = _sel(["tests/_bad.py"], repo)
+    assert is_full and reasons == [_why("tests/_bad.py")]
+    capsys.readouterr()
+
+
+def test_k8_helper_that_cannot_be_read_one_stderr_line_walk_goes_on(tmp_path, capsys):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": "import _unreadable\nimport _good\n",
+        "tests/_good.py": "G = 1\n",
+    })
+    (tmp_path / "tests" / "_unreadable.py").mkdir()  # exists, but open() fails
+    _s, is_full, reasons = _sel(["tests/_good.py"], repo)
+    assert is_full and reasons == [_why("tests/_good.py")]
+    err = capsys.readouterr().err
+    lines = [ln for ln in err.splitlines() if ln.strip()]
+    assert len(lines) == 1
+    assert "tests/_unreadable.py" in lines[0]
+    assert "Traceback" not in err
+
+
+# ---------------------------------------------------------------------------
+# K9 - names that only look alike; sub-directories; the walk never leaves the directory
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "from other._a import x",
+        "from .._a import x",
+        "from .. import _a",
+        "import other._a",
+        "from other import _a",
+    ],
+)
+def test_k9_look_alike_import_is_not_a_trigger(tmp_path, line):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": f"{line}\n",
+        "tests/_a.py": "x = 1\n",
+    })
+    _s, is_full, reasons = _sel(["tests/_a.py"], repo)
+    assert not is_full and reasons == []
+
+
+def test_k9_a_file_in_a_sub_directory_is_not_a_trigger(tmp_path):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": "from sub import _a\nimport sub._a\n",
+        "tests/sub/__init__.py": "",
+        "tests/sub/_a.py": "x = 1\n",
+    })
+    _s, is_full, reasons = _sel(["tests/sub/_a.py"], repo)
+    assert not is_full and reasons == []
+
+
+def test_k9_the_walk_does_not_leave_the_directory(tmp_path):
+    # the helper imports a module of the other directory and a source module; neither
+    # becomes a trigger, though the stem `_f` also exists in the other directory
+    repo = _repo(tmp_path, {
+        "src/forum/tests/__init__.py": "",
+        "src/forum/tests/conftest.py": "A = 1\n",
+        "src/forum/tests/_f.py": "F = 1\n",
+        "src/forum/server.py": "S = 1\n",
+        "tests/conftest.py": "import _a\n",
+        "tests/_a.py": "import _f\nfrom forum import server\nimport engram_core\n",
+        "src/engram_core.py": "E = 1\n",
+    })
+    for rel in ("src/forum/tests/_f.py", "src/forum/server.py", "src/engram_core.py"):
+        _s, is_full, reasons = _sel([rel], repo)
+        assert not is_full and reasons == [], rel
+
+
+# ---------------------------------------------------------------------------
+# K10 - mixed lists
+# ---------------------------------------------------------------------------
+
+
+def test_k10_mixed_list_keeps_both_reasons_in_the_order_of_the_changed_files(tmp_path):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": "import _a\n",
+        "tests/_a.py": "A = 1\n",
+    })
+    _s, is_full, reasons = _sel(["pytest.ini", "tests/_a.py"], repo)
+    assert is_full
+    assert reasons == ["pytest.ini", _why("tests/_a.py")]
+    _s, is_full, reasons = _sel(["tests/_a.py", "pytest.ini"], repo)
+    assert reasons == [_why("tests/_a.py"), "pytest.ini"]
+
+
+def test_k10_both_universes_in_one_list(tmp_path):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": "import _a\n",
+        "tests/_a.py": "A = 1\n",
+        "src/forum/tests/__init__.py": "",
+        "src/forum/tests/conftest.py": "import _b\n",
+        "src/forum/tests/_b.py": "B = 1\n",
+    })
+    _s, is_full, reasons = _sel(["src/forum/tests/_b.py", "tests/_a.py"], repo)
+    assert is_full
+    assert reasons == [_why("src/forum/tests/_b.py", F), _why("tests/_a.py")]
+
+
+def test_k10_a_changed_conftest_keeps_its_plain_reason(tmp_path):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": "import _a\n",
+        "tests/_a.py": "A = 1\n",
+    })
+    _s, is_full, reasons = _sel(["tests/conftest.py", "tests/_a.py"], repo)
+    assert is_full
+    assert reasons == ["tests/conftest.py", _why("tests/_a.py")]
+
+
+# ---------------------------------------------------------------------------
+# K11 - cost, and no walk without a changed file under the two directories
+# ---------------------------------------------------------------------------
+
+
+def test_k11_only_the_conftest_and_what_it_reaches_are_parsed(tmp_path, capsys):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": "import _a  # MARK_CONFTEST\n",
+        "tests/_a.py": "import _b  # MARK_A\n",
+        "tests/_b.py": "B = 1  # MARK_B\n",
+        "tests/_c.py": "C = 1  # MARK_C\n",
+        "tests/test_t.py": "import _c  # MARK_T\n",
+        "tests/test_broken.py": "def (:  # MARK_BROKEN\n",
+    })
+    real_parse = ast.parse
+    parsed: list[str] = []
+
+    def spy(source, *a, **k):
+        if isinstance(source, str):
+            parsed.append(source)
+        return real_parse(source, *a, **k)
+
+    with mock.patch.object(ast, "parse", spy):
+        _s, is_full, reasons = _sel(["tests/_b.py"], repo)
+    assert is_full and reasons == [_why("tests/_b.py")]
+    marks = {m for m in ("CONFTEST", "A", "B", "C", "T", "BROKEN")
+             if any(f"MARK_{m}" in s for s in parsed)}
+    assert marks == {"CONFTEST", "A", "B"}
+    assert capsys.readouterr().err == ""  # the unparseable test file was never looked at
+
+
+def test_k11_no_changed_file_under_the_two_directories_no_walk(tmp_path, capsys):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": "def (:\n",  # would warn if walked
+        "src/forum/tests/__init__.py": "",
+        "src/forum/tests/conftest.py": "def (:\n",
+        "m.py": "M = 1\n",
+    })
+    capsys.readouterr()
+    _s, is_full, reasons = _sel(["m.py", "docs/notes.md", "src/forum/db.py"], repo)
+    assert not is_full and reasons == []
+    assert capsys.readouterr().err == ""
