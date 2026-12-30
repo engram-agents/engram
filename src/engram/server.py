@@ -6903,7 +6903,10 @@ def engram_add_lesson(payload_json: str) -> str:
                     — the MCP tool's own name concatenated with its compact-JSON
                     args, so patterns can match either the tool name or a
                     substring of its arguments.
-                  - any other tool_name: "" — NEVER matched. Non-Bash/non-MCP
+                  - tool_name == "Agent" (a sub-agent dispatch):
+                    "Agent {subagent_type} {description} {prompt}", with only
+                    the first 500 characters of the prompt.
+                  - any other tool_name: "" — NEVER matched. Other
                     tool calls (Read, Edit, Write, Glob, etc.) are invisible to
                     this field; those situations rely on the separate
                     prompt-time semantic recall path instead, not this

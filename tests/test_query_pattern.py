@@ -1771,3 +1771,46 @@ if __name__ == "__main__":
     print(f"\n{passed}/{len(tests)} passed")
     if failed:
         sys.exit(1)
+
+
+# ── every pattern shows its node's confidence (#5413) ─────────────────────
+
+
+@pytest.mark.parametrize("pattern_name", sorted(engram_query.PATTERN_QUERY_REGISTRY))
+def test_a_result_shows_the_confidence_of_its_node(pattern_name, monkeypatch):
+    """A candidate that does not carry `confidence` gets the stored one; one that carries it keeps its own; a node
+    without one stays null. The candidate is replaced, so each pattern goes through the same rendering."""
+    _fresh_mods()
+    qry, obs, *_ = _mods()
+    core = sys.modules["engram_core"]
+    known, without, own = (_add_observation(obs, f"Confidence fixture {n} for {pattern_name}") for n in "abc")
+    conn = core._get_db()
+    try:
+        conn.execute("UPDATE nodes SET confidence=0.61 WHERE id IN (?, ?)", (known, own))
+        conn.execute("UPDATE nodes SET confidence=NULL WHERE id=?", (without,))
+        conn.commit()
+    finally:
+        conn.close()
+    found = [{"id": known, "claim": "x"}, {"id": without, "claim": "x"}, {"id": own, "claim": "x", "confidence": 0.2}]
+    monkeypatch.setitem(qry.PATTERN_QUERY_REGISTRY, pattern_name, lambda conn, params: found)
+    for summary_top_k in (0, 3):  # both tiers
+        out = json.loads(qry._query_pattern_impl(pattern_name=pattern_name, summary_top_k=summary_top_k))
+        assert [(r["id"], r["confidence"]) for r in out["results"]] == [(known, 0.61), (without, None), (own, 0.2)]
+    assert "confidence" not in found[0]  # the pattern's own rows, which the telemetry logs, stay as they were
+
+
+def test_cornerstone_candidate_shows_the_stored_confidence():
+    """The pattern of the report, on a real store."""
+    _fresh_mods()
+    qry, obs, *_ = _mods()
+    core = sys.modules["engram_core"]
+    target = _cc_node(obs, core, "Load-bearing claim with a known confidence", 40)
+    _cc_cite(obs, core, target, [1, 1, 1, 1])
+    conn = core._get_db()
+    try:
+        conn.execute("UPDATE nodes SET confidence=0.61 WHERE id=?", (target,))
+        conn.commit()
+    finally:
+        conn.close()
+    out = json.loads(qry._query_pattern_impl(pattern_name="cornerstone_candidate", top_k_override=100))
+    assert {r["id"]: r["confidence"] for r in out["results"]}.get(target) == 0.61

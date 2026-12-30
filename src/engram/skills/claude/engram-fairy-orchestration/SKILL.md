@@ -228,7 +228,7 @@ hands the path in the prompt as explicit authorization.**
 
 ## §5 — Convergence cycle
 
-Per CLAUDE.md PR Workflow Standards: re-dispatch reviewer after every round-N commit until fairy returns no blockers AND no actionable suggestions worth shipping. Nits can defer.
+Before the PR goes to the peer, at most **three** reviewer rounds. Round 1 is your own check. Rounds 2 and 3 are for blockers you agree are defects of the PR. After round 3, stop: list every open finding in the PR body, with one line on why it is or is not a defect, and hand the PR to the peer. A fourth round needs a written reason: a blocker whose fix changed more than the blocker. A finding that exists only because the last round's fix created it is a reason to stop, not to go on.
 
 Each re-dispatch is a **fresh fairy** by default. `SendMessage` continuation does work (§1, measured 2026-09-06), but it hands back the context without the worktree, so it is the deliberate exception rather than the round-to-round mechanism. Point the new fairy at the existing branch, freed first (§3, "Round-N on the same branch"), so it builds on the prior round in its own sandbox.
 

@@ -346,6 +346,13 @@ with an `-alpha` suffix during the alpha phase.
 - A Python hook started with stderr closed no longer writes its diagnostic lines into its response, so the response
   stays valid JSON (#5408). The lines go to the null device. With a relative `ENGRAM_HOME` five hooks still end with
   exit code 1 and no response, as before. The daemon, the server and the shell hooks are not changed by this.
+- `engram_query_pattern` shows the stored confidence of every node it returns. For patterns that did not read it, such
+  as `cornerstone_candidate` and `stale_load_bearing`, the answer said `null` (addresses #5413). A `null` now means
+  that the node has no confidence.
+- The text of `engram_add_lesson` said that a `situation_pattern` never matches a sub-agent dispatch. It does, on the
+  agent type, the description and the first 500 characters of the prompt, and the text now says so (addresses #5400).
+- The fairy-orchestration skill asked for reviewer rounds without a limit. It now states the limit of three rounds
+  before the peer review (addresses #5485).
 - The session-start calibration read now comes from a covering index, `idx_nodes_calibration`, so it no longer has to
   load whole node rows; on a large store that is what could push it past its time bound when the file was not in the
   page cache. The index is built by the usual start-up setup, once the store has a row it covers, and the schema
