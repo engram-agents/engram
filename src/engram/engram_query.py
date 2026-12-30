@@ -925,14 +925,13 @@ def _pattern_tainted_still_valid(
         # taint is stored.
         if core._is_claim_bearing(ntype) and conf is not None and conf < min_conf:
             continue  # drop: claim-bearing and genuinely below threshold
-        conf = conf or 0  # display/score coercion, applied only after the filter decision
         tainted_by, _ = core._classify_pending_markers(conn, nid)
         candidates.append({
             "id": nid,
             "type": ntype,
             "claim": (claim[:160] + "...") if claim and len(claim) > 160 else claim,
-            "score": round(conf, 3),
-            "confidence": round(conf, 3),
+            "score": round(conf or 0, 3),
+            "confidence": None if conf is None else round(conf, 3),
             "tainted_by": tainted_by,
             "suggested_action": (
                 f"Inspect {nid} and its tainted_by={tainted_by}: if the substantive "
@@ -4016,6 +4015,17 @@ def _emit_pattern_usage_event(pattern_name: str, preset: str, result_count: int)
             pass
 
 
+def _with_stored_confidence(conn, candidates: list[dict]) -> list[dict]:
+    """The candidates for display: one whose pattern did not select `confidence` gets the node's stored value, so a
+    null in the answer means that the node has none (#5413). The pattern's own rows are not changed."""
+    ids = [c["id"] for c in candidates if "confidence" not in c]
+    if not ids:
+        return candidates
+    marks = ",".join("?" * len(ids))
+    stored = dict(conn.execute(f"SELECT id, confidence FROM nodes WHERE id IN ({marks})", ids).fetchall())
+    return [c if "confidence" in c else {**c, "confidence": stored.get(c["id"])} for c in candidates]
+
+
 def _query_pattern_impl(
     pattern_name: str,
     preset: str = "balanced",
@@ -4042,6 +4052,7 @@ def _query_pattern_impl(
     try:
         impl = PATTERN_QUERY_REGISTRY[pattern_name]
         candidates = impl(conn, params)
+        shown = _with_stored_confidence(conn, candidates)
     finally:
         conn.close()
 
@@ -4062,7 +4073,7 @@ def _query_pattern_impl(
     # Apply tiered render after pattern-internal ranking is complete.
     # Clamp summary_top_k to [0, len(candidates)].
     effective_top_k = max(0, min(summary_top_k, len(candidates)))
-    tiered = _build_tiered_results(candidates, effective_top_k)
+    tiered = _build_tiered_results(shown, effective_top_k)
 
     return json.dumps(core._strip_agent_facing({
         "pattern_name": pattern_name,

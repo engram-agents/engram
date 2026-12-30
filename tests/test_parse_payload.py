@@ -240,8 +240,8 @@ def test_set_recall_summaries_non_str_payload_returns_error_envelope():
 #
 # override_lesson is a reserved field the PreToolUse lesson-tripwire hook
 # reads directly off the raw tool_input to let a single call through a
-# "blocking" lesson (see engram-lesson-tripwire-hook.py's check_blocking_deny
-# / _find_override). By the time _parse_payload runs, the hook has already
+# "blocking" lesson (see engram-lesson-tripwire-hook.py's judge_blocking_lessons
+# / parse_overrides). By the time _parse_payload runs, the hook has already
 # made its allow/deny decision on the RAW payload string — this field has
 # done its job and must not reach any tool's own unknown-field check.
 

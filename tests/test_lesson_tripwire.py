@@ -84,6 +84,25 @@ def _run_hook_main(
             pass
     return output_buf.getvalue()
 
+
+_ENGRAM_TOOL = "mcp__plugin_engram_engram__engram_add_observation"
+
+
+def _engram_call(claim: str, override=None) -> dict:
+    """A call the gate can refuse (#3945): an ENGRAM tool with a payload_json object."""
+    payload = {"claim": claim}
+    if override is not None:
+        payload["override_lesson"] = override
+    return {"tool_name": _ENGRAM_TOOL, "tool_input": {"payload_json": json.dumps(payload)}}
+
+
+def _can_deny(test) -> None:
+    """The source tree has no platform.json, so detect_harness() gives None there: let None deny."""
+    patcher = unittest.mock.patch.object(_hook, "DENY_HARNESSES", (None,))
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
 # ---------------------------------------------------------------------------
 # Helpers for tests 1–5: a minimal temp DB with just the nodes table
 # ---------------------------------------------------------------------------
@@ -552,97 +571,90 @@ class TestMainShadowBlockIntegration(unittest.TestCase):
 # alpha#1944 step 3 — deny path + override recipe
 # ---------------------------------------------------------------------------
 
-find_override = _hook._find_override
-check_blocking_deny = _hook.check_blocking_deny
+parse_overrides = _hook.parse_overrides
+judge_blocking_lessons = _hook.judge_blocking_lessons
 build_deny_reason = _hook.build_deny_reason
 
 
-class TestFindOverride(unittest.TestCase):
+def _denying(verdicts) -> list:
+    return [v for v in verdicts if v["state"] == "denying"]
 
-    def test_bash_style_override_found(self):
-        cmd = 'ENGRAM_OVERRIDE="ls_0018: verified this is safe" rm -rf /tmp/x'
-        reason = find_override(cmd, "ls_0018")
-        self.assertEqual(reason, "verified this is safe")
+
+class TestParseOverrides(unittest.TestCase):
+
+    def test_bash_style_token_clears_nothing(self):
+        """#3945: a Bash call is never refused and carries no override."""
+        cmd = 'ls_0018: verified this is safe'
+        self.assertIsNone(_hook._escape_payload({"tool_name": "Bash", "tool_input": {"command": cmd}}))
 
     def test_mcp_style_override_found(self):
-        target = 'mcp__x__y {"override_lesson":"ls_0018: verified safe","claim":"z"}'
-        reason = find_override(target, "ls_0018")
-        self.assertEqual(reason, "verified safe")
+        overrides = parse_overrides({"override_lesson": "ls_0018: verified safe", "claim": "z"})
+        self.assertEqual(overrides, {"ls_0018": "verified safe"})
 
-    def test_no_override_present_returns_none(self):
-        reason = find_override("rm -rf /tmp/x", "ls_0018")
-        self.assertIsNone(reason)
+    def test_no_override_present_gives_nothing(self):
+        self.assertEqual(parse_overrides({"claim": "z"}), {})
 
     def test_override_for_a_different_lesson_id_not_matched(self):
         """An override naming a DIFFERENT lesson must not satisfy this one —
         an override is a deliberate, specific act, not a blanket bypass."""
-        cmd = 'ENGRAM_OVERRIDE="ls_9999: wrong lesson" rm -rf /tmp/x'
-        reason = find_override(cmd, "ls_0018")
-        self.assertIsNone(reason)
+        self.assertIsNone(parse_overrides({"override_lesson": "ls_9999: wrong lesson"}).get("ls_0018"))
 
     def test_malformed_lesson_id_does_not_raise(self):
-        # lesson_id containing regex-special characters must be escaped
-        # safely, not crash the search.
-        reason = find_override("nothing here", "ls_(0018)")
-        self.assertIsNone(reason)
+        self.assertIsNone(parse_overrides({"override_lesson": "nothing here"}).get("ls_(0018)"))
 
 
-class TestCheckBlockingDeny(unittest.TestCase):
+class TestJudgeBlockingLessons(unittest.TestCase):
 
     def test_shadow_lesson_never_denies(self):
         lessons = [{"id": "ls_s", "pattern": "rm -rf", "prevention_type": "shadow", "nudge": "careful"}]
-        deny = check_blocking_deny("rm -rf /tmp/x", lessons)
-        self.assertIsNone(deny)
+        self.assertEqual(judge_blocking_lessons("rm -rf /tmp/x", lessons, {}), [])
 
     def test_blocking_lesson_without_override_denies(self):
         lessons = [{"id": "ls_b", "pattern": "rm -rf", "prevention_type": "blocking", "nudge": "careful"}]
-        deny = check_blocking_deny("rm -rf /tmp/x", lessons)
-        self.assertIsNotNone(deny)
-        self.assertEqual(deny["lesson_id"], "ls_b")
-        self.assertEqual(deny["matched_span"], "rm -rf")
-        self.assertEqual(deny["nudge"], "careful")
+        (verdict,) = judge_blocking_lessons("rm -rf /tmp/x", lessons, {})
+        self.assertEqual(verdict["state"], "denying")
+        self.assertEqual(verdict["lesson_id"], "ls_b")
+        self.assertEqual(verdict["matched_span"], "rm -rf")
+        self.assertEqual(verdict["nudge"], "careful")
 
     def test_blocking_lesson_with_matching_override_does_not_deny(self):
         lessons = [{"id": "ls_b", "pattern": "rm -rf", "prevention_type": "blocking", "nudge": "careful"}]
-        cmd = 'ENGRAM_OVERRIDE="ls_b: verified safe" rm -rf /tmp/x'
-        deny = check_blocking_deny(cmd, lessons)
-        self.assertIsNone(deny)
+        verdicts = judge_blocking_lessons("rm -rf /tmp/x", lessons, {"ls_b": "verified safe"})
+        self.assertEqual(_denying(verdicts), [])
 
     def test_blocking_lesson_with_wrong_lesson_override_still_denies(self):
         lessons = [{"id": "ls_b", "pattern": "rm -rf", "prevention_type": "blocking", "nudge": "careful"}]
-        cmd = 'ENGRAM_OVERRIDE="ls_other: wrong" rm -rf /tmp/x'
-        deny = check_blocking_deny(cmd, lessons)
-        self.assertIsNotNone(deny)
+        verdicts = judge_blocking_lessons("rm -rf /tmp/x", lessons, {"ls_other": "wrong"})
+        self.assertEqual(len(_denying(verdicts)), 1)
 
     def test_non_matching_command_no_deny(self):
         lessons = [{"id": "ls_b", "pattern": "rm -rf", "prevention_type": "blocking", "nudge": "careful"}]
-        deny = check_blocking_deny("ls -la", lessons)
-        self.assertIsNone(deny)
+        self.assertEqual(judge_blocking_lessons("ls -la", lessons, {}), [])
 
     def test_malformed_regex_skipped_no_deny(self):
         lessons = [{"id": "ls_bad", "pattern": "(unclosed", "prevention_type": "blocking", "nudge": "x"}]
-        deny = check_blocking_deny("(unclosed anything", lessons)
-        self.assertIsNone(deny)
+        self.assertEqual(judge_blocking_lessons("(unclosed anything", lessons, {}), [])
 
     def test_advisory_and_shadow_and_blocking_mixed_denies_only_on_blocking(self):
         lessons = [
             {"id": "ls_shadow", "pattern": "rm -rf", "prevention_type": "shadow", "nudge": "x"},
             {"id": "ls_block", "pattern": "force", "prevention_type": "blocking", "nudge": "y"},
         ]
-        deny = check_blocking_deny("rm -rf --force", lessons)
-        self.assertEqual(deny["lesson_id"], "ls_block")
+        verdicts = judge_blocking_lessons("rm -rf --force", lessons, {})
+        self.assertEqual([v["lesson_id"] for v in _denying(verdicts)], ["ls_block"])
 
 
 class TestBuildDenyReason(unittest.TestCase):
 
     def test_reason_contains_lesson_id_nudge_and_recipe(self):
-        deny = {"lesson_id": "ls_0018", "matched_span": "rm -rf", "nudge": "Think twice."}
-        reason = build_deny_reason(deny)
+        deny = {"lesson_id": "ls_0018", "matched_span": "rm -rf", "nudge": "Think twice.",
+                "state": "denying"}
+        reason = build_deny_reason([deny])
         self.assertIn("ls_0018", reason)
         self.assertIn("Think twice.", reason)
-        self.assertIn("ENGRAM_OVERRIDE=\"ls_0018:", reason)
-        self.assertIn("override_lesson", reason)
-        self.assertIn("single-call-scoped", reason)
+        self.assertIn('"override_lesson": ["ls_0018: <your reason>"]', reason)
+        self.assertNotIn("Bash", reason)
+        self.assertIn("this call only", reason)
 
 
 class TestMainDenyIntegration(unittest.TestCase):
@@ -654,9 +666,10 @@ class TestMainDenyIntegration(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="engram_test_deny_main_")
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.ledger_path = Path(self.tmp) / "lesson-prevention-ledger.jsonl"
+        _can_deny(self)
 
     def test_blocking_match_without_override_denies(self):
-        hook_input = {"tool_name": "Bash", "tool_input": {"command": "rm -rf /tmp/x"}}
+        hook_input = _engram_call("rm -rf /tmp/x")
         prevention_lessons = [
             {"id": "ls_b", "pattern": "rm -rf", "prevention_type": "blocking", "nudge": "Think twice."}
         ]
@@ -670,10 +683,7 @@ class TestMainDenyIntegration(unittest.TestCase):
         self.assertNotIn("additionalContext", hso)
 
     def test_blocking_match_with_override_allows_and_advisory_still_shows(self):
-        hook_input = {
-            "tool_name": "Bash",
-            "tool_input": {"command": 'ENGRAM_OVERRIDE="ls_b: verified safe" rm -rf /tmp/x'},
-        }
+        hook_input = _engram_call("rm -rf /tmp/x", "ls_b: verified safe")
         tripwires = [("rm -rf", "Think twice before rm -rf.", "ls_rmrf")]
         prevention_lessons = [
             {"id": "ls_b", "pattern": "rm -rf", "prevention_type": "blocking", "nudge": "Think twice."}
@@ -699,7 +709,7 @@ class TestMainDenyIntegration(unittest.TestCase):
         """If load_prevention_lessons itself raises, the call must NOT be
         denied — infra failure is never a reason to block (Kepler's design
         point 5: the only reachable failure mode is loud-advisory)."""
-        hook_input = {"tool_name": "Bash", "tool_input": {"command": "rm -rf /tmp/x"}}
+        hook_input = _engram_call("rm -rf /tmp/x")
         tripwires = [("rm -rf", "Think twice before rm -rf.", "ls_rmrf")]
         output_buf = io.StringIO()
         with (
@@ -720,7 +730,7 @@ class TestMainDenyIntegration(unittest.TestCase):
         self.assertIn("Think twice before rm -rf.", hso["additionalContext"])
 
     def test_shadow_match_never_denies_end_to_end(self):
-        hook_input = {"tool_name": "Bash", "tool_input": {"command": "rm -rf /tmp/x"}}
+        hook_input = _engram_call("rm -rf /tmp/x")
         tripwires = [("rm -rf", "Think twice before rm -rf.", "ls_rmrf")]
         prevention_lessons = [
             {"id": "ls_s", "pattern": "rm -rf", "prevention_type": "shadow", "nudge": "Think twice."}
@@ -825,7 +835,7 @@ class TestCountRecentOverrides(unittest.TestCase):
         self.assertEqual(count, 1)
 
 
-class TestCheckBlockingDenyWithDemotion(unittest.TestCase):
+class TestJudgeBlockingLessonsWithDemotion(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="engram_test_denydemote_")
@@ -843,9 +853,8 @@ class TestCheckBlockingDenyWithDemotion(unittest.TestCase):
             unittest.mock.patch.object(_hook, "PREVENTION_LEDGER_PATH", self.ledger_path),
             unittest.mock.patch.object(_hook, "ENGRAM_HOME", self.tmp),
         ):
-            deny = check_blocking_deny("rm -rf /tmp/x", lessons, now=1_000_000.0)
-        self.assertIsNotNone(deny)
-        self.assertFalse(deny["demoted"])
+            (deny,) = judge_blocking_lessons("rm -rf /tmp/x", lessons, {}, now=1_000_000.0)
+        self.assertEqual(deny["state"], "denying")
 
     def test_at_threshold_reports_demoted_not_a_real_deny(self):
         self._write_ledger([
@@ -857,9 +866,8 @@ class TestCheckBlockingDenyWithDemotion(unittest.TestCase):
             unittest.mock.patch.object(_hook, "PREVENTION_LEDGER_PATH", self.ledger_path),
             unittest.mock.patch.object(_hook, "ENGRAM_HOME", self.tmp),
         ):
-            deny = check_blocking_deny("rm -rf /tmp/x", lessons, now=1_000_000.0)
-        self.assertIsNotNone(deny)
-        self.assertTrue(deny["demoted"])
+            (deny,) = judge_blocking_lessons("rm -rf /tmp/x", lessons, {}, now=1_000_000.0)
+        self.assertEqual(deny["state"], "demoted")
         self.assertEqual(deny["override_count"], 2)
         self.assertEqual(deny["threshold"], 2)
 
@@ -871,13 +879,13 @@ class TestCheckBlockingDenyWithDemotion(unittest.TestCase):
             {"lesson_id": "ls_b", "override_present": True, "ts": 999_100.0},
         ])
         lessons = [{"id": "ls_b", "pattern": "rm -rf", "prevention_type": "blocking", "nudge": "careful"}]
-        cmd = 'ENGRAM_OVERRIDE="ls_b: verified safe" rm -rf /tmp/x'
         with (
             unittest.mock.patch.object(_hook, "PREVENTION_LEDGER_PATH", self.ledger_path),
             unittest.mock.patch.object(_hook, "ENGRAM_HOME", self.tmp),
         ):
-            deny = check_blocking_deny(cmd, lessons, now=1_000_000.0)
-        self.assertIsNone(deny)
+            (deny,) = judge_blocking_lessons(
+                "rm -rf /tmp/x", lessons, {"ls_b": "verified safe"}, now=1_000_000.0)
+        self.assertEqual(deny["state"], "overridden")
 
 
 class TestMainDemotionIntegration(unittest.TestCase):
@@ -889,6 +897,7 @@ class TestMainDemotionIntegration(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="engram_test_demote_main_")
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.ledger_path = Path(self.tmp) / "lesson-prevention-ledger.jsonl"
+        _can_deny(self)
 
     def _write_ledger(self, entries: list) -> None:
         with open(self.ledger_path, "w") as f:
@@ -902,7 +911,7 @@ class TestMainDemotionIntegration(unittest.TestCase):
             {"lesson_id": "ls_b", "override_present": True, "ts": now - 10},
             {"lesson_id": "ls_b", "override_present": True, "ts": now - 5},
         ])
-        hook_input = {"tool_name": "Bash", "tool_input": {"command": "rm -rf /tmp/x"}}
+        hook_input = _engram_call("rm -rf /tmp/x")
         tripwires = [("rm -rf", "Think twice before rm -rf.", "ls_rmrf")]
         prevention_lessons = [
             {"id": "ls_b", "pattern": "rm -rf", "prevention_type": "blocking", "nudge": "Think twice."}

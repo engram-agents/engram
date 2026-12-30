@@ -42,7 +42,7 @@ KEY = "override_lesson"
 STRING_FORM = "ls_0000: checked, this call is safe"
 LIST_FORM = ["ls_0000: checked, this call is safe", "ls_0000: a second reason"]
 MALFORMED = [("number", 5), ("float", 1.5), ("boolean", True), ("object", {"ls_0000": "x"}), ("null", None),
-             ("list_with_number", ["ls_0000: x", 3])]
+             ("list_with_number", ["ls_0000: x", 3]), ("zero", 0), ("false", False), ("empty_object", {})]
 #: The whole answer to a malformed value: it names the field and repeats nothing of the value.
 REFUSAL = {"error": f"{KEY} must be a string or a list of strings"}
 OWNER_FLAGS = ("updates_via_owner", "focus_via_owner", "creates_via_owner", "tool_reads_via_owner",

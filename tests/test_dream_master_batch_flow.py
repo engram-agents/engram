@@ -3,8 +3,8 @@
 PR-B: self-sufficient fairy reports + dream-master batch-by-type orchestration.
 
 Coverage:
-  1. bucket_findings() — routing correctness for all nine action buckets.
-  2. bucket_findings() — unknown suggestions land in BUCKET_UNKNOWN.
+  1. bucket_findings() — the ``action`` field alone decides the bucket (#3536).
+  2. bucket_findings() — a finding without an action lands in BUCKET_UNKNOWN.
   3. bucket_findings() — multi-fairy input is merged; _source_fairy is set.
   4. bucket_findings() — empty / malformed input is handled safely.
   5. bucket_findings() — _bucket traceability key is added to every finding.
@@ -18,6 +18,7 @@ Coverage:
   13. Resolution bucket execution sequence: findings are processed in order
       and check_snapshot_divergence fires before each write.
   14. Goal-tension findings route to goal_tension_resolutions, not resolutions.
+  15. The dream agent specs and the sleep skill agree with the router's table.
   19. check_snapshot_divergence() — missing node (fetch_safety_row → None)
       raises SnapshotDivergence(field="existence"), not TypeError.
   21. fetch_safety_row() — #2008: robust to a DEFAULT connection (no
@@ -30,6 +31,10 @@ from __future__ import annotations
 
 import sys
 import os
+import re
+from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -44,9 +49,11 @@ from tools.dream_master_batch import (
     BUCKET_EDGE_WIRING,
     BUCKET_TASK_CLOSURES,
     BUCKET_COVERAGE_GAPS,
+    BUCKET_ADJUDICATE,
+    BUCKET_NO_ACTION,
     BUCKET_UNKNOWN,
     ALL_BUCKET_NAMES,
-    CATEGORY_TO_BUCKET,
+    ACTION_TO_BUCKET,
     BatchResult,
     SnapshotDivergence,
     bucket_findings,
@@ -69,6 +76,8 @@ def _make_finding(
     superseded_by: str | None = None,
     confidence: float = 0.75,
     extra_snapshot: dict | None = None,
+    action: str | None = None,
+    target_id: str | None = None,
 ) -> dict:
     """Build a finding dict with a well-formed node_snapshot."""
     snapshot = {
@@ -84,13 +93,19 @@ def _make_finding(
     }
     if extra_snapshot:
         snapshot.update(extra_snapshot)
-    return {
+    finding = {
         "node_id": node_id,
         "node_snapshot": snapshot,
         "suggestion": suggestion,
         "rationale": f"Rationale for {node_id}.",
         "verification_state": "snapshot taken at 2026-05-27T12:00:00Z; dream_mode=true",
     }
+    if action is not None:
+        finding["action"] = action
+        finding["target_id"] = node_id if target_id is None else target_id
+    if action == "wire_edge":
+        finding["relation"] = "serves"
+    return finding
 
 
 def _make_report(
@@ -107,75 +122,204 @@ def _make_report(
 
 
 # ---------------------------------------------------------------------------
-# 1. Routing correctness — each suggestion maps to the expected bucket
+# 1. Routing (#3536) — the ``action`` field alone decides the bucket
 # ---------------------------------------------------------------------------
 
 
-class TestBucketFindingsRouting:
-    """Each suggestion string routes to the correct bucket."""
+# The contract's table, written out so the code's copy is checked against it.
+ACTION_TABLE = {
+    "resolve": BUCKET_RESOLUTIONS,
+    "supersede": BUCKET_SUPERSEDES,
+    "retract": BUCKET_RETRACTIONS,
+    "derive": BUCKET_NEW_DERIVATIONS,
+    "register_incident": BUCKET_LESSONS,
+    "cornerstone": BUCKET_CORNERSTONE_MOVES,
+    "resolve_tension": BUCKET_GOAL_TENSION_RESOLUTIONS,
+    "wire_edge": BUCKET_EDGE_WIRING,
+    "close_task": BUCKET_TASK_CLOSURES,
+    "coverage_gap": BUCKET_COVERAGE_GAPS,
+    "adjudicate": BUCKET_ADJUDICATE,
+    "none": BUCKET_NO_ACTION,
+}
+WRITE_ACTIONS = (
+    "resolve", "supersede", "retract", "derive", "register_incident",
+    "cornerstone", "resolve_tension", "wire_edge", "close_task",
+)
+NO_TARGET_ACTIONS = ("coverage_gap", "adjudicate", "none")
 
-    def _single(self, suggestion: str) -> str:
-        """Run bucket_findings with one finding, return its bucket."""
-        finding = _make_finding("ob_0001", suggestion)
-        report = _make_report([finding])
-        buckets = bucket_findings([report])
-        for name, items in buckets.items():
-            for item in items:
-                if item["node_id"] == "ob_0001":
-                    return name
-        return BUCKET_UNKNOWN
+# One cell per recorded wrong route: (label, category, prose, explicit action).
+MIS_ROUTES = [
+    ("negation", 3, "keep the lesson; do not supersede it", "register_incident"),
+    ("hedge", 3, "mark abandoned if superseded", "adjudicate"),
+    ("conditional", 3, "confirm the policy still applies; if not, supersede", "adjudicate"),
+    ("either_or", 3, "re-engage, or supersede the claim with the narrowed scope", "adjudicate"),
+    ("quoted_external_state", 1, "the upstream thread reads 'closed as resolved'", "none"),
+    ("candidate_verb", 4, "candidate to retract or anchor after a second look", "derive"),
+    ("misleading_wording", 3, "not stale: update the task recall_summary when the PR merges", "resolve"),
+    ("none_no_action", 11, "none - no action", "none"),
+]
 
-    def test_resolution_suggestion(self):
-        assert self._single("close as resolved") == BUCKET_RESOLUTIONS
 
-    def test_resolution_wire_suggestion(self):
-        assert self._single("wire via engram_resolve to close this question") == BUCKET_RESOLUTIONS
+def _route_one(finding: dict, category: object = 1) -> tuple[str, dict]:
+    """(bucket name, enriched finding) for a single finding."""
+    buckets = bucket_findings([{"category": category, "fairy_id": "f", "findings": [finding]}])
+    hits = [(name, item) for name, items in buckets.items() for item in items]
+    assert len(hits) == 1, hits
+    return hits[0]
 
-    def test_supersede_suggestion(self):
-        assert self._single("supersede with fresher derivation") == BUCKET_SUPERSEDES
 
-    def test_retraction_suggestion(self):
-        assert self._single("retract — tainted by upstream removal") == BUCKET_RETRACTIONS
+@pytest.mark.parametrize("label,category,prose,action", MIS_ROUTES, ids=[m[0] for m in MIS_ROUTES])
+def test_recorded_mis_route_follows_the_action_field(label, category, prose, action):
+    bucket, item = _route_one(_make_finding("ob_0001", prose, action=action), category)
+    assert bucket == ACTION_TABLE[action]
+    assert item["_routed_via"] == "action"
+    assert "_unknown_reason" not in item
 
-    def test_derive_suggestion(self):
-        assert self._single("derive synthesis from these three observations") == BUCKET_NEW_DERIVATIONS
 
-    def test_compose_derivation_suggestion(self):
-        assert self._single("compose a derivation citing ob_0012 and ob_0013") == BUCKET_NEW_DERIVATIONS
+@pytest.mark.parametrize("label,category,prose,action", MIS_ROUTES, ids=[m[0] for m in MIS_ROUTES])
+def test_recorded_mis_route_without_action_is_unknown(label, category, prose, action):
+    bucket, item = _route_one(_make_finding("ob_0001", prose), category)
+    assert bucket == BUCKET_UNKNOWN
+    assert item["_routed_via"] == "unknown"
+    assert item["_unknown_reason"] == "no_action_field"
 
-    def test_lesson_suggestion(self):
-        assert self._single("register incident for lesson ls_0014") == BUCKET_LESSONS
 
-    def test_coverage_gap_auto_load_surface(self):
-        assert self._single(
-            "Add warm-briefing anchor entry for cs_0042 — no auto-load surface coverage found"
-        ) == BUCKET_COVERAGE_GAPS
+@pytest.mark.parametrize("category", [7, 8, 9])
+def test_category_without_action_is_unknown(category):
+    prose = "close task and mark done; wire via engram_add_edge; no auto-load surface"
+    bucket, item = _route_one(_make_finding("ob_0001", prose), category)
+    assert bucket == BUCKET_UNKNOWN
+    assert item["_unknown_reason"] == "no_action_field"
 
-    def test_coverage_gap_warm_briefing(self):
-        assert self._single(
-            "Add warm-briefing anchor for cs_0011 (handle: cheap-verify) — no auto-load surface anchor found"
-        ) == BUCKET_COVERAGE_GAPS
 
-    def test_coverage_gap_routes_before_cornerstone(self):
-        # coverage-gap suggestions contain "cornerstone" but must NOT fall through to BUCKET_CORNERSTONE_MOVES
-        assert self._single(
-            "cs_0050 cornerstone has no auto-load surface anchor — add warm-briefing anchor entry"
-        ) == BUCKET_COVERAGE_GAPS
+def test_bucket_key_without_action_is_unknown():
+    finding = _make_finding("ob_0001", "supersede it")
+    finding["bucket"] = BUCKET_SUPERSEDES
+    bucket, item = _route_one(finding)
+    assert bucket == BUCKET_UNKNOWN
+    assert item["_unknown_reason"] == "no_action_field"
 
-    def test_cornerstone_suggestion(self):
-        assert self._single("anchor as cornerstone via engram_add_cornerstone") == BUCKET_CORNERSTONE_MOVES
 
-    def test_outgrow_cornerstone_suggestion(self):
-        assert self._single("call engram_outgrow_cornerstone to retire") == BUCKET_CORNERSTONE_MOVES
+def test_bucket_key_does_not_override_the_action():
+    finding = _make_finding("ob_0001", "x", action="none")
+    finding["bucket"] = BUCKET_SUPERSEDES
+    assert _route_one(finding)[0] == BUCKET_NO_ACTION
 
-    def test_goal_tension_suggestion(self):
-        assert self._single("resolve goal-tension gt_0003 via synthesis") == BUCKET_GOAL_TENSION_RESOLUTIONS
 
-    def test_gt_id_in_suggestion(self):
-        assert self._single("gt_0005 needs a resolution derivation") == BUCKET_GOAL_TENSION_RESOLUTIONS
+@pytest.mark.parametrize(
+    "action",
+    ["Resolve", "SUPERSEDE", " resolve", "resolve\n", "wire-edge", "engram_resolve", "", None, 7, ["resolve"], {"a": 1}],
+)
+def test_unrecognised_or_non_string_action_is_unknown(action):
+    finding = _make_finding("ob_0001", "close as resolved")
+    finding["action"] = action
+    finding["target_id"] = "ob_0001"
+    bucket, item = _route_one(finding)
+    assert bucket == BUCKET_UNKNOWN
+    assert item["_unknown_reason"] == "unrecognised_action"
 
-    def test_unknown_suggestion(self):
-        assert self._single("a completely novel action type") == BUCKET_UNKNOWN
+
+@pytest.mark.parametrize("action", WRITE_ACTIONS)
+@pytest.mark.parametrize(
+    "target", ["absent", "", " \t\n", None, 12, ["ob_0001"]], ids=["absent", "empty", "blank", "null", "int", "list"]
+)
+def test_write_action_without_target_is_unknown(action, target):
+    finding = _make_finding("ob_0001", "x")
+    finding["action"] = action
+    if target != "absent":
+        finding["target_id"] = target
+    bucket, item = _route_one(finding)
+    assert bucket == BUCKET_UNKNOWN
+    assert item["_unknown_reason"] == "no_target"
+
+
+@pytest.mark.parametrize("action", NO_TARGET_ACTIONS)
+def test_action_without_writes_needs_no_target(action):
+    finding = _make_finding("ob_0001", "x")
+    finding["action"] = action
+    assert _route_one(finding)[0] == ACTION_TABLE[action]
+
+
+SAME_NODE_ACTIONS = tuple(a for a in WRITE_ACTIONS if a not in ("wire_edge", "register_incident"))
+
+
+@pytest.mark.parametrize("action", SAME_NODE_ACTIONS)
+@pytest.mark.parametrize("node_id", ["ob_0002", "absent"])
+def test_write_action_on_another_node_is_a_target_mismatch(action, node_id):
+    finding = _make_finding("ob_0002", "x", action=action, target_id="ob_0001")
+    if node_id == "absent":
+        del finding["node_id"]
+    bucket, item = _route_one(finding)
+    assert bucket == BUCKET_UNKNOWN
+    assert item["_unknown_reason"] == "target_mismatch"
+
+
+def test_register_incident_may_target_another_node():
+    finding = _make_finding("ob_0002", "x", action="register_incident", target_id="ls_0001")
+    assert _route_one(finding)[0] == BUCKET_LESSONS
+
+
+@pytest.mark.parametrize("node_id", ["cs_0001", "ob_0002"])
+def test_cornerstone_on_a_cornerstone_is_unknown(node_id):
+    finding = _make_finding(node_id, "retire it", action="cornerstone", target_id="cs_0001")
+    bucket, item = _route_one(finding)
+    assert bucket == BUCKET_UNKNOWN
+    assert item["_unknown_reason"] == "already_cornerstone"
+
+
+def test_another_action_may_target_a_cornerstone():
+    assert _route_one(_make_finding("cs_0001", "x", action="retract"))[0] == BUCKET_RETRACTIONS
+
+
+@pytest.mark.parametrize("node_id", ["absent", None, "", " \t", 7], ids=["absent", "null", "empty", "blank", "int"])
+def test_register_incident_without_an_incident_node_is_unknown(node_id):
+    finding = _make_finding("ob_0002", "x", action="register_incident", target_id="ls_0001")
+    if node_id == "absent":
+        del finding["node_id"]
+    else:
+        finding["node_id"] = node_id
+    bucket, item = _route_one(finding)
+    assert bucket == BUCKET_UNKNOWN
+    assert item["_unknown_reason"] == "no_node_id"
+
+
+@pytest.mark.parametrize("relation", ["instantiates", "serves"])
+def test_wire_edge_with_a_listed_relation_is_routed(relation):
+    finding = _make_finding("ob_0002", "x", action="wire_edge", target_id="gl_0001")
+    finding["relation"] = relation
+    assert _route_one(finding)[0] == BUCKET_EDGE_WIRING
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [("relation", v) for v in ("absent", None, "", "Serves", " serves", "exemplifies", "serves|instantiates", ["serves"])]
+    + [("node_id", v) for v in ("absent", None, "", "  ", 7)],
+)
+def test_wire_edge_without_source_or_relation_is_a_bad_edge(key, value):
+    finding = _make_finding("ob_0002", "x", action="wire_edge", target_id="gl_0001")
+    if value == "absent":
+        del finding[key]
+    else:
+        finding[key] = value
+    bucket, item = _route_one(finding)
+    assert bucket == BUCKET_UNKNOWN
+    assert item["_unknown_reason"] == "bad_edge"
+
+
+def test_every_bucket_but_unknown_is_reached_by_exactly_the_table():
+    assert ACTION_TO_BUCKET == ACTION_TABLE
+    assert sorted(ACTION_TO_BUCKET.values()) == sorted(set(ALL_BUCKET_NAMES) - {BUCKET_UNKNOWN})
+    assert ALL_BUCKET_NAMES[-1] == BUCKET_UNKNOWN
+    for action, expected in ACTION_TABLE.items():
+        assert _route_one(_make_finding("ob_0001", "x", action=action))[0] == expected
+
+
+def test_stale_unknown_reason_is_not_carried_over():
+    finding = _make_finding("ob_0001", "x", action="none")
+    finding["_unknown_reason"] = "no_target"
+    _, item = _route_one(finding)
+    assert "_unknown_reason" not in item
+    assert finding["_unknown_reason"] == "no_target", "input was mutated"
 
 
 # ---------------------------------------------------------------------------
@@ -199,12 +343,12 @@ def test_unknown_suggestion_lands_in_unknown_bucket():
 def test_multi_fairy_input_merged():
     """Six fairy reports, mixed suggestion types — all findings appear in buckets."""
     reports = [
-        _make_report([_make_finding("qu_0001", "close as resolved")], fairy_id="fairy-1"),
-        _make_report([_make_finding("ct_0002", "resolve contradiction stale-by-premise")], fairy_id="fairy-2"),
-        _make_report([_make_finding("ob_0003", "supersede with updated framing")], fairy_id="fairy-3"),
-        _make_report([_make_finding("dv_0004", "retract due to tainted premise")], fairy_id="fairy-4"),
-        _make_report([_make_finding("dv_0005", "anchor as cornerstone")], fairy_id="fairy-5"),
-        _make_report([_make_finding("qu_0006", "derive synthesis from ob_0001 and ob_0002")], fairy_id="fairy-6"),
+        _make_report([_make_finding("qu_0001", "close as resolved", action="resolve")], fairy_id="fairy-1"),
+        _make_report([_make_finding("ct_0002", "resolve contradiction stale-by-premise", action="resolve")], fairy_id="fairy-2"),
+        _make_report([_make_finding("ob_0003", "supersede with updated framing", action="supersede")], fairy_id="fairy-3"),
+        _make_report([_make_finding("dv_0004", "retract due to tainted premise", action="retract")], fairy_id="fairy-4"),
+        _make_report([_make_finding("dv_0005", "anchor as cornerstone", action="cornerstone")], fairy_id="fairy-5"),
+        _make_report([_make_finding("qu_0006", "derive synthesis from ob_0001 and ob_0002", action="derive")], fairy_id="fairy-6"),
     ]
     buckets = bucket_findings(reports)
 
@@ -289,8 +433,8 @@ def test_bucket_key_added_to_every_finding():
     """Every finding in buckets has a '_bucket' key matching the bucket it's in."""
     reports = [
         _make_report([
-            _make_finding("qu_0001", "close as resolved"),
-            _make_finding("ob_0002", "supersede with updated claim"),
+            _make_finding("qu_0001", "close as resolved", action="resolve"),
+            _make_finding("ob_0002", "supersede with updated claim", action="supersede"),
             _make_finding("ob_0003", "something novel"),
         ], fairy_id="fairy-1"),
     ]
@@ -500,9 +644,9 @@ def test_resolution_bucket_divergence_fires_before_write():
     }
 
     findings = [
-        _make_finding("qu_0001", "close as resolved", status="open"),
-        _make_finding("qu_0002", "close as resolved", status="open"),  # snapshot says open; DB says resolved
-        _make_finding("qu_0003", "close as resolved", status="open"),
+        _make_finding("qu_0001", "close as resolved", action="resolve", status="open"),
+        _make_finding("qu_0002", "close as resolved", action="resolve", status="open"),  # snapshot says open; DB says resolved
+        _make_finding("qu_0003", "close as resolved", action="resolve", status="open"),
     ]
     report = _make_report(findings)
     buckets = bucket_findings([report])
@@ -548,6 +692,8 @@ def test_goal_tension_routes_separately():
             "superseded_by": None,
         },
         "suggestion": "resolve goal-tension gt_0001 via prioritization derivation",
+        "action": "resolve_tension",
+        "target_id": "gt_0001",
         "rationale": "Rigor wins in high-stakes graph operations.",
         "verification_state": "snapshot taken at 2026-05-27T12:00:00Z",
     }
@@ -560,72 +706,6 @@ def test_goal_tension_routes_separately():
     )
     assert len(buckets[BUCKET_RESOLUTIONS]) == 0, (
         f"resolutions bucket should be empty; got {buckets[BUCKET_RESOLUTIONS]}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# 15. Goal-tension routing handles reverse word-order ("resolve tension")
-# ---------------------------------------------------------------------------
-
-
-def test_resolve_first_tension_second_routes_to_goal_tension():
-    """'resolve tension' (resolve-first) must route to goal_tension_resolutions.
-
-    Regression guard for SUGGESTION_ROUTING pattern \bresolv.*\btension\b.
-    A fairy writing "resolve the tension between X and Y" must not slip through
-    to BUCKET_RESOLUTIONS just because "resolve" precedes "tension".
-    """
-    suggestions = [
-        "resolve tension between exploration and rigor",
-        "resolve the tension between gl_0001 and gl_0002",
-        "resolving tension here — consider a synthesis derivation",
-    ]
-    for suggestion in suggestions:
-        finding = _make_finding("gt_0010", suggestion)
-        report = _make_report([finding])
-        buckets = bucket_findings([report])
-        assert buckets[BUCKET_GOAL_TENSION_RESOLUTIONS], (
-            f"Expected goal_tension_resolutions for {suggestion!r}, "
-            f"but got resolutions={buckets[BUCKET_RESOLUTIONS]}"
-        )
-        assert not buckets[BUCKET_RESOLUTIONS], (
-            f"BUCKET_RESOLUTIONS must be empty for {suggestion!r}"
-        )
-
-
-# ---------------------------------------------------------------------------
-# 16. gt_-prefixed node_id without goal-tension keywords in suggestion text
-# ---------------------------------------------------------------------------
-
-
-def test_gt_id_prefix_without_keywords_routes_by_suggestion_text():
-    """Routing is purely suggestion-text based; node_id prefix is NOT consulted.
-
-    Design assumption: if a fairy files a gt_* finding but the suggestion text
-    contains no "goal-tension" / "gt_" / "tension" keywords, the routing falls
-    through to whatever the suggestion text says.  This test documents that
-    assumption and guards against silent behaviour changes.
-
-    Example: node_id="gt_0007", suggestion="close as resolved" (no tension
-    keyword) → BUCKET_RESOLUTIONS (the generic resolv pattern wins), NOT
-    BUCKET_GOAL_TENSION_RESOLUTIONS.
-
-    If this routing behaviour is intentionally changed (e.g., to consult the
-    ID prefix), this test should be updated to reflect the new design.
-    """
-    finding = _make_finding("gt_0007", "close as resolved")
-    report = _make_report([finding])
-    buckets = bucket_findings([report])
-    # The suggestion "close as resolved" has no tension/goal-tension keywords,
-    # so it falls to the generic \bresolv pattern → BUCKET_RESOLUTIONS.
-    assert len(buckets[BUCKET_RESOLUTIONS]) == 1, (
-        f"gt_ node with plain 'close as resolved' suggestion should route to "
-        f"BUCKET_RESOLUTIONS (routing is suggestion-text-only); "
-        f"got goal_tension_resolutions={buckets[BUCKET_GOAL_TENSION_RESOLUTIONS]}"
-    )
-    assert len(buckets[BUCKET_GOAL_TENSION_RESOLUTIONS]) == 0, (
-        "BUCKET_GOAL_TENSION_RESOLUTIONS should be empty when suggestion has "
-        "no goal-tension keywords, even if node_id starts with gt_"
     )
 
 
@@ -951,70 +1031,12 @@ def test_fetch_safety_row_propagates_query_errors_instead_of_masking_as_none():
 
 
 # ---------------------------------------------------------------------------
-# 20. edge_wiring bucket — Category 7 suggestion strings route correctly
+# 20. edge_wiring bucket order
 # ---------------------------------------------------------------------------
 
 
 class TestEdgeWiringBucket:
-    """Category 7 missing-principle-edge suggestions route to BUCKET_EDGE_WIRING."""
-
-    def _single(self, suggestion: str) -> str:
-        """Run bucket_findings with one finding, return its bucket."""
-        finding = _make_finding("ob_0001", suggestion)
-        report = _make_report([finding])
-        buckets = bucket_findings([report])
-        for name, items in buckets.items():
-            for item in items:
-                if item["node_id"] == "ob_0001":
-                    return name
-        return BUCKET_UNKNOWN
-
-    def test_real_category7_format_routes_to_edge_wiring(self):
-        """The exact Category 7 output format from engram-dream-fairy.md routes correctly.
-
-        Verbatim category-7 format:
-          [source_id] → [target_id] (pattern-match) similarity <score> —
-          suggested_relation: <instantiates|serves> — evidence: <snippet> —
-          suggested action: dream-master wires via
-          `engram_add_edge(source_id=..., target_id=..., relation=...)`
-        """
-        suggestion = (
-            "[ob_0042] → [gl_0001] (pattern-match) similarity 0.82 — "
-            "suggested_relation: serves — evidence: task work product toward goal — "
-            "suggested action: dream-master wires via "
-            "`engram_add_edge(source_id=ob_0042, target_id=gl_0001, relation=serves)`"
-        )
-        assert self._single(suggestion) == BUCKET_EDGE_WIRING
-
-    def test_instantiates_category7_routes_to_edge_wiring(self):
-        """Category 7 suggestion with instantiates relation routes to BUCKET_EDGE_WIRING."""
-        suggestion = (
-            "[dv_0015] → [cs_0001] (pattern-match) similarity 0.79 — "
-            "suggested_relation: instantiates — evidence: derived conclusion realizes axiom — "
-            "suggested action: dream-master wires via "
-            "`engram_add_edge(source_id=dv_0015, target_id=cs_0001, relation=instantiates)`"
-        )
-        assert self._single(suggestion) == BUCKET_EDGE_WIRING
-
-    def test_engram_add_edge_alone_routes_to_edge_wiring(self):
-        """Any suggestion containing 'engram_add_edge' routes to BUCKET_EDGE_WIRING."""
-        assert self._single("wire via engram_add_edge to connect source to target") == BUCKET_EDGE_WIRING
-
-    def test_suggested_relation_alone_routes_to_edge_wiring(self):
-        """Any suggestion containing 'suggested_relation' routes to BUCKET_EDGE_WIRING."""
-        assert self._single("suggested_relation: serves — add edge between nodes") == BUCKET_EDGE_WIRING
-
-    def test_edge_wiring_does_not_shadow_cornerstone(self):
-        """engram_add_cornerstone still routes to BUCKET_CORNERSTONE_MOVES."""
-        assert self._single("anchor as cornerstone via engram_add_cornerstone") == BUCKET_CORNERSTONE_MOVES
-
-    def test_edge_wiring_does_not_shadow_resolution(self):
-        """Plain resolution suggestions still route to BUCKET_RESOLUTIONS."""
-        assert self._single("close as resolved") == BUCKET_RESOLUTIONS
-
-    def test_edge_wiring_does_not_shadow_goal_tension(self):
-        """Goal-tension suggestions still route to BUCKET_GOAL_TENSION_RESOLUTIONS."""
-        assert self._single("resolve goal-tension gt_0003 via synthesis") == BUCKET_GOAL_TENSION_RESOLUTIONS
+    """Position of the edge_wiring bucket in the walk."""
 
     def test_edge_wiring_bucket_in_all_bucket_names(self):
         """BUCKET_EDGE_WIRING is registered in ALL_BUCKET_NAMES."""
@@ -1027,47 +1049,12 @@ class TestEdgeWiringBucket:
 
 
 # ---------------------------------------------------------------------------
-# 22. Task-closures bucket routing (Category 8)
+# 22. task_closures bucket order
 # ---------------------------------------------------------------------------
 
 
 class TestTaskClosuresBucket:
-    """Routing correctness and containment for the task_closures bucket."""
-
-    def _route(self, suggestion: str) -> str:
-        finding = _make_finding("tk_0001", suggestion)
-        report = _make_report([finding])
-        buckets = bucket_findings([report])
-        for name, items in buckets.items():
-            for item in items:
-                if item["node_id"] == "tk_0001":
-                    return name
-        return BUCKET_UNKNOWN
-
-    def test_canonical_suggestion_routes_to_task_closures(self):
-        assert (
-            self._route("close task and mark done — external reference #1251 MERGED")
-            == BUCKET_TASK_CLOSURES
-        )
-
-    def test_mark_done_variant_routes_to_task_closures(self):
-        assert self._route("mark task done — external reference closed PR") == BUCKET_TASK_CLOSURES
-
-    def test_stale_task_variant_routes_to_task_closures(self):
-        assert self._route("stale task — reference #999 CLOSED") == BUCKET_TASK_CLOSURES
-
-    def test_does_not_shadow_resolutions(self):
-        assert self._route("resolve question via engram_resolve") == BUCKET_RESOLUTIONS
-
-    def test_close_task_not_bare_close(self):
-        """Bare 'close' without 'task' should not route to task_closures."""
-        result = self._route("close as resolved — no longer relevant")
-        assert result != BUCKET_TASK_CLOSURES
-
-    def test_mark_done_without_task_does_not_route_to_task_closures(self):
-        """'mark contradiction done' must not shadow resolutions bucket."""
-        result = self._route("mark contradiction done after resolution")
-        assert result != BUCKET_TASK_CLOSURES
+    """Position of the task_closures bucket in the walk."""
 
     def test_task_closures_in_all_bucket_names(self):
         assert BUCKET_TASK_CLOSURES in ALL_BUCKET_NAMES
@@ -1082,271 +1069,107 @@ class TestTaskClosuresBucket:
 
 
 # ---------------------------------------------------------------------------
-# 21. Regression table — all existing buckets still route unchanged
+# 15. The agent specs and the sleep skill agree with the router
 # ---------------------------------------------------------------------------
 
-
-class TestRoutingRegressionTable:
-    """Representative string for every pre-existing bucket still routes correctly.
-
-    Guards against the edge_wiring entries shadowing earlier semantics.
-    """
-
-    def _single(self, suggestion: str) -> str:
-        finding = _make_finding("ob_0001", suggestion)
-        report = _make_report([finding])
-        buckets = bucket_findings([report])
-        for name, items in buckets.items():
-            for item in items:
-                if item["node_id"] == "ob_0001":
-                    return name
-        return BUCKET_UNKNOWN
-
-    def test_resolutions_still_routes(self):
-        assert self._single("close as resolved") == BUCKET_RESOLUTIONS
-
-    def test_supersedes_still_routes(self):
-        assert self._single("supersede with fresher derivation") == BUCKET_SUPERSEDES
-
-    def test_retractions_still_routes(self):
-        assert self._single("retract — tainted by upstream removal") == BUCKET_RETRACTIONS
-
-    def test_new_derivations_still_routes(self):
-        assert self._single("derive synthesis from these three observations") == BUCKET_NEW_DERIVATIONS
-
-    def test_lessons_still_routes(self):
-        assert self._single("register incident for lesson ls_0014") == BUCKET_LESSONS
-
-    def test_cornerstone_moves_still_routes(self):
-        assert self._single("anchor as cornerstone via engram_add_cornerstone") == BUCKET_CORNERSTONE_MOVES
-
-    def test_goal_tension_resolutions_still_routes(self):
-        assert self._single("resolve goal-tension gt_0003 via synthesis") == BUCKET_GOAL_TENSION_RESOLUTIONS
-
-    def test_task_closures_still_routes(self):
-        assert self._single("close task and mark done — external reference #1251 MERGED") == BUCKET_TASK_CLOSURES
-
-    def test_coverage_gaps_still_routes(self):
-        assert self._single("Add warm-briefing anchor entry for cs_0042 (handle: soma-scope) — no auto-load surface coverage found.") == BUCKET_COVERAGE_GAPS
-
-    def test_unknown_still_falls_through(self):
-        assert self._single("a completely novel action type no pattern knows") == BUCKET_UNKNOWN
+_SRC = Path(__file__).resolve().parent.parent / "src" / "engram"
+_FAIRY = (_SRC / "agents" / "claude" / "engram-dream-fairy.md").read_text(encoding="utf-8")
+_MASTER = (_SRC / "agents" / "claude" / "engram-dream-master.md").read_text(encoding="utf-8")
+_SLEEP = (_SRC / "skills" / "claude" / "engram-sleep" / "SKILL.md").read_text(encoding="utf-8")
 
 
-# ---------------------------------------------------------------------------
-# 23. Category→bucket routing tier (alpha#2987) — the decisive regression:
-#     a Category 7/8/9 finding written in PLAIN PROSE, with none of the
-#     regex table's anchor literals present, still routes correctly because
-#     the report's own `category` field is authoritative for these three
-#     categories. This is exactly what the pre-fix router could not do —
-#     the existing `test_real_category7_format_routes_to_edge_wiring` (above)
-#     only proves the regex path works when the suggestion text HAPPENS to
-#     contain "engram_add_edge"/"suggested_relation"; it cannot catch a
-#     regression here because its own fixture shares the router's
-#     assumption about the text's shape.
-# ---------------------------------------------------------------------------
+def _section(text: str, heading: str) -> str:
+    body = text.split(f"\n{heading}\n", 1)[1]
+    return re.split(r"\n#{1,2} ", body, maxsplit=1)[0]
 
 
-class TestCategoryToBucketRouting:
-    """Tier-2 (category-map) routing: findings without regex anchors."""
-
-    def _routed(self, suggestion: str, *, category: int, bucket_field: str | None = None):
-        """Run bucket_findings on one finding, return (bucket, _routed_via)."""
-        finding = _make_finding("ob_0001", suggestion)
-        if bucket_field is not None:
-            finding["bucket"] = bucket_field
-        report = _make_report([finding], category=category)
-        buckets = bucket_findings([report])
-        for name, items in buckets.items():
-            for item in items:
-                if item["node_id"] == "ob_0001":
-                    return name, item["_routed_via"]
-        return BUCKET_UNKNOWN, "unknown"
-
-    def test_category_map_has_exactly_the_single_purpose_categories(self):
-        """Only the architecturally 1:1 categories (7/8/9) are mapped."""
-        assert CATEGORY_TO_BUCKET == {
-            7: BUCKET_EDGE_WIRING,
-            8: BUCKET_TASK_CLOSURES,
-            9: BUCKET_COVERAGE_GAPS,
-        }
-
-    def test_category_7_plain_prose_routes_to_edge_wiring(self):
-        """The exact defect alpha#2987 reports: no 'engram_add_edge' or
-        'suggested_relation' literal anywhere in the suggestion text — the
-        docstring-documented 'human-readable action verb' shape, not the
-        fairy's fixed-format report line. Pre-fix this fell through to
-        BUCKET_UNKNOWN; the category map now catches it regardless of
-        phrasing."""
-        bucket, routed_via = self._routed(
-            "wire this observation to the goal it serves", category=7,
-        )
-        assert bucket == BUCKET_EDGE_WIRING
-        assert routed_via == "category"
-
-    def test_category_8_plain_prose_routes_to_task_closures(self):
-        bucket, routed_via = self._routed(
-            "this can be marked finished now, the upstream work is done", category=8,
-        )
-        assert bucket == BUCKET_TASK_CLOSURES
-        assert routed_via == "category"
-
-    def test_category_9_plain_prose_routes_to_coverage_gaps(self):
-        bucket, routed_via = self._routed(
-            "somebody should look at whether this is surfaced anywhere", category=9,
-        )
-        assert bucket == BUCKET_COVERAGE_GAPS
-        assert routed_via == "category"
-
-    def test_heterogeneous_category_still_uses_regex_fallback(self):
-        """Category 1 (open questions) is NOT in CATEGORY_TO_BUCKET — a
-        Category-1 finding with a resolution-shaped suggestion still routes
-        via tier 3 (regex), not a category default, and reports routed_via
-        accordingly."""
-        bucket, routed_via = self._routed("close as resolved", category=1)
-        assert bucket == BUCKET_RESOLUTIONS
-        assert routed_via == "regex"
-
-    def test_heterogeneous_category_with_unmatched_prose_is_genuinely_unknown(self):
-        """A heterogeneous category (no CATEGORY_TO_BUCKET entry) with prose
-        that matches nothing is a real BUCKET_UNKNOWN, routed_via 'unknown'
-        — distinct from the contract-violation shape covered below."""
-        bucket, routed_via = self._routed(
-            "a completely novel action type no pattern knows", category=1,
-        )
-        assert bucket == BUCKET_UNKNOWN
-        assert routed_via == "unknown"
-
-    def test_missing_category_on_a_would_be_edge_wiring_finding_with_plain_prose_is_unknown(self):
-        """No report-level `category` at all (None): tier 2 can't fire, and
-        plain prose (no regex anchor either) has nothing left to route on
-        — this is the exact contract-violation shape 'make the fallback
-        loud' names: `_routed_via: "unknown"` on what should have been a
-        Category-7 routing tells the dream-master its own report dict
-        omitted `category`, distinct from a genuinely unclassifiable
-        finding on a heterogeneous category."""
-        finding = _make_finding("ob_0001", "wire this observation to the goal it serves")
-        report = {"fairy_id": "fairy-7", "findings": [finding]}  # no "category" key
-        buckets = bucket_findings([report])
-        assert buckets[BUCKET_UNKNOWN][0]["_routed_via"] == "unknown"
-
-    def test_missing_category_on_a_would_be_edge_wiring_finding_falls_back_to_regex(self):
-        """Same missing-`category` contract violation, but the suggestion
-        text DOES still carry the old regex anchor — tier 3 catches it and
-        routes correctly, `_routed_via: "regex"` rather than "unknown". Both
-        this and the prose-only sibling above are contract violations (the
-        dream-master's own report omitted `category`); this one just
-        happens to be rescued by the fallback while the other isn't."""
-        finding = _make_finding("ob_0001", "wire via engram_add_edge to connect source to target")
-        report = {"fairy_id": "fairy-7", "findings": [finding]}  # no "category" key
-        buckets = bucket_findings([report])
-        assert buckets[BUCKET_EDGE_WIRING][0]["_routed_via"] == "regex"
-
-    def test_category_as_wrong_type_falls_back_to_regex(self):
-        """`category` present but not an int (e.g. `\"7\"` as a string — a
-        plausible LLM-transcription slip, not just an omission) is treated
-        the same as absent: the `isinstance(category, int)` guard in
-        `_route_finding` rejects it, tier 2 can't fire, and routing falls
-        to tier 3. Plain prose with no regex anchor is then genuinely
-        unknown — same contract-violation shape as the missing-key case."""
-        finding = _make_finding("ob_0001", "wire this observation to the goal it serves")
-        report = {"fairy_id": "fairy-7", "category": "7", "findings": [finding]}
-        buckets = bucket_findings([report])
-        assert buckets[BUCKET_UNKNOWN][0]["_routed_via"] == "unknown"
-
-    def test_explicit_bucket_field_wins_over_category_map(self):
-        """Tier 1 (explicit `finding['bucket']`) outranks tier 2. Future
-        fairy/dream-master contract; no fairy emits this yet, but a
-        dream-master that knows better than the category default (e.g. a
-        genuinely unresolvable Category-7 candidate its own review declined)
-        can say so explicitly."""
-        bucket, routed_via = self._routed(
-            "declined — below similarity gate", category=7, bucket_field=BUCKET_UNKNOWN,
-        )
-        assert bucket == BUCKET_UNKNOWN
-        assert routed_via == "explicit"
-
-    def test_explicit_bucket_field_invalid_value_falls_through_to_category(self):
-        """An explicit `bucket` field that isn't a real bucket name is
-        ignored, not trusted blindly — tier 2 still applies."""
-        bucket, routed_via = self._routed(
-            "wire this observation to the goal it serves",
-            category=7,
-            bucket_field="not_a_real_bucket",
-        )
-        assert bucket == BUCKET_EDGE_WIRING
-        assert routed_via == "category"
-
-    def test_routed_via_present_on_every_enriched_finding(self):
-        """_routed_via is always set, mirroring the existing _bucket
-        traceability key added in PR-B."""
-        finding = _make_finding("ob_0001", "close as resolved")
-        report = _make_report([finding], category=1)
-        buckets = bucket_findings([report])
-        item = buckets[BUCKET_RESOLUTIONS][0]
-        assert item["_routed_via"] == "regex"
-        assert "_bucket" in item
+def test_fairy_spec_action_vocabulary_equals_the_code():
+    rows = re.findall(r"^\| `([a-z_]+)` \|", _section(_FAIRY, "# The action vocabulary"), re.MULTILINE)
+    assert len(rows) == len(set(rows)), rows
+    assert set(rows) == set(ACTION_TO_BUCKET)
 
 
-# ---------------------------------------------------------------------------
-# 4538. The tool name engram_resolve routes to resolutions (\bresolv cannot
-# match inside it: "_" is a word character, so there is no boundary)
-# ---------------------------------------------------------------------------
+def test_every_report_format_line_ends_with_a_listed_action_and_a_target():
+    contract = _FAIRY.split("\n# Output contract\n", 1)[1]
+    fmt = contract.split("\n```\n", 1)[1].split("\n```\n", 1)[0]
+    lines = [ln for ln in fmt.splitlines() if ln.startswith("- [")]
+    assert len(lines) >= 12, lines
+    for ln in lines:
+        m = re.search(r" — action: (\S+) — target_id: \S+$", ln)
+        assert m, ln
+        assert set(m.group(1).split("|")) <= set(ACTION_TO_BUCKET), ln
 
 
-def _bucket_of(suggestion: str) -> str:
-    buckets = bucket_findings([_make_report([_make_finding("qu_0001", suggestion)])])
-    hits = [name for name, items in buckets.items() if items]
-    assert len(hits) == 1, f"expected exactly one bucket for {suggestion!r}, got {hits}"
-    return hits[0]
+@pytest.mark.parametrize("category", ["5", "11", "12"])
+def test_adjudicated_categories_say_adjudicate_in_the_report_format(category):
+    block = _FAIRY.split(f"\n## Category {category} — ", 1)[1].split("\n## ", 1)[0]
+    lines = [ln for ln in block.splitlines() if ln.startswith("- [")]
+    assert lines and all(" — action: adjudicate — " in ln for ln in lines), lines
 
 
-def test_engram_resolve_tool_name_routes_to_resolutions():
-    for suggestion in [
-        "run engram_resolve(target_id=qu_0001, resolving_node_id=dv_0002)",
-        "call engram_resolve on qu_0001",
-        "ENGRAM_RESOLVE(target_id=qu_0001)",
-    ]:
-        assert _bucket_of(suggestion) == BUCKET_RESOLUTIONS, suggestion
+def test_fairy_json_shape_carries_action_and_target():
+    shape = _FAIRY.split("## Snapshot shape (all suggestion types)", 1)[1].split("\n```\n", 1)[0]
+    assert '"action":' in shape and '"target_id":' in shape
 
 
-def test_resolve_prose_still_routes_to_resolutions():
-    for suggestion in ["resolve this question", "close as resolved", "resolving the open question"]:
-        assert _bucket_of(suggestion) == BUCKET_RESOLUTIONS, suggestion
+def test_master_spec_no_longer_routes_on_category_or_prose():
+    for gone in ('"regex"', '"category"', "regex-over-prose"):
+        assert gone not in _MASTER, gone
+    for needed in ("`action`", "`target_id`", "**no_action**", "**adjudicate**", "`_unknown_reason`"):
+        assert needed in _MASTER, needed
 
 
-def test_goal_tension_with_engram_resolve_still_routes_to_goal_tension():
-    for suggestion in [
-        "goal-tension gt_0001: run engram_resolve(target_id=gt_0001)",
-        "run engram_resolve to settle gt_0002",
-        "engram_resolve the goal tension between gl_0001 and gl_0002",
-    ]:
-        assert _bucket_of(suggestion) == BUCKET_GOAL_TENSION_RESOLUTIONS, suggestion
+@pytest.mark.parametrize("spec", [_FAIRY, _MASTER], ids=["fairy", "master"])
+def test_both_specs_state_the_router_checks(spec):
+    for needed in ("`already_cornerstone`", "`no_node_id`", "`target_mismatch`", "`bad_edge`", "`no_target`", "`instantiates`", "`serves`"):
+        assert needed in spec, needed
 
 
-# Mixed suggestions that route to a non-unknown bucket on origin/dev (6ae44978)
-# keep that bucket; engram_resolve only claims what was unknown (the
-# mention-vs-action class of #4663/#3536 must not gain instances).
+def test_master_safety_check_reads_the_snapshot_node_then_the_target():
+    block = _MASTER.split("**Before each MCP write**", 1)[1].split("**A failed read is not a missing node.**", 1)[0]
+    assert "safety-row <node_id>" in block and "safety-row <target_id>" in block
+    assert "check_snapshot_divergence(node_id, snapshot, current)" in block
+    assert "check_snapshot_divergence(target_id" not in block
 
 
-def test_engram_resolve_mention_keeps_supersedes():
-    s = "supersede ob_1 with ob_2, then engram_resolve qu_3"
-    assert _bucket_of(s) == BUCKET_SUPERSEDES
+def test_master_contradiction_record_counts_both_buckets():
+    step = _MASTER.split('`repair == "tool:resolve"`', 1)[1].split("\n5. ", 1)[0]
+    assert "**resolutions**" in step and "**adjudicate**" in step and "unsettled" in step
 
 
-def test_engram_resolve_mention_keeps_retractions():
-    s = "retract ob_9; engram_resolve not needed"
-    assert _bucket_of(s) == BUCKET_RETRACTIONS
+def test_master_contradiction_record_carries_an_unknown_bucket_finding():
+    step = _MASTER.split('`repair == "tool:resolve"`', 1)[1].split("\n5. ", 1)[0]
+    status = step.split("`status`:", 1)[1]
+    assert "**unknown**" in status and "`node_id` or `target_id`" in status
 
 
-def test_engram_resolve_mention_keeps_task_closures():
-    s = "close task and mark done \u2014 engram_resolve n/a"
-    assert _bucket_of(s) == BUCKET_TASK_CLOSURES
+def test_fairy_category_1_line_separates_resolve_from_adjudicate():
+    line = next(ln for ln in _FAIRY.splitlines() if ln.startswith("- [qu_XXXX] (verified)"))
+    assert "already exists" in line and "must first be composed" in line
 
 
-def test_edge_wiring_with_engram_resolve_still_routes_to_edge_wiring():
-    s = "engram_add_edge(...) then engram_resolve(target_id=qu_0001)"
-    assert _bucket_of(s) == BUCKET_EDGE_WIRING
+def test_master_sets_category_as_a_label():
+    step = _MASTER.split("3. Call `bucket_findings(fairy_reports)`", 1)[1].split("\n4. ", 1)[0]
+    assert "Set `category` on each report dict" in step and "label only" in step
+
+
+def test_fairy_states_the_one_call_and_cornerstone_rules():
+    vocab = _section(_FAIRY, "# The action vocabulary")
+    for needed in ("one call settles it", "already exists", "Retiring or replacing a cornerstone", "the usual ones"):
+        assert needed in vocab, needed
+    assert "target_id: target_id" not in _FAIRY
+
+
+def test_no_spec_says_the_cornerstone_action_retires():
+    for spec in (_FAIRY, _MASTER):
+        assert "retiring a cornerstone |" not in spec and "means retire" not in spec
+    step = _MASTER.split("**cornerstone_moves**", 1)[1].split("- Then:", 1)[0]
+    assert "engram_add_cornerstone" in step and "outgrow" not in step
+
+
+def test_sleep_skill_bucket_order_is_the_codes_order():
+    order = _SLEEP.split("tools/dream_master_batch.py is canonical: ", 1)[1].split(")", 1)[0]
+    assert re.findall(r"[a-z]+(?:_[a-z]+)*", order.split(";")[0]) == [n for n in ALL_BUCKET_NAMES if n != BUCKET_UNKNOWN]
 
 
 if __name__ == "__main__":
