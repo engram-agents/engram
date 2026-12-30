@@ -24,6 +24,8 @@ import hashlib
 import json
 import logging
 import re
+import sqlite3
+import time
 import unicodedata
 
 import engram_core as core
@@ -1533,10 +1535,66 @@ def _node(conn, node_id) -> "tuple | None":
     return None if row is None else (row[0], row[1], row[2], row[3])
 
 
-def _derive_store_values(conn, form: dict, params: dict) -> dict:
+#: The clock of the structure walk's deadline; read at call time, so a test can give its own.
+_walk_clock = time.monotonic
+#: SQLite virtual-machine instructions between two clock reads inside one statement.
+_WALK_PROGRESS_INSTRUCTIONS = 1000
+_WALK_CUT_WARNING = ("Structure warnings were NOT computed (the walk ran past its deadline); "
+                     "the derivation was created.")
+
+
+class _WalkCut(BaseException):
+    """The walk's deadline passed between two statements. Not an `Exception`: no handler inside the walk
+    may take it for a failed read and go on."""
+
+
+class _WalkConn:
+    """The lent connection as the structure walk sees it: each statement starts only before the deadline."""
+
+    def __init__(self, conn, expired):
+        self._conn, self._expired = conn, expired
+
+    def execute(self, *args):
+        if self._expired():
+            raise _WalkCut
+        return self._conn.execute(*args)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def _walk_structure(conn, reasoning_type: str, premise_ids: list, deadline: float) -> list:
+    """`core._validate_reasoning_structure` with an end. `deadline` is absolute on `_walk_clock`. Past it the
+    answer is the one `_WALK_CUT_WARNING`: never an empty list, never the part that was found. Two checks,
+    because neither covers the other: the progress handler stops one long statement, and `_WalkConn` stops a
+    Python loop of short ones, which the handler may never be called for. Any other error is raised."""
+    cut: list = []
+
+    def expired() -> bool:
+        if _walk_clock() < deadline:
+            return False
+        cut.append(True)
+        return True
+
+    conn.set_progress_handler(lambda: 1 if expired() else 0, _WALK_PROGRESS_INSTRUCTIONS)
+    try:
+        warnings = core._validate_reasoning_structure(_WalkConn(conn, expired), reasoning_type, premise_ids)
+    except _WalkCut:
+        pass
+    except sqlite3.OperationalError as exc:
+        # Ours only if our own check said so and SQLite reports an interrupt.
+        if not (cut and (getattr(exc, "sqlite_errorcode", None) == getattr(sqlite3, "SQLITE_INTERRUPT", 9)
+                         or str(exc) == "interrupted")):
+            raise
+    finally:
+        conn.set_progress_handler(None, 0)
+    return [_WALK_CUT_WARNING] if cut else warnings
+
+
+def _derive_store_values(conn, form: dict, params: dict, walk_deadline: float) -> dict:
     """The `store_read` fields of a derive reply. `context_nodes`: the passed ids, in the passed order, each once, that
     have an edge from the new node (one that is also a premise gets its context edge too).
-    `structure_warnings`: computed again from the current store."""
+    `structure_warnings`: computed again from the current store, up to `walk_deadline` (`_walk_structure`)."""
     node_id = form.get("derivation_id")
     node = _node(conn, node_id)
     if node is None:
@@ -1550,8 +1608,9 @@ def _derive_store_values(conn, form: dict, params: dict) -> dict:
     }
     if "structure_warnings" in form:
         try:
-            warnings = core._validate_reasoning_structure(
-                conn, form["reasoning_type"], _derive_mod._derive_ids(params.get("supporting_ids", "")))
+            warnings = _walk_structure(
+                conn, form["reasoning_type"], _derive_mod._derive_ids(params.get("supporting_ids", "")),
+                walk_deadline)
         except Exception as exc:  # noqa: BLE001 -- committed: advice that cannot be had must not cost the reply its id
             _LOG.warning("%s: the structure warnings could not be computed", node_id, exc_info=True)
             warnings = [f"Structure warnings could not be computed ({type(exc).__name__}); the derivation was created."]
@@ -1564,13 +1623,15 @@ def _derive_store_values(conn, form: dict, params: dict) -> dict:
     return out
 
 
-def store_values(conn, tool: str, form: dict, params: "dict | None" = None) -> dict:
+def store_values(conn, tool: str, form: dict, params: "dict | None" = None,
+                 walk_deadline: float = float("inf")) -> dict:
     """The `store_read` fields of the reply `form` describes, read from the committed store. A field whose node
-    is no longer there is left out. `params`: the call's own params (`engram_derive` needs them)."""
+    is no longer there is left out. `params`: the call's own params (`engram_derive` needs them). `walk_deadline`:
+    where `engram_derive`'s structure walk stops."""
     if tool in FOCUS_WRITES:
         return _focus_store_values(conn, form)
     if tool == "engram_derive":
-        return _derive_store_values(conn, form, params or {})
+        return _derive_store_values(conn, form, params or {}, walk_deadline)
     out: dict = {}
     if tool == "engram_update_task":
         node = _node(conn, form.get("task_id"))
