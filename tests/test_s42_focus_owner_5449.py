@@ -858,24 +858,50 @@ def test_a_replay_of_a_focus_row_that_lost_an_id_list_is_refused(env, tool, lost
     assert store_rows(env.home) == after
 
 
-@pytest.mark.parametrize("tool", sorted(LETTER_CALLS))
-def test_a_lost_list_is_refused_when_it_was_empty_too(tool):
-    """Wrong build: only a list with ids in it is missed. These tools always answer with all three lists."""
-    form = {"status": "ok", **{key: None for key in LETTER_LISTS[tool][1:]}, "$ids": "m"}
+EACH_LIST = [(tool, key) for tool, keys in sorted(LETTER_LISTS.items()) for key in keys]
+
+
+@pytest.mark.parametrize("tool,lost", EACH_LIST)
+def test_a_lost_list_is_refused_when_it_was_empty_too(tool, lost):
+    """Wrong build: only a list with ids in it is missed, or one of the three may be left out. These tools always answer
+    with all three lists."""
+    letters = tool_writes()._ID_LISTS[tool]
+    other = next(key for key in letters if key != lost)  # the one id stands here, so the lost list was empty
+    form = {"status": "ok", **{key: None for key in letters if key != lost}, "$ids": letters[other]}
     with pytest.raises(ValueError) as refused:
-        tool_writes().render(tool, form, {"node_ids": "no-such-node", "reason": "r"}, [], {})
+        tool_writes().render(tool, form, {"node_ids": "ob_0001", "reason": "r"}, [], {})
     assert str(refused.value) == f"{tool}: the stored form lacks an id list"
 
 
-@pytest.mark.parametrize("tool", sorted(LETTER_CALLS))
-def test_lists_that_the_letters_would_not_rebuild_fail_the_write(tool):
-    """Wrong build: the letters stored without a look at the lists they give. Here the reply's order is not the call's."""
-    first, *others = LETTER_LISTS[tool]
+@pytest.mark.parametrize("tool,key", EACH_LIST)
+def test_lists_that_the_letters_would_not_rebuild_fail_the_write(tool, key):
+    """Wrong build: the letters stored without a look at the lists they give, or at the first list only. Here the reply's
+    order is not the call's."""
     params = {"node_ids": "ob_0001,ob_0002"}
-    good = {first: ["ob_0001", "ob_0002"], **{key: [] for key in others}}
+    good = {**{k: [] for k in LETTER_LISTS[tool]}, key: ["ob_0001", "ob_0002"]}
     assert len(tool_writes().id_codes(tool, params, good)) == 2
     with pytest.raises(ValueError, match="not those of the call"):
-        tool_writes().id_codes(tool, params, {**good, first: ["ob_0002", "ob_0001"]})
+        tool_writes().id_codes(tool, params, {**good, key: ["ob_0002", "ob_0001"]})
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("tool", sorted(LETTER_CALLS))
+def test_an_id_given_twice_is_written_and_replayed_as_first_answered(env, tool):
+    """Wrong build: the letters counted against the distinct ids, so a valid call is refused."""
+    payload, _ = LETTER_CALLS[tool]
+    ids = payload(env.ids)["node_ids"].split(",")
+    call = {**payload(env.ids), "node_ids": ",".join([ids[0], ids[0], ids[2], ids[2]])}
+    message = {"payload_json": env.text(lambda i: call), "request_id": "cell-twice"}
+    env.arm()
+    with env.owner() as o:
+        fresh = wire(o, tool, message, "cell-twice")
+        assert fresh["status"] == "ok", fresh
+        _, held = _letter_row(env, tool)
+        after = store_rows(env.home)
+        replay = wire(o, tool, message, "cell-twice")
+    assert len(json.loads(held)["result"]["form"]["$ids"]) == 4
+    assert replay["status"] == "ok" and replay["result"]["reply"] == fresh["result"]["reply"], (fresh, replay)
+    assert store_rows(env.home) == after
 
 
 @requires_linux_owner
