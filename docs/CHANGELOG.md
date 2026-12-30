@@ -140,6 +140,15 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Changed
 
+- `engram_resolve` on a question now needs `coverage`: `"full"` when the resolver answers the whole question,
+  `"partial"` when a part stays open. A call without it is refused, writes nothing, and names both values. Only a
+  `full` answer at or above the threshold resolves the question. Old answers count as `full`, so no question changes
+  at the upgrade; `tools/question_coverage_report.py` reads a copy of a store and lists old answers that sound partial
+  (addresses #1824).
+- The latest verdict on a conjecture or prediction now decides its status and its `resolved_by` together, also after a
+  retract or supersede. A second `engram_resolve` with another value updates the link (`resolution_updated`). The first
+  start after the upgrade can change the status of a conjecture or prediction whose `resolved_by` names a retracted or
+  superseded node (addresses #5562).
 - A nap or a turn advance now takes the backup snapshot first and writes the turn counter after it (part of #2652).
   A process that dies during the snapshot leaves the counter unchanged, so the call can be made again. The
   checkpoint waits at most 60 seconds for the snapshot; a failed or late one is reported in `version_control` and
