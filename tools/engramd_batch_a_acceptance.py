@@ -1625,7 +1625,7 @@ def classify_reply(method: str, result: Any, retry: bool = False) -> Tuple[str, 
         return "ok", fields
     if kind == "Rejected":
         commit = getattr(result, "commit", None)
-        fields = {"reason": result.reason, "commit": commit}
+        fields = {"reason": result.reason, "detail": getattr(result, "detail", None), "commit": commit}
         if commit in ("committed_unverified", "indeterminate"):
             return "indeterminate", fields
         return "rejected", fields
@@ -1858,11 +1858,16 @@ def s6_levels(rf: Dict[str, Any]) -> Dict[str, float]:
 
 
 def delay_applied(*, markers, latencies, baseline_s: float, delay_s: float, margin_frac: float,
-                  deadline_s: float) -> Tuple[bool, str]:
+                  deadline_s: float, all_markers=None) -> Tuple[bool, str]:
     """C2-e. An S6 delay applied only if (1) the owner's marker file shows the injected function ran and (2) the
     slowest call is above the baseline by `margin_frac` of min(delay, client deadline) (an over-deadline delay is
-    seen by the client as the deadline). Either missing: not applied, with the reason."""
+    seen by the client as the deadline). Either missing: not applied, with the reason. `markers` are the ones read
+    at the end of the first round, before any retry: `latencies` are first attempts only, so a marker that only a
+    retry wrote does not count. `all_markers` (the read after the retries) only words the reason."""
     if not markers:
+        if all_markers:
+            return False, ("no window marker: the injected function had not run by the end of the first round "
+                           f"({len(all_markers)} marker(s), all written after it)")
         return False, "no window marker: the injected function never ran in the owner"
     need = baseline_s + margin_frac * min(delay_s, deadline_s)
     top = max(latencies) if latencies else 0.0
@@ -2942,6 +2947,8 @@ def run_cell(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf_pa
                                   control=control, reds=reds)
     if scenario == "S2-unverdicted" and marker_seen and unverdicted is None:
         verdict, why = "BLIND", "no retry of the write committed before the kill was observed: nothing was judged"
+    not_acked = not_acked_attempts(lines, [c["call_id"] for c in flat])
+    why = explain_not_acked(verdict, why, not_acked)
     unacked = {}
     for c in flat:
         if not acked(c["call_id"]):
@@ -2951,6 +2958,7 @@ def run_cell(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf_pa
     return {
         "id": cell_id, "scenario": label or scenario, "method": method, "unverdicted": unverdicted, "verdict": verdict, "reasons": [why] + reds if why else reds,
         "control": control, "suppress_retry": suppress_retry, "window": {"target": target, "kill_at_n": kill_n},
+        "not_acked": not_acked if verdict in ("BLIND", "NOT A PASS") else [],
         "marker": {"required": True, "seen": marker_seen, "row": marker_row, "killed": killed},
         "o1": {"ok": not problems_o1, "problems": problems_o1},
         "o3": {"unacked_by_class": unacked, "present_unacked": final.get("present_unacked", 0)},
@@ -3100,11 +3108,14 @@ def _wait_marker(marker: Path, target: str, kill_n: int, marker_wait: float, ear
 def _cell_common(cell_id: str, scenario: str, method: str, verdict: str, why: str, reds: List[str],
                  *, window: Dict[str, Any], marker: Dict[str, Any], o3: Dict[str, Any], o4: Dict[str, Any],
                  o6: Dict[str, Any], readings: Dict[str, Any], acks: Dict[str, int], lost: Dict[str, int],
-                 liveness: Dict[str, Any], planned: int, suppress_retry: bool, extra: Dict[str, Any]) -> Dict[str, Any]:
+                 liveness: Dict[str, Any], planned: int, suppress_retry: bool, extra: Dict[str, Any],
+                 not_acked: List[Dict[str, Any]]) -> Dict[str, Any]:
     """The cell record every slice-2 scenario returns (the same keys as slice 1's, so the report and the campaign
     treat it alike). O1 and O5 problems are the reasons that start with `O1 ` / `O5 `."""
+    why = explain_not_acked(verdict, why, not_acked)
     cell = {
         "id": cell_id, "scenario": scenario, "method": method, "verdict": verdict,
+        "not_acked": not_acked if verdict in ("BLIND", "NOT A PASS") else [],
         "reasons": [why] + reds if why else reds, "control": False, "suppress_retry": suppress_retry,
         "window": window, "marker": marker,
         "o1": {"ok": not any(r.startswith("O1 ") for r in reds), "problems": [r for r in reds if r.startswith("O1 ")]},
@@ -3126,6 +3137,48 @@ def _unacked_by_class(flat: List[Dict[str, Any]], by_call: Dict[str, List[Dict[s
             cls = rows[-1]["class"] if rows else "lost"
             out[cls] = out.get(cls, 0) + 1
     return out
+
+
+def not_acked_attempts(rows: List[Dict[str, Any]], call_ids=()) -> List[Dict[str, Any]]:
+    """Every attempt that was not acked (a call a later retry acked keeps its refused attempts), with the owner's
+    refusal where there is one. A call of `call_ids` with no outcome line at all is listed as `lost`."""
+    out: List[Dict[str, Any]] = []
+    answered = set()
+    for r in rows:
+        if not r.get("class"):
+            continue
+        answered.add(r["call_id"])
+        if _acked_class(r):
+            continue
+        fields = r.get("fields") or {}
+        out.append({"call_id": r["call_id"], "attempt": r.get("attempt"), "class": r["class"],
+                    "reason": fields.get("reason"), "detail": fields.get("detail"),
+                    "duration_s": round(r["t_reply"] - r["t_send"], 4)})
+    out.extend({"call_id": cid, "attempt": None, "class": "lost", "reason": None, "detail": None, "duration_s": None}
+               for cid in call_ids if cid not in answered)
+    return out
+
+
+def not_acked_text(items: List[Dict[str, Any]]) -> str:
+    """`not_acked_attempts` as one line: per attempt, a count for each class, reason and detail."""
+    counts: Dict[Tuple[Any, str, str, str], int] = {}
+    for x in items:
+        key = (x["attempt"], x["class"], x["reason"] or "", x["detail"] or "")
+        counts[key] = counts.get(key, 0) + 1
+    per_attempt: Dict[Any, List[str]] = {}
+    for (attempt, cls, reason, detail), n in counts.items():
+        why = f"{reason}: {detail}" if detail else reason
+        per_attempt.setdefault(attempt, []).append(f"{n} x {cls}" + (f" ({why})" if why else ""))
+    return "; ".join(("no outcome line" if attempt is None else f"attempt {attempt}") + ": " + ", ".join(parts)
+                     for attempt, parts in sorted(per_attempt.items(), key=lambda kv: (kv[0] is None, kv[0] or 0)))
+
+
+def explain_not_acked(verdict: str, why: str, items: List[Dict[str, Any]]) -> str:
+    """A BLIND or NOT A PASS reason with its unacked attempts appended, so the printed summary carries them (the
+    report file may not survive the run). Any other verdict, or nothing unacked: `why` unchanged."""
+    if verdict not in ("BLIND", "NOT A PASS") or not items:
+        return why
+    return f"{why}; not acked: {not_acked_text(items)}"
 
 
 def _count_classes(rows: List[Dict[str, Any]]) -> Dict[str, int]:
@@ -3305,7 +3358,8 @@ def run_cell_s3(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
                       "owner_restarts": 0, "owner_alive_to_the_end": owner_alive,
                       "retry_process": retry_cl is not None, "retry_classification": retry_class,
                       "overshot": overshot, "note": "the delay sits in the op's `_*_execute`, which returns after "
-                      "COMMIT inside the owner's write lock; the victim is blocked reading the reply"}})
+                      "COMMIT inside the owner's write lock; the victim is blocked reading the reply"}},
+        not_acked=not_acked_attempts(lines, [c["call_id"] for c in flat]))
 
 
 # --- S4: the same request raced ---------------------------------------------------------------------------
@@ -3450,7 +3504,8 @@ def run_cell_s4(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
                       "params_step": {"class": z_class["class"] if z_class else None,
                                       "reason": (z_class["fields"].get("reason") if z_class else None),
                                       "spare_node_touches": spare_touches},
-                      "expected_refusal_code": S4_REFUSAL_CODE}})
+                      "expected_refusal_code": S4_REFUSAL_CODE}},
+        not_acked=not_acked_attempts(race_rows, [c["call_id"] for c in flat]))
 
 
 # --- S5: restart under traffic ----------------------------------------------------------------------------
@@ -4053,7 +4108,8 @@ def run_cell_s5(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
                       "sigterm_vs_sigkill": "the copy straight after SIGTERM follows the owner's own cleanup; the "
                                             "copy straight after SIGKILL is what the dying process left (compare "
                                             "wal_bytes): O1/O4 are read on both, and the final reading follows a "
-                                            "clean stop"}})
+                                            "clean stop"}},
+        not_acked=not_acked_attempts(rows, [r["call_id"] for r in rows if r.get("kind") == "launch"]))
 
 
 # --- S6: slow disk ----------------------------------------------------------------------------------------
@@ -4106,6 +4162,32 @@ def _measure_baseline(sc: Scratch, tree: Path, python: str, env: Dict[str, str],
     return lat[len(lat) // 2]
 
 
+def _file_stamp(path: Path) -> Optional[Tuple[int, int]]:
+    """(inode, mtime_ns), or None when the file is absent."""
+    st = _stat_or_absent(path)
+    return None if st is None else (st.st_ino, st.st_mtime_ns)
+
+
+def publish_record(before: Optional[Tuple[int, int]], at_go: Optional[Tuple[int, int]],
+                   at_phase1_done: Optional[Tuple[int, int]], go_wall_ns: int, warnings: List[str]) -> Dict[str, Any]:
+    """What an S6 cell saw of its injected owner's start publish, from `<home>/snapshots/own.db` (replaced at the
+    end of a build). `before` is its stamp before that owner was spawned: in a cell that measured the baseline, the
+    plain owner of the baseline has already left one, so `present` alone says nothing and `written_by_this_owner`
+    (a stamp other than `before`) is the signal."""
+    last = at_phase1_done
+    return {
+        "own_db_left_by_earlier_owner": before is not None,
+        "own_db_at_go": at_go is not None, "own_db_at_phase1_done": at_phase1_done is not None,
+        "own_db_written_by_this_owner_at_go": at_go is not None and at_go != before,
+        "own_db_written_by_this_owner_at_phase1_done": at_phase1_done is not None and at_phase1_done != before,
+        "own_db_mtime_minus_go_s": None if last is None else round((last[1] - go_wall_ns) / 1e9, 4),
+        "note": "own.db present means a publish build is over, not that the owner's lock has just been released "
+                "(the file is written after the lock is free). The mtime, taken at the end of the first round, is "
+                "compared with GO on the wall clock",
+        "warnings": list(warnings),
+    }
+
+
 def run_cell_s6(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf_path: Path, scenario: str,
                 method: str, plan: Dict[str, Any], *, suppress_retry: bool = False,
                 inject_override: Optional[str] = None, procs: Optional[List[Any]] = None,
@@ -4136,6 +4218,10 @@ def run_cell_s6(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
     tracked_nodes = sorted({nid for c in flat for nid in c.get("node_ids", [])})
     before = take_reading(db, eb, readonly=True, tracked_nodes=tracked_nodes, full=False)
     marker = work / "windows.jsonl"
+    own_db = sc.home / "snapshots" / "own.db"
+    own_before = _file_stamp(own_db)
+    owner_log = sc.root / "owner.log"
+    log_from = owner_log.stat().st_size if owner_log.exists() else 0
     owner = _start_injected_owner(sc, tree, python, env, work, target, delay, marker, procs, cell_id)
     clients: List[_StressClient] = []
     ack_paths: Dict[str, Path] = {}
@@ -4146,10 +4232,14 @@ def run_cell_s6(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
             clients.append(cl)
         if not _wait_all(clients, "READY", 60):
             raise HarnessError(f"{cell_id}: a client process never became ready")
+        own_at_go, go_wall_ns = _file_stamp(own_db), time.time_ns()
         for cl in clients:
             cl.send("GO")
         if not _wait_all(clients, "PHASE1_DONE", STRESS_PHASE_WAIT_S):
             raise HarnessError(f"{cell_id}: a client neither finished its calls nor exited")
+        # read BEFORE any RETRY is sent: a retry's marker must not pass for the first round's
+        first_markers = [r for r in _read_markers(marker) if r.get("target") == target]
+        own_at_done = _file_stamp(own_db)
         first = {name: _outcome_rows(p) for name, p in ack_paths.items()}
         if suppress_retry:
             order: List[_StressClient] = []
@@ -4186,8 +4276,8 @@ def run_cell_s6(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
         return any(_acked_class(r) for r in by_call.get(cid, []))
 
     lat = [r["t_reply"] - r["t_send"] for r in first_rows]
-    delay_ok, delay_why = delay_applied(markers=marker_rows, latencies=lat, baseline_s=baseline, delay_s=delay,
-                                        margin_frac=margin, deadline_s=deadline_s)
+    delay_ok, delay_why = delay_applied(markers=first_markers, all_markers=marker_rows, latencies=lat,
+                                        baseline_s=baseline, delay_s=delay, margin_frac=margin, deadline_s=deadline_s)
     first_classes = _count_classes(first_rows)
     if delay_ok and level == "over" and not first_classes.get("timeout"):
         delay_ok, delay_why = False, "no first-attempt call timed out: the over level never exceeded the client deadline"
@@ -4246,12 +4336,20 @@ def run_cell_s6(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
         marker_seen=delay_ok, kill_scenario=True, forced_replay=(level == "over"), o6_comparisons=o6["comparisons"],
         acked_fraction=classed_fraction if basis == "classed" else acked_fraction, floor=floor, control=False,
         reds=reds, window_label="injected delay (marker and latency above baseline): " + delay_why)
+    # the injected owner does not run `main()`, so its log holds only WARNING and above, without a level name: a
+    # successful publish (INFO) is never in it, and every publish line that is there is a warning or an error
+    log_text = owner_log.read_bytes()[log_from:].decode(errors="replace") if owner_log.exists() else ""
+    publish = publish_record(own_before, own_at_go, own_at_done, go_wall_ns,
+                             [ln for ln in log_text.splitlines() if "snapshot publish" in ln])
+    if verdict == "BLIND" and not publish["own_db_written_by_this_owner_at_go"]:
+        why += "; the owner's start publish had not written own.db by GO"
     return _cell_common(
         cell_id, scenario, method, verdict, why, reds,
         window={"target": target, "kill_at_n": kill_n},
-        marker={"required": True, "seen": delay_ok, "row": marker_rows[0] if marker_rows else None, "killed": False,
-                "what": "the owner's window marker (the injected function ran) AND the slowest call above the "
-                        "baseline by the margin"},
+        marker={"required": True, "seen": delay_ok, "row": first_markers[0] if first_markers else None,
+                "killed": False,
+                "what": "the owner's window marker at the end of the first round (the injected function ran) AND the "
+                        "slowest first call above the baseline by the margin"},
         o3={"unacked_by_class": _unacked_by_class(flat, by_call), "present_unacked": out.get("present_unacked", 0)},
         o4={"reading1": None, "reading2": _o4_view(reading2)}, o6=o6,
         readings={"after_restart": {"touches_total": out["touches_total"]}},
@@ -4262,7 +4360,10 @@ def run_cell_s6(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
                       "max_latency_s": round(max(lat) if lat else 0.0, 4), "margin_frac": margin,
                       "delay_applied": delay_ok, "why_not_applied": delay_why, "target": target,
                       "first_attempt_classes": first_classes, "fsync_gap": S6_NOT_COVERED["fsync"],
-                      "not_covered": dict(S6_NOT_COVERED)}})
+                      "first_round_markers": len(first_markers), "all_markers": len(marker_rows),
+                      "first_attempt_not_acked": not_acked_attempts(first_rows), "owner_publish": publish,
+                      "not_covered": dict(S6_NOT_COVERED)}},
+        not_acked=not_acked_attempts(lines, [c["call_id"] for c in flat]))
 
 
 # --- the campaign -------------------------------------------------------------------------------
