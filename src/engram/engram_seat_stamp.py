@@ -4,7 +4,9 @@ A process that runs, and a wake that fires, do not show that a seat can act: wit
 and both go on. The stamp holds what does show it, a finished turn or a tool result, and the reader judges it by the
 clock alone. Everything the reader cannot read or does not understand is STALE, with the reason.
 
-`next_stamp` and `judge` are pure. Nothing in ENGRAM calls this module yet.
+`next_stamp` and `judge` are pure. `load` and `status` read the stamp from the disk. They do not use the reader of
+`engram_state`, which repairs a file that others may write to and then believes what it holds: here such a file is
+stale. Nothing in ENGRAM calls this module yet.
 
 Limits, by design: any process of the seat's account can write the stamp; a SECOND interactive session on the same
 account counts as the seat; the two environment values that tell a helper run from the seat were measured on Claude
@@ -12,8 +14,18 @@ Code 2.1.358 (Linux) and are not in the hook pages we read. When they are missin
 goes stale: a false alarm, never a false "alive".
 """
 
+import json
+import os
+import stat
+from datetime import datetime
+
+STATE_NAME = "seat-stamp"
+FOLDERS = ("state", "seat")  # below the data directory; engram_state writes the file there
+MAX_BYTES = 4096
+
 VERSION = 1
-STATES = ("awake", "asleep", "waiting")
+STATES = ("awake", "waiting", "asleep", "no_loop")  # what the seat declared; no_loop: it declared no loop
+DEFAULT_CADENCE = 900  # when nothing usable is declared
 MAX_CADENCE = 6 * 3600  # a larger cadence would switch the alarm off
 MAX_QUIET = 36 * 3600  # the longest quiet a seat can declare; with 2 * MAX_CADENCE the alarm is off for 48 h at most
 SKEW = 120  # a stamp from the future by more than this is not believed
@@ -48,6 +60,8 @@ def problem(d):
     quiet_until = d.get("return_by")
     if d["state"] == "awake":
         return "awake with a return time" if quiet_until is not None else None
+    if d["state"] == "no_loop" and quiet_until is None:
+        return None
     if not _num(quiet_until):
         return "quiet without a return time"
     if not 0 <= quiet_until - d["written_at"] <= MAX_QUIET:
@@ -61,6 +75,36 @@ def seat_session(payload, env):
         return None
     session = payload.get("session_id")
     return session if _good_session(session) else None
+
+
+def _quiet_until(value, now):
+    """A return time that is ahead, cut to the longest quiet allowed; else None."""
+    return min(value, now + MAX_QUIET) if _num(value) and value > now else None
+
+
+def declared(marker, now, quiet_until=None):
+    """What the seat has declared, as the arguments of `next_stamp`.
+
+    `marker` is the loop marker's content; None when there is none or it is another session's; an empty dict when it
+    cannot be read. `quiet_until` is the declared next wake of a seat with no loop. The stamp repeats what was
+    declared and does not guess why a seat is quiet.
+    """
+    if marker is None:
+        return {"state": "no_loop", "cadence_s": DEFAULT_CADENCE, "return_by": _quiet_until(quiet_until, now)}
+    cadence = marker.get("cadence_seconds")
+    cadence = min(cadence, MAX_CADENCE) if _num(cadence) and cadence > 0 else DEFAULT_CADENCE
+    waiting = marker.get("waiting_on")
+    until = _quiet_until(_seconds(waiting.get("return_by")) if isinstance(waiting, dict) else None, now)
+    return {"state": "waiting" if until else "awake", "cadence_s": cadence, "return_by": until}
+
+
+def _seconds(text):
+    """An ISO 8601 time with an offset or a Z as seconds, else None."""
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return moment.timestamp() if moment.tzinfo else None
+    except (AttributeError, ValueError, OverflowError):
+        return None
 
 
 def next_stamp(old, payload, env, now, cadence_s, state="awake", return_by=None):
@@ -96,11 +140,69 @@ def judge(d, now):
         return True, f"malformed: {bad}"
     if d["written_at"] - now > SKEW:
         return True, "written in the future"
-    start = d["written_at"] if d["state"] == "awake" else d["return_by"]
+    start = d["written_at"] if d["return_by"] is None else d["return_by"]
     if now - start <= 2 * d["cadence_s"]:
         return False, d["state"]
     why = f"no finished turn or tool call from the seat session for {int((now - d['written_at']) // 60)} minutes"
-    if d["state"] != "awake":
-        why += f"; it had said {d['state']}, and the return time has passed"
+    if d["state"] == "no_loop":
+        why += "; no loop was declared"
+    elif d["state"] != "awake":
+        why += f"; it had said {d['state']}"
+    if d["return_by"] is not None:
+        why += "; the declared return time has passed"
     word = _reason_word(d)
     return True, why + (f"; the last turn failed: {word}" if word else "")
+
+
+def _owner_only(st):
+    return st.st_uid == os.geteuid() and not stat.S_IMODE(st.st_mode) & 0o077
+
+
+def _open_folder(home):
+    """The folder of the stamp, opened level by level with no link followed below the data directory."""
+    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    for name in FOLDERS:
+        try:
+            below = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        finally:
+            os.close(fd)
+        fd = below
+        if not _owner_only(os.fstat(fd)):
+            os.close(fd)
+            raise PermissionError(None, "the folder is not owner-only")
+    return fd
+
+
+def load(home):
+    """-> (stamp, None) or (None, why). Repairs nothing, follows no link, never waits on a pipe."""
+    try:
+        folder = _open_folder(home)
+        try:
+            fd = os.open(STATE_NAME + ".json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
+        finally:
+            os.close(folder)
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                return None, "not one regular file"
+            if not _owner_only(st):
+                return None, "the file is not owner-only"
+            raw = f.read(MAX_BYTES + 1)
+    except FileNotFoundError:
+        return None, "no stamp"
+    except OSError as exc:
+        return None, f"unreadable: {exc.strerror or type(exc).__name__}"
+    if len(raw) > MAX_BYTES:
+        return None, "too large"
+    try:
+        stamp = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None, "malformed: not JSON"
+    bad = problem(stamp)
+    return (None, f"malformed: {bad}") if bad else (stamp, None)
+
+
+def status(home, now):
+    """-> (stale, why) for the stamp below the data directory `home`. Never raises on what it finds there."""
+    stamp, why = load(home)
+    return (True, why) if stamp is None else judge(stamp, now)
