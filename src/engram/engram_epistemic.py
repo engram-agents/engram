@@ -267,7 +267,8 @@ def _add_axiom_impl(
              json.dumps([{"timestamp": now, "value": 1.0, "reason": "axiom — assumed true"}])),
         )
 
-        context = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
+        context = core._without_self_id(
+            [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()], node_id)
         for cid in context:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
             if exists:
@@ -408,7 +409,8 @@ def _add_definition_impl(
             ),
         )
 
-        context = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
+        context = core._without_self_id(
+            [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()], node_id)
         for cid in context:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
             if exists:
@@ -571,7 +573,8 @@ def _add_conjecture_impl(
              1 if _summary_missing else 0),
         )
 
-        context = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
+        context = core._without_self_id(
+            [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()], node_id)
         for cid in context:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
             if exists:
@@ -1383,7 +1386,8 @@ def _add_lesson_impl(
             )
 
         # Create about edges for context (#2243: cites is observation->evidence only)
-        ctx = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
+        ctx = core._without_self_id(
+            [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()], node_id)
         for cid in ctx:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
             if exists:

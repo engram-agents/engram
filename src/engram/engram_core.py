@@ -9660,6 +9660,15 @@ def _insert_context_edge(conn: sqlite3.Connection, source_id: str, target_id: st
     )
 
 
+def _without_self_id(ids: list, node_id: str) -> list:
+    """`ids` (context_ids / implements_ids) without the id of the node being created (#5524).
+
+    A creator inserts its node before it looks its context ids up, so a guessed next id would pass the existence
+    check. It counts as unknown: no edge, not listed as used, no reward. Call it as soon as `_next_id` has spoken.
+    """
+    return [i for i in ids if i != node_id]
+
+
 def _log_edit(conn: sqlite3.Connection, action: str, node_id: str,
               node_type: str, details: dict | None = None):
     """Append an entry to the edit_history audit trail. Best-effort, never raises, except under an owner write
@@ -16779,7 +16788,7 @@ def _create_derivation(
 
     ctx_used: list = []
     if context_ids:
-        for cid in context_ids:
+        for cid in _without_self_id(context_ids, node_id):
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
             if exists:
                 try:

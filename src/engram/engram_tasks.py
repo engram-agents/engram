@@ -145,7 +145,8 @@ def _add_goal_impl(
             (node_id, claim, now, motivation, meta),
         )
 
-        context = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
+        context = core._without_self_id(
+            [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()], node_id)
         for cid in context:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
             if exists:
@@ -298,7 +299,8 @@ def _add_task_impl(
                 )
 
         # Edges: task implements conjectures/questions
-        impl_ids = [s.strip() for s in core._as_csv(implements_ids).split(",") if s.strip()]
+        impl_ids = core._without_self_id(
+            [s.strip() for s in core._as_csv(implements_ids).split(",") if s.strip()], node_id)
         for iid in impl_ids:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (iid,)).fetchone()
             if exists:
@@ -774,7 +776,8 @@ def _report_feeling_impl(
 
         # Optional context_ids → 'about' edges (new → old convention; an ev_ id
         # from an observation source would stay 'cites', see _insert_context_edge).
-        context = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
+        context = core._without_self_id(
+            [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()], node_id)
         cited_ids: list = []
         for cid in context:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()

@@ -825,7 +825,7 @@ def _ask_impl(
         )
 
         # Link to context nodes if provided
-        context = _ask_context_ids(context_ids)
+        context = core._without_self_id(_ask_context_ids(context_ids), node_id)
         for cid in context:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
             if exists:

@@ -1195,6 +1195,8 @@ def render(tool: str, form: dict, params: dict, post_results: list, stored: dict
         return _focus_render(tool, form, params, stored)
     declared = REPLY_FIELDS[tool]
     echoed = echo_values(tool, params)
+    if "context_nodes" in echoed:  # #5524: these come from the params, so the new node's own id is taken out again
+        echoed["context_nodes"] = core._without_self_id(echoed["context_nodes"], form.get(CREATED_ID_KEYS[tool]))
     reply: dict = {}
     for key, value in form.items():
         if key == _STORED_REBUILD_KEY:
