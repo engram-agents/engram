@@ -401,6 +401,39 @@ def test_the_owed_push_is_made_also_when_the_next_job_fails(home, monkeypatch, f
     assert seen == [engram_core.GIT_PUSH_TIMEOUT] and len(worker._pending_jobs()) == 1
 
 
+def test_the_owed_push_does_not_wait_for_the_next_timed_wake(home, monkeypatch, fresh_worker):
+    """In a new process nothing has been queued yet, so only start_worker itself can wake the thread."""
+    seen, fake = recorded()
+    monkeypatch.setattr(engram_core, "_push_head_ensuring_upstream", fake)
+    monkeypatch.setattr(worker, "WAKE_INTERVAL_SECS", 3600)
+    enqueue(home, 1, 1)
+    worker._work_event.clear()
+    worker.start_worker()
+    wait_until(lambda: seen)
+
+
+def test_a_worker_told_to_stop_leaves_the_owed_push_to_the_next(home, monkeypatch, fresh_worker):
+    seen, fake = recorded()
+    monkeypatch.setattr(engram_core, "_push_head_ensuring_upstream", fake)
+    real, calls = worker._drain_pending, []
+
+    def stopped_in_the_thread(stop=None):
+        calls.append(1)
+        done = real(stop)
+        if len(calls) == 2:
+            stop.set()
+        return done
+    monkeypatch.setattr(worker, "_drain_pending", stopped_in_the_thread)
+    enqueue(home, 1, 1)
+    worker.start_worker()
+    worker._worker_thread.join(30)
+    assert not worker._worker_thread.is_alive() and seen == []
+    worker.start_worker()
+    wait_until(lambda: seen)
+    settle(worker)
+    assert seen == [engram_core.GIT_PUSH_TIMEOUT]
+
+
 def test_a_replay_that_breaks_still_gets_its_commits_pushed(home, monkeypatch, fresh_worker):
     seen, fake = recorded()
     monkeypatch.setattr(engram_core, "_push_head_ensuring_upstream", fake)
