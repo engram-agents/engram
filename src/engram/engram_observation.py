@@ -1947,7 +1947,8 @@ def _observation_prepare(
     evidence_type: str,
     original_url: str,
 ):
-    """Everything an observation call decides before it writes: every check, every read, every model call.
+    """Everything an observation call decides before it writes: every check, every read, and every model
+    call but one (the polarity check, off by default, runs in `_observation_answer`).
 
     Returns the refusal text (a str, the reply of the call) or the dict the next steps use: ``fields`` and ``blocks``
     for `_observation_write`, and the rest for `_observation_answer` and the driver. Writes nothing. It opens its own
@@ -2320,8 +2321,9 @@ def _observation_prepare(
             _anchoring_advisory = {"status": "unavailable", "reason": str(exc)[:200]}
             _anchoring_log_entry = None
 
-        # Everything that needs a model runs HERE, before the first write: the write transaction holds the store's
-        # write lock from its BEGIN to its COMMIT, so no model call may sit inside it. The anchoring measurement
+        # What needs a model runs HERE, before the first write: the write transaction holds the store's write lock
+        # from its BEGIN to its COMMIT, so no model call should sit inside it. One still does: the polarity check (off
+        # by default), which `_observation_answer` runs before the commit (#5521). The anchoring measurement
         # above, and the vector of each row about to be written, made from the text the row WILL hold (the store step
         # checks that the vector is of the stored text and refuses by name when not). `recall_keywords` is the stored
         # JSON, so the row holds it even when its text cannot be encoded (same split as the server's create block).
@@ -2632,7 +2634,8 @@ def _observation_write_rows(conn, f: dict) -> dict:
 def _observation_answer(written: dict, prepared: dict) -> dict:
     """The reply of a written observation, as a dict (the driver strips and serialises it): the advisories, the
     similar-existing list graded by what was written, the warnings. Runs after the write and before the commit, so
-    a refusal of the write comes first. Reads the store nowhere; the hints are written INTO the match dicts of
+    a refusal of the write comes first, and so the polarity check, when it is switched on, still runs under the write
+    lock (#5521). Reads the store nowhere; the hints are written INTO the match dicts of
     `prepared["similar_matches"]`, which the event reads afterwards."""
     f = prepared["fields"]
     node_id, evidence_id = written["observation_id"], written["evidence_id"]
