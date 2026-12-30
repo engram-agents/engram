@@ -1,4 +1,4 @@
-"""engram-alpha#5510 -- the batch-summary payload tells the fairy a node's outcome.
+"""#5510 -- the batch-summary payload tells the fairy a node's outcome.
 
 `engram_resolve` flags a node's recall summary for a refresh when its status changes, and `prepare` then
 sends the node to a summary fairy. The payload entry used to carry neither the status nor what resolved
@@ -17,7 +17,8 @@ Contract:
   O4  the eight outcome words live in ONE constant, pinned against the engine's own lists.
   O5  a retry payload carries the same two keys.
   O6  the resolvers come from a SECOND `_fetch_nodes` call (none when there is nothing to resolve); the
-      owner flag is read ONCE per run (#3871) and both calls go through the owner when it applies.
+      owner flag is read ONCE per run (#3871) and both calls go through the owner when it applies. The
+      second call covers every chunk of the run, and when it fails `prepare` exits 1 and writes nothing.
 """
 
 from __future__ import annotations
@@ -335,6 +336,42 @@ def test_o6_resolvers_come_from_one_second_fetch_with_the_decision_passed(seat_f
     assert len(calls) == 2
     assert calls[1][0][1] == ["ob_9001", "ob_9002"]  # distinct, in first-seen order
     assert all(k.get("use_owner") is False for _, k in calls)  # decided once, passed to both
+
+
+def test_o6_an_outcome_node_in_a_later_chunk_gets_its_resolver_too(seat_factory, monkeypatch, capsys):
+    home = seat_factory([
+        _node("cj_9001", claim="C.", status="refuted", resolved_by="ob_9001"),
+        _node("cj_9002", claim="C.", status="supported", resolved_by="ob_9002"),
+        RESOLVER_WITH_SUMMARY, RESOLVER_CLAIM_ONLY,
+    ])
+    mod = load_tool(home, monkeypatch)
+    out = home / "cohort"
+    capsys.readouterr()
+    rc = mod.main(["prepare", "--ids", "cj_9001,cj_9002", "--out", str(out), "--chunk-size", "1"])
+    assert (rc, capsys.readouterr().err) == (0, "")
+    got = {e["id"]: e["resolved_by"]["id"] for c in (0, 1) for e in _payload(out, c)}
+    assert got == {"cj_9001": "ob_9001", "cj_9002": "ob_9002"}
+
+
+def test_o6_a_failing_second_fetch_exits_1_and_writes_nothing(seat_factory, monkeypatch, capsys):
+    # never a payload that says "no resolver" because the read of the resolvers failed
+    home = seat_factory([
+        _node("cj_9001", claim="C.", status="refuted", resolved_by="ob_9001"), RESOLVER_WITH_SUMMARY,
+    ])
+    mod = load_tool(home, monkeypatch)
+    real, calls = mod._fetch_nodes, []
+
+    def second_fails(*a, **k):
+        calls.append(a)
+        if len(calls) == 2:
+            raise mod.owner_read.StoreUnusable("planted: second read failed")
+        return real(*a, **k)
+
+    monkeypatch.setattr(mod, "_fetch_nodes", second_fails)
+    rc, out, err = _run_prepare(mod, home, ["cj_9001"], capsys)
+    assert len(calls) == 2
+    assert rc == 1 and "planted: second read failed" in err
+    assert not out.exists()
 
 
 def test_o6_flag_off_reads_the_flag_once(seat_factory, monkeypatch, capsys):
