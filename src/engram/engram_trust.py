@@ -227,7 +227,8 @@ def _add_person_impl(
             (node_id, claim_text, now, json.dumps(meta_dict), tier_col),
         )
 
-        context = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
+        context = core._without_self_id(
+            [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()], node_id)
         for cid in context:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
             if exists:
