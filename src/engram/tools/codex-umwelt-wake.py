@@ -44,6 +44,7 @@ from collections import deque
 import contextlib
 import errno
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -60,7 +61,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -198,6 +199,8 @@ class RuntimePaths:
 class UmweltContext:
     self_name: str
     world_url: str
+    # The config file this came from; the umwelt client package is looked for beside it first.
+    config_path: Path | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -969,25 +972,171 @@ def load_umwelt_context(path: Path) -> UmweltContext | None:
     world_url = str(data.get("world_url") or "").strip().rstrip("/")
     if not self_name or not world_url:
         return None
-    return UmweltContext(self_name=self_name, world_url=world_url)
+    return UmweltContext(self_name=self_name, world_url=world_url, config_path=path)
+
+
+# The world client side of the umwelt plugin (#5571). WorldClient is rebuilt every cycle,
+# so everything that must outlive a cycle is kept here, for the life of the process.
+_AUTH_RETRY_DELAYS_S = (5.0, 15.0, 45.0, 120.0, 300.0)
+_SESSIONS: dict[tuple[str, str], Any] = {}  # (world_url, self_name) -> client_auth.AgentSession
+_AUTH_BACKOFF: dict[tuple[str, str], tuple[int, float, "WorldAuthUnavailable"]] = {}  # (streak, not before, failure)
+_REFUSED_PLACES: dict[tuple[str | None, str, str], int] = {}  # -> last HTTP status
+_LOGGED_ONCE: set[str] = set()
+
+
+class WorldAuthUnavailable(RuntimeError):
+    """Authentication is unavailable, so nothing is sent. The text names the failure
+    class only: the original message can hold a key path or other values."""
+
+    def __init__(self, failure_class: str, *, log_once: bool) -> None:
+        super().__init__(f"authentication unavailable ({failure_class})")
+        self.log_once = log_once  # True: one log line per outage, not one per cycle
+        self.already_logged = False
+
+
+class EveryPlaceRefused(RuntimeError):
+    """No place of the sweep could be read. The status shows it on every cycle;
+    the log already has one line per place."""
+
+    already_logged = True
+
+
+def _log_once(logger: Logger | None, key: str, message: str) -> None:
+    if key in _LOGGED_ONCE:
+        return
+    _LOGGED_ONCE.add(key)
+    if logger is not None:
+        logger.log(message)
+    else:
+        print(f"codex-umwelt-wake: {message}", file=sys.stderr, flush=True)
+
+
+def _umwelt_package_root(config_path: Path) -> Path | None:
+    for base in (config_path.parent, Path.home() / ".umwelt"):
+        root = base / "marketplace" / "plugins" / "umwelt"
+        if (root / "umwelt" / "client_auth.py").is_file() and (root / "umwelt" / "engine_api.py").is_file():
+            return root
+    return None
+
+
+def _import_umwelt(name: str, config_path: Path) -> tuple[Any, str | None]:
+    """(module, None), or (None, failure class name). A failed import is tried again next call."""
+    try:
+        root = _umwelt_package_root(config_path)
+        if root is None:
+            return None, "ModuleNotFoundError"
+        if str(root) not in sys.path:
+            sys.path.append(str(root))  # never insert: its `tools` must not shadow engram's
+        return importlib.import_module(f"umwelt.{name}"), None
+    except (Exception, SystemExit) as exc:  # a broken install must not end the watcher
+        return None, type(exc).__name__
+
+
+def _identity_key_present() -> bool:
+    """The test client_auth._key_path makes, for when client_auth cannot be imported."""
+    env = os.environ.get("UMWELT_IDENTITY_KEY", "").strip()
+    return os.path.exists(env or os.path.expanduser("~/.umwelt/identity_key"))
+
+
+def _auth_failed(key: tuple[str, str], failure_class: str, *, log_once: bool = False) -> WorldAuthUnavailable:
+    """Record a failed attempt and return the failure to raise."""
+    streak, _, previous = _AUTH_BACKOFF.get(key, (0, 0.0, None))
+    failure = WorldAuthUnavailable(failure_class, log_once=log_once)
+    if log_once and previous is not None and previous.log_once:
+        failure.already_logged = previous.already_logged
+    delay = _AUTH_RETRY_DELAYS_S[min(streak, len(_AUTH_RETRY_DELAYS_S) - 1)]
+    _AUTH_BACKOFF[key] = (streak + 1, time.monotonic() + delay, failure)
+    return failure
+
+
+def _auth_headers(client_auth: Any, key: tuple[str, str], session: Any) -> dict[str, str]:
+    try:
+        headers = client_auth.get_auth_header(key[0], key[1], session)
+        if any("\r" in value or "\n" in value for value in headers.values()):
+            # http.client would quote the whole value, token included, in its error.
+            session.invalidate()
+            raise ValueError("unusable header value")
+    except Exception as exc:
+        reason = getattr(getattr(exc, "reason", None), "name", None)
+        raise _auth_failed(key, reason or type(exc).__name__) from None
+    return headers  # the delay is reset by an accepted read, not by a login alone
 
 
 class WorldClient:
-    def __init__(self, context: UmweltContext):
+    def __init__(self, context: UmweltContext, logger: Logger | None = None):
         self.context = context
+        self.logger = logger
+
+    def _client_modules(self, key: tuple[str, str]) -> tuple[Any, Any]:
+        """(engine_api, client_auth), either of them None. Raises when nothing may be sent."""
+        config_path = self.context.config_path or DEFAULT_UMWELT_CONFIG
+        backoff = _AUTH_BACKOFF.get(key)
+        if backoff is not None and time.monotonic() < backoff[1]:
+            raise backoff[2].with_traceback(None)
+        engine_api, engine_failure = _import_umwelt("engine_api", config_path)
+        client_auth, auth_failure = _import_umwelt("client_auth", config_path)
+        if client_auth is None:
+            if _identity_key_present():
+                raise _auth_failed(key, auth_failure, log_once=True)
+            _AUTH_BACKOFF.pop(key, None)
+        if _umwelt_package_root(config_path) is None:
+            _log_once(self.logger, "package", "umwelt client package not found; "
+                      "requests go out without the engine and auth headers")
+        else:
+            if engine_api is None:
+                _log_once(self.logger, "engine_api", f"umwelt engine_api cannot be imported "
+                          f"({engine_failure}); requests go out without the engine header")
+            if client_auth is None:
+                _log_once(self.logger, "client_auth", f"umwelt client_auth cannot be imported "
+                          f"({auth_failure}); requests go out without authentication")
+        return engine_api, client_auth
 
     def _request(self, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         url = self.context.world_url + path
-        if payload is None:
-            req = urllib.request.Request(url)
-        else:
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-            )
-        with urllib.request.urlopen(req, timeout=10) as response:
-            data = json.load(response)
+        key = (self.context.world_url, self.context.self_name)
+        engine_api, client_auth = self._client_modules(key)
+        session = None
+        if client_auth is not None:
+            # The same guard as the other clients, before any token is attached.
+            try:
+                client_auth.resolve_world_url(explicit=self.context.world_url)
+            except client_auth.WorldUrlError as exc:
+                raise RuntimeError(f"world URL refused ({type(exc).__name__})") from None
+            session = _SESSIONS.get(key)
+            if session is None:
+                session = _SESSIONS[key] = client_auth.AgentSession()
+        data_bytes = None if payload is None else json.dumps(payload).encode("utf-8")
+        for attempt in (0, 1):
+            auth = {} if client_auth is None else _auth_headers(client_auth, key, session)
+            headers = dict(auth)
+            if engine_api is not None:
+                headers.update(engine_api.client_headers())
+            if data_bytes is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(url, data=data_bytes, headers=headers)
+            try:
+                if client_auth is not None:  # follows no redirect: a token stays on this host
+                    opened = client_auth.urlopen_with_cert_fallback(req, 10)
+                else:
+                    opened = urllib.request.urlopen(req, timeout=10)
+                with opened as response:
+                    data = json.load(response)
+                if data_bytes is not None:  # the plain place list does not prove the token
+                    _AUTH_BACKOFF.pop(key, None)
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code != 401 or not auth:
+                    line = engine_api.mismatch_line_from_http_error(exc) if engine_api is not None else None
+                    if line:
+                        _log_once(self.logger, "engine_mismatch", " ".join(line.split())[:400]
+                                  + " (after an umwelt upgrade, restart this bridge)")
+                    raise
+                if attempt == 0:
+                    session.invalidate()
+                    continue
+                # A fresh token was rejected too. The world judges the token, not the place, so
+                # this is a failed login: it ends the poll, and the next login waits.
+                raise _auth_failed(key, "TokenRejected, HTTP 401") from None
         if not isinstance(data, dict):
             raise RuntimeError(f"unexpected Umwelt payload shape from {path}")
         return data
@@ -1082,6 +1231,23 @@ def crossing_is_after_place_cursor(crossing: dict[str, Any], place_cursor: Any) 
         ) from exc
 
 
+def _read_place(world: WorldClient, place_id: str, since: int | str | None, logger: Logger) -> dict[str, Any] | None:
+    """One place of the sweep. None when the world answered with an HTTP error: the
+    place is skipped. Logged once per change. A rejected token is not an answer
+    about the place: it ends the poll as WorldAuthUnavailable."""
+    key = (getattr(world.context, "world_url", None), world.context.self_name, place_id)
+    try:
+        response = world.crossings(place_id, since)
+    except urllib.error.HTTPError as exc:
+        if _REFUSED_PLACES.get(key) != exc.code:
+            _REFUSED_PLACES[key] = exc.code
+            logger.log(f"umwelt place {bounded_meta(place_id)} refused (HTTP {exc.code}); skipping it")
+        return None
+    if _REFUSED_PLACES.pop(key, None) is not None:
+        logger.log(f"umwelt place {bounded_meta(place_id)} reads again")
+    return response
+
+
 def poll_umwelt_places(world: WorldClient, state: dict[str, Any], logger: Logger) -> str:
     """Run the pre-agent-stream poller as a one-cycle compatibility fallback.
 
@@ -1093,14 +1259,23 @@ def poll_umwelt_places(world: WorldClient, state: dict[str, Any], logger: Logger
     agent_cursor_present = _AGENT_CURSOR_KEY in cursors
     agent_cursor = cursors.get(_AGENT_CURSOR_KEY)
     if not state.get("seeded"):
+        seeded = 0
         for place_id in places:
-            resp = world.crossings(place_id)
+            resp = _read_place(world, place_id, None, logger)
+            if resp is None:
+                continue
             cursors[place_id] = resp.get("to_position")
+            seeded += 1
+        if places and not seeded:
+            # No place gave a position: seed again next cycle. Marked as seeded without any
+            # cursor, a later agent-wide read would start at the origin and replay old crossings.
+            raise EveryPlaceRefused("every place refused the read")
         state["seeded"] = True
         state["umwelt_coverage"] = "per-place-fallback"
-        logger.log(f"armed for {world.context.self_name}: seeded {len(places)} places")
+        logger.log(f"armed for {world.context.self_name}: seeded {seeded} places")
         return "seeded"
 
+    read = 0
     for place_id in places:
         place_cursor_present = place_id in cursors
         effective_since = newer_cursor(agent_cursor, cursors.get(place_id))
@@ -1109,11 +1284,19 @@ def poll_umwelt_places(world: WorldClient, state: dict[str, Any], logger: Logger
         # real position, a missing place cursor must NOT become a new seed: it
         # could otherwise swallow crossings newer than that agent-wide point.
         if not place_cursor_present and (not agent_cursor_present or effective_since is None):
-            resp = world.crossings(place_id)
-            cursors[place_id] = resp.get("to_position")
+            resp = _read_place(world, place_id, None, logger)
+            if resp is not None:
+                cursors[place_id] = resp.get("to_position")
+                read += 1
             continue
 
-        resp = world.crossings(place_id, effective_since)
+        resp = _read_place(world, place_id, effective_since, logger)
+        if resp is None:
+            # Everything up to effective_since was handled already. Keeping an older place
+            # cursor would deliver it again when the agent-wide stream is back.
+            cursors[place_id] = effective_since
+            continue
+        read += 1
         for crossing in resp.get("crossings", []) or []:
             if not isinstance(crossing, dict):
                 continue
@@ -1123,6 +1306,8 @@ def poll_umwelt_places(world: WorldClient, state: dict[str, Any], logger: Logger
         if "to_position" in resp:
             cursors[place_id] = resp.get("to_position")
     state["umwelt_coverage"] = "per-place-fallback"
+    if places and not read:
+        raise EveryPlaceRefused("every place refused the read")
     return "polled"
 
 
@@ -2648,10 +2833,13 @@ def run_cycle(
             )
         if context is not None:
             try:
-                poll_umwelt(WorldClient(context), state, logger)
+                poll_umwelt(WorldClient(context, logger), state, logger)
             except Exception as exc:
                 umwelt_detail = f"poll failed: {exc}"
-                logger.log(f"umwelt poll failed: {exc}")
+                if not getattr(exc, "already_logged", False):
+                    logger.log(f"umwelt poll failed: {exc}")
+                if getattr(exc, "log_once", False):
+                    exc.already_logged = True
         write_state(paths, state)
         result = attempt_delivery(
             state,
