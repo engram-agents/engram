@@ -4,6 +4,7 @@ import json
 import os
 import resource
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -307,6 +308,27 @@ def test_a_stamp_that_was_not_written_is_said_and_not_the_entry(seat):
     seat.wake("unreadable")
     (seat.home / "state").write_text("in the way")
     assert seat.fire("Stop").startswith("ENGRAM seat stamp: not written")
+
+
+def test_the_entry_is_said_also_in_a_session_that_was_told_of_a_failed_write(seat):
+    seat.wake("unreadable")
+    (seat.home / "state").write_text("in the way")
+    assert seat.fire("Stop").startswith("ENGRAM seat stamp: not written")
+    (seat.home / "state").unlink()
+    assert seat.fire("Stop") == UNREADABLE
+
+
+@pytest.mark.skipif(not hasattr(os, "setxattr"), reason="Linux access ACLs")
+def test_a_stamp_that_an_acl_opens_to_another_user_is_not_believed(seat):
+    seat.fire("Stop")
+    everyone = 0xffffffff
+    entries = [(0x01, 6, everyone), (0x02, 4, 65534), (0x04, 0, everyone), (0x10, 4, everyone), (0x20, 0, everyone)]
+    acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+    try:
+        os.setxattr(seat.file, "system.posix_acl_access", acl)
+    except OSError as exc:
+        pytest.skip(f"no ACL on this file system: {exc}")
+    assert stamp.status(seat.home, time.time()) == (True, "the file is not owner-only")
 
 
 # -- an input or a disk that does not work
