@@ -602,6 +602,9 @@ BAD_FORMS = [
     ("fingerprint_lost", lambda f: f.pop("context_fingerprint")),
     ("key_added", lambda f: f.update(description=None)),
     ("scalar_added", lambda f: f.update(SENTINEL="SENTINEL")),
+    ("undeclared_key", lambda f: f.update(a_key_no_reply_has="SENTINEL")),
+    ("echo_given_keys", lambda f: f.update(context_fingerprint={"a_key_no_reply_has": "SENTINEL"})),
+    ("failure_null", lambda f: f.update(embedding_failure=None)),
 ]
 
 
@@ -628,6 +631,23 @@ def test_a_replay_of_a_damaged_row_is_refused_in_words(env, change):
     assert replay["status"] == "rejected" and replay["reason"] == "committed_reply_unbuildable", replay
     assert replay["commit"] == "committed" and "SENTINEL" not in json.dumps(replay), replay
     assert len(fl_nodes(env)) == 1 and store_rows(env.home) == after
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("change", [lambda f: f.update(a_key_no_reply_has="SENTINEL"),
+                                    lambda f: f.pop("revive_result"),
+                                    lambda f: f.pop("status")],
+                         ids=["undeclared_key", "lost_key", "lost_status"])
+def test_a_replay_of_a_damaged_failure_block_is_refused_in_words(env, change):
+    """Wrong build: only the top level of the stored form checked."""
+    env.arm()
+    payload, block = fl_full(env.ids), failure_block()
+    with env.owner() as o:
+        assert reply_of(fl_send(env, o, payload, "cell-failure", block=block))["status"] == "created"
+        _rewrite_form(env, lambda form: change(form["embedding_failure"]))
+        replay = fl_send(env, o, payload, "cell-failure", block=block)
+    assert replay["status"] == "rejected" and replay["reason"] == "committed_reply_unbuildable", replay
+    assert "SENTINEL" not in json.dumps(replay), replay
 
 
 @requires_linux_owner

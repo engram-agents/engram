@@ -2109,6 +2109,47 @@ def _create_embedding_block(tool: str, payload_json: str) -> tuple:
     return block, None
 
 
+def _feeling_server_facts(payload_json: str, taken: dict) -> tuple:
+    """(params to add now, None), or ({}, the client's `late_params`): the `server_facts` block of a feeling report,
+    what only this process knows. The fingerprint is read here, before the connect (no git process runs while the
+    connection is open). The callable runs once the connection is open: it takes the nudge marker and notes in
+    `taken` the marker's bytes and the block, so a resend sends the same one and a definite refusal can put the
+    marker back."""
+    params, _ = _parse_payload(payload_json)
+    if _tool_writes.new_node_fields("engram_report_feeling", params or {}) is None:
+        # the body refuses this call: no marker is taken and no git is read
+        return {"server_facts": {"nudge_source": "voluntary",
+                                 **dict.fromkeys(_tasks_mod._FINGERPRINT_KEYS)}}, None
+    fingerprint = _tasks_mod._capture_feeling_context()
+
+    def take() -> dict:
+        source, taken["raw"] = core._take_feeling_nudge()
+        taken["params"] = {"server_facts": {"nudge_source": source or "voluntary", **fingerprint}}
+        return taken["params"]
+
+    return {}, take
+
+
+def _tool_write_outcome(answer, resent: bool) -> str:
+    """"written", "not_written" or "unknown" for the answer to a tool write, from the client's result objects, never
+    from a reply's text. After a resend nothing is definitely "not written": the first send may have committed."""
+    import engramd_client as ec
+
+    if isinstance(answer, ec.Ok):
+        result = answer.result
+        if not (isinstance(result, dict) and isinstance(result.get("reply"), str) and "verdict" in result):
+            return "unknown"
+        if result["verdict"] is not None:
+            return "written"
+        return "unknown" if resent else "not_written"  # the body's own refusal
+    if isinstance(answer, ec.Rejected):
+        if answer.commit in ("committed", "committed_unverified"):
+            return "written"
+        if answer.commit is None and not resent and answer.reason != "internal_error":
+            return "not_written"
+    return "unknown"
+
+
 def _tool_write_unavailable(tool: str, reason: str, detail: str, agent_steps, human_steps, socket_path: str = "",
                             resent: bool = False) -> str:
     """The `unavailable` reply: the owner could not be reached or did not answer in time. `resent`: the call went out
@@ -2239,6 +2280,7 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
             ["This is an install problem: reinstall the plugin and report the Detail line."],
         ))
     sent = resent = False
+    taken: dict = {}  # what a `late_params` callable took
     try:
         sock = ec.socket_path_for_home(Path(core.DATA_DIR))
         answer = ec.read("ping", {}, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
@@ -2259,12 +2301,18 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
                     "owner_store_mismatch")
             request_id = str(_uuid.uuid4())
             params = {"payload_json": payload_json, "request_id": request_id}
+            late: dict = {}  # the `late_params` keyword, for a tool that has one
             if tool in _ledger.VECTOR_WRITE_OPS:
                 if block is not None:
                     params["embedding"] = block
                 else:
                     try:
                         params["embedding"], refusal = _create_embedding_block(tool, payload_json)
+                        if tool in _ledger.FACT_WRITE_OPS and refusal is None:
+                            now, take = _feeling_server_facts(payload_json, taken)
+                            params.update(now)
+                            if take is not None:
+                                late = {"late_params": take}
                     except Exception as exc:  # nothing has been sent yet
                         return _done(outcome, "refused", _tool_write_rejected(
                             tool, "vector_not_prepared",
@@ -2274,8 +2322,12 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
                     if refusal is not None:
                         return _done(outcome, "refused", refusal, "invalid_vector")
             sent = True
-            answer = ec.write(tool, params, request_id=request_id, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
-            if isinstance(answer, ec.Unavailable) and answer.reason in ("timeout", "protocol"):
+            answer = ec.write(tool, params, request_id=request_id, timeout=TOOL_READ_OWNER_TIMEOUT_S,
+                              socket_path=sock, **late)
+            params = {**params, **taken.get("params", {})}
+            # A callable that never ran means nothing was sent: there is no block to send again and nothing to learn.
+            if (isinstance(answer, ec.Unavailable) and answer.reason in ("timeout", "protocol")
+                    and (not late or "params" in taken)):
                 resent = True
                 answer = ec.write(tool, params, request_id=request_id, timeout=TOOL_READ_OWNER_TIMEOUT_S,
                                   socket_path=sock)
@@ -2285,6 +2337,8 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
             ["Do not retry in a loop: the client raised rather than reporting the owner down."],
             ["This is a client-side bug: report the Detail line."],
         ))
+    if taken.get("raw") is not None and _tool_write_outcome(answer, resent) == "not_written":
+        core._put_back_feeling_nudge(taken["raw"])
     if isinstance(answer, ec.Ok):
         if acks is not None:
             acks.append((answer.result, resent))
@@ -7327,10 +7381,7 @@ def engram_update_task(payload_json: str) -> str:
 
 
 # Set of legitimate field names for the engram_report_feeling payload.
-_REPORT_FEELING_FIELDS = frozenset({
-    "reported_state", "trigger", "categorical_tag",
-    "intensity_hint", "context_ids",
-})
+_REPORT_FEELING_FIELDS = _tool_writes._REPORT_FEELING_FIELDS
 
 
 # DESIGN INTENT — engram_report_feeling
@@ -7406,6 +7457,9 @@ def engram_report_feeling(payload_json: str) -> str:
             "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
                      f"Allowed: {sorted(_REPORT_FEELING_FIELDS)}"
         })
+
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_report_feeling", payload_json)
 
     return _attach_walguard_banner(_report_feeling_impl(**params))
 

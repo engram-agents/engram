@@ -79,9 +79,12 @@ with an `-alpha` suffix during the alpha phase.
   `engram_goal_tension` its tension, `engram_add_conjecture` its conjecture, `engram_contradict` its contradiction,
   `engram_add_axiom` its axiom, `engram_add_definition` its definition, `engram_add_goal` its goal,
   `engram_derive` its derivation, `engram_add_trust_signal` its trust signal, `engram_add_person` its person,
-  `engram_add_cornerstone` its cornerstone and `engram_add_task` its task (with the parent task's scope) inside the
-  engramd owner, each in one transaction, recorded in the owner's write ledger (twelve tools of unit S-4.3 of #2652;
-  the other node-creating tools are not moved yet). A refused `engram_derive` starts its unblock run from the server,
+  `engram_add_cornerstone` its cornerstone, `engram_add_task` its task (with the parent task's scope) and
+  `engram_report_feeling` its feeling report inside the engramd owner, each in one transaction, recorded in the
+  owner's write ledger (thirteen tools of unit S-4.3 of #2652; the other node-creating tools are not moved yet). For
+  a feeling report the server reads the session, the operating-file commits and the nudge marker, and the owner
+  checks the form of those values, not their truth. The marker is taken only once the owner is reached, and put back
+  when the report was definitely not written. A refused `engram_derive` starts its unblock run from the server,
   as before. The server computes the vector before the call and the owner
   refuses one that is not of the node's text or not of the store's current embedding model; both refuse a vector
   with no cosine distance (all zero, or a norm beyond float32); only an embedding model

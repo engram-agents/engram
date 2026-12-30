@@ -2818,6 +2818,7 @@ TOOL_WRITE_ALLOWS = {
     "engram_add_task": _NEW_NODE + _NODE_METADATA,  # the parent's metadata gets its scope
     "engram_goal_tension": _NEW_NODE_NO_REWARD,
     "engram_add_trust_signal": _NEW_NODE_NO_REWARD,
+    "engram_report_feeling": _NEW_NODE_NO_REWARD,
     "engram_focus": _FOCUS + _RESTAMP,
     "engram_unfocus": _FOCUS,
     "engram_focus_save": _SAVE_SET + _SET_ACTIVE,
@@ -3009,6 +3010,11 @@ def _create_write_param_refusal(tool: str, params) -> "dict | None":
             "{vector, text_sha256, epoch}, {failure} or {skipped: true})",
             "put the MCP server and the owner on the same build")
     return _fill_request_id_refusal(params["request_id"])
+
+
+def _server_facts_refusal(tool: str, detail: str) -> dict:
+    """The refusal of a tool write for its `server_facts`. `detail` names the tool; nothing sent is echoed."""
+    return _df_rejection("invalid_server_facts", detail, "put the MCP server and the owner on the same build")
 
 
 class _UseRewardGuard:
@@ -7197,12 +7203,20 @@ class EngramdOwner:
         """One of `lg.TOOL_WRITE_OPS` or `lg.FOCUS_WRITE_OPS` (kind `write`): run the tool's own body in ONE transaction, record it in the
         write ledger, commit; then, outside the write lock's transaction, run what the body deferred and build the
         reply. Wire: params exactly {payload_json, request_id}, and for a tool with a vector block
-        (`lg.VECTOR_WRITE_OPS`) also `embedding`, the vector block the server computed. The ack's `result.reply` is the tool's reply
+        (`lg.VECTOR_WRITE_OPS`) also `embedding`, the vector block the server computed, and for a tool of
+        `lg.FACT_WRITE_OPS` also `server_facts`, checked for type, length and vocabulary, NOT truth (nothing
+        security-relevant may gate on it). The ack's `result.reply` is the tool's reply
         string; `result.banner` says whether the server attaches its degraded-store banner to it.
 
         Only a call that changed at least one row is committed and recorded: a refusal or an "already there"
         answer is rolled back, leaves no row, and is answered with the body's own reply."""
         has_vector = tool in lg.VECTOR_WRITE_OPS
+        has_facts, facts = tool in lg.FACT_WRITE_OPS, None
+        if isinstance(params, dict) and ("server_facts" in params) != has_facts:
+            return _server_facts_refusal(tool, f"{tool} {'needs' if has_facts else 'takes no'} server_facts")
+        if has_facts and isinstance(params, dict):
+            params = dict(params)
+            facts = params.pop("server_facts")
         refusal = (_create_write_param_refusal if has_vector else _tool_write_param_refusal)(tool, params)
         if refusal is not None:
             return refusal
@@ -7210,7 +7224,6 @@ class EngramdOwner:
         # The vector block is left out of the digest: it follows from the payload, and a retry that embeds
         # again may differ in a bit.
         block = params["embedding"] if has_vector else None
-        entry = lg.Entry(tool, request_id, lg.params_digest({"payload_json": text}))
         try:
             tw = _engram_tool_writes(self.engram_home)
         except Exception as exc:  # noqa: BLE001 -- named, never a half-run
@@ -7219,6 +7232,11 @@ class EngramdOwner:
                 "tool_write_runtime_unavailable", "the owner could not import the tool's body",
                 "the owner's runtime is incomplete (engram_tool_writes.py and the family modules must sit beside "
                 "engramd_owner.py); reinstall the plugin and restart the owner")
+        if has_facts and not tw.server_facts_ok(facts):
+            return _server_facts_refusal(tool, f"the server_facts block of {tool} is not the closed block of it")
+        # The facts are stored with the node, so they are part of what a request id stands for.
+        entry = lg.Entry(tool, request_id, lg.params_digest(
+            {"payload_json": text, **({"server_facts": facts} if has_facts else {})}))
 
         def reused() -> dict:
             return _df_rejection(
@@ -7234,15 +7252,15 @@ class EngramdOwner:
         answer = self._owner_write(
             tool, deadline,
             lambda: _UseRewardGuard(allows=_tool_write_allows(tool), records=True),
-            lambda conn, guard: self._tool_write_execute(conn, guard, tw, entry, text, block),
+            lambda conn, guard: self._tool_write_execute(conn, guard, tw, entry, text, block, facts),
             intercept=replay_check,
             busy_remedy="retry with the SAME request_id (nothing was written, so the retry runs fresh)")
-        return self._tool_write_finish(tw, entry, text, answer, deadline, block)
+        return self._tool_write_finish(tw, entry, text, answer, deadline, block, facts)
 
     def _tool_write_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", tw, entry, text: str,
-                            block: "dict | None" = None) -> dict:
+                            block: "dict | None" = None, facts: "dict | None" = None) -> dict:
         """The transaction of one tool write; runs with the tool's allowlist installed and `_owner_lock` held.
-        `block`: the vector block of a tool in `lg.VECTOR_WRITE_OPS`."""
+        `block`: the vector block of a tool in `lg.VECTOR_WRITE_OPS`. `facts`: that of `lg.FACT_WRITE_OPS`."""
         tool = entry.method
         core = tw.core
         finished = []
@@ -7294,7 +7312,8 @@ class EngramdOwner:
                 savepoints = (SUMMARIES_SAVEPOINT,) if tool == lg.SUMMARIES_WRITE_OP else (USE_REWARD_SAVEPOINT,)
                 lent = core.LentConnection.for_write(conn, savepoints=savepoints, row_factory=sqlite3.Row)
                 with core.lend_connection(lambda: lent), core.owner_write() as post, core.prepared_embedding(block):
-                    raw = tw.run_body(tool, text, finish)
+                    raw = tw.run_body(tool, text, finish,
+                                      **({"server_facts": facts} if facts is not None else {}))
                 if guard.denials:
                     _write_abort(conn, guard, tool)
                     return _write_denied(guard, "tool body")
@@ -7323,6 +7342,7 @@ class EngramdOwner:
                 ids = tw.mentioned_ids(json.loads(text), reply)
                 if tool in tw.CREATE_WRITES:
                     new_id = reply[tw.CREATED_ID_KEYS[tool]]
+                    tw.check_reply(tool, json.loads(text), reply)
 
                     def snapshot(connection, ids):
                         return tw.create_snapshot(connection, ids, new_id)
@@ -7400,7 +7420,7 @@ class EngramdOwner:
                 self._tool_post_commit_lock.release()
 
     def _tool_write_finish(self, tw, entry, text: str, answer: dict, deadline: "float | None" = None,
-                           block: "dict | None" = None) -> dict:
+                           block: "dict | None" = None, facts: "dict | None" = None) -> dict:
         """After the write (fresh or replayed), outside its transaction: run the deferred post-commit calls, read
         the reply's store-read fields, and render the reply. The server's ack carries no store access of its own.
         Once the write has committed, no answer from here may lose that fact: what raises is logged, and the answer
@@ -7443,7 +7463,7 @@ class EngramdOwner:
                 post_results = (tw.run_post_commit(result["post"], lock_deadline=until) if run
                                 else [tw.skipped_step(call) for call in result["post"]])
                 stored = lg.agent_payload(tw.store_values(conn, tool, form, params))
-                return tw.render(tool, form, params, post_results, stored, block)
+                return tw.render(tool, form, params, post_results, stored, block, facts)
 
             if result["post"]:
                 with self._tool_post_commit_turn(until) as held:

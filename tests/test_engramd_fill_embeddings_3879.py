@@ -334,7 +334,7 @@ def test_the_dimension_constant_is_the_one_the_server_stores():
 
 def test_the_closed_write_set_is_exactly_the_four_ops():
     assert eo.WRITE_METHODS == frozenset({"use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen",
-                                          "cascade_unblock_start", "cascade_unblock_end", "publish_prepared_embeddings", "ensure_setup"}) | TOOL_WRITE_NAMES | FOCUS_WRITE_NAMES | {"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict", "engram_add_axiom", "engram_add_definition", "engram_add_goal", "engram_derive", "engram_add_trust_signal", "engram_add_person", "engram_add_cornerstone", "engram_add_task", "engram_set_recall_summaries"}  # #4421; #4651; S-4.3
+                                          "cascade_unblock_start", "cascade_unblock_end", "publish_prepared_embeddings", "ensure_setup"}) | TOOL_WRITE_NAMES | FOCUS_WRITE_NAMES | {"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict", "engram_add_axiom", "engram_add_definition", "engram_add_goal", "engram_derive", "engram_add_trust_signal", "engram_add_person", "engram_add_cornerstone", "engram_add_task", "engram_report_feeling", "engram_set_recall_summaries"}  # #4421; #4651; S-4.3
 
 
 @requires_linux_owner

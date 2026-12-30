@@ -45,6 +45,57 @@ TASK_IMPORTANCE = {
 _FINGERPRINT_KEYS = ("ctx_claude_md_sha", "ctx_skill_md_sha", "ctx_turn", "ctx_session_id",
                      "ctx_had_prior_summary")
 
+
+def _feeling_claim(state: str) -> str:
+    """The claim of a report of `state`. #1952 PR2 / #1875: no truncation — the claim is the FULL report text. The
+    hedge prefix is a structural honesty guarantee (the feeling-schema ruling of #1875, 2026-08-19: never let a
+    feeling node read as an unhedged truth-claim) and is mechanically applied here; no caller can omit or shorten
+    it."""
+    return f"I reported feeling: {state.strip()}"
+
+
+def _feeling_tag(categorical_tag):
+    """The stored tag of a `categorical_tag` as a caller typed it."""
+    return categorical_tag.strip() if categorical_tag else None
+
+
+def _feeling_intensity(intensity_hint) -> "tuple[Optional[float], Optional[str]]":
+    """(the stored intensity, None), or (None, the refusal reply) for an `intensity_hint` as a caller typed it."""
+    # Coerce intensity_hint if a non-default value came in as a string (some
+    # MCP clients emit numeric fields as strings). Without this, the
+    # `intensity_hint >= 0.0` comparison below raises TypeError on str vs
+    # float instead of a clean validation error. Mirrors the PR #67 fix for
+    # engram_add_conjecture.initial_confidence (same shape).
+    #
+    # Reading-clarification: the `intensity_hint != -1.0` clause only
+    # short-circuits the actual-float-sentinel case (`-1.0`). For string
+    # values it always trips (str != float is True), but those still exit
+    # harmlessly via the range check below (`-1.0 >= 0.0` is False, no
+    # state mutation). The clause is correct but the load-bearing work is
+    # done by the isinstance check.
+    if intensity_hint is not None and intensity_hint != -1.0 and not isinstance(intensity_hint, (int, float)):
+        try:
+            intensity_hint = float(intensity_hint)
+        except (TypeError, ValueError):
+            return None, json.dumps({
+                "error": (
+                    f"intensity_hint must be a number in [0.0, 1.0] or -1.0 "
+                    f"to omit, got {type(intensity_hint).__name__}: "
+                    f"{intensity_hint!r}."
+                )
+            })
+
+    # Validate intensity_hint range. -1.0 = sentinel for "not provided".
+    intensity_value: Optional[float] = None
+    if intensity_hint is not None and intensity_hint >= 0.0:
+        if intensity_hint > 1.0:
+            return None, json.dumps({
+                "error": f"intensity_hint must be in [0.0, 1.0], got {intensity_hint}.",
+            })
+        intensity_value = float(intensity_hint)
+    return intensity_value, None
+
+
 def _capture_feeling_context() -> dict:
     """Capture the operating-context fingerprint for a new feeling report.
 
@@ -692,49 +743,15 @@ def _report_feeling_impl(
     if not trigger or not trigger.strip():
         return json.dumps({"error": "trigger is required and cannot be empty."})
 
-    # Coerce intensity_hint if a non-default value came in as a string (some
-    # MCP clients emit numeric fields as strings). Without this, the
-    # `intensity_hint >= 0.0` comparison below raises TypeError on str vs
-    # float instead of a clean validation error. Mirrors the PR #67 fix for
-    # engram_add_conjecture.initial_confidence (same shape).
-    #
-    # Reading-clarification: the `intensity_hint != -1.0` clause only
-    # short-circuits the actual-float-sentinel case (`-1.0`). For string
-    # values it always trips (str != float is True), but those still exit
-    # harmlessly via the range check below (`-1.0 >= 0.0` is False, no
-    # state mutation). The clause is correct but the load-bearing work is
-    # done by the isinstance check.
-    if intensity_hint is not None and intensity_hint != -1.0 and not isinstance(intensity_hint, (int, float)):
-        try:
-            intensity_hint = float(intensity_hint)
-        except (TypeError, ValueError):
-            return json.dumps({
-                "error": (
-                    f"intensity_hint must be a number in [0.0, 1.0] or -1.0 "
-                    f"to omit, got {type(intensity_hint).__name__}: "
-                    f"{intensity_hint!r}."
-                )
-            })
+    intensity_value, refusal = _feeling_intensity(intensity_hint)
+    if refusal is not None:
+        return refusal
 
-    # Validate intensity_hint range. -1.0 = sentinel for "not provided".
-    intensity_value: Optional[float] = None
-    if intensity_hint is not None and intensity_hint >= 0.0:
-        if intensity_hint > 1.0:
-            return json.dumps({
-                "error": f"intensity_hint must be in [0.0, 1.0], got {intensity_hint}.",
-            })
-        intensity_value = float(intensity_hint)
-
-    tag = categorical_tag.strip() if categorical_tag else None
+    tag = _feeling_tag(categorical_tag)
 
     # Auto-format the claim — schema-level enforcement of "I reported" framing.
-    # #1952 PR2 / #1875: no truncation — claim is the FULL report text. The
-    # hedge prefix below is a structural honesty guarantee (per Lei's
-    # feeling-schema ruling (#1875, 2026-08-19) — never let a feeling node
-    # read as an unhedged truth-claim) and is mechanically applied here; no
-    # caller can omit or shorten it.
     state_clean = reported_state.strip()
-    formatted_claim = f"I reported feeling: {state_clean}"
+    formatted_claim = _feeling_claim(reported_state)
 
     if server_facts is None:
         if core.in_owner_write():
@@ -822,41 +839,43 @@ def _report_feeling_impl(
 
         conn.commit()
 
-        # Durability dual read-back (alpha#2193; supersedes the single
-        # same-connection read of #2074/#1947). Same-conn alone is BLIND to
-        # writer-side displacement; fresh-conn alone FALSE-ALARMS on
-        # reader-side corruption. Disagreement is reported, not guessed.
-        # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
-        if _verdict != core.DURABILITY_DURABLE:
-            _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
-            return json.dumps({
-                "status": (
-                    "durability_indeterminate" if _indeterminate
-                    else "failed_not_durable"
-                ),
-                "feeling_id": node_id,
-                "durability": _durability,
-                "error": (
-                    (
-                        "Write COMMITTED but its durability cannot be "
-                        "confirmed: the writing connection and a fresh "
-                        "connection DISAGREE about whether the row is "
-                        "present, and nothing available here says which "
-                        "view is correct. The node id above may or may not "
-                        "resolve. Do NOT cite it until re-verified, and do "
-                        "NOT retry automatically -- a retry risks a "
-                        "double-write if the row did land. Re-read after a "
-                        "checkpoint, or escalate. See alpha#2193."
-                    ) if _indeterminate else (
-                        "Write did not verify as durable on read-back after "
-                        "commit -- the row is missing or its claim is empty "
-                        "on BOTH the writing connection and a fresh one. Do "
-                        "NOT retry automatically; a retry after a partial "
-                        "commit risks a double-write. See alpha#1947, #2142."
-                    )
-                ),
-            })
+        # The owner's write reads its own commit back (the row is not committed yet here).
+        if not core.in_owner_write():
+            # Durability dual read-back (alpha#2193; supersedes the single
+            # same-connection read of #2074/#1947). Same-conn alone is BLIND to
+            # writer-side displacement; fresh-conn alone FALSE-ALARMS on
+            # reader-side corruption. Disagreement is reported, not guessed.
+            # See core.verify_write_durability.
+            _verdict, _durability = core.verify_write_durability(conn, node_id)
+            if _verdict != core.DURABILITY_DURABLE:
+                _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
+                return json.dumps({
+                    "status": (
+                        "durability_indeterminate" if _indeterminate
+                        else "failed_not_durable"
+                    ),
+                    "feeling_id": node_id,
+                    "durability": _durability,
+                    "error": (
+                        (
+                            "Write COMMITTED but its durability cannot be "
+                            "confirmed: the writing connection and a fresh "
+                            "connection DISAGREE about whether the row is "
+                            "present, and nothing available here says which "
+                            "view is correct. The node id above may or may not "
+                            "resolve. Do NOT cite it until re-verified, and do "
+                            "NOT retry automatically -- a retry risks a "
+                            "double-write if the row did land. Re-read after a "
+                            "checkpoint, or escalate. See alpha#2193."
+                        ) if _indeterminate else (
+                            "Write did not verify as durable on read-back after "
+                            "commit -- the row is missing or its claim is empty "
+                            "on BOTH the writing connection and a fresh one. Do "
+                            "NOT retry automatically; a retry after a partial "
+                            "commit risks a double-write. See alpha#1947, #2142."
+                        )
+                    ),
+                })
 
         _result = {
             "status": "created",
