@@ -186,6 +186,30 @@ def test_a_row_added_by_another_writer_after_the_plan_is_reused_not_duplicated(e
     assert count(env, "evidence") == 1
 
 
+def test_a_row_cited_by_id_is_never_looked_up_by_url_and_never_duplicated(env):
+    """Green because `evidence_new` False writes no evidence row at all: a cited row with no url is not a reason to
+    insert a row for the empty url."""
+    conn = sqlite3.connect(str(env.core.DB_PATH))
+    conn.execute("INSERT INTO nodes (id, type, created_at, source_title, metadata) "
+                 "VALUES ('ev_7001', 'evidence', '2026-01-01T00:00:00+00:00', 'no url', '{}')")
+    conn.commit()
+    conn.close()
+    written = write(env, fields(evidence_new=False, evidence_id="ev_7001", evidence_metadata="{}", evidence_url="",
+                                quote_verified=False))
+    assert written["evidence_id"] == "ev_7001" and written["evidence_created"] is False
+    assert count(env, "evidence") == 1
+
+
+def test_a_row_added_after_the_plan_is_merged_from_its_own_metadata_read_inside_the_write(env):
+    """Green because the metadata of a `evidence_new` row is read after the insert, from the row that is there (a
+    row another writer added): its own evidence_type is a conflict, not overwritten."""
+    ev_id = fx_evidence(env, metadata=json.dumps({"evidence_type": "pdf"}))
+    written = write(env, fields(evidence_new=True, evidence_type="web_page"))
+    assert written["evidence_id"] == ev_id and written["evidence_created"] is False
+    assert written["evidence_type_conflict"] == {"existing": "pdf", "attempted": "web_page"}
+    assert json.loads(metadata_of(env, ev_id)) == {"evidence_type": "pdf"}
+
+
 def test_the_evidence_fields_of_the_row_are_taken_from_the_call_not_looked_up(env):
     """Green because a new row holds the title, domain and date given in `fields`."""
     written = write(env, fields(evidence_title="Another title", evidence_domain="other.example.net"))
@@ -297,6 +321,57 @@ def test_a_row_deleted_since_it_was_read_raises_an_integrity_error_as_before(env
                **({"evidence_type": "web_page"} if wants_metadata else {}))
     with pytest.raises(sqlite3.IntegrityError):
         write(env, f)
+
+
+# --- the refusal's detail, on a connection the owner lent ---------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def lent_transaction(env, blocks):
+    """What the owner does around a body: one open transaction on a real connection, lent through the seam, the set of
+    blocks lent beside it. An exception rolls back, a normal exit commits."""
+    core = env.core
+    real = core._get_db()
+    real.execute("BEGIN IMMEDIATE")
+    lent = core.LentConnection.for_write(real, row_factory=sqlite3.Row)
+    env.arm_readback_recorder(override=lambda nid, field: (core.DURABILITY_DURABLE, {}))
+    try:
+        with core.lend_connection(lambda: lent), core.owner_write(), core.prepared_embeddings(blocks):
+            yield lent
+    except BaseException:
+        real.rollback()
+        raise
+    else:
+        real.commit()
+    finally:
+        real.close()
+
+
+def test_the_detail_of_the_changed_concurrently_refusal_is_one_text_that_names_only_the_evidence_id(env):
+    """Green because the refusal the tool raises on a lent connection carries exactly the text of the refusal, with
+    the id of the changed row and no other text of that row or of the call (the id is the one the CALLER may have
+    given as `evidence_id`)."""
+    ev_id = fx_evidence(env, metadata='{"seen": 1}')
+    real_prepare = env.obs._observation_prepare
+    row_text, call_texts = "a text only the other writer wrote", (CLAIM, QUOTE, INTERP, TITLE, URL)
+
+    def prepare_then_other_writer(**kw):
+        got = real_prepare(**kw)
+        lent.execute("UPDATE nodes SET metadata = ? WHERE id = ?", (json.dumps({"other": row_text}), ev_id))
+        return got
+
+    env.mp.setattr(env.obs, "_observation_prepare", prepare_then_other_writer)
+    blocks = {"observation": env.core.prepare_write_embedding(CLAIM)}
+    with pytest.raises(env.core.ChangedConcurrentlyRefused) as caught:
+        with lent_transaction(env, blocks) as lent:
+            env.obs._add_observation_impl(url=URL, title=TITLE, quoted_text=QUOTE, interpretation=INTERP, claim=CLAIM,
+                                          quote_type="attributed_analysis", evidence_type="web_page")
+    detail = caught.value.detail
+    assert detail == (f"Evidence node '{ev_id}' changed while this call was running (another write got there first). "
+                      "Nothing was changed. Re-read the node and retry.")
+    assert row_text not in detail and not any(text in detail for text in call_texts)
+    assert caught.value.reason == "changed_concurrently"
+    assert count(env, "observation_factual") == 0
 
 
 # --- row 4: the prediction -------------------------------------------------------------------------------------------
@@ -567,6 +642,7 @@ def faulted_write(tmp_path, monkeypatch, target, make_fields, setup=None):
             error = exc
     finally:
         conn.close()  # the caller's rollback: the write itself never commits
+        state["done"] = True  # the reads below are not part of the write
     after = (
         [r["id"] for r in env.query("SELECT id FROM nodes ORDER BY id")],
         [tuple(r) for r in env.query("SELECT source_id, target_id FROM edges")],
@@ -580,8 +656,8 @@ FAMILIES = {
                   lambda env: {"ev": fx_evidence(env)}),
     "predictive_new_event_with_metadata": (lambda env, ctx: predictive(evidence_type="web_page"), None),
 }
-# statements the write runs through `execute`, measured on the write once it exists (pinned in the cut commit)
-WRITE_COUNTS = {"new_url": None, "found_url": None, "predictive_new_event_with_metadata": None}
+# statements the write runs through `execute`, measured on the write after the cut
+WRITE_COUNTS = {"new_url": 26, "found_url": 13, "predictive_new_event_with_metadata": 40}
 
 
 @pytest.mark.parametrize("family", sorted(FAMILIES))
@@ -647,14 +723,15 @@ def test_write_does_not_commit_open_a_store_read_a_file_call_a_model_or_a_url_or
     env.mp.setattr("builtins.open", watched_open)
 
     written = obs._observation_write(conn, f, blocks)
+    after = {**seen, "statements": list(seen["statements"])}  # before this test opens a connection of its own
     verbs = [s.lstrip().split(None, 1)[0].upper().rstrip(";") for s in seen["statements"] if s.strip()]
     assert "COMMIT" not in verbs and "ROLLBACK" not in verbs
     assert conn.in_transaction
     assert count(env, "observation_factual") == 0, "nothing is visible to another connection before the caller commits"
     conn.rollback()
     conn.close()
-    assert seen["get_db"] == 0 and seen["opened"] == [] and seen["model"] == 0 and seen["url"] == 0
-    assert seen["log"] == 0 and seen["emit"] == 0 and seen["config"] == 0
+    assert after["get_db"] == 0 and after["opened"] == [] and after["model"] == 0 and after["url"] == 0
+    assert after["log"] == 0 and after["emit"] == 0 and after["config"] == 0
     assert written["status"] == "created"
     out = capsys.readouterr()
     assert out.out == "" and out.err == ""

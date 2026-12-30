@@ -2,7 +2,7 @@
 
 `arm_fault` counts the statements run through `connection.execute` from the first write statement to the first
 COMMIT, on every connection, and makes the n-th one raise `sqlite3.OperationalError` before it runs. The counts below
-were MEASURED on the body before the cut; a change in the number of statements is a change of the write and must be
+were MEASURED (first on the body before the cut); a change in the number of statements is a change of the write and must be
 looked at, so the count is pinned.
 
 What the code does with a failing statement (measured, kept as it is):
@@ -24,11 +24,13 @@ import observation_recorder_5473 as rec
 from observation_recorder_5473 import P, build_env, fx_evidence, snapshot
 from test_observation_one_transaction_5473 import CLAIM, INTERP, QUOTE, TITLE, URL
 
-# family -> statements counted on a clean run, measured on the body before the cut
+# family -> statements counted on a clean run
 # (batch_second_item: only the statements while item two runs)
 ABSORBED_KINDS = {"UPDATE nodes SET embedding", "SELECT 1 FROM vec_nodes", "INSERT INTO vec_nodes",
                   "INSERT INTO edit_history"}
-MEASURED = {"new_url": 25, "found_url": 12, "predictive_new_event_metadata": 39, "batch_second_item": 12}
+# After the cut each count is one higher than measured on the old body (25, 12, 39, 12): the write step reads the
+# evidence row's source_type in every call, where the old body read it only when there were similar matches.
+MEASURED = {"new_url": 26, "found_url": 13, "predictive_new_event_metadata": 40, "batch_second_item": 13}
 
 
 def kind_of(sql: str) -> str:
