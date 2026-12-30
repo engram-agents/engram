@@ -15,6 +15,7 @@ import atexit
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 
@@ -96,11 +97,11 @@ class TestParserAtomic:
         assert params == ["%hello%"]
 
     def test_contains_case_sensitive_opt_in(self):
-        sql, params = parse_filters({
-            "field": "claim", "op": "contains", "value": "Hello", "case_sensitive": True
-        })
-        assert "LOWER" not in sql
-        assert params == ["%Hello%"]
+        rows = _filter_rows(
+            {"field": "claim", "op": "contains", "value": "Hello", "case_sensitive": True},
+            [("upper", {"claim": "say Hello"}), ("lower", {"claim": "say hello"})],
+        )
+        assert rows == ["upper"]
 
     def test_starts_with_and_ends_with(self):
         # Note: underscore is a LIKE wildcard in SQLite, so the parser escapes
@@ -151,6 +152,139 @@ class TestParserAtomic:
     def test_missing_value_required(self):
         with pytest.raises(FilterError, match="requires a 'value'"):
             parse_filters({"field": "type", "op": "eq"})
+
+
+# ---------------------------------------------------------------------------
+# contains / starts_with / ends_with against a real SQLite table (#5292)
+# ---------------------------------------------------------------------------
+
+_STRING_OPS = ("contains", "starts_with", "ends_with")
+_CASE_FLAGS = (True, False, None)  # None = the key is absent
+
+
+def _filter_rows(cond: dict, rows: list) -> list:
+    """Run a parsed filter on an in-memory table; return matching ids in order."""
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE nodes (id TEXT, claim TEXT, confidence REAL, metadata TEXT)")
+    for node_id, cols in rows:
+        conn.execute(
+            "INSERT INTO nodes VALUES (?, ?, ?, ?)",
+            (node_id, cols.get("claim"), cols.get("confidence"), cols.get("metadata")),
+        )
+    sql, params = parse_filters(cond)
+    found = [r[0] for r in conn.execute(f"SELECT id FROM nodes WHERE {sql} ORDER BY rowid", params)]
+    conn.close()
+    return found
+
+
+def _cond(field: str, op: str, value, case_sensitive=None) -> dict:
+    cond = {"field": field, "op": op, "value": value}
+    if case_sensitive is not None:
+        cond["case_sensitive"] = case_sensitive
+    return cond
+
+
+def _claims(*claims) -> list:
+    return [(str(c), {"claim": c}) for c in claims]
+
+
+class TestStringOpsOnRealTable:
+    @pytest.mark.parametrize("case_sensitive", _CASE_FLAGS)
+    @pytest.mark.parametrize("op,exact,folded", [
+        ("contains", ["Halley", "St Hal"], ["Halley", "halley", "St Hal", "st hal"]),
+        ("starts_with", ["Halley"], ["Halley", "halley"]),
+        ("ends_with", ["St Hal"], ["St Hal", "st hal"]),
+    ])
+    def test_letter_case(self, op, exact, folded, case_sensitive):
+        rows = _claims("Halley", "halley", "St Hal", "st hal", "other")
+        found = _filter_rows(_cond("claim", op, "Hal", case_sensitive), rows)
+        assert found == (exact if case_sensitive else folded)
+
+    @pytest.mark.parametrize("case_sensitive", _CASE_FLAGS)
+    @pytest.mark.parametrize("op", _STRING_OPS)
+    @pytest.mark.parametrize("value,decoy", [
+        ("ob_1", "obX1"),
+        ("50%", "50x"),
+        ("a\\b", "ab"),
+        ("%", "x"),
+        ("_", "x"),
+    ])
+    def test_wildcards_are_literal(self, op, value, decoy, case_sensitive):
+        rows = _claims(value, decoy)
+        assert _filter_rows(_cond("claim", op, value, case_sensitive), rows) == [value]
+
+    @pytest.mark.parametrize("case_sensitive", _CASE_FLAGS)
+    @pytest.mark.parametrize("op", _STRING_OPS)
+    def test_empty_value_matches_every_non_null_row(self, op, case_sensitive):
+        rows = _claims("abc", "", None)
+        cond = _cond("claim", op, "", case_sensitive)
+        assert _filter_rows(cond, rows) == ["abc", ""]
+        # NOT over a NULL column stays unknown, so the NULL row is not returned.
+        assert _filter_rows({"logic": "NOT", "conditions": [cond]}, rows) == []
+
+    @pytest.mark.parametrize("case_sensitive", _CASE_FLAGS)
+    @pytest.mark.parametrize("op", _STRING_OPS)
+    def test_null_column_and_empty_string_column(self, op, case_sensitive):
+        rows = _claims("abc", "", None)
+        cond = _cond("claim", op, "abc", case_sensitive)
+        assert _filter_rows(cond, rows) == ["abc"]
+        assert _filter_rows({"logic": "NOT", "conditions": [cond]}, rows) == [""]
+
+    @pytest.mark.parametrize("case_sensitive", _CASE_FLAGS)
+    @pytest.mark.parametrize("op,value,expected", [
+        ("contains", "5", ["0.5", "5", "15"]),
+        ("starts_with", "0.", ["0.5"]),
+        ("starts_with", "5", ["5"]),
+        ("ends_with", ".0", ["5", "15"]),
+        ("ends_with", ".5", ["0.5"]),
+        ("contains", "", ["0.5", "5", "15"]),
+        ("starts_with", "", ["0.5", "5", "15"]),
+        ("ends_with", "", ["0.5", "5", "15"]),
+    ])
+    def test_number_column(self, op, value, expected, case_sensitive):
+        rows = [(n, {"confidence": float(n)}) for n in ("0.5", "5", "15")]
+        rows.append(("none", {}))
+        assert _filter_rows(_cond("confidence", op, value, case_sensitive), rows) == expected
+
+    @pytest.mark.parametrize("case_sensitive", _CASE_FLAGS)
+    @pytest.mark.parametrize("op,value,expected", [
+        # Neither branch folds non-ASCII letters: LOWER() and LIKE are ASCII only.
+        ("contains", "\u00e9", ["\u00e9clair", "caf\u00e9"]),
+        ("contains", "\u00c9", ["\u00c9clair"]),
+        ("starts_with", "\u00e9cl", ["\u00e9clair"]),
+        ("ends_with", "f\u00e9", ["caf\u00e9"]),
+    ])
+    def test_non_ascii_value(self, op, value, expected, case_sensitive):
+        rows = _claims("\u00c9clair", "\u00e9clair", "caf\u00e9")
+        assert _filter_rows(_cond("claim", op, value, case_sensitive), rows) == expected
+
+    @pytest.mark.parametrize("case_sensitive", _CASE_FLAGS)
+    @pytest.mark.parametrize("op,exact,folded", [
+        ("contains", ["upper", "tail"], ["upper", "lower", "tail", "tail_lower"]),
+        ("starts_with", ["upper"], ["upper", "lower"]),
+        ("ends_with", ["tail"], ["tail", "tail_lower"]),
+    ])
+    def test_metadata_key_field(self, op, exact, folded, case_sensitive):
+        rows = [
+            ("upper", {"metadata": json.dumps({"who": "Halley"})}),
+            ("lower", {"metadata": json.dumps({"who": "halley"})}),
+            ("tail", {"metadata": json.dumps({"who": "St Hal"})}),
+            ("tail_lower", {"metadata": json.dumps({"who": "st hal"})}),
+            ("nokey", {"metadata": json.dumps({"other": "Hal"})}),
+            ("broken", {"metadata": "{Hal"}),
+            ("none", {}),
+        ]
+        found = _filter_rows(_cond("metadata.who", op, "Hal", case_sensitive), rows)
+        assert found == (exact if case_sensitive else folded)
+
+    @pytest.mark.parametrize("case_sensitive", _CASE_FLAGS)
+    @pytest.mark.parametrize("op", _STRING_OPS)
+    def test_metadata_key_field_empty_value(self, op, case_sensitive):
+        rows = [
+            ("has", {"metadata": json.dumps({"who": "Halley"})}),
+            ("nokey", {"metadata": json.dumps({"other": "Hal"})}),
+        ]
+        assert _filter_rows(_cond("metadata.who", op, "", case_sensitive), rows) == ["has"]
 
 
 class TestParserCompound:
