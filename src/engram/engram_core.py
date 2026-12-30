@@ -4346,40 +4346,216 @@ def _edge_is_current(conn: sqlite3.Connection, source_id, target_id) -> bool:
     return _is_live_node(conn, source_id) and _is_live_node(conn, target_id)
 
 
-def _best_resolver_for(conn: sqlite3.Connection, target_id: str):
-    """Return the argmax-confidence current, non-retracted resolver for target_id.
+# ---------------------------------------------------------------------------
+# The resolution rule (#1824, #5562): ONE function decides a target's status and
+# resolved_by. `_recompute_resolution_target` below is the only code that does;
+# `_resolve_impl`, retract, supersede, the start-up reconciler and
+# `_backfill_resolved_by` all go through it.
+#
+# What an edge carries (edges.metadata of a `resolves` edge, merged key by key,
+# never overwritten; other writers use the column too):
+#   question                 coverage: "full" | "partial"; stated_at
+#   conjecture, prediction   outcome: the prediction_outcome of the call; stated_at
+#   contradiction, goal_tension  nothing (confidence rule, as before)
+# ---------------------------------------------------------------------------
 
-    Queries the resolves edge set and returns a sqlite3.Row with columns
-    (id, confidence) for the highest-confidence qualifying resolver, or None
-    if no such resolver exists. Shared helper used by:
-      - _resolve_impl normal path (engram_revision.py)
-      - _resolve_impl no_op self-heal (engram_revision.py)
-      - _backfill_resolved_by (below)
+COVERAGE_VALUES = ("full", "partial")
+PREDICTION_OUTCOMES = frozenset({"confirmed", "partially_confirmed", "refuted", "partially_refuted"})
+CONJECTURE_OUTCOMES = frozenset({"supported", "refuted", "inconclusive"})
+_OUTCOMES_BY_TYPE = {"prediction": PREDICTION_OUTCOMES, "conjecture": CONJECTURE_OUTCOMES}
 
-    Does NOT commit. Caller manages the transaction.
-    """
-    return conn.execute(
-        """SELECT n.id, n.confidence FROM edges e
-           JOIN nodes n ON e.source_id = n.id
-           WHERE e.target_id = ? AND e.relation = 'resolves'
-           AND """ + _LIVE_NODE_PREDICATE.format(a="n") + """
-           ORDER BY n.confidence DESC LIMIT 1""",
+
+def _instant(value):
+    """A time stamp as an aware UTC-comparable datetime, or None when it is not one.
+
+    Stamps in the store differ in form (``Z`` or ``+00:00``, with or without
+    fractions), so two of them are compared as instants, never as text. A
+    stamp with no zone is read as UTC (``_now`` always writes one)."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text[-1] in "Zz":
+        text = text[:-1] + "+00:00"
+    try:
+        t = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _edge_metadata_for_write(raw) -> "tuple[dict, Optional[str]]":
+    """An edge's metadata text as a dict to merge into, or a refusal text.
+
+    None or an empty string is no metadata ({}); a JSON object is returned as
+    parsed; anything else (invalid JSON, or JSON that is not an object) is
+    refused: the caller writes NOTHING and names the error. Never overwritten,
+    so a key another writer put there survives the merge."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}, None
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError, RecursionError):
+            parsed = None
+        else:
+            if isinstance(parsed, dict):
+                return parsed, None
+    return {}, ("the stored edge metadata is not a JSON object (type "
+                f"{type(raw).__name__}, length {len(raw) if hasattr(raw, '__len__') else 0}); nothing was written "
+                "so that no key another writer stored is lost. Repair that edge's metadata first")
+
+
+def _live_resolver_edges(conn: sqlite3.Connection, target_id: str) -> list:
+    """The `resolves` edges into target_id whose source is LIVE, oldest edge first.
+
+    Each is a dict: edge_id, resolver (source id), confidence (None kept as
+    None), created_at, meta (the metadata object, {} when absent or not an
+    object: reading is lenient, only a WRITE refuses)."""
+    rows = conn.execute(
+        "SELECT e.id AS edge_id, e.source_id, e.created_at, e.metadata, n.confidence "
+        "FROM edges e JOIN nodes n ON e.source_id = n.id "
+        "WHERE e.target_id = ? AND e.relation = 'resolves' AND "
+        + _LIVE_NODE_PREDICATE.format(a="n") + " ORDER BY e.id",
         (target_id,),
-    ).fetchone()
+    ).fetchall()
+    return [{"edge_id": r["edge_id"], "resolver": r["source_id"], "confidence": r["confidence"],
+             "created_at": r["created_at"], "meta": _metadata_dict(r["metadata"])} for r in rows]
+
+
+def _resolved_history_row(conn: sqlite3.Connection, target_id: str, resolver_id: str):
+    """The latest `resolved` edit_history row of this (target, resolver) pair, as
+    (timestamp, details dict), or None.
+
+    A row belongs to the pair when its ``resolving_node_id`` (rows written since
+    #1824) or, in a row without one, its ``resolved_by`` names the resolver. For
+    the categorical kinds ``resolved_by`` of an old row IS the resolver of the
+    call; for a question it is the winner, so this is never used to find the
+    caller of a question. A row the history backfill made (``backfilled``: its
+    `status` is the target's status at that day, not this call's outcome) is not
+    a record of the call and is skipped."""
+    best = None
+    for r in conn.execute(
+            "SELECT id, timestamp, details FROM edit_history WHERE node_id = ? AND action = 'resolved' "
+            "ORDER BY id", (target_id,)):
+        try:
+            d = json.loads(r["details"] or "{}")
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(d, dict) or d.get("backfilled"):
+            continue
+        if (d.get("resolving_node_id") or d.get("resolved_by")) != resolver_id:
+            continue
+        best = (r["timestamp"], d)
+    return best
+
+
+def _edge_outcome_and_time(conn, target_type: str, target_id: str, edge: dict):
+    """(outcome or None, instant) of one resolver edge of a conjecture or prediction.
+
+    Outcome: metadata ``outcome``, else the ``resolution_status`` of the edge's own
+    `resolved` history row; a value outside the kind's outcome set counts as
+    unknown. Time: metadata ``stated_at``, else the time of that history row,
+    else the edge's ``created_at``; as instants."""
+    valid = _OUTCOMES_BY_TYPE[target_type]
+    hist = None
+    outcome = edge["meta"].get("outcome")
+    stated = _instant(edge["meta"].get("stated_at"))
+    if outcome not in valid or stated is None:
+        hist = _resolved_history_row(conn, target_id, edge["resolver"])
+    if outcome not in valid:
+        outcome = None
+        if hist is not None:
+            cand = hist[1].get("outcome", hist[1].get("resolution_status"))
+            outcome = cand if cand in valid else None
+    when = stated
+    if when is None and hist is not None:
+        when = _instant(hist[0])
+    if when is None:
+        when = _instant(edge["created_at"])
+    return outcome, (when or _EPOCH)
+
+
+def _decide_resolution(conn: sqlite3.Connection, target: dict, threshold: float) -> dict:
+    """What a CURRENT target's status and resolved_by must be, from its LIVE
+    resolvers. Pure read; `_recompute_resolution_target` writes the answer.
+
+    Over the live resolvers (``_LIVE_NODE_PREDICATE``):
+      - none                      -> status 'open', pointer None
+      - question                  -> an edge is FULL when its coverage is 'full' or
+                                     missing. 'resolved' iff a full one has confidence
+                                     (None counts as 0.0) >= threshold, else
+                                     'partially_resolved'. Pointer: a full edge at or above
+                                     the threshold first, then any full edge, then
+                                     confidence; the same on all of these: the edge wired
+                                     FIRST (lowest edge id), so the order never depends on
+                                     the row order.
+      - conjecture, prediction    -> the LATEST edge decides status and pointer together
+                                     (time: see `_edge_outcome_and_time`; the same instant:
+                                     the higher edge id). A latest edge with no known outcome
+                                     keeps the status and leaves the pointer empty
+                                     (``unknown_outcome_resolver`` names it).
+      - contradiction, goal_tension (and any other type) -> as before: the
+                                     highest-confidence resolver (None counts as 0.0), status
+                                     by the threshold.
+    Returns {status, resolved_by, unknown_outcome_resolver, edge_id}."""
+    edges = _live_resolver_edges(conn, target["id"])
+    ttype = target["type"]
+    out = {"status": target["status"], "resolved_by": None,
+           "unknown_outcome_resolver": None, "edge_id": None}
+    if not edges:
+        out["status"] = "open"
+        return out
+    if ttype in _OUTCOMES_BY_TYPE:
+        best = None
+        for e in edges:
+            outcome, when = _edge_outcome_and_time(conn, ttype, target["id"], e)
+            key = (when, e["edge_id"])
+            if best is None or key > best[0]:
+                best = (key, e, outcome)
+        _, e, outcome = best
+        out["edge_id"] = e["edge_id"]
+        if outcome is None:
+            out["unknown_outcome_resolver"] = e["resolver"]
+        else:
+            out["status"], out["resolved_by"] = outcome, e["resolver"]
+        return out
+    if ttype == "question":
+        def conf(e):
+            return e["confidence"] if e["confidence"] is not None else 0.0
+
+        def is_full(e):
+            return e["meta"].get("coverage", "full") == "full"
+
+        def key(e):
+            return (is_full(e) and conf(e) >= threshold, is_full(e), conf(e), -e["edge_id"])
+        best = max(edges, key=key)
+        out["status"] = ("resolved" if any(is_full(e) and conf(e) >= threshold for e in edges)
+                         else "partially_resolved")
+    else:
+        def conf(e):
+            return e["confidence"] if e["confidence"] is not None else 0.0
+        best = max(edges, key=lambda e: (conf(e), -e["edge_id"]))
+        out["status"] = "resolved" if conf(best) >= threshold else "partially_resolved"
+    out["resolved_by"], out["edge_id"] = best["resolver"], best["edge_id"]
+    return out
 
 
 def _backfill_resolved_by(conn: sqlite3.Connection) -> int:
-    """One-time pass: write resolved_by for resolved nodes that are missing it.
+    """Start-up pass: fill resolved_by for resolved nodes that are missing it.
 
-    Targets nodes with resolved_by IS NULL and a resolution status — the
-    pre-#759 state for contradictions and other resolvable types. For each,
-    runs the argmax-confidence resolver lookup via _best_resolver_for and
-    writes resolved_by. Idempotent: only touches rows with NULL resolved_by.
+    Targets nodes with resolved_by IS NULL and a resolution status (the
+    pre-#759 state). A node with no live resolver is left alone (it is another
+    defect's, as before). Every other node goes through
+    ``_recompute_resolution_target``, the one rule, so this pass has no pointer
+    arithmetic of its own: it fills a pointer the rule names, and leaves empty
+    one the rule leaves empty (a conjecture or prediction whose latest live
+    resolver has no known outcome, #5562: filling that by confidence would undo
+    the rule at the next start).
 
-    Applies to all resolvable-status nodes (not just contradictions) for
-    thoroughness. The named defect class is contradictions (pre-#759 gap).
-
-    Returns the count of rows updated. Commits only if rows were updated.
+    Returns the count of nodes changed. Commits only if it changed something.
     """
     RESOLVED_STATUSES = ("resolved", "partially_resolved", "confirmed",
                          "partially_confirmed", "refuted", "partially_refuted",
@@ -4392,26 +4568,20 @@ def _backfill_resolved_by(conn: sqlite3.Connection) -> int:
     ).fetchall()
     if not rows:
         return 0
+    threshold = _config_io.read_config_json(CONFIG_PATH).get(
+        "resolution_confidence_threshold", DEFAULT_RESOLUTION_THRESHOLD)
     updated = 0
     for r in rows:
         node_id = r["id"]
-        best = _best_resolver_for(conn, node_id)
-        if best is None:
-            continue  # no qualifying resolver in edges — skip
-        conn.execute(
-            "UPDATE nodes SET resolved_by = ? WHERE id = ?",
-            (best["id"], node_id),
-        )
-        updated += 1
+        if not _live_resolver_edges(conn, node_id):
+            continue  # no qualifying resolver in edges: skip
+        res = _recompute_resolution_target(
+            conn, node_id, threshold, cause="backfill_resolved_by")
+        if res["action"] != "unchanged":
+            updated += 1
     if updated:
         conn.commit()
     return updated
-
-
-# Types whose resolution status is a categorical outcome (supported / refuted /
-# confirmed ...), not a confidence projection. The recompute never rewrites
-# their status except to reopen them when no live resolver remains.
-_CATEGORICAL_RESOLUTION_TYPES = ("prediction", "conjecture")
 
 
 _SUCCESSOR_WALK_CAP = 50
@@ -4455,26 +4625,36 @@ def _stale_resolver_successors(conn: sqlite3.Connection, target_id: str) -> list
 
 
 def _recompute_resolution_target(conn: sqlite3.Connection, target_id: str,
-                                 threshold: float, cause: str = "") -> dict:
-    """Recompute ONE target's resolution state from its LIVE resolvers (#3586).
+                                 threshold: float, cause: str = "",
+                                 log: bool = True) -> dict:
+    """Recompute ONE target's resolution state from its LIVE resolvers (#3586,
+    #1824, #5562).
 
-    Single source of truth for "what is this target's resolution state right
-    now". A live resolver is the source of a ``resolves`` edge into the target
-    satisfying ``_LIVE_NODE_PREDICATE`` (``_best_resolver_for``).
-    Used by retract (step 1b), supersede, and the startup reconciler.
+    The single source of truth for "what is this target's status and
+    resolved_by right now"; nothing else decides either. The rule itself, per
+    kind of target, is `_decide_resolution` (read its docstring). Used by
+    engram_resolve, retract, supersede, the start-up reconciler and
+    `_backfill_resolved_by`.
 
-      - no live resolver            -> status 'open', resolved_by NULL ("reopened")
-      - live resolvers, ordinary    -> resolved_by = argmax-confidence resolver;
-                                       status 'resolved' if its confidence (NULL
-                                       counts as 0.0) >= threshold, else
-                                       'partially_resolved' ("repointed")
-      - live resolvers, categorical -> only resolved_by moves; status untouched
-      - already consistent, or the target is not current -> writes nothing
-                                       ("unchanged")
+      - target not current               -> writes nothing ("unchanged")
+      - state already as the rule says   -> writes nothing ("unchanged")
+      - no live resolver                 -> "reopened" (status 'open', resolved_by NULL)
+      - otherwise                        -> "repointed" (status and/or pointer moved)
+
+    ``needs_tightening`` is set only when the STATUS really changes and the
+    target already carries a recall_summary (#1777); a pointer-only move leaves
+    the summary valid.
 
     Does NOT commit; the caller owns the transaction. Logs one
     ``resolution_recomputed`` edit_history row (before/after status and
-    resolved_by, ``cause`` and ``stale_resolver_successors``) when it changes anything.
+    resolved_by, ``cause``, ``stale_resolver_successors`` and, when the latest
+    resolver of a conjecture or prediction has no known outcome,
+    ``unknown_outcome_resolver``) when it changes anything; ``log=False`` is for
+    the one caller (engram_resolve) that writes its own, richer row.
+
+    The result carries ``unknown_outcome_resolver`` (None unless a conjecture or
+    prediction's latest live resolver has no outcome in its edge metadata or its
+    `resolved` history row: the status is kept and the pointer left empty).
     """
     row = conn.execute(
         "SELECT id, type, claim, status, resolved_by, is_current, recall_summary "
@@ -4485,29 +4665,27 @@ def _recompute_resolution_target(conn: sqlite3.Connection, target_id: str,
         return {"id": target_id, "type": "unknown", "claim": "",
                 "action": "unchanged", "before_status": None,
                 "after_status": None, "before_resolved_by": None,
-                "after_resolved_by": None, "stale_resolver_successors": []}
+                "after_resolved_by": None, "stale_resolver_successors": [],
+                "unknown_outcome_resolver": None}
     before_status = row["status"]
     before_rb = row["resolved_by"]
     after_status, after_rb = before_status, before_rb
+    unknown = None
     if row["is_current"]:
-        best = _best_resolver_for(conn, target_id)
-        if best is None:
-            after_status, after_rb = "open", None
-        else:
-            after_rb = best["id"]
-            if row["type"] not in _CATEGORICAL_RESOLUTION_TYPES:
-                conf = best["confidence"] if best["confidence"] is not None else 0.0
-                after_status = "resolved" if conf >= threshold else "partially_resolved"
+        decided = _decide_resolution(
+            conn, {"id": target_id, "type": row["type"], "status": before_status}, threshold)
+        after_status, after_rb = decided["status"], decided["resolved_by"]
+        unknown = decided["unknown_outcome_resolver"]
     successors: list = []
     if (after_status, after_rb) == (before_status, before_rb):
         action = "unchanged"
     else:
         successors = _stale_resolver_successors(conn, target_id)
         action = "reopened" if (after_status == "open" and after_rb is None) else "repointed"
-        # #1777 (as _resolve_impl): a recall_summary written for the old
-        # status is now stale, so flag it for the batch-summary fairy. Only on
-        # a STATUS change; a pointer-only move leaves the summary valid.
-        # A target with no summary is left as it was (summary_missing tracks it).
+        # #1777: a recall_summary written for the old status is now stale, so
+        # flag it for the batch-summary fairy. Only on a STATUS change; a
+        # pointer-only move leaves the summary valid. A target with no summary
+        # is left as it was (summary_missing tracks it).
         if after_status != before_status and row["recall_summary"]:
             conn.execute(
                 "UPDATE nodes SET status = ?, resolved_by = ?, needs_tightening = 1 "
@@ -4516,17 +4694,55 @@ def _recompute_resolution_target(conn: sqlite3.Connection, target_id: str,
             conn.execute(
                 "UPDATE nodes SET status = ?, resolved_by = ? WHERE id = ?",
                 (after_status, after_rb, target_id))
-        _log_edit(conn, "resolution_recomputed", target_id, row["type"], {
-            "before_status": before_status, "after_status": after_status,
-            "before_resolved_by": before_rb, "after_resolved_by": after_rb,
-            "cause": cause,
-            "stale_resolver_successors": successors,
-        })
+        if log:
+            details = {
+                "before_status": before_status, "after_status": after_status,
+                "before_resolved_by": before_rb, "after_resolved_by": after_rb,
+                "cause": cause,
+                "stale_resolver_successors": successors,
+            }
+            if unknown:
+                details["unknown_outcome_resolver"] = unknown
+            _log_edit(conn, "resolution_recomputed", target_id, row["type"], details)
     return {"id": target_id, "type": row["type"], "claim": row["claim"],
             "action": action, "before_status": before_status,
             "after_status": after_status, "before_resolved_by": before_rb,
             "after_resolved_by": after_rb,
-            "stale_resolver_successors": successors}
+            "stale_resolver_successors": successors,
+            "unknown_outcome_resolver": unknown}
+
+
+def _resolution_turned(res: dict) -> "Optional[dict]":
+    """The reply fields for a recompute that TURNED a stored verdict or status
+    around (#5562 revision 2), or None when it did not.
+
+    Turned: the status changed and the target is still answered (a reopen is
+    reported by its own fields). A pointer-only move turns nothing."""
+    if (res.get("action") == "unchanged" or res["before_status"] == res["after_status"]
+            or res["after_status"] == "open"):
+        return None
+    return {"target_id": res["id"], "target_type": res["type"],
+            "status_before": res["before_status"], "status_after": res["after_status"],
+            "decided_by": res["after_resolved_by"]}
+
+
+def _resolver_edge_verdict(conn: sqlite3.Connection, target_id: str, resolver_id: str) -> dict:
+    """What the `resolves` edge resolver_id -> target_id says: {"coverage": ...} for a
+    question (None when the edge has none), {"outcome": ...} for a conjecture or
+    prediction (metadata, else its history row; None when unknown). {} otherwise.
+    Read-only; used to word the exact engram_resolve call a reply suggests."""
+    t = conn.execute("SELECT type FROM nodes WHERE id = ?", (target_id,)).fetchone()
+    e = conn.execute("SELECT id, created_at, metadata FROM edges WHERE source_id = ? AND target_id = ? "
+                     "AND relation = 'resolves'", (resolver_id, target_id)).fetchone()
+    if t is None or e is None:
+        return {}
+    edge = {"edge_id": e["id"], "resolver": resolver_id, "created_at": e["created_at"],
+            "meta": _metadata_dict(e["metadata"])}
+    if t["type"] == "question":
+        return {"coverage": edge["meta"].get("coverage")}
+    if t["type"] in _OUTCOMES_BY_TYPE:
+        return {"outcome": _edge_outcome_and_time(conn, t["type"], target_id, edge)[0]}
+    return {}
 
 
 def _reconcile_resolution_targets(conn: sqlite3.Connection) -> list:
@@ -9994,9 +10210,11 @@ def _without_self_id(ids: list, node_id: str) -> list:
 
 
 def _log_edit(conn: sqlite3.Connection, action: str, node_id: str,
-              node_type: str, details: dict | None = None):
+              node_type: str, details: dict | None = None, strict: bool = False):
     """Append an entry to the edit_history audit trail. Best-effort, never raises, except under an owner write
-    (#5437), where a failed insert raises `OwnerWriteFailed` so the whole write rolls back."""
+    (#5437), where a failed insert raises `OwnerWriteFailed` so the whole write rolls back. ``strict=True``
+    (#1824: engram_resolve, whose history row is part of ONE transaction with the edge and the status) makes a
+    failed insert raise on the direct path too."""
     try:
         conn.execute(
             """INSERT INTO edit_history (timestamp, turn, action, node_id, node_type, details)
@@ -10007,6 +10225,8 @@ def _log_edit(conn: sqlite3.Connection, action: str, node_id: str,
     except Exception as exc:
         if _OWNER_WRITE.get() is not None:
             raise OwnerWriteFailed("the audit-log insert failed") from exc
+        if strict:
+            raise
         # direct path: never block a mutation for logging failure
 
 
