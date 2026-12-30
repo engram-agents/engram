@@ -180,10 +180,16 @@ def test_ws4_fallback_row_carries_agent_fields(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("fixture,expect", [(SUB, True), (MAIN, False)])
 def test_lease_demotion_prevention_row(tmp_path, monkeypatch, fixture, expect):
-    deny = {"demoted": True, "lesson_id": "ls_b", "override_count": 3,
-            "threshold": 3, "window_days": 7}
-    _, _, rows = _run(tmp_path, fixture, monkeypatch,
-                      patches={"check_blocking_deny": lambda *a, **k: deny})
+    demoted = {"state": "demoted", "lesson_id": "ls_b", "override_count": 3,
+               "threshold": 3, "window_days": 7}
+    # #3945: the gate judges only a call that can be refused: an ENGRAM tool with a payload_json object,
+    # on a harness that can deny (None here: the source tree has no platform.json).
+    payload = json.loads((FIXTURES / fixture).read_text())
+    payload.update(tool_name="mcp__engram__engram_query",
+                   tool_input={"payload_json": json.dumps({"q": "echo replay harness"})})
+    _, _, rows = _run(tmp_path, fixture, monkeypatch, payload_text=json.dumps(payload),
+                      patches={"judge_blocking_lessons": lambda *a, **k: [demoted],
+                               "DENY_HARNESSES": (None,)})
     lease = [r for r in rows["prevention"] if r.get("mode") == "auto_demoted_lease"]
     assert len(lease) == 1
     if expect:

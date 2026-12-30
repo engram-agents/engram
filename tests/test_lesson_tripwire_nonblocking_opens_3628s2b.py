@@ -340,8 +340,22 @@ _MAIN_PRELUDE = (
 )
 
 
+# #3945: only an ENGRAM call with a payload_json object can be refused, on a harness that can deny
+# (None here: the source tree has no platform.json).
+_REFUSABLE_CALL = (
+    "mod.DENY_HARNESSES = (None,)\n"
+    "sys.stdin = io.StringIO(json.dumps({'session_id': 's', 'tool_name': 'mcp__engram__engram_query',\n"
+    "    'tool_input': {'payload_json': json.dumps({'q': 'run lfix-pat now'})}}))\n"
+    "out = io.StringIO()\n"
+)
+
+
 def _whole(ctx, prevention_type, tail):
-    code = _MAIN_PRELUDE % prevention_type + tail
+    prelude = _MAIN_PRELUDE % prevention_type
+    if prevention_type == "blocking":
+        assert prelude.count("out = io.StringIO()\n") == 1
+        prelude = prelude.replace("out = io.StringIO()\n", _REFUSABLE_CALL)
+    code = prelude + tail
     return _run(ctx, code, timeout=WHOLE_GUARD_S)
 
 
