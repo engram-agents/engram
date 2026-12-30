@@ -391,19 +391,25 @@ seat can run it and any other seat can check that it ran.
    returned APPROVE; or it returned COMMENT with zero blockers and every actionable
    suggestion either folded (commit named, from 2026-11-04) or answered in writing on the PR; or the
    three-round cap was reached with the open findings listed in the PR body; or the
-   last round returned REQUEST_CHANGES and **every** blocker in it is a state of the
-   branch that GitHub itself reports (a conflict with the base, no CI run on the
-   head), GitHub now reports each of them cleared on the head being merged
-   (`mergeStateStatus` `CLEAN`, the required check green on that head), and that
-   round's suggestions are folded or answered as in the second case. The merge
-   comment then names the blockers and the read that shows them cleared. A blocker
-   about code, tests or text is never cleared this way: it needs its round, or the
-   cap with the open findings listed. *(Kepler, 2026-12-30, ruled for PR #5577, whose
-   round 2 blocked only on a conflict with `dev` and a missing CI run and said in its
-   own verdict that the code needed no change. Why: the reviewer cannot re-run to see
-   a branch state change, the machine that reported the state is the better witness
-   of its clearing, and a round whose only input is a rebase is the process reviewing
-   itself.)* The PR body
+   last round returned REQUEST_CHANGES and **every** blocker in it is one of exactly
+   two states of the branch that GitHub itself reports: a merge conflict with the
+   base, or no run of the required check on the head. A check that ran and failed
+   never qualifies, whatever made it fail; neither does any blocker about code, tests
+   or text: those need their round, or the cap with the open findings listed. This
+   case has two moments. **Before the peer:** the round counts as converged, and the
+   peer pass may start, once the head sent to the peer no longer conflicts with the
+   base, the required check has run green on that head, and the round's suggestions
+   are folded or answered as in the second case; the author says so on the PR, and
+   names every file in which a conflict was resolved by hand. If one of those files
+   is source or a test, the resolution is content no round has read and this case
+   does not apply: the PR takes another round. **At the press:** the merge seat
+   reads `mergeStateStatus` `CLEAN` on the head being merged, and the merge comment
+   names the blockers and the reads that show them cleared. *(Kepler, 2026-12-30,
+   ruled for PR #5577, whose round 2 blocked only on a conflict with `dev` and a
+   missing CI run and said in its own verdict that the search code needed no change;
+   the conflict was in the changelog. Why: a posted round cannot update itself, the
+   machine that reported the state is the better witness of its clearing, and a round
+   whose only input is a rebase is the process reviewing itself.)* The PR body
    also names which of its commits a fairy made (or says none): the cap's reset test
    reads the git author, and a fairy's commit under another name would otherwise read
    as a contributor's and reset the count. When the body is silent, the merge seat
