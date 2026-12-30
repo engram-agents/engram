@@ -9665,7 +9665,6 @@ class EngramdOwner:
                     dest_conn = sqlite3.connect(str(temp_path))
                     aborted = False
                     try:
-
                         def _abort_if_past_deadline(status, remaining_pages, total_pages) -> None:
                             # `sqlite3.Connection.backup()`'s `progress`
                             # callback shape: (status, remaining, pages) --
