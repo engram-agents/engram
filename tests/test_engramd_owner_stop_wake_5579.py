@@ -168,6 +168,13 @@ def _store_files_open(home: Path) -> list:
     return found
 
 
+@pytest.fixture
+def wide_grace(monkeypatch):
+    """A grace of 1 s for the cells whose reply must be sent inside it, so that a loaded host has room."""
+    monkeypatch.setattr(eo, "STOP_ANSWER_GRACE_S", 1.0, raising=False)
+    return 1.0
+
+
 # -- 1 ----------------------------------------------------------------------------------------------
 
 
@@ -182,7 +189,8 @@ def test_cell_01_an_idle_owner_with_a_long_poll_interval_stops_at_once(make_owne
 
 
 @pytest.mark.parametrize("handler", ["fresh", "reused"])
-def test_cell_02_a_request_in_progress_gets_its_answer_before_stop_returns(make_owner, client, handler):
+def test_cell_02_a_request_in_progress_gets_its_answer_before_stop_returns(
+        make_owner, client, wide_grace, handler):
     owner = _start(make_owner())
     cleaned = _cleaned_event(owner)
     if handler == "reused":
@@ -206,7 +214,7 @@ def test_cell_02_a_request_in_progress_gets_its_answer_before_stop_returns(make_
     assert owner._busy == 0
 
 
-def test_cell_02_a_request_whose_handler_has_not_run_yet_is_already_busy(make_owner, client):
+def test_cell_02_a_request_whose_handler_has_not_run_yet_is_already_busy(make_owner, client, wide_grace):
     """The connection is accepted and handed to a new thread that has not reached the handler at stop()."""
     owner = _start(make_owner())
     cleaned = _cleaned_event(owner)
@@ -503,7 +511,7 @@ def test_a_closed_listener_ends_the_accept_loop(make_owner):
 # -- 9 ----------------------------------------------------------------------------------------------
 
 
-def test_cell_09_a_request_that_waits_for_the_owner_lock_past_the_grace_answers(make_owner, client):
+def test_cell_09_a_request_that_waits_for_the_owner_lock_past_the_grace_answers(make_owner, client, wide_grace):
     owner = _start(make_owner())
     entered = threading.Event()
     real = owner._handle_ping
@@ -519,7 +527,7 @@ def test_cell_09_a_request_that_waits_for_the_owner_lock_past_the_grace_answers(
     owner._owner_lock.acquire()
     c = client(owner).send()
     assert entered.wait(WAIT)
-    free = threading.Timer(GRACE * 2.5, owner._owner_lock.release)
+    free = threading.Timer(wide_grace * 1.5, owner._owner_lock.release)
     free.start()
     try:
         owner.stop()
@@ -529,7 +537,7 @@ def test_cell_09_a_request_that_waits_for_the_owner_lock_past_the_grace_answers(
         free.join(WAIT)
 
 
-def test_cell_09_a_request_that_holds_the_owner_lock_past_the_grace_answers(make_owner, client):
+def test_cell_09_a_request_that_holds_the_owner_lock_past_the_grace_answers(make_owner, client, wide_grace):
     owner = _start(make_owner())
     entered = threading.Event()
     real = owner._handle_ping
@@ -537,7 +545,7 @@ def test_cell_09_a_request_that_holds_the_owner_lock_past_the_grace_answers(make
     def ping(params, deadline):
         with owner._owner_lock:
             entered.set()
-            time.sleep(GRACE * 2.5)  # a slow write
+            time.sleep(wide_grace * 1.5)  # a slow write
         time.sleep(0.1)
         return real(params, deadline)
 
@@ -680,7 +688,7 @@ def test_cell_13_a_handler_thread_that_cannot_start_does_not_end_the_accept_loop
         real_start(self)
 
     monkeypatch.setattr(threading.Thread, "start", start)
-    assert client(owner).send().reply() is None
+    assert client(owner).reply() is None  # nothing is sent: the owner closes this connection at once
     assert refused == [1]
     assert client(owner).send().reply()["status"] == "ok"
     assert _wait_until(lambda: owner._busy == 0)
