@@ -993,7 +993,9 @@ def test_cell_13_the_report_finds_a_planted_old_edge_lists_none_with_coverage_an
     _old_edge(core, low_q, low)
     for q, d in ((planted_q, partial_words), (plain_q, plain), (covered_q, covered), (low_q, low)):
         _set_state(core, q, "resolved", d)
-    db = str(core.DB_PATH)
+    live = str(core.DB_PATH)
+    db = str(Path(live).with_name("copy-for-the-report.db"))
+    shutil.copyfile(live, db)  # the tool takes a COPY: it refuses this home's live store
     before = _sha(db)
     report = _load_report()
     result = report.scan(db)
@@ -1010,3 +1012,5 @@ def test_cell_13_the_report_finds_a_planted_old_edge_lists_none_with_coverage_an
     assert planted_q in text and plain_q not in text and covered_q not in text
     assert "looked at 2" in text and "can miss" in text
     assert _sha(db) == before, "the report wrote to the store"
+    assert report.main(["--db", live, "--json"]) == 2, "the live store must be refused"
+    assert "live store" in capsys.readouterr().err

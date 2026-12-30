@@ -437,8 +437,7 @@ _RESOLVED_BY_RULES = {
                       "and engram_core._backfill_resolved_by: a resolver is recorded"),
     # #5562: the status is the same on both sides and only the pointer is emptied. Bound to its
     # 'resolution_recomputed' row alone (a 'resolved' or 'reopened' row does not explain it).
-    "value -> NULL (status kept)": ("the status is a resolution status other than 'open', and the same restored and "
-                                    "live", "engram_core._recompute_resolution_target: the latest live resolver of a "
+    "value -> NULL (status kept)": ("the status is a conjecture or prediction outcome, the same restored and live", "engram_core._recompute_resolution_target: the latest live resolver of a "
                                     "conjecture or prediction has an unknown outcome (no outcome on its edge, no "
                                     "'resolved' row), so the status is kept and resolved_by left empty"),
 }
@@ -650,7 +649,7 @@ def _check_resolved_by(ctx, report, node_id, rv, lv, live_status, restored_statu
         shape, ok = "NULL -> value", True
     elif lv is None:
         shape, ok = "value -> NULL", live_status == "open"
-        if not ok and live_status in _RESOLUTION_STATUSES and live_status == restored_status:
+        if not ok and live_status in _OUTCOME_WORDS and live_status == restored_status:
             shape, ok, only_recompute = "value -> NULL (status kept)", True, True
     else:
         shape, ok = "value -> other value", live_status in _RESOLUTION_STATUSES

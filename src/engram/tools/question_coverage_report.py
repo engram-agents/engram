@@ -8,7 +8,7 @@ the code that wrote them), so a question that was in truth only partly answered 
 
 This report lists the old edges that LOOK like a part-answer, so a person can decide, one question at a time,
 whether to say `partial` by calling `engram_resolve` again with `coverage="partial"`. It changes nothing, and
-it does not decide anything: it opens the store read-only and prints what it found.
+it does not decide anything: it opens a COPY of the store read-only and prints what it found.
 
 How it picks a candidate: an edge is examined when it is a live `resolves` edge on a question, carries no
 coverage, and its resolver is live and at or above the resolution threshold (the edges the rule would count as
@@ -18,10 +18,12 @@ it can miss a part-answer that uses other words, and it can flag a whole answer 
 therefore says how many edges it looked at, so a short list is read against that number.
 
 Usage:
-    python3 tools/question_coverage_report.py [--db PATH] [--threshold X] [--json]
+    python3 tools/question_coverage_report.py --db PATH_TO_A_COPY [--threshold X] [--json]
 
-Default store: <ENGRAM_HOME or ~/.engram>/knowledge.db. Default threshold: `resolution_confidence_threshold`
-from <home>/config.json, else 0.7. Exit codes: 0 the report ran, 1 the store was not found.
+`--db` is required and must name a COPY of the store (a backup or a `sqlite3 .backup` copy), never this home's
+live knowledge.db: the tool refuses that path, and refuses an alias of it, before opening anything. It opens the
+copy with `mode=ro&immutable=1`. Default threshold: `resolution_confidence_threshold` from the config.json beside
+the copy, else 0.7. Exit codes: 0 the report ran, 1 the copy was not found, 2 the path is this home's live store.
 """
 from __future__ import annotations
 
@@ -56,6 +58,17 @@ def _home() -> Path:
     return Path(raw).expanduser() if raw else Path.home() / ".engram"
 
 
+def _is_live_store(path: Path) -> bool:
+    """True when `path` is this home's live knowledge.db or an alias of it (same file, resolved or by inode)."""
+    live = _home() / "knowledge.db"
+    try:
+        if path.resolve() == live.resolve():
+            return True
+        return live.exists() and path.exists() and os.path.samefile(path, live)
+    except OSError:
+        return True  # cannot tell: refuse rather than open what may be the live store
+
+
 def _threshold_from_config(home: Path) -> float:
     try:
         cfg = json.loads((home / "config.json").read_text())
@@ -80,7 +93,7 @@ def scan(db_path, threshold: "float | None" = None) -> dict:
     path = Path(db_path).absolute()
     if threshold is None:
         threshold = _threshold_from_config(path.parent)
-    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)
     try:
         rows = conn.execute(_EDGES_SQL).fetchall()
     finally:
@@ -134,15 +147,19 @@ def _render(result: dict) -> str:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Read-only report of old question resolves edges with no coverage.")
-    parser.add_argument("--db", default=None, help="Path to knowledge.db (default: ENGRAM_HOME/knowledge.db)")
+    parser.add_argument("--db", required=True, help="Path to a COPY of knowledge.db (never the live store)")
     parser.add_argument("--threshold", type=float, default=None,
                         help="Resolution threshold (default: from config.json, else 0.7)")
     parser.add_argument("--json", action="store_true", help="Print the report as JSON")
     args = parser.parse_args(argv)
-    db = Path(args.db) if args.db else _home() / "knowledge.db"
+    db = Path(args.db)
     if not db.is_file():
-        print(f"ERROR: store not found: {db.name}", file=sys.stderr)
+        print(f"ERROR: store copy not found: {db.name}", file=sys.stderr)
         return 1
+    if _is_live_store(db):
+        print("ERROR: --db names this home's live store; give a copy of it (a backup), not the store itself.",
+              file=sys.stderr)
+        return 2
     result = scan(db, args.threshold)
     print(json.dumps(result, indent=2) if args.json else _render(result))
     return 0

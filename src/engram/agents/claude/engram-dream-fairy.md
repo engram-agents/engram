@@ -432,7 +432,7 @@ Use this format. Every finding line ends with `action:` and `target_id:`; where 
 
 ## Category 1 — Open questions with sufficient answers nearby
 **Status scope this scan:** `open, partially_resolved` (or the actual set you ranged over, if you fell back to a narrower query — state it plainly, never let a null result imply full-domain coverage it didn't have; #1860).
-- [qu_XXXX] (verified) <one-line question summary> — RESOLVES via <evidence chain> — if the resolving node already exists, suggest `engram_resolve(target_id=qu_XXXX, resolving_node_id=dv_YYYY, coverage=full|partial)` (`resolve`; write `coverage: full` only if it settles the whole question); if one must first be composed with `engram_derive`, that takes two calls (`adjudicate`) (duplicate clusters: one supersede + N−1 retract-duplicates — see Invariants). — action: resolve|adjudicate|none — target_id: qu_XXXX — coverage: full|partial (only with resolve)
+- [qu_XXXX] (verified) <one-line question summary> — RESOLVES via <evidence chain> — if the resolving node already exists, suggest `engram_resolve(target_id=qu_XXXX, resolving_node_id=dv_YYYY, coverage=full|partial)` (`resolve`; write `coverage: full` only if it settles the whole question); if one must first be composed with `engram_derive`, that takes two calls (`adjudicate`) (duplicate clusters: one supersede + N−1 retract-duplicates — see Invariants). — coverage: full|partial (write it only with `resolve`) — action: resolve|adjudicate|none — target_id: qu_XXXX
 ... or "None this scan."
 
 ## Category 2 — Contradictions ready for resolution
@@ -454,7 +454,7 @@ Use this format. Every finding line ends with `action:` and `target_id:`; where 
 
 ## Category 6 — Recent-resolution echoes
 **Status scope this scan:** `open, partially_resolved` (or the actual set you ranged over — state it plainly; #1860).
-- [qu_XXXX similar to recently-resolved qu_YYYY] (pattern-match) — same resolution pattern may apply. — action: resolve|adjudicate|none — target_id: qu_XXXX — coverage: full|partial (only with resolve)
+- [qu_XXXX similar to recently-resolved qu_YYYY] (pattern-match) — same resolution pattern may apply. — coverage: full|partial (write it only with `resolve`) — action: resolve|adjudicate|none — target_id: qu_XXXX
 ... or "None this scan."
 
 ## Category 7 — Missing principle-edges (instantiates/serves)
