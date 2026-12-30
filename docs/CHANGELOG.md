@@ -169,8 +169,7 @@ with an `-alpha` suffix during the alpha phase.
   report of `engram_surface`, the `ab_test_enabled` and `ab_test_tier2` fields of `engram_diagnose` and the
   `memory.test` config block are gone; a config that still has the block loads as before and nothing reads it. The review's report shows only a few entries
   per list, so old notes appear there only when few others outrank them: weakly grounded, single-source and uncited
-  nodes are listed most important first. The
-  single-source and same-source totals count every one; the weakly grounded and uncited totals stop at 10 and 15.
+  nodes are listed most important first. The totals count every one.
 - `memory.tier2_max_nodes` now has one job (part of #5501): it sets the anchor that normalises importance in the
   ranking; it limits nothing. The ranking and its scores are unchanged.
   - Counts are of every searchable current note, under new names. Checkpoint and `engram_advance_turn`:
@@ -274,6 +273,9 @@ with an `-alpha` suffix during the alpha phase.
 - Dream findings are routed by a structured `action` field with a `target_id`, no longer by the report category or
   by patterns over the suggestion text. A finding without a known `action`, or a write action without a
   `target_id`, goes to the log-only `unknown` bucket (#3536).
+- A filter with `case_sensitive: true` now really compares letter case for `contains`, `starts_with` and `ends_with`
+  (before, it returned the same rows as without it), and a `case_sensitive` that is not true or false is refused
+  (addresses #5292).
 - The Codex wake bridge now signs in to the Umwelt world the same way the other Umwelt clients do, and tells the
   world which version of the engine interface it speaks. If your seat has an identity key and sign-in is not possible,
   the bridge sends nothing and tries again later. When it checks places one by one, a place that refuses it no longer
@@ -352,6 +354,13 @@ with an `-alpha` suffix during the alpha phase.
 - A Python hook started with stderr closed no longer writes its diagnostic lines into its response, so the response
   stays valid JSON (#5408). The lines go to the null device. With a relative `ENGRAM_HOME` five hooks still end with
   exit code 1 and no response, as before. The daemon, the server and the shell hooks are not changed by this.
+- `engram_query_pattern` shows the stored confidence of every node it returns. For patterns that did not read it, such
+  as `cornerstone_candidate` and `stale_load_bearing`, the answer said `null` (addresses #5413). A `null` now means
+  that the node has no confidence; `tainted_still_valid` showed `0` for such a node.
+- The text of `engram_add_lesson` said that a `situation_pattern` never matches a sub-agent dispatch. It does, on the
+  agent type, the description and the first 500 characters of the prompt, and the text now says so (addresses #5400).
+- The fairy-orchestration skill asked for reviewer rounds without a limit. It now states the limit of three rounds
+  before the peer review; the reviewer agent and the user guide say the same (addresses #5485).
 - The session-start calibration read now comes from a covering index, `idx_nodes_calibration`, so it no longer has to
   load whole node rows; on a large store that is what could push it past its time bound when the file was not in the
   page cache. The index is built by the usual start-up setup, once the store has a row it covers, and the schema
@@ -381,6 +390,11 @@ with an `-alpha` suffix during the alpha phase.
   lesson's tripwire: a string or a list of strings. Any other value was dropped without a word; it is now refused with
   an error that names the field, and nothing is written to the graph. `engram_set_recall_summaries`, which reads its
   own payload, applies the same rule and no longer keeps the key (part of #3944).
+- `engram_reflect`'s summary now gives true totals for uncited observations, weakly grounded nodes and recent feeling
+  reports. Before, each was the length of a list cut at 15, 10 and 5, so these numbers can jump on a large graph. The
+  new `summary.listed` says how many entries of each list the reply shows. With more than 5 feeling reports,
+  `recent_feeling_reports` is an object `{shown, total, truncated, hint}`; otherwise it is a plain list. What
+  "uncited" means is explained in `uncited_observations_note` (#5153).
 
 ## [v0.5.8] - 2026-12-12
 

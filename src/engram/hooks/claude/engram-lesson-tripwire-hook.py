@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PreToolUse hook (Bash + MCP): surfaces lesson tripwires at action-moment.
+PreToolUse hook (Bash + MCP + Agent): surfaces lesson tripwires at action-moment.
 
 PROBLEM SOLVED
 ==============
@@ -21,12 +21,13 @@ THREE-WAY TAXONOMY OF LESSON RETRIEVAL CUES (forum thread #135):
 
 HOW THIS HOOK WORKS
 ===================
-Fires on every Bash or MCP-tool PreToolUse event. Queries active lessons AND
+Fires on every Bash, MCP-tool or Agent PreToolUse event. Queries active lessons AND
 cornerstones that have a `situation_pattern` field in their metadata JSON
 (#1691 — cornerstones nudge via `scaffolding_nudge` or `anchor_line`). For Bash calls, matches
 the pending command against each pattern. For MCP calls, matches against
 "{tool_name} {json(args)}" — so a pattern like `engram_add_observation` fires
-before that specific MCP tool call. For any match, injects the lesson's
+before that specific MCP tool call. For Agent calls (a sub-agent dispatch), matches
+against the agent type, the description and the head of the prompt (#4522). For any match, injects the lesson's
 `scaffolding_nudge` as additionalContext before the tool call runs.
 Complements (does not replace) the prompt-time recall hook.
 

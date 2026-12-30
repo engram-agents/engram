@@ -4743,6 +4743,8 @@ def engram_reflect(payload_json: str = "{}") -> str:
 
     Returns:
         JSON report with categorized issues and recommended actions.
+        - summary: each number is the true total; summary.listed holds the
+          number of entries of each list shown in this reply.
         - support_lost_cleared: cornerstones/lessons whose support_lost marker
           was just discharged by this call's recount (see above — this is the
           write this call makes).
@@ -6903,7 +6905,12 @@ def engram_add_lesson(payload_json: str) -> str:
                     — the MCP tool's own name concatenated with its compact-JSON
                     args, so patterns can match either the tool name or a
                     substring of its arguments.
-                  - any other tool_name: "" — NEVER matched. Non-Bash/non-MCP
+                  - tool_name == "Agent" (a sub-agent dispatch):
+                    "Agent {subagent_type} {description} {prompt}", with only
+                    the first 500 characters of the prompt. Prefer a pattern
+                    on the agent type or the description. An Agent call is
+                    never denied, whatever the prevention_type.
+                  - any other tool_name: "" — NEVER matched. Other
                     tool calls (Read, Edit, Write, Glob, etc.) are invisible to
                     this field; those situations rely on the separate
                     prompt-time semantic recall path instead, not this
@@ -7145,8 +7152,8 @@ def engram_update_lesson(payload_json: str) -> str:
 
     match_scope must be one of "command", "full" (#3920, part of #3911): the
     view of the tool call the PreToolUse tripwire hook matches this lesson's
-    situation_pattern against. "command" hides heredoc bodies and MCP prose-field values, so a
-    pattern written for a command stops firing on prose that only mentions
+    situation_pattern against. "command" hides heredoc bodies, MCP prose-field values and the
+    whole prompt of an Agent call, so a pattern written for a command stops firing on prose that only mentions
     it; "full" (also what a lesson with no match_scope gets) is the raw call, and is
     right for lessons that depend on body text (a node-id leak check on a posted
     message, a heredoc-composition check). Move a lesson to "command" only after
