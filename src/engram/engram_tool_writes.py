@@ -1087,10 +1087,20 @@ def _csv_ids(value) -> list:
     return [s.strip() for s in core._as_csv(value).split(",") if s.strip()]
 
 
-def _checked_letters(codes) -> str:
-    """`codes` if it is a string of letters of the closed table; ValueError otherwise. The text holds no letter."""
-    if not isinstance(codes, str) or not _SUPPORT_LETTERS.issuperset(codes):
-        raise ValueError("engram_add_cornerstone: the stored letters are not a string of the known letters")
+#: The closed table of each tool that stores letters: a letter of another tool's table is refused.
+_LETTERS = {
+    **{tool: frozenset(lists.values()) for tool, lists in _ID_LISTS.items()},
+    "engram_add_cornerstone": _SUPPORT_LETTERS,
+}
+
+
+def _checked_letters(tool: str, codes, count: "int | None" = None) -> str:
+    """`codes` if it is a string of letters of `tool`'s closed table, `count` of them when a count is given;
+    ValueError otherwise. The text holds no letter and no id."""
+    if not isinstance(codes, str) or not _LETTERS[tool].issuperset(codes):
+        raise ValueError(f"{tool}: the stored letters are not a string of the known letters")
+    if count is not None and len(codes) != count:
+        raise ValueError(f"{tool}: the stored letters are not one for each id of the call")
     return codes
 
 
@@ -1098,8 +1108,7 @@ def _rebuilt_support_lists(params: dict, codes) -> dict:
     """The three supporting lists from the call's ids and the stored letters. Exactly one letter per id of the call:
     anything else is refused, never rebuilt as far as it goes."""
     ids = _csv_ids(params.get("supporting_ids"))
-    if len(_checked_letters(codes)) != len(ids):
-        raise ValueError("engram_add_cornerstone: the stored letters are not one for each id of the call")
+    _checked_letters("engram_add_cornerstone", codes, len(ids))
     return {key: _at(ids, codes, letter) for key, letter in _SUPPORT_LISTS.items()}
 
 
@@ -1135,9 +1144,19 @@ def id_codes(tool: str, params: dict, reply: dict) -> str:
     letter_of = {node_id: letter for key, letter in lists.items() for node_id in reply[key]}
     ids = _focus_ids(params)
     codes = "".join(letter_of[node_id] for node_id in ids)
-    if any(_at(ids, codes, letter) != reply[key] for key, letter in lists.items()):
+    # Rebuilt as a replay rebuilds them, so a wrong letter or a wrong count fails the write too.
+    rebuilt = _rebuilt_focus_lists(tool, params, codes)
+    if any(rebuilt[key] != reply[key] for key in lists):
         raise ValueError(f"{tool}: the reply's id lists are not those of the call")
     return codes
+
+
+def _rebuilt_focus_lists(tool: str, params: dict, codes) -> dict:
+    """The id lists of a `focus` / `unfocus` reply from the call's ids and the stored letters. Exactly one letter
+    per id of the call: anything else is refused before any list is built."""
+    ids = _focus_ids(params)
+    _checked_letters(tool, codes, len(ids))
+    return {key: _at(ids, codes, letter) for key, letter in _ID_LISTS[tool].items()}
 
 
 def _at(ids: list, codes: str, letter: str) -> list:
@@ -1168,7 +1187,8 @@ def _focus_minimal_form(tool: str, reply: dict, codes: str) -> dict:
         else:
             form[key] = value
     if lists:
-        form[_STORED_CODES_KEY] = codes
+        # Inside the write's transaction: nothing is stored. Each id of the call is in exactly one list of the reply.
+        form[_STORED_CODES_KEY] = _checked_letters(tool, codes, sum(len(reply[key]) for key in lists))
     return form
 
 
@@ -1199,13 +1219,13 @@ def _focus_render(tool: str, form: dict, params: dict, stored: dict) -> dict:
     declared = REPLY_FIELDS[tool]
     lists = _ID_LISTS.get(tool, {})
     echoed = _focus_echo_values(tool, params)
-    ids = _focus_ids(params) if lists else []
+    rebuilt = _rebuilt_focus_lists(tool, params, form.get(_STORED_CODES_KEY)) if lists else {}
     reply: dict = {}
     for key, value in form.items():
         if key == _STORED_CODES_KEY:
             continue
         if key in lists:
-            reply[key] = _at(ids, form[_STORED_CODES_KEY], lists[key])
+            reply[key] = rebuilt[key]
         elif declared[key] == _E:
             reply[key] = echoed[key]
         elif declared[key] == _R:
@@ -1411,7 +1431,7 @@ def minimal_form(tool: str, reply: dict, indexes: "dict | None" = None) -> dict:
         else:
             form[key] = value
     if tool in CODED_CREATES:
-        form[_STORED_CODES_KEY] = _checked_letters(indexes)  # inside the write's transaction: nothing is stored
+        form[_STORED_CODES_KEY] = _checked_letters(tool, indexes)  # inside the write's transaction: nothing is stored
     if tool == "engram_add_task":
         _checked_task_form(form)  # inside the write's transaction, like the letters
     return form
