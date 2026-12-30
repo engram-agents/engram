@@ -257,6 +257,7 @@ import os
 import platform
 import queue
 import re
+import selectors
 import shutil
 import signal
 import socket
@@ -728,12 +729,17 @@ CBT_MAX_MODES = 4
 # validation, which runs before any runtime import, needs no import.
 CBT_MODES = ("all", "1-turn", "7-turn", "30-turn")
 
-# How often the LISTENING socket's accept() wakes up to check the shutdown
-# flag. Short enough that .stop() returns quickly in tests (this process's
-# accept loop has nothing else to do between wakeups, unlike
-# engram-surface-daemon.py's heavier 5.0s, which also runs an idle watchdog
-# and an indexer tick this module has neither of).
+# The longest the accept loop waits before it looks at the shutdown flag again (also the listening
+# socket's own timeout). stop() wakes the loop through a socket pair (#5579), so this is only the
+# fallback for a wake-up byte that could not be sent.
 ACCEPT_POLL_INTERVAL = 0.2  # seconds
+
+# How long stop() waits, after the cleanup, for busy handlers to finish (#5579). A handler sends its
+# reply after it has let go of the store, and the process may end as soon as stop() returns; this
+# covers building and sending the reply. A longer write is already covered by the cleanup's wait for
+# `_owner_lock`. A handler that never ends (a silent client) delays stop() by this much, not more.
+STOP_ANSWER_GRACE_S = 0.2
+STOP_ANSWER_POLL_S = 0.005
 
 # Connection handler threads (#3678, U7). Starting a fresh thread for every accepted
 # connection cost ~0.066 ms of each owner round trip (the U7 stage profile). A finished
@@ -4411,6 +4417,8 @@ class EngramdOwner:
         # the accept loop handing it a connection cannot strand that connection.
         self._handoff_lock = threading.Lock()
         self._idle = 0
+        # #5579: connections handed to a handler and not yet done; changed only under `_handoff_lock`.
+        self._busy = 0
         self._jobs: "queue.SimpleQueue" = queue.SimpleQueue()
         self._worker_seq = itertools.count(1)
         # Peer-refusal log limiter (#3845): peer uid -> [window_start, suppressed].
@@ -4514,6 +4522,11 @@ class EngramdOwner:
         # #3882: the fd of the store-maintenance flock, held from start() to the end of _cleanup().
         self._maint_lock_fd: int | None = None
         self._accept_thread: threading.Thread | None = None
+        # #5579: the wake-up pair of the accept loop, made just before its thread starts.
+        self._wake_r: "socket.socket | None" = None
+        self._wake_w: "socket.socket | None" = None
+        # #5579: ids of the threads that are inside stop() now.
+        self._stopping_threads: set = set()
         # #3194 round 5: bounds concurrent finalize (fsync + os.replace)
         # work across every snapshot() call this owner serves -- shared
         # for this owner's whole lifetime, unlike _FinalizeOutcome (which
@@ -5142,8 +5155,16 @@ class EngramdOwner:
         self._report_unblock_state_at_start()  # #4421: loud, never fatal
         with self._owner_lock:
             self._ledger_prune_locked()  # #5298: loud, never fatal
-        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
-        self._accept_thread.start()
+        try:
+            self._wake_r, self._wake_w = socket.socketpair()
+            self._wake_r.setblocking(False)
+            self._wake_w.setblocking(False)
+            self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+            self._accept_thread.start()
+        except BaseException:
+            self._accept_thread = None  # never started: nothing to join
+            self._close_wake_pair()
+            raise
         self._publish_start_if_configured()  # #5100 slice 3: last, so a failure here never undoes a start
 
     def _report_unblock_state_at_start(self) -> None:
@@ -6080,24 +6101,59 @@ class EngramdOwner:
         not end: `_publish_join_timeout_s` (30 s) PLUS `_publish_stuck_lock_wait_s` (5 s) for `_owner_lock`, after
         which the connections are parked, not closed, and the rest of the cleanup runs; if the lock is got within
         that wait (the build is not reading the store) they are closed. When the publish thread
-        ended, the lock wait is unbounded as it always was (an in-flight request holding `_owner_lock`)."""
-        self._publish_stop.set()
-        self._shutdown.set()
-        if self._accept_thread is not None:
-            self._accept_thread.join(timeout=self.accept_poll_interval + 2.0)
-        self._lockwait.stop()  # #4234: final rollup flush; never raises
-        # Release every idle handler (#3678); a busy one exits after its request, when it
-        # sees _shutdown in _next_connection(). The tokens go in under the same lock that
-        # zeroes `_idle`: a handler whose idle timeout fires in between then finds a token
-        # waiting and takes it, rather than decrementing `_idle` below zero and leaving a
-        # stray token behind.
-        with self._handoff_lock:
-            idle, self._idle = self._idle, 0
-            for _ in range(idle):
-                self._jobs.put(None)
-        self._cleanup()
+        ended, the lock wait is unbounded as it always was (an in-flight request holding `_owner_lock`).
+
+        #5579: the accept loop is woken at once. After the cleanup, stop() waits up to STOP_ANSWER_GRACE_S
+        for busy handlers, so that a request in progress still gets its reply. A stop() entered again on a
+        thread that is already inside stop() (a second signal) returns at once."""
+        ident = threading.get_ident()
+        if ident in self._stopping_threads:
+            return
+        try:
+            self._stopping_threads.add(ident)
+            self._publish_stop.set()
+            self._shutdown.set()
+            if self._wake_w is not None:
+                try:
+                    self._wake_w.send(b"\0")
+                except OSError:
+                    pass  # the accept loop's wait timeout is the fallback
+            if self._accept_thread is not None:
+                self._accept_thread.join(timeout=self.accept_poll_interval + 2.0)
+                if not self._accept_thread.is_alive():
+                    self._close_wake_pair()
+            self._lockwait.stop()  # #4234: final rollup flush; never raises
+            # Release every idle handler (#3678); a busy one exits after its request, when it
+            # sees _shutdown in _next_connection(). The tokens go in under the same lock that
+            # zeroes `_idle`: a handler whose idle timeout fires in between then finds a token
+            # waiting and takes it, rather than decrementing `_idle` below zero and leaving a
+            # stray token behind.
+            with self._handoff_lock:
+                idle, self._idle = self._idle, 0
+                for _ in range(idle):
+                    self._jobs.put(None)
+            self._cleanup()
+            self._wait_for_busy_handlers()
+        finally:
+            self._stopping_threads.discard(ident)
+
+    def _wait_for_busy_handlers(self) -> None:
+        """Wait until no handler is busy, at most STOP_ANSWER_GRACE_S. `_busy` is read WITHOUT a lock:
+        stop() runs in the signal handler, which may have interrupted a holder of it."""
+        ends = time.monotonic() + STOP_ANSWER_GRACE_S
+        while self._busy > 0 and time.monotonic() < ends:
+            time.sleep(STOP_ANSWER_POLL_S)
+
+    def _close_wake_pair(self) -> None:
+        for end in (self._wake_r, self._wake_w):
+            if end is not None:
+                end.close()
 
     def _cleanup(self) -> None:
+        """Close the listening socket, remove the pidfile and the socket path (each only if this process's),
+        end the publish thread, close or park the store connections under `_owner_lock` (waiting for a write
+        or snapshot that holds it), and release the maintenance lock last. Does not wait for handlers to
+        send their replies; `stop()` does that afterwards."""
         if self._server is not None:
             try:
                 self._server.close()
@@ -6250,27 +6306,46 @@ class EngramdOwner:
 
     def _accept_loop(self) -> None:
         assert self._server is not None
-        while not self._shutdown.is_set():
-            try:
-                conn, _addr = self._server.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            self._dispatch_connection(conn)
+        listener = self._server
+        with selectors.DefaultSelector() as selector:
+            selector.register(listener, selectors.EVENT_READ)
+            selector.register(self._wake_r, selectors.EVENT_READ)
+            while not self._shutdown.is_set():
+                ready = selector.select(self.accept_poll_interval)
+                if self._shutdown.is_set():
+                    break  # stop wins: a queued connection is closed unread with the listener
+                if listener.fileno() == -1:
+                    break  # closed under the loop: a selector drops such a socket without an event
+                if not any(key.fileobj is listener for key, _events in ready):
+                    continue
+                try:
+                    conn, _addr = self._server.accept()
+                except socket.timeout:  # the client went away between the wait and accept()
+                    continue
+                except OSError:
+                    break
+                self._dispatch_connection(conn)
 
     def _dispatch_connection(self, conn: socket.socket) -> None:
         """Give `conn` to an idle handler if there is one, else start a new handler.
         Never queues a connection behind a busy handler (#3678)."""
         with self._handoff_lock:
+            self._busy += 1  # here, not in the worker: stop() must see a connection no handler has started
             if self._idle > 0:
                 self._idle -= 1
                 self._jobs.put(conn)
                 return
-        threading.Thread(
-            target=self._worker, args=(conn,),
-            name=f"{WORKER_THREAD_PREFIX}-{next(self._worker_seq)}", daemon=True,
-        ).start()
+        try:
+            threading.Thread(
+                target=self._worker, args=(conn,),
+                name=f"{WORKER_THREAD_PREFIX}-{next(self._worker_seq)}", daemon=True,
+            ).start()
+        except Exception as exc:
+            with self._handoff_lock:
+                self._busy -= 1
+            conn.close()
+            logging.getLogger("engramd_owner").error(
+                "could not start a handler thread (%s: %s); the connection was closed", type(exc).__name__, exc)
 
     def _worker(self, conn: "socket.socket | None") -> None:
         """Serve `conn`, then wait for the next connection; exit on stop() or when idle
@@ -6281,6 +6356,9 @@ class EngramdOwner:
             except Exception:  # _handle_connection maps its own failures; keep the handler alive
                 logging.getLogger("engramd_owner").error(
                     "unexpected exception in a connection handler", exc_info=True)
+            finally:
+                with self._handoff_lock:
+                    self._busy -= 1
             conn = self._next_connection()
 
     def _next_connection(self) -> "socket.socket | None":
@@ -7880,6 +7958,8 @@ class EngramdOwner:
                 conn, lent = self._tool_read_connection(core, lane)
             except Exception as exc:  # noqa: BLE001 -- refused by name
                 return self._read_lane_unavailable(lane, exc)
+            if conn is None:
+                return stopping()
             refused_before = len(lent.refused_writes)
             stopped: list = []
             count = None
@@ -8639,7 +8719,9 @@ class EngramdOwner:
         }
 
     def _tool_read_connection(self, core, lane: _ToolReadLane):
-        """The lazily opened connection of `lane` and its read lender. Called with `lane.lock` held."""
+        """The lazily opened connection of `lane` and its read lender. Called with `lane.lock` held.
+        (None, None) when the lane was retired while the connection was being opened: the caller answers
+        `owner_stopping`."""
         if lane.conn is None:
             conn = sqlite3.connect(str(self.store_path), check_same_thread=False)
             try:
@@ -8651,6 +8733,15 @@ class EngramdOwner:
                 raise
             lane.conn, lane.lent = conn, lent
             lane.vec_failed = not vec_loaded
+            # #5579: `_retire_lane` sets `closed` before it takes `conn`, so if it gave up on `lane.lock` while
+            # this opened, either it saw the connection or this look sees `closed`.
+            if lane.closed:
+                lane.conn = lane.lent = None
+                if self._displaced:
+                    _DISPLACED_CONNECTIONS_KEEPALIVE.append(conn)  # never closed, as in `_retire_lane`
+                else:
+                    conn.close()
+                return None, None
         return lane.conn, lane.lent
 
     def _index_usable(self, core, lane: _ToolReadLane) -> bool:
@@ -8743,17 +8834,20 @@ class EngramdOwner:
         body, the reply is the deadline rejection, whatever the body returned or raised (a body may swallow the
         interrupt and answer as if it had found nothing)."""
         core = sys.modules["engram_core"]
+        stopping = {
+            "status": "rejected",
+            "reason": "owner_stopping",
+            "detail": "the owner is shutting down; its read path is closed",
+            "remedy": "retry once the owner has restarted",
+        }
         if lane.closed:
-            return "rejected", {
-                "status": "rejected",
-                "reason": "owner_stopping",
-                "detail": "the owner is shutting down; its read path is closed",
-                "remedy": "retry once the owner has restarted",
-            }
+            return "rejected", stopping
         try:
             conn, lent = self._tool_read_connection(core, lane)
         except Exception as exc:  # noqa: BLE001 -- refused by name; never run on the other lane instead
             return "rejected", self._read_lane_unavailable(lane, exc)
+        if conn is None:
+            return "rejected", stopping
         # Does this call need the vector index? A payload the body refuses does not.
         asks_index = (name == "engram_surface" and tool_reads.surface_asks_semantic(args[0])) \
             or (name == "engram_query" and tool_reads.query_asks_semantic(args[0]))
@@ -9559,11 +9653,18 @@ class EngramdOwner:
                     pass
 
             with self._owner_lock:
+                if self._owner_conn is None:  # #5579: the cleanup ran while this waited for the lock
+                    _cleanup_temp()
+                    return {
+                        "status": "rejected",
+                        "reason": "owner_stopping",
+                        "detail": "the owner is shutting down; its read path is closed",
+                        "remedy": "retry once the owner has restarted",
+                    }
                 try:
                     dest_conn = sqlite3.connect(str(temp_path))
                     aborted = False
                     try:
-                        assert self._owner_conn is not None
 
                         def _abort_if_past_deadline(status, remaining_pages, total_pages) -> None:
                             # `sqlite3.Connection.backup()`'s `progress`
