@@ -542,18 +542,18 @@ def test_a_url_found_by_the_read_and_gone_at_the_op_needs_its_block(armed):
 
 @requires_linux_owner
 def test_a_stamp_without_a_block_never_reaches_the_embedder(armed, monkeypatch):
-    """GREEN BECAUSE a refused call never calls the embedder: it is refused at the stamp with the set lent.
-    Wrong build: a stamp with no block that falls through to the embedder."""
+    """GREEN BECAUSE a new prediction whose block is missing is refused at its stamp with the set lent, and the
+    embedder is never called: the evidence row is a found url, so the op's own look-ahead does not catch it and only
+    the stamp can. Wrong build: a stamp with no block that falls through to the embedder."""
     env, before, seq = armed
     fake = env.embedder(monkeypatch)
-    p = payload()
+    p = predictive(evidence_url=URL_FOUND, evidence_title="")
     blocks = blocks_for(env, p)
-    embedded = []
-    monkeypatch.setattr(fake, "embed", lambda *a, **k: embedded.append(a) or fake_vector("x"))
+    calls = len(fake.embeds)
     with env.owner() as o:
         answer = send(env, o, p, "cell-no-embed", blocks={"observation": blocks["observation"]})
     assert answer["status"] == "rejected" and answer["reason"] == "no_block_for_role", answer
-    assert embedded == []
+    assert len(fake.embeds) == calls
     nothing_written(env, before, seq)
 
 
