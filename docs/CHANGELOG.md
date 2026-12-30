@@ -271,6 +271,9 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- The engramd owner stops at once instead of waiting for its poll. A request in progress still gets its answer, up
+  to 0.2 s after the cleanup, and a snapshot that comes too late leaves no temporary file. An accept error or a handler
+  thread that cannot start no longer leaves an owner that is up and answers nobody (addresses #5579).
 - The Codex wake bridge now signs in to the Umwelt world the same way the other Umwelt clients do, and tells the
   world which version of the engine interface it speaks. If your seat has an identity key and sign-in is not possible,
   the bridge sends nothing and tries again later. When it checks places one by one, a place that refuses it no longer
