@@ -620,6 +620,17 @@ def test_a_replay_of_a_row_that_lost_an_id_list_is_refused(env, lost):
     assert store_rows(env.home) == after
 
 
+@pytest.mark.parametrize("lost", ["supporting_nodes", "missing_supporting_ids"])
+def test_a_lost_list_is_refused_when_it_was_empty_too(lost):
+    """Wrong build: only a list with ids in it is missed. The tool always answers with these two; the third is left
+    out when it is empty, so its absence says nothing then."""
+    codes = "m" if lost == "supporting_nodes" else "l"
+    form = {"status": "created", **{key: None for key in LIST_KEYS[:2] if key != lost}, "$ids": codes}
+    with pytest.raises(ValueError) as refused:
+        tool_writes().render(CORNERSTONE, form, {"supporting_ids": "ob_0001"}, [], {})
+    assert str(refused.value) == f"{CORNERSTONE}: the stored form lacks an id list"
+
+
 @requires_linux_owner
 def test_control_a_replay_of_the_row_rewritten_unchanged_gives_the_first_answer(env):
     """CONTROL for the cell above: the rewrite itself changes nothing."""
