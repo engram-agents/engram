@@ -50,9 +50,12 @@ Three-layer union, deterministic, stateless (#4358):
     that reaches it, in the forum universe and in tests/ (`_forum_graph_hits`).
     Not followed: a forum module loaded by file path, by `importlib`, by
     `__import__` or by `pytest.importorskip`, a sub-module that only
-    `from forum import *` brings in, what a conftest imports (#5543), one named only in a string (a patch
+    `from forum import *` brings in, what a conftest imports, one named only in a string (a patch
     target such as `"forum.db.x"`), and a module used only as an attribute
-    (`import forum`, then `forum.db`, with nothing else importing `db`).
+    (`import forum`, then `forum.db`, with nothing else importing `db`).  A conftest
+    is left out because the forum's conftest imports `forum.server` for every test,
+    and that reaches nearly all of the package: following it would select the whole
+    directory.  The policy's directory run covers it.
 
   Guard set (`guard_set`):
     The whole-tree guard tests of PR-MERGE-POLICY "Owner merge" item 4 are READ
@@ -66,17 +69,27 @@ Three-layer union, deterministic, stateless (#4358):
     It follows helpers in src/forum/tests by the same function (#4891), with
     the package name `forum.tests`.
 
-  Bound: a helper that only a conftest.py imports is not followed.  pytest loads
-    a conftest by itself, so no test file names the link.
+  A helper that only a conftest.py imports (#5543): pytest loads a conftest by
+    itself, so no test file names the link.  So a module of tests/ or of
+    src/forum/tests that the directory's own conftest.py imports, directly or
+    through other modules of the same directory, is a full-suite trigger, like a
+    changed conftest.py.  Imports inside functions count; the import forms are
+    those of `_tests_dir_closure`.  The set is read from the source on each run.
+    The walk stays in the directory: `engram_core.py` or `forum/server.py` that a
+    conftest or helper imports is not a trigger.  A file that is gone but still
+    imported is one.  The reason reads `tests/_h.py (imported by tests/conftest.py)`.
+    Only modules directly in the two directories count, not sub-directories, and
+    not the root conftest.py.  A file that cannot be read or parsed is named on
+    stderr and the walk goes on.
 
   Exit codes: 0 ok / test result; 2 unknown ref or bad arguments; 3 a guard
     path named by the policy is absent from the tree; 4 the policy document or
     its anchors are missing; 5 no changed files; 6 a non-full selection equals
     the whole tests/ universe (this is not a subset: run the suite).
 
-  Full-suite triggers (unchanged):
-    Changes to conftest.py, pytest.ini, requirements*, test-map.json itself,
-    or this script → full suite. A convention-map entry marked
+  Full-suite triggers:
+    Changes to conftest.py, a module a conftest.py imports (above), pytest.ini,
+    requirements*, test-map.json itself, or this script → full suite. A convention-map entry marked
     full_suite_fallback → full suite.
 
   NO full-suite fallback for an unresolved file: a changed file that no layer
@@ -577,6 +590,32 @@ def _tests_dir_package(tests_dir: str) -> str:
     return ".".join(parts)
 
 
+def _node_import_names(node: ast.AST, pkg: str) -> list[str]:
+    """The dotted names one AST node imports, for the module of a tests directory
+    whose package is *pkg*; ``[]`` for any other node.
+
+    ``import a.b`` gives ``a.b``; ``from m import x`` gives ``m`` and ``m.x`` (x may
+    be a module).  One dot is the directory's own package: ``from ._h import a``
+    gives ``pkg._h`` and ``pkg._h.a``, ``from . import _h`` gives ``pkg`` and
+    ``pkg._h``.  Two or more dots leave the directory and give nothing.  Shared by
+    the closure and by the conftest trigger (`_conftest_triggers`), so the two read
+    imports alike.
+    """
+    if isinstance(node, ast.Import):
+        return [a.name for a in node.names]
+    if isinstance(node, ast.ImportFrom) and node.level <= 1:
+        base = ".".join(p for p in (pkg if node.level else "", node.module) if p)
+        return [base] + [f"{base}.{a.name}" for a in node.names]
+    return []
+
+
+def _dotted_stem(dotted: str, pkg: str) -> str:
+    """The first module name of *dotted* once the directory's package *pkg* is
+    taken off: ``tests._h.x`` gives ``_h`` for ``tests``, ``_h.x`` gives ``_h``."""
+    rest = dotted[len(pkg) + 1 :] if dotted.startswith(pkg + ".") else dotted
+    return rest.split(".")[0]
+
+
 # One selection reads each file of a tests directory once (#5528).  Inside a
 # `_scan_memo()` scope the scan of a directory is kept, so layer 1, layer 3 and
 # the changed-module rule share it; outside a scope nothing is kept (stateless).
@@ -671,8 +710,7 @@ def _compute_tests_dir_closure(
     pkg_parts = tuple(p for p in pkg.split(".") if p)
 
     def resolve(dotted: str) -> str | None:
-        rest = dotted[len(pkg) + 1 :] if dotted.startswith(pkg + ".") else dotted
-        return nodes.get(rest.split(".")[0])
+        return nodes.get(_dotted_stem(dotted, pkg))
 
     edges: dict[str, set[str]] = {}
     for rel in by_path:
@@ -692,14 +730,7 @@ def _compute_tests_dir_closure(
         refs = forum_refs[rel] = set()
         for node in ast.walk(tree):
             refs |= _forum_refs_of_node(node, pkg_parts, forum_nodes)
-            names: list[str] = []
-            if isinstance(node, ast.Import):
-                names = [a.name for a in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.level <= 1:
-                # One dot is this directory's own package.
-                base = ".".join(p for p in (pkg if node.level else "", node.module) if p)
-                names = [base] + [f"{base}.{a.name}" for a in node.names]
-            for dotted in names:
+            for dotted in _node_import_names(node, pkg):
                 hit = resolve(dotted)
                 if hit is not None and hit != rel:
                     out.add(hit)
@@ -1127,6 +1158,73 @@ def _matches_full_trigger(changed_file: str) -> bool:
     return False
 
 
+def _conftest_reached(repo_root: str, tests_dir: str, changed: set[str]) -> set[str]:
+    """Repo-relative paths of the modules of *tests_dir* that its own ``conftest.py``
+    reaches by import, directly or through other modules of the same directory
+    (#5543).  Empty when the directory has no conftest.
+
+    Only the conftest and the modules it reaches are read and parsed.  A file of
+    *changed* that is gone from the disk still counts when something reached
+    imports it (a deleted helper breaks the tests that load the conftest).  A file
+    that cannot be read or parsed is named on stderr, once, and the walk goes on.
+    """
+    conftest = f"{tests_dir}/conftest.py"
+    if not os.path.isfile(os.path.join(repo_root, conftest)):
+        return set()
+    pkg = _tests_dir_package(tests_dir)
+    reached: set[str] = set()
+    todo = [conftest]
+    seen = {conftest}
+    while todo:
+        rel = todo.pop()
+        try:
+            with open(os.path.join(repo_root, rel), encoding="utf-8", errors="replace") as f:
+                tree = ast.parse(f.read(), filename=rel)
+        except (OSError, SyntaxError, ValueError) as exc:
+            _err(f"cannot follow the imports of {rel} ({type(exc).__name__}); "
+                 "what it imports is not checked as a full-suite trigger")
+            continue
+        for node in ast.walk(tree):
+            for dotted in _node_import_names(node, pkg):
+                stem = _dotted_stem(dotted, pkg)
+                if stem in ("conftest", "__init__"):
+                    continue
+                cand = f"{tests_dir}/{stem}.py"
+                if cand in seen:
+                    continue
+                if os.path.exists(os.path.join(repo_root, cand)):
+                    seen.add(cand)
+                    reached.add(cand)
+                    todo.append(cand)
+                elif cand in changed:
+                    seen.add(cand)
+                    reached.add(cand)  # deleted: nothing left to read
+    return reached
+
+
+def _conftest_triggers(changed_files: list[str], repo_root: str) -> dict[str, str]:
+    """``{changed file: reason}`` for each changed file that a conftest of tests/ or
+    of src/forum/tests imports (#5543), by `_conftest_reached`.  A directory is
+    walked only when a module directly in it changed; a changed ``conftest.py`` and
+    the other always-full files are not handled here (`_matches_full_trigger`)."""
+    changed = set(changed_files)
+    found: dict[str, str] = {}
+    for tests_dir in (TESTS_DIR, FORUM_TESTS_DIR):
+        prefix = f"{tests_dir}/"
+        mine = [
+            cf for cf in changed_files
+            if cf.startswith(prefix) and cf.endswith(".py") and "/" not in cf[len(prefix):]
+            and os.path.basename(cf) not in ("conftest.py", "__init__.py")
+        ]
+        if not mine:
+            continue
+        reached = _conftest_reached(repo_root, tests_dir, changed)
+        for cf in mine:
+            if cf in reached:
+                found[cf] = f"{cf} (imported by {prefix}conftest.py)"
+    return found
+
+
 # ---------------------------------------------------------------------------
 # Selection pipeline
 # ---------------------------------------------------------------------------
@@ -1270,9 +1368,17 @@ def select_tests(
     _empty_detail(detail)
 
     # Phase 0: always-full triggers (conftest, pytest.ini, requirements, self, map)
+    # A module that a conftest.py of tests/ or src/forum/tests imports counts too
+    # (#5543); its reason names the conftest.
+    conftest_hits: dict[str, str] | None = None
     for cf in changed_files:
         if _matches_full_trigger(cf):
             full_suite_reasons.append(cf)
+            continue
+        if conftest_hits is None:
+            conftest_hits = _conftest_triggers(changed_files, repo_root)
+        if cf in conftest_hits:
+            full_suite_reasons.append(conftest_hits[cf])
 
     if full_suite_reasons:
         return [], True, full_suite_reasons, set()

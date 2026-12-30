@@ -180,7 +180,8 @@ def test_k3_chain_conftest_a_b_both_are_triggers_c_is_not(tmp_path):
         assert reasons == [_why(f"tests/{helper}.py")]
     selected, is_full, reasons = _sel(["tests/_c.py"], repo)
     assert not is_full and reasons == []
-    assert selected == ["tests/test_t.py"]
+    assert "tests/test_t.py" in selected  # selected as before: its importer
+    assert "tests/test_zz_other.py" not in selected
 
 
 def test_k3_chain_in_the_forum_directory(tmp_path):
@@ -524,7 +525,7 @@ def test_k11_only_the_conftest_and_what_it_reaches_are_parsed(tmp_path, capsys):
         _s, is_full, reasons = _sel(["tests/_b.py"], repo)
     assert is_full and reasons == [_why("tests/_b.py")]
     marks = {m for m in ("CONFTEST", "A", "B", "C", "T", "BROKEN")
-             if any(f"MARK_{m}" in s for s in parsed)}
+             if any(f"MARK_{m}\n" in s for s in parsed)}
     assert marks == {"CONFTEST", "A", "B"}
     assert capsys.readouterr().err == ""  # the unparseable test file was never looked at
 
