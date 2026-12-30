@@ -1,13 +1,13 @@
 """The contract of `_copied_store`: an opted-in test file gets a COPY of one empty store instead of a
 fresh one-time set-up for every store it builds.
 
-The cells (numbered as in the helper's docstring):
+The cells, by the number in each test's name:
 
   1  a copied store equals a fresh one, with and without the vector table, for a plain connection, a
      WAL connection, an owner's call and `_get_db`;
   2  a store that is not an empty file store goes to the real function;
   3  writing into one copied store changes neither the template nor the next copy;
-  4  different keys never share a template;
+  4  different keys never share a template, and a patched callable in `engram_core` is one of them;
   5  a failing copy raises;
   6  after the test the real function is back, also when the test fails;
   7  who copies is a closed list;
@@ -17,6 +17,7 @@ The cells (numbered as in the helper's docstring):
 from __future__ import annotations
 
 import ast
+import gc
 import json
 import os
 import shutil
@@ -25,6 +26,8 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import weakref
 from pathlib import Path
 
 import pytest
@@ -338,6 +341,158 @@ def test_4_a_setup_that_did_not_reach_the_latest_version_is_no_template(monkeypa
     _setup(stores("two"))
     assert len(spy.calls) == 2
     assert _counts() == {"copies": 0, "built": 2, "passed": 0}
+
+
+@pytest.mark.parametrize("pragma, value", [("application_id", 7), ("page_size", 8192), ("auto_vacuum", 1)])
+def test_4_a_copy_keeps_the_stores_own_setting(monkeypatch, stores, pragma, value):
+    cs.install(monkeypatch, engram_core, "cell")
+    for n, setting in enumerate((None, value, None, value)):
+        conn = stores(f"s{n}")
+        if setting is not None:
+            conn.execute(f"PRAGMA {pragma} = {setting}")
+        own = conn.execute(f"PRAGMA {pragma}").fetchone()[0]
+        assert setting is None or own == setting
+        _setup(conn)
+        assert conn.execute(f"PRAGMA {pragma}").fetchone()[0] == own, f"store {n} lost its {pragma}"
+    assert _counts() == {"copies": 2, "built": 2, "passed": 0}
+
+
+def test_4_a_setup_that_stopped_part_way_is_no_template(monkeypatch, stores):
+    def part_way(conn, *args, **kwargs):
+        conn.execute(f"PRAGMA user_version = {engram_core.LATEST_SCHEMA_VERSION - 1}")
+
+    spy = _spy(monkeypatch, then=part_way)
+    _setup(stores("one"))
+    _setup(stores("two"))
+    assert len(spy.calls) == 2, "a partly migrated store was served as a template"
+    assert _counts() == {"copies": 0, "built": 2, "passed": 0}
+
+
+def test_4_a_keywords_value_is_part_of_the_key(monkeypatch, stores):
+    spy = _spy(monkeypatch)
+    server, hook = engram_core.SETUP_WAIT_SERVER, engram_core.SETUP_WAIT_HOOK
+    for n, wait in enumerate((server, hook, server, hook)):
+        _setup(stores(f"s{n}"), setup_wait=wait)
+    assert [call[2]["setup_wait"] for call in spy.calls] == [server, hook]
+
+
+def test_4_an_owners_call_never_gets_a_plain_calls_template(monkeypatch, stores):
+    cs.install(monkeypatch, engram_core, "cell")
+    plain, owner = stores("plain"), stores("owner")
+    _setup(plain, {})
+    _setup(owner, {}, via_owner_conn=True)
+
+    def has_restore_state(conn):
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'embedding_restore_state'").fetchone() is not None
+
+    assert (has_restore_state(plain), has_restore_state(owner)) == (True, False)
+
+
+def test_4_two_threads_asking_at_once_build_one_template(monkeypatch, tmp_path):
+    real = engram_core._run_db_one_time_setup
+    first_in, second_in, release = threading.Event(), threading.Event(), threading.Event()
+    builds, errors = [], []
+
+    def slow(conn, *args, **kwargs):
+        builds.append(conn)
+        (first_in if len(builds) == 1 else second_in).set()
+        release.wait(30)
+        real(conn, *args, **kwargs)
+
+    _spy(monkeypatch, then=slow)
+
+    def ask(name):
+        try:
+            conn = sqlite3.connect(str(tmp_path / f"{name}.db"))
+            conn.row_factory = sqlite3.Row
+            try:
+                _setup(conn)
+            finally:
+                conn.close()
+        except BaseException as exc:  # seen by the asserting thread
+            errors.append(exc)
+
+    threads = [threading.Thread(target=ask, args=(name,), daemon=True) for name in ("one", "two")]
+    threads[0].start()
+    assert first_in.wait(30)
+    threads[1].start()
+    second_in.wait(1.0)  # without a lock the second thread gets into the build too
+    release.set()
+    for thread in threads:
+        thread.join(30)
+    assert not errors and not any(thread.is_alive() for thread in threads), errors
+    assert _counts() == {"copies": 1, "built": 1, "passed": 0}
+
+
+def _nul_guards(conn):
+    return conn.execute("SELECT count(*) FROM sqlite_master WHERE type = 'trigger' "
+                        "AND name LIKE 'nodes_text_nul_guard%'").fetchone()[0]
+
+
+def test_4_a_patched_helper_leaves_nothing_for_a_later_store(monkeypatch, stores):
+    cs.install(monkeypatch, engram_core, "cell")
+
+    def no_guards(conn):
+        pass
+
+    alive = weakref.ref(no_guards)
+    first, later = stores("first"), stores("later")
+    with monkeypatch.context() as patch:
+        patch.setattr(engram_core, "_ensure_text_nul_guard_triggers", no_guards)
+        _setup(first)
+    assert _nul_guards(first) == 0, "the patch did not reach the set-up: this cell shows nothing"
+    _setup(later)
+    assert _nul_guards(later) == 2, "a store built under a patch was served to an unpatched caller"
+    del no_guards
+    gc.collect()
+    assert alive() is not None, "the template must hold what its key names, or an id can be reused"
+
+
+class _Recorder:
+    """A replacement that cannot be hashed and calls itself equal to everything."""
+
+    __hash__ = None
+
+    def __init__(self):
+        self.calls = 0
+
+    def __eq__(self, other):
+        return True
+
+    def __call__(self, conn):
+        self.calls += 1
+
+
+def test_4_a_later_patch_of_a_helper_runs(monkeypatch, stores):
+    cs.install(monkeypatch, engram_core, "cell")
+    _setup(stores("unpatched"))
+    recorder = _Recorder()
+    monkeypatch.setattr(engram_core, "_ensure_text_nul_guard_triggers", recorder)
+    _setup(stores("patched"))
+    assert recorder.calls, "the patched store was copied, so the patch never ran"
+    ran = recorder.calls
+    _setup(stores("again"))
+    assert recorder.calls == ran and _counts() == {"copies": 1, "built": 2, "passed": 0}
+
+
+def test_3_each_caller_gets_its_own_outcome(monkeypatch, stores):
+    real = engram_core._run_db_one_time_setup
+
+    def with_a_list(conn, outcome, **kwargs):
+        real(conn, outcome, **kwargs)
+        outcome["seen"] = ["set-up"]
+
+    spy = _spy(monkeypatch, then=with_a_list)
+    first, second, third = {}, {}, {}
+    _setup(stores("one"), first)
+    first["seen"].append("first")
+    _setup(stores("two"), second)
+    assert second["seen"] == ["set-up"], "what the first caller did to its outcome was kept"
+    second["seen"].append("second")
+    _setup(stores("three"), third)
+    assert third["seen"] == ["set-up"], "what one caller did to its outcome reached the next"
+    assert len(spy.calls) == 1
 
 
 # -- 5: a failing copy raises -----------------------------------------------------------------------
