@@ -1113,6 +1113,17 @@ def test_master_contradiction_record_counts_both_buckets():
     assert "**resolutions**" in step and "**adjudicate**" in step and "unsettled" in step
 
 
+def test_master_contradiction_record_carries_an_unknown_bucket_finding():
+    step = _MASTER.split('`repair == "tool:resolve"`', 1)[1].split("\n5. ", 1)[0]
+    status = step.split("`status`:", 1)[1]
+    assert "**unknown**" in status and "`node_id` or `target_id`" in status
+
+
+def test_fairy_category_1_line_separates_resolve_from_adjudicate():
+    line = next(ln for ln in _FAIRY.splitlines() if ln.startswith("- [qu_XXXX] (verified)"))
+    assert "already exists" in line and "must first be composed" in line
+
+
 def test_master_sets_category_as_a_label():
     step = _MASTER.split("3. Call `bucket_findings(fairy_reports)`", 1)[1].split("\n4. ", 1)[0]
     assert "Set `category` on each report dict" in step and "label only" in step

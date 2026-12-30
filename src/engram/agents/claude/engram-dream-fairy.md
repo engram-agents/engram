@@ -426,7 +426,7 @@ Use this format. Every finding line ends with `action:` and `target_id:`; where 
 
 ## Category 1 — Open questions with sufficient answers nearby
 **Status scope this scan:** `open, partially_resolved` (or the actual set you ranged over, if you fell back to a narrower query — state it plainly, never let a null result imply full-domain coverage it didn't have; #1860).
-- [qu_XXXX] (verified) <one-line question summary> — RESOLVES via <evidence chain> — suggest parent composes resolving derivation via `engram_derive`, then wires via `engram_resolve(target_id=qu_XXXX, resolving_node_id=dv_YYYY)` (duplicate clusters: one supersede + N−1 retract-duplicates — see Invariants). — action: resolve|adjudicate|none — target_id: qu_XXXX
+- [qu_XXXX] (verified) <one-line question summary> — RESOLVES via <evidence chain> — if the resolving node already exists, suggest `engram_resolve(target_id=qu_XXXX, resolving_node_id=dv_YYYY)` (`resolve`); if one must first be composed with `engram_derive`, that takes two calls (`adjudicate`) (duplicate clusters: one supersede + N−1 retract-duplicates — see Invariants). — action: resolve|adjudicate|none — target_id: qu_XXXX
 ... or "None this scan."
 
 ## Category 2 — Contradictions ready for resolution

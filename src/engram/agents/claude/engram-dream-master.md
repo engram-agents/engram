@@ -506,7 +506,8 @@ Iterate metric bindings in **declaration order** — the canonical order is `[m.
 
 4. **Admitted, available, `repair == "tool:resolve"`** (`open_contradiction_rate`) — **no new scan.** The provenance is a RE-READ of what tonight's cycle did with the CONTRADICTION findings (`node_id` carrying the `ct_` prefix) in BOTH the **resolutions** bucket and the **adjudicate** bucket. Question, conjecture and prediction findings are out of scope for this metric.
    - `findings_count` = the `ct_` findings in those two buckets; `repairs_dispatched` = how many of them a write of this cycle actually settled (resolved, or superseded or retracted the contradiction). Record real outcomes: a finding you only listed, left open, acknowledged or skipped is unsettled.
-   - `status`: `"done"` if no `ct_` finding in either bucket was left unsettled; `"carried"` if any was (including a `SnapshotDivergence` skip). `reason: null` in either case.
+   - A `ct_` finding in the **unknown** bucket (`ct_` in its `node_id` or `target_id`) is never executed: count it in `findings_count` as unsettled.
+   - `status`: `"done"` if no `ct_` finding was left unsettled; `"carried"` if any was, whether in resolutions, adjudicate (including a `SnapshotDivergence` skip) or **unknown** (by `node_id` or `target_id`). `reason: null` in either case.
 
 5. **Admitted, available, `repair == "tool:batch-summary-fairy"`** (`recall_summary_coverage`, `recall_keywords_coverage`) — **observational only, dispatches nothing.**
    - `findings_count` = the cohort size (K, from "Recall-summary cohort" below — the parent's Step 7.5 log); `repairs_dispatched` = the applied count (A) from that same log.
