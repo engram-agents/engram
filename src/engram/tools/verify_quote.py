@@ -4,20 +4,27 @@
 Usage:
     verify_quote.py <file_path> <search_phrase>
 
-Searches for the phrase as a substring of the file content. If found, prints
-the surrounding context so you can copy the exact verbatim text for quoted_text.
-If not found, reports why (file empty, phrase absent, possible encoding issues).
+For a session transcript (a .jsonl file with user / assistant message rows) it
+asks the SAME function the write-time check asks (engram_quote_source.find_quote):
+the phrase must stand in something you were told or said as text (a message, a
+tool result, a queued message, a hook note), not in something you typed into a
+tool, and not in a tool result that merely repeats the call it answers. It prints
+text only from what is read, never from the raw file, so its own command line
+(which holds the phrase) can never be shown back as a hit.
 
-For JSONL session transcripts, user messages are JSON-encoded — this script
-searches the raw file content including JSON escaping, so straight quotes
-and escaped characters will match naturally.
+For any other file it searches the file content as a substring. If found, it
+prints the surrounding context so you can copy the exact verbatim text for
+quoted_text. If not found, it reports why (file empty, phrase absent, possible
+encoding issues).
 
 Exit codes:
     0 — quote FOUND (verbatim substring match).
-    1 — quote NOT FOUND (including an empty/unflushed file) — the check ran,
-        the quote is absent.
+    1 — quote NOT FOUND (including an empty/unflushed file, and a phrase that
+        stands only in your own tool calls) — the check ran, the quote does
+        not count.
     2 — could not check at all (bad usage, file does not exist, path is not a
-        regular file — a directory, FIFO or device).
+        regular file — a directory, FIFO or device, or a transcript whose
+        reader module cannot be loaded).
 
 Callers relying on the shell idiom `verify_quote.py f q && next_step` can
 trust exit 0 as "verified"; any nonzero exit means do not proceed as if
@@ -25,6 +32,96 @@ verified.
 """
 import sys
 import os
+
+
+def _load_quote_source():
+    """Load engram_quote_source by path. It sits at the package root: the parent
+    of this file's real folder in a checkout (src/engram) and in the installed
+    plugin tree (<root>/tools/verify_quote.py, <root>/engram_quote_source.py).
+    Returns the module, or None."""
+    import importlib.util
+    here = os.path.dirname(os.path.realpath(__file__))
+    roots = [os.path.dirname(here)]
+    plugin_root = os.environ.get("CLAUDE_PLUGIN_ROOT")
+    if plugin_root:
+        roots.append(plugin_root)
+    home = os.environ.get("ENGRAM_HOME") or os.path.join(os.path.expanduser("~"), ".engram")
+    roots.append(os.path.join(home, "marketplace", "plugins", "engram"))
+    for root in roots:
+        candidate = os.path.join(root, "engram_quote_source.py")
+        if os.path.isfile(candidate):
+            spec = importlib.util.spec_from_file_location("engram_quote_source", candidate)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules["engram_quote_source"] = module
+            try:
+                spec.loader.exec_module(module)
+            except Exception:
+                del sys.modules["engram_quote_source"]
+                continue
+            return module
+    return None
+
+
+def _count_rows(file_path):
+    n = 0
+    with open(file_path, "rb") as f:
+        for _ in f:
+            n += 1
+    return n
+
+
+def _window(text, at, length):
+    start = max(0, at - 150)
+    end = min(len(text), at + length + 200)
+    return text[start:end]
+
+
+def _transcript_main(qs, file_path, search):
+    """The transcript branch: everything printed comes from the texts that count."""
+    try:
+        verdict = qs.find_quote(file_path, search)
+    except OSError as e:
+        print(f"Could not read the file: {e}")
+        sys.exit(2)
+
+    if verdict.status == qs.FOUND:
+        hit = verdict.hit
+        if hit.at >= 0:
+            print(f"FOUND at position {hit.at} of a {hit.kind} text (row {hit.row + 1}):")
+            print("---")
+            print(_window(hit.text, hit.at, len(search)))
+        else:
+            print(f"FOUND in a {hit.kind} text (row {hit.row + 1}), after normalizing "
+                  f"quotes, dashes and whitespace:")
+            print("---")
+            print(hit.text[:400] + ("..." if len(hit.text) > 400 else ""))
+        print("---")
+        print("\nTip: Copy the exact text between the quotes for quoted_text.")
+        sys.exit(0)
+
+    rows = _count_rows(file_path)
+    print(f"NOT FOUND in {os.path.basename(file_path)}")
+    if verdict.status == qs.OUTSIDE:
+        print("  The phrase stands in the file, but only in your own tool calls, in a")
+        print("  tool result that repeats the call it answers, or in records that are not")
+        print("  a source (a compaction summary, a hook note for a tool call, thinking).")
+        print("  Quote text from a message, a tool result, a queued message or a hook note.")
+        print("  For a result that repeats your call, quote the part the tool added.")
+        sys.exit(1)
+
+    print(f"  File lines: {rows}")
+    print(f"  File size:  {os.path.getsize(file_path)} bytes")
+    if rows < 10:
+        print(f"\n  LIKELY CAUSE: Session JSONL has only {rows} lines —")
+        print(f"  messages probably haven't been flushed yet.")
+        print(f"  Wait for more conversation turns, or cite a different source.")
+    elif verdict.near:
+        print("\n  Nearest matches in what you were told or said:")
+        for i, m in enumerate(verdict.near, 1):
+            print(f"  {i}. ({m['matched_words']}/{m['total_words']} words matched) "
+                  f"...{m['context']}...")
+    sys.exit(1)
+
 
 def main():
     if len(sys.argv) < 3:
@@ -45,6 +142,17 @@ def main():
         print(f"Evidence must be a file: '{file_path}' is not a regular file. "
               f"Cite a file inside it instead.")
         sys.exit(2)
+
+    if file_path.endswith(".jsonl"):
+        qs = _load_quote_source()
+        if qs is None:
+            # Never fall back to a search of the raw file: that is the check
+            # this tool exists to replace. Say so and stop.
+            print("Cannot check a .jsonl file: the reader module engram_quote_source.py "
+                  "was not found beside this tool's package root.")
+            sys.exit(2)
+        if qs.is_transcript(file_path):
+            _transcript_main(qs, file_path, search)
 
     with open(file_path, encoding="utf-8", errors="replace") as f:
         content = f.read()

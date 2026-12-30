@@ -208,6 +208,11 @@
       ]
     },
     {
+      "path": "engram_quote_source.py",
+      "tier": "essential",
+      "note": "#5171: what counts as a source in a session transcript (the one reader, the echo rule, find_quote), plus the three quote-matching helpers moved out of engram_observation.py. Stdlib-only. Essential because engram_observation imports it (hard dependency) and tools/verify_quote.py loads it by path for transcripts (it refuses to check a transcript without it)."
+    },
+    {
       "path": "engram_anchoring.py",
       "tier": "essential"
     },

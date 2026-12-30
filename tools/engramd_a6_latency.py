@@ -213,6 +213,9 @@ RUNTIME_FILES = {
     "engram_tool_writes.py": "src/engram/engram_tool_writes.py",
     # #5473: the node id form. engram_tool_writes imports it at module level.
     "engram_ids.py": "src/engram/engram_ids.py",
+    # #5171: the transcript quote reader. engram_observation imports it at module level (server.py loads that), so a
+    # fire in the installed layout loads it.
+    "engram_quote_source.py": "src/engram/engram_quote_source.py",
     "engram_search_rules.py": "src/engram/engram_search_rules.py",
     "tools/__init__.py": "src/engram/tools/__init__.py",
     "tools/recall_summary_validator.py": "src/engram/tools/recall_summary_validator.py",
