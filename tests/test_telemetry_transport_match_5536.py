@@ -5,13 +5,14 @@ leaves out of its population. It is named by file, function and call text.
 If someone rewords it, nothing matches, and the call would silently join the
 population. `--check` must then say so and exit 1.
 
-Cells a to f below:
+Cells a to g below:
   a. a reworded transport call (a trailing comma) fails `--check`
   b. the call twice in the same function fails `--check`
   c. the emitter file deleted, manifest unchanged, fails `--check`
   d. a synthetic tree and manifest without the emitter stay valid
   e. the real tree has exactly one match and `--check` passes
   f. the emitter file in the tree is enough: the manifest need not name it
+  g. the emitter file renamed or moved, manifest updated, still fails `--check`
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ import os
 import shutil
 import subprocess
 import sys
+
+import pytest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
@@ -78,6 +81,7 @@ def test_cella_trailing_comma_in_the_transport_call_fails_check_and_prints_live_
     # the live text of the call that now stands in the function, to copy from
     assert reworded in res.stderr
     assert reworded in res.stdout, "--report shows it too"
+    assert res.stdout.count("Transport exclusion: found") == 1, "said once"
     # the constants to compare with
     assert EMITTER in res.stderr
     assert gate.TRANSPORT_EXCLUSION_FUNCTION in res.stderr
@@ -126,7 +130,7 @@ def test_cellc_emitter_deleted_with_manifest_unchanged_fails_check(tmp_path):
     res = _check_copy(root)
     assert res.returncode == 1, res.stdout + res.stderr
     assert "found 0" in res.stderr
-    assert "No emit call in" in res.stderr
+    assert "No emit call in any function named" in res.stderr
     report = gate.run_gate(root, gate.load_manifest())
     assert report.transport_required is True
     assert report.transport_matches == []
@@ -148,6 +152,42 @@ def test_cellf_emitter_in_the_tree_is_required_even_when_the_manifest_does_not_n
     assert not gate.check_ok(report)
 
 
+def test_cellf_emitter_file_without_the_call_is_required_too(tmp_path):
+    """Only the file is left to go by: no such call anywhere, no name in the manifest."""
+    root = _copy_real_tree(tmp_path)
+    _edit_emitter(root, "    return " + CALL + "\n", "    return None\n")
+    manifest = gate.load_manifest()
+    manifest["mechanisms"] = [e for e in manifest["mechanisms"] if e.get("path") != EMITTER]
+    report = gate.run_gate(root, manifest)
+    assert report.transport_live_calls == []
+    assert report.transport_required is True
+    assert not gate.check_ok(report)
+
+
+# ---------------------------------------------------------------------------
+# cell g: the emitter is renamed or moved, and the manifest follows
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("new_path", ["engram_log_emitter2.py", "sub/engram_log_emitter.py"])
+def test_cellg_renamed_emitter_with_an_updated_manifest_fails_and_names_the_new_place(tmp_path, new_path):
+    root = _copy_real_tree(tmp_path)
+    os.makedirs(os.path.dirname(os.path.join(root, new_path)), exist_ok=True)
+    shutil.move(os.path.join(root, EMITTER), os.path.join(root, new_path))
+    manifest = gate.load_manifest()
+    named = [e for e in manifest["mechanisms"] if e.get("path") == EMITTER]
+    assert named, "the real manifest names the emitter by path"
+    for entry in named:
+        entry["path"] = new_path
+    report = gate.run_gate(root, manifest)
+    assert report.transport_matches == []
+    assert report.transport_required is True
+    assert not gate.check_ok(report)
+    assert len(report.transport_live_calls) == 1
+    assert report.transport_live_calls[0].startswith(new_path + ":")
+    assert report.transport_live_calls[0].endswith(CALL)
+
+
 # ---------------------------------------------------------------------------
 # cell d: a synthetic tree without the emitter stays valid
 # ---------------------------------------------------------------------------
@@ -160,6 +200,15 @@ def test_celld_synthetic_tree_and_manifest_without_the_emitter_stay_valid(tmp_pa
     assert report.transport_required is False
     assert report.transport_matches == []
     assert gate.check_ok(report)
+
+
+def test_celld_an_ordinary_emit_call_does_not_ask_for_the_transport(tmp_path):
+    (tmp_path / "m.py").write_text(
+        'def f():\n    emit_if_initialized("e", "info", {}, site="m.f")\n', encoding="utf-8")
+    report = gate.run_gate(str(tmp_path), {"source_root": ".", "mechanisms": [{"path": "m.py", "tier": "essential"}]})
+    assert report.L == {"m.f"}, "the call is seen"
+    assert report.transport_required is False
+    assert gate.transport_ok(report)
 
 
 # ---------------------------------------------------------------------------

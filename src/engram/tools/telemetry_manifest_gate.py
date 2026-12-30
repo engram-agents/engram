@@ -99,8 +99,10 @@ is not seen.
 The transport call in engram_log_emitter.py is excluded the same way, by
 file, function and call text. `--check` fails unless exactly one site matches
 it, and says what it found. It is required when the emitter file is in the
-scanned tree or the manifest names it as a component. A tree with neither
-(a synthetic one) is not asked for it.
+scanned tree, when the manifest names it as a component, or when any file has
+an emit call in a function of the transport function's name (the emitter was
+renamed or moved). A tree with none of these (a synthetic one) is not asked
+for it. A match is exact text: a call that only wraps differently fails too.
 
 REACHED-LITERAL JOIN-KEY CHECK (issue #3136, WS7)
 ===================================================
@@ -1073,15 +1075,19 @@ class GateReport:
     stale_exclusions: list  # StaleExclusion: declared, but fewer live calls than `count`
     malformed_exclusions: list  # one message per bad entry; each excuses nothing
     transport_matches: list  # "file:line" of every site that is the transport exclusion
-    transport_required: bool  # the emitter file is in the tree, or the manifest names it
-    transport_live_calls: list  # "file:line text" of every emit call in the transport function
+    transport_required: bool  # see transport_required() below
+    transport_live_calls: list  # "file:line text" of every emit call in a function of that name, any file
 
 
-def transport_required(manifest: dict, src_root_path: str) -> bool:
+def transport_required(manifest: dict, src_root_path: str, sites: list) -> bool:
     """True when the transport call must match exactly one site: the emitter
-    file is in the scanned tree, or the manifest names it as a component. A
-    synthetic tree with neither is not asked for it."""
+    file is in the scanned tree, the manifest names it as a component, or any
+    file has an emit call in a function of the transport function's name (the
+    emitter was renamed or moved, and the manifest followed). A synthetic tree
+    with none of these is not asked for it."""
     if os.path.isfile(os.path.join(src_root_path, TRANSPORT_EXCLUSION_FILE)):
+        return True
+    if any(s.enclosing == TRANSPORT_EXCLUSION_FUNCTION for s in sites):
         return True
     return any(
         isinstance(entry, dict) and entry.get("path") == TRANSPORT_EXCLUSION_FILE
@@ -1128,13 +1134,17 @@ def run_gate(src_root_path: str, manifest: dict) -> GateReport:
         stale_exclusions=stale_exclusions,
         malformed_exclusions=malformed_exclusions,
         transport_matches=[f"{s.file}:{s.lineno}" for s in sites if s.is_transport_exclusion()],
-        transport_required=transport_required(manifest, src_root_path),
+        transport_required=transport_required(manifest, src_root_path, sites),
         transport_live_calls=[
             f"{s.file}:{s.lineno} {s.call}"
             for s in sites
-            if s.file == TRANSPORT_EXCLUSION_FILE and s.enclosing == TRANSPORT_EXCLUSION_FUNCTION
+            if s.enclosing == TRANSPORT_EXCLUSION_FUNCTION
         ],
     )
+
+
+def transport_ok(report: GateReport) -> bool:
+    return not report.transport_required or len(report.transport_matches) == 1
 
 
 def check_ok(report: GateReport) -> bool:
@@ -1157,7 +1167,7 @@ def check_ok(report: GateReport) -> bool:
         and not report.zero_emit_violations
         and not report.reached_not_derived
         and not report.derived_not_reached
-        and not (report.transport_required and len(report.transport_matches) != 1)
+        and transport_ok(report)
     )
 
 
@@ -1635,20 +1645,19 @@ def _transport_summary(report: GateReport) -> str:
 def _print_transport_findings(report: GateReport, out) -> None:
     """The transport call must match exactly one site. Say what was found, the
     three constants to compare with, and the live emit calls to copy from."""
-    if not (report.transport_required and len(report.transport_matches) != 1):
+    if transport_ok(report):
         return
-    print(f"  {_transport_summary(report)}", file=out)
     print("  The transport call is named by these three constants in telemetry_manifest_gate.py:", file=out)
     print(f"    TRANSPORT_EXCLUSION_FILE = {TRANSPORT_EXCLUSION_FILE!r}", file=out)
     print(f"    TRANSPORT_EXCLUSION_FUNCTION = {TRANSPORT_EXCLUSION_FUNCTION!r}", file=out)
     print(f"    TRANSPORT_EXCLUSION_CALL = {TRANSPORT_EXCLUSION_CALL!r}", file=out)
     if report.transport_live_calls:
-        print(f"  Emit calls now in {TRANSPORT_EXCLUSION_FUNCTION} of {TRANSPORT_EXCLUSION_FILE} "
-              "(copy the new wording from here, after review):", file=out)
+        print(f"  Emit calls now in a function named {TRANSPORT_EXCLUSION_FUNCTION} "
+              "(copy the new place or wording from here, after review):", file=out)
         for text in report.transport_live_calls:
             print(f"    {text}", file=out)
     else:
-        print(f"  No emit call in {TRANSPORT_EXCLUSION_FUNCTION} of {TRANSPORT_EXCLUSION_FILE}: "
+        print(f"  No emit call in any function named {TRANSPORT_EXCLUSION_FUNCTION}: "
               "the file, the function or the call is gone.", file=out)
 
 
@@ -1757,6 +1766,8 @@ def main() -> int:
             print(f"  DERIVED_NOT_REACHED (a declared site's derived dispatch target has no "
                   f"matching `reached` literal in source -- its reached count is silently 0 "
                   f"forever): {sorted(report.derived_not_reached)}", file=sys.stderr)
+        if not transport_ok(report):
+            print(f"  {_transport_summary(report)}", file=sys.stderr)
         _print_transport_findings(report, sys.stderr)
         return 1
 
