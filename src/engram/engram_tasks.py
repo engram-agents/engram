@@ -315,7 +315,8 @@ def _add_task_impl(
             parent = conn.execute(
                 "SELECT id, type, is_current, metadata FROM nodes WHERE id = ?", (parent_task_id,)
             ).fetchone()
-            if not parent or parent["type"] != "task":
+            # #5548: the new task is already inserted, so its own id is found here; it counts as unknown.
+            if not parent or parent["type"] != "task" or parent_task_id == node_id:
                 return json.dumps({"error": f"Parent task '{parent_task_id}' not found or not a task."})
             if not parent["is_current"]:
                 non_current_parent_task_id = parent_task_id
