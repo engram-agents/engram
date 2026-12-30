@@ -1333,8 +1333,8 @@ def trace_indexes(conn, reply: dict) -> dict:
 
 
 _FAILURE_KEY = "embedding_failure"
-#: The values of a failure block's `revive_result`; see `core.EmbeddingOutcome`.
-_REVIVE_RESULTS = (None, "recovered", "still-failing", "cooldown")
+#: The values of a failure block's `revive_result`. "recovered" is none of them: it goes with an embedded node only.
+_REVIVE_RESULTS = (None, "still-failing", "cooldown")
 
 
 def _failure_block(form: dict, block: "dict | None") -> dict:

@@ -66,3 +66,10 @@ def test_without_the_block_the_body_reads_as_today(monkeypatch):
     assert reply["nudge_source"] == "post_compact", reply
     assert reply["context_fingerprint"]["ctx_session_id"] == "cell-env-session", reply
     assert not server.core.FEELING_NUDGE_MARKER.exists()
+
+
+@pytest.mark.parametrize("turn,ok", [(0, True), (2 ** 63 - 1, True), (2 ** 63, False), (-1, False)])
+def test_the_block_takes_each_turn_a_column_holds(turn, ok):
+    """Wrong build: a smaller limit, which turns a good turn into null."""
+    import engram_tool_writes
+    assert engram_tool_writes.server_facts_ok({**FACTS, "ctx_turn": turn}) is ok

@@ -639,9 +639,10 @@ def test_a_replay_of_a_damaged_row_is_refused_in_words(env, change):
                                     lambda f: f.pop("status"), lambda f: f.update(status="SENTINEL"),
                                     lambda f: f.update(status="embedded"),
                                     lambda f: f.update(revive_result="SENTINEL"),
+                                    lambda f: f.update(revive_result="recovered"),
                                     lambda f: f.update(revive_result=["SENTINEL"])],
                          ids=["undeclared_key", "lost_key", "lost_status", "status_word", "status_embedded",
-                              "revive_word", "revive_list"])
+                              "revive_word", "revive_recovered", "revive_list"])
 def test_a_replay_of_a_damaged_failure_block_is_refused_in_words(env, change):
     """Wrong build: only the top level of the stored form checked."""
     env.arm()

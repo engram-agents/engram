@@ -106,6 +106,14 @@ def test_a_turn_that_cannot_be_read_leaves_the_marker(marker, config):
     assert marker.read_bytes() == raw and _left(marker) == [marker.name]
 
 
+def test_a_turn_with_a_fraction_part_is_a_number(marker):
+    """The body takes such a turn. Wrong build: only a whole number accepted, so the report fails."""
+    raw = _good()
+    marker.write_bytes(raw)
+    (marker.parent / "config.json").write_text(json.dumps({"memory": {"current_turn": float(TURN)}}), encoding="utf-8")
+    assert core._take_feeling_nudge() == ("post_compact", raw)
+
+
 def test_without_a_marker_the_turn_is_not_read(marker, monkeypatch):
     """Wrong build: a call with no marker that fails because of the turn."""
     monkeypatch.setattr(core, "_get_current_turn", lambda: pytest.fail("the turn was read"))

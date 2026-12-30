@@ -250,7 +250,8 @@ def test_a_fact_the_block_cannot_hold_is_sent_as_null_and_the_report_is_created(
 @pytest.mark.parametrize("key,value", [("ctx_session_id", "SENTINEL\udcff"), ("ctx_turn", 2 ** 63)],
                          ids=["session_half_a_character", "turn_over_the_column"])
 def test_a_fact_the_store_cannot_hold_is_sent_as_null_and_the_report_is_created(env, monkeypatch, key, value):
-    """The direct path fails on these two. Wrong build: a value that passes the block's check and then fails the
+    """Only the captured fact is odd here. A turn over the column in config.json itself fails the report on both
+    paths, because the body stamps it on the node. Wrong build: a value that passes the block's check and then fails the
     insert, so the whole report is lost."""
     module = sys.modules["engram_tasks"]
     good = {**module._capture_feeling_context(), "ctx_session_id": "cell-session"}
