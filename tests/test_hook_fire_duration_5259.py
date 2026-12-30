@@ -165,9 +165,11 @@ def outcome(res: Res, *homes: Path):
     out = res.stdout
     for h in homes:
         out = out.replace(str(h), "<H>")
-    # #5193: the surface hook's loud line carries two real elapsed figures (owner time used, wall time since
-    # the hook started); they differ between two real fires, so they read as <clocks> here.
+    # #5193, #5565: the surface hook's loud line carries three real elapsed figures (owner time used, wall time
+    # since the hook started, and E of `failed E ms into the B ms fire budget`); they differ between two real
+    # fires, so the first two read as <clocks> and E alone as <E> here.
     out = re.sub(r"owner time used \d+ ms, wall \d+ ms since hook start", "<clocks>", out)
+    out = re.sub(r"(; failed )\d+( ms into the \d+ ms fire budget)", r"\1<E>\2", out)
     return (out, None if e is None else (type(e).__name__, e.code if isinstance(e, SystemExit) else str(e)))
 
 
@@ -626,6 +628,38 @@ def test_a_failing_emitter_changes_nothing_the_hook_does(A, variant, mode, home,
     if variant == "start-emit":
         starts, fires = records(broken_home, A.hook_name)
         assert starts == [] and len(fires) == 1
+
+
+# --- what outcome() compares in the loud line (#5565) ----------------------------------------------------------
+
+def _loud_fire(monkeypatch, elapsed_ms, *, bound_s=0.37, budget_s=3.0, reason="timeout") -> Res:
+    """A Res whose stdout carries the surface hook's loud line, its `bound` and `failed ... fire budget`
+    clauses written by the real formatter. No clock: every figure is given."""
+    monkeypatch.syspath_prepend(str(_HOOKS))
+    from _hooklib import owner_bound_elapsed_text
+    clause = owner_bound_elapsed_text(types.SimpleNamespace(bound=bound_s), elapsed_ms, budget_s)
+    line = (f"the engramd owner read failed at search (unavailable, reason: {reason}{clause}; "
+            f"owner time used 4 ms, wall 9 ms since hook start). ")
+    return Res(json.dumps({"additionalContext": line}), "", None)
+
+
+@pytest.mark.parametrize("first,second", [(0, 1), (9, 1250)])
+def test_outcome_ignores_the_elapsed_figure_of_the_fire_budget_clause(first, second, monkeypatch):
+    """Two fires that differ only in E of `failed E ms into the B ms fire budget` are the same outcome.
+    Mutant: E left unmasked -> red."""
+    a, b = _loud_fire(monkeypatch, first), _loud_fire(monkeypatch, second)
+    assert a.stdout != b.stdout, "the formatter must print E, or this cell shows nothing"
+    assert outcome(a) == outcome(b)
+
+
+@pytest.mark.parametrize("change", [{"budget_s": 2.0}, {"bound_s": 0.5}, {"reason": "refused"},
+                                    {"elapsed_ms": None}], ids=["budget", "bound", "reason", "no-clause"])
+def test_outcome_still_compares_the_rest_of_the_fire_budget_clause(change, monkeypatch):
+    """The budget B, the `bound N ms` figure, the reason words and whether the elapsed clause is there at
+    all each make a different outcome. Mutants: a mask that swallows B -> the budget cell red; one that
+    removes the whole clause -> the budget and no-clause cells red."""
+    args = {"elapsed_ms": 1, **change}
+    assert outcome(_loud_fire(monkeypatch, 1)) != outcome(_loud_fire(monkeypatch, **args))
 
 
 # --- one row per fire --------------------------------------------------------------------------------------
