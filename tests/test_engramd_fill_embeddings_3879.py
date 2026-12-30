@@ -832,7 +832,7 @@ def test_vec_mirror_only_the_changed_rows_are_mirrored_with_serialize_float32_by
         assert (r["filled"], r["skipped_not_null"], r["skipped_not_current_or_missing"]) == (2, 1, 1)
         assert r["vec_mirrored"] is True
         rows = _vec_rows(db)
-        assert rows["e001"] == [struct_serializer(vec(0))]  # DELETE + INSERT replaced the stale row
+        assert rows["e001"] == [struct_serializer(vec(0))]  # the stale row was replaced
         assert rows["e003"] == [struct_serializer(vec(3))]
         assert rows["e002"] == [b"untouched"]  # a skipped row is never mirrored (nor touched)
         assert "nope" not in rows
@@ -1893,6 +1893,13 @@ def test_a_guard_without_a_vec_predicate_never_admits_them_even_in_a_phase():
     assert g.authorizer(*MAX_FUNCTION) == sqlite3.SQLITE_DENY
 
 
+class _NoRowCursor:
+    """What a fake connection answers: the mirror's look at `vec_nodes` finds no row."""
+
+    def fetchone(self):
+        return None
+
+
 def test_the_vec_phase_is_open_only_around_the_mirror_and_closed_on_success_and_on_failure():
     seen: list = []
 
@@ -1904,6 +1911,7 @@ def test_the_vec_phase_is_open_only_around_the_mirror_and_closed_on_success_and_
             seen.append((sql.split()[0], g.vec_phase))
             if self.fail and sql.startswith("INSERT"):
                 raise sqlite3.OperationalError("vec0 constructor error")
+            return _NoRowCursor()
 
     for fail in (False, True):
         seen.clear()
@@ -1924,6 +1932,7 @@ def test_a_denied_vec_statement_still_degrades_to_vec_mirrored_false_and_closes_
             if sql.startswith("INSERT"):
                 assert g.authorizer(sqlite3.SQLITE_INSERT, "nodes", None, "main", None) == sqlite3.SQLITE_DENY
                 raise sqlite3.OperationalError("not authorized")
+            return _NoRowCursor()
 
     assert eo.EngramdOwner._fill_vec_mirror(None, Conn(), g, [("n1", "[0.5]", [0.5])], lambda v: b"x") is False
     assert g.denials == [] and g.vec_phase is False  # the degrade drops the denials recorded since the savepoint
