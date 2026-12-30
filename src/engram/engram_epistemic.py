@@ -1121,9 +1121,9 @@ def _add_lesson_impl(
         context_ids: Optional comma-separated node IDs for context references
             (e.g., definitions, related derivations). Creates about edges.
         situation_pattern: Optional regex matched against the pending Bash
-            command / MCP call at action-moment by the PreToolUse tripwire
-            hook (see engram_add_lesson's docstring for the exact matched
-            surface). Must compile; must not read as English prose unless
+            command, MCP call or sub-agent dispatch at action-moment by the
+            PreToolUse tripwire hook (see engram_add_lesson's docstring for
+            the exact matched surface). Must compile; must not read as English prose unless
             bypass_prose_check=True (#1864).
         bypass_prose_check: Default False. Overrides the prose-shape gate on
             situation_pattern — see engram_add_lesson's docstring for the
