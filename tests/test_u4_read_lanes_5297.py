@@ -787,6 +787,52 @@ def test_cell_11_stop_with_a_body_running_on_each_lane_parks_both(own_env, monke
                 release.set()
 
 
+@pytest.mark.parametrize("retired", [False, True], ids=["open", "retired-after-the-first-check"])
+def test_cell_11_the_pending_count_looks_at_the_lane_again_under_its_lock(fx, monkeypatch, retired):
+    """The heavy lane is retired after the handler's first look and before its body runs. Wrong build: the body
+    opens a connection nothing would close."""
+    import engram_revision
+
+    opened, walked = [], []
+    with fx.owner() as o:
+        real_run, real_open = o._run_client_read, o._tool_read_connection
+        real_walk = engram_revision._cascade_pending_union
+
+        def run_client_read(*args, **kwargs):
+            if retired:
+                o._retire_lane(o._heavy, False, 1.0)
+            return real_run(*args, **kwargs)
+
+        def tool_read_connection(core, lane):
+            opened.append(lane.name)
+            return real_open(core, lane)
+
+        def walk(*args):
+            walked.append(o._heavy.lock.locked())
+            return real_walk(*args)
+
+        monkeypatch.setattr(o, "_run_client_read", run_client_read)
+        monkeypatch.setattr(o, "_tool_read_connection", tool_read_connection)
+        monkeypatch.setattr(engram_revision, "_cascade_pending_union", walk)
+        assert not o._heavy.closed and o._heavy.conn is None
+
+        def ask(request_id: str) -> dict:
+            return o._dispatch({
+                "contract_version": fx.ec.CONTRACT_VERSION, "method": "cascade_unblock_pending_count",
+                "params": {"targets": ["premise-that-is-not-there"]}, "request_id": request_id,
+            }, time.monotonic() + 30)
+
+        reply = ask("cell-11-count")
+        if retired:
+            assert refused(reply, "owner_stopping"), reply
+            assert opened == [] and walked == [] and o._heavy.conn is None and o._heavy.lent is None
+            assert not o._heavy.lock.locked()
+            assert reply == ask("cell-11-count-after"), "not the answer the first look gives"
+        else:
+            assert reply == {"status": "ok", "result": {"remaining_pending": 0}}, reply
+            assert opened == ["heavy"] and walked == [True] and o._heavy.conn is not None
+
+
 def test_cell_11_a_displaced_stop_parks_both_lanes(own_env):
     """With both lanes open, a stop on a displaced store closes neither connection and keeps both, and no later
     request opens another. Wrong build: park the heavy lane and close the light one."""
