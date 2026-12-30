@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -278,7 +279,7 @@ def fresh_worker(home, monkeypatch):
     monkeypatch.setattr(worker, "_data_dir", lambda: home.path)
     monkeypatch.setattr(worker, "_regenerate_derived_files", lambda snap, captured_at=None: None)
     worker.stop_worker(timeout=20)
-    for name, value in (("_started", False), ("_worker_thread", None), ("_seq_counter", 0)):
+    for name, value in (("_started", False), ("_worker_thread", None), ("_seq_counter", 0), ("_push_owed", None)):
         monkeypatch.setattr(worker, name, value)
     worker._work_event.clear()
     yield worker
@@ -292,38 +293,147 @@ def enqueue(home, turn, seq):
     worker.enqueue_job(turn, seq, f"job {seq}", "nap")
 
 
-def test_the_replay_at_start_keeps_the_short_limit_and_the_thread_has_the_long_one(home, monkeypatch, fresh_worker):
-    """start_worker drains what an earlier process left BEFORE the server answers its client."""
-    seen, fake = recorded()
-    monkeypatch.setattr(engram_core, "_push_head_ensuring_upstream", fake)
-    enqueue(home, 1, 1)
-    worker.start_worker()
-    assert seen == [engram_core.GIT_TIMEOUT]
-    enqueue(home, 2, 2)
-    end = time.monotonic() + 30
-    while worker._pending_jobs() and time.monotonic() < end:
+def wait_until(true, seconds=30):
+    end = time.monotonic() + seconds
+    while not true() and time.monotonic() < end:
         time.sleep(0.05)
-    assert seen == [engram_core.GIT_TIMEOUT, engram_core.GIT_PUSH_TIMEOUT]
+    assert true()
 
 
-def test_a_replayed_push_that_stalls_keeps_what_the_host_said(home, monkeypatch, fresh_worker):
-    budgets(monkeypatch, short=4, long=60)
-    home.push(f'echo "{GH001}" >&2; exec sleep 60')
-    enqueue(home, 1, 1)
+def settle(worker):
+    """Two more wakes of the thread, so that a push it should not make has had its chance."""
+    for _ in range(2):
+        worker._work_event.set()
+        wait_until(lambda: not worker._work_event.is_set())
+        time.sleep(0.3)
+
+
+@pytest.mark.parametrize("jobs", [1, 3])
+def test_the_start_waits_for_no_push_however_many_jobs_are_left(home, monkeypatch, tmp_path, fresh_worker, jobs):
+    """start_worker drains what an earlier process left BEFORE the server answers its client."""
+    budgets(monkeypatch, short=15, long=60)
+    pushes = tmp_path / "pushes"
+    home.push(f"echo . >> {pushes}; exec sleep 8")
+    for seq in range(1, jobs + 1):
+        enqueue(home, 1, seq)
+    before = int(sh(home.path, "rev-list", "--count", "HEAD"))
     t0 = time.monotonic()
     worker.start_worker()
-    assert time.monotonic() - t0 < 30
-    st = home.status()
-    assert st["result"] == "timeout" and GH001 in st["stderr_tail"] and "within 4 s" in st["stderr_tail"]
+    assert time.monotonic() - t0 < 6, "the start waited for a push"
+    assert not worker._pending_jobs() and int(sh(home.path, "rev-list", "--count", "HEAD")) > before
+    wait_until(lambda: (home.path / STATUS_NAME).exists())
+    assert home.status()["result"] == "ok" and pushes.read_text() == ".\n"
 
 
-def test_a_replay_that_breaks_does_not_leave_the_short_limit_on(home, monkeypatch, fresh_worker):
-    def broken(stop=None):
-        assert worker._push_timeout() == engram_core.GIT_TIMEOUT
-        raise RuntimeError("boom")
-    monkeypatch.setattr(worker, "_drain_pending", broken)
+def test_one_push_after_the_replay_carries_every_commit_and_has_the_long_limit(home, monkeypatch, tmp_path, fresh_worker):
+    real, seen = engram_core._push_head_ensuring_upstream, []
+
+    def push(timeout=None):
+        seen.append((timeout, threading.current_thread() is worker._worker_thread))
+        return real(timeout=timeout)
+    monkeypatch.setattr(engram_core, "_push_head_ensuring_upstream", push)
+    changing_snapshot(home, monkeypatch)
+    for seq in (1, 2, 3):
+        enqueue(home, 1, seq)
+    before = int(sh(home.path, "rev-list", "--count", "HEAD"))
     worker.start_worker()
-    assert worker._push_timeout() == engram_core.GIT_PUSH_TIMEOUT
+    assert int(sh(home.path, "rev-list", "--count", "HEAD")) == before + 3
+    wait_until(lambda: (home.path / STATUS_NAME).exists())
+    settle(worker)
+    assert seen == [(engram_core.GIT_PUSH_TIMEOUT, True)]
+    head = sh(home.path, "rev-parse", "HEAD")
+    assert sh(tmp_path / "remote.git", "rev-parse", "master") == head
+    st = home.status()
+    assert (st["result"], st["last_commit_sha"], st["ahead"]) == ("ok", head, 0)
+
+
+def changing_snapshot(home, monkeypatch):
+    """Each job changes a snapshot file, as a real dump does, so each job makes a commit of its own."""
+    count = iter(range(100))
+    monkeypatch.setattr(worker, "_regenerate_derived_files",
+                        lambda snap, captured_at=None: (home.path / "graph_snapshot.md").write_text(f"dump {next(count)}\n"))
+
+
+def test_a_failed_push_after_the_replay_is_recorded_and_not_repeated(home, monkeypatch, tmp_path, fresh_worker):
+    pushes = tmp_path / "pushes"
+    home.push(f'echo . >> {pushes}; echo "{GH001}" >&2; exit 1')
+    enqueue(home, 1, 1)
+    worker.start_worker()
+    wait_until(lambda: (home.path / STATUS_NAME).exists())
+    settle(worker)
+    assert home.status()["result"] == "rejected-size" and pushes.read_text() == ".\n"
+
+
+def test_a_job_that_comes_before_the_owed_push_carries_it(home, monkeypatch, fresh_worker):
+    """The thread drains first: one push then serves the replayed commits and the new one."""
+    seen, fake = recorded()
+    monkeypatch.setattr(engram_core, "_push_head_ensuring_upstream", fake)
+    changing_snapshot(home, monkeypatch)
+    enqueue(home, 1, 1)
+    real = threading.Thread.start
+
+    def late(thread):
+        if thread.name == "engram-snapshot-worker":
+            enqueue(home, 2, 2)
+        real(thread)
+    monkeypatch.setattr(threading.Thread, "start", late)
+    worker.start_worker()
+    wait_until(lambda: seen and not worker._pending_jobs())
+    settle(worker)
+    assert seen == [engram_core.GIT_PUSH_TIMEOUT]
+
+
+def test_the_owed_push_is_made_also_when_the_next_job_fails(home, monkeypatch, fresh_worker):
+    seen, fake = recorded()
+    monkeypatch.setattr(engram_core, "_push_head_ensuring_upstream", fake)
+    regenerated = []
+
+    def once(snap, captured_at=None):
+        regenerated.append(snap)
+        if len(regenerated) > 1:
+            raise OSError("disk full")
+    monkeypatch.setattr(worker, "_regenerate_derived_files", once)
+    enqueue(home, 1, 1)
+    enqueue(home, 1, 2)
+    worker.start_worker()
+    wait_until(lambda: seen)
+    settle(worker)
+    assert seen == [engram_core.GIT_PUSH_TIMEOUT] and len(worker._pending_jobs()) == 1
+
+
+def test_a_replay_that_breaks_still_gets_its_commits_pushed(home, monkeypatch, fresh_worker):
+    seen, fake = recorded()
+    monkeypatch.setattr(engram_core, "_push_head_ensuring_upstream", fake)
+    real, calls = worker._drain_pending, []
+
+    def breaks_once(stop=None):
+        calls.append(1)
+        done = real(stop)
+        if len(calls) == 1:
+            raise RuntimeError("boom")
+        return done
+    monkeypatch.setattr(worker, "_drain_pending", breaks_once)
+    enqueue(home, 1, 1)
+    worker.start_worker()
+    assert seen == []
+    wait_until(lambda: seen)
+    enqueue(home, 2, 2)
+    wait_until(lambda: len(seen) == 2)
+    settle(worker)
+    assert seen == [engram_core.GIT_PUSH_TIMEOUT] * 2
+
+
+@pytest.mark.parametrize("left", [False, True])
+def test_a_start_that_commits_nothing_pushes_nothing(home, monkeypatch, fresh_worker, left):
+    seen, fake = recorded()
+    monkeypatch.setattr(engram_core, "_push_head_ensuring_upstream", fake)
+    if left:
+        enqueue(home, 1, 1)
+        sh(home.path, "add", "-A")
+        sh(home.path, "commit", "-q", "-m", "by hand")
+    worker.start_worker()
+    settle(worker)
+    assert seen == [] and not worker._pending_jobs()
 
 
 def test_every_push_call_site_is_listed_here():
@@ -332,7 +442,8 @@ def test_every_push_call_site_is_listed_here():
     for path in sorted(root.rglob("*.py")):
         for args in re.findall(r"(?<!def )\b_push_head_ensuring_upstream\(([^\n]*)\n", path.read_text(encoding="utf-8")):
             calls.append((path.relative_to(root).as_posix(), args))
-    assert calls == [("engram_core.py", ")")] * 2 + [("engram_snapshot_worker.py", "timeout=_push_timeout())")] * 2
+    assert calls == [("engram_core.py", ")")] * 2 + [
+        ("engram_snapshot_worker.py", "timeout=engram_core.GIT_PUSH_TIMEOUT)")]
 
 
 # -- readers ---------------------------------------------------------------------

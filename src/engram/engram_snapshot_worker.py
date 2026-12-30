@@ -163,8 +163,10 @@ _next_try_at: Optional[float] = None      # epoch seconds; None unless backing o
 # orphaned worker) never reads another call's outcome.
 _outcome = threading.local()
 # ``_replay.active`` is True on a thread inside start_worker's replay (#5032): the server (at start, before it
-# answers its client) or a checkpoint waits for that drain, so its pushes keep the short limit.
+# answers its client) or a checkpoint waits for that drain, so its jobs commit and do not push.
 _replay = threading.local()
+# The newest commit whose push the replay left to the worker thread, or None. One push carries them all.
+_push_owed: Optional[str] = None
 
 
 def _now() -> float:
@@ -772,11 +774,19 @@ def make_layout_commit(git, data_dir) -> dict:
 
 
 # ── Git commit of one snapshot's derived files (moved async from _commit_snapshot) ──
-def _push_timeout() -> float:
-    """The time limit of this thread's push: GIT_PUSH_TIMEOUT, or the short GIT_TIMEOUT inside start_worker's
-    replay, which its caller waits for (#5032)."""
-    import engram_core  # lazy
-    return engram_core.GIT_TIMEOUT if getattr(_replay, "active", False) else engram_core.GIT_PUSH_TIMEOUT
+def _push_commit(engram_core, commit_sha) -> str:
+    """Push HEAD, record the attempt and return the ``remote_push`` text. Inside start_worker's replay, which its
+    caller waits for, nothing is pushed: the worker thread makes one push for all its commits (#5032)."""
+    global _push_owed
+    if getattr(_replay, "active", False):
+        _push_owed = commit_sha
+        return "left to the worker thread"
+    _push_owed = None  # HEAD carries every earlier commit too; an attempt that fails is recorded, not repeated
+    # Wires up the upstream tracking ref on the first successful push if it's
+    # missing, so `git status -sb` can report backlog instead of staying silent (#2046).
+    push = engram_core._push_head_ensuring_upstream(timeout=engram_core.GIT_PUSH_TIMEOUT)
+    _record_push_status(engram_core, push, commit_sha)
+    return engram_core._remote_push_text(push)
 
 
 def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] = None) -> dict:
@@ -845,9 +855,7 @@ def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] 
                 "layout_commit_sha": layout_sha,
                 "files_committed": ["knowledge.sql.d"],
             }
-            push = engram_core._push_head_ensuring_upstream(timeout=_push_timeout())
-            result["remote_push"] = engram_core._remote_push_text(push)
-            _record_push_status(engram_core, push, result["commit_sha"])
+            result["remote_push"] = _push_commit(engram_core, result["commit_sha"])
             return result
         sha = git("rev-parse", "HEAD")
         return {
@@ -875,11 +883,7 @@ def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] 
     }
     if layout_sha:
         result["layout_commit_sha"] = layout_sha
-    # Wires up the upstream tracking ref on the first successful push if it's
-    # missing, so `git status -sb` can report backlog instead of staying silent (#2046).
-    push = engram_core._push_head_ensuring_upstream(timeout=_push_timeout())
-    result["remote_push"] = engram_core._remote_push_text(push)
-    _record_push_status(engram_core, push, result["commit_sha"])
+    result["remote_push"] = _push_commit(engram_core, result["commit_sha"])
     return result
 
 
@@ -1621,7 +1625,7 @@ def _drain_pending(stop: Optional[threading.Event] = None) -> int:
 
 
 def _loop_iteration(stop: threading.Event) -> None:
-    """One wake of the worker: by-hand discard requests, then the drain, then queue hygiene."""
+    """One wake of the worker: by-hand discard requests, the drain, the push a replay left, then queue hygiene."""
     global _drainer_skip_logged
     try:
         # Drain only while holding the drainer lock (#4970). A process that cannot get it leaves the
@@ -1636,6 +1640,9 @@ def _loop_iteration(stop: threading.Event) -> None:
             _drainer_skip_logged = False
             _process_discard_requests()
             _drain_pending(stop)
+            if _push_owed is not None and not stop.is_set():
+                import engram_core  # lazy
+                _push_commit(engram_core, _push_owed)
             with _queue_locked():
                 if len(_read_queue_lines()) > _QUEUE_COMPACT_THRESHOLD:
                     _compact_queue_locked()
@@ -1688,7 +1695,7 @@ def start_worker() -> None:
             _compact_queue_locked()
         if held:
             try:
-                _replay.active = True  # the caller waits: see _push_timeout
+                _replay.active = True  # the caller waits: see _push_commit
                 replayed = _drain_pending(token)
             except Exception as e:  # noqa: BLE001 - a recovery that cannot finish holds the jobs; it must not stop the worker starting
                 replayed = 0
@@ -1700,6 +1707,8 @@ def start_worker() -> None:
     _worker_thread = threading.Thread(
         target=_worker_loop, args=(token,), name="engram-snapshot-worker", daemon=True
     )
+    if _push_owed is not None:
+        _work_event.set()  # the thread makes that push at once, not at its first timed wake
     _worker_thread.start()
 
 

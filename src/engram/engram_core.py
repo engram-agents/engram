@@ -3217,8 +3217,8 @@ GIT_GC_TIMEOUT = 300
 # The snapshot worker's push to the off-disk remote (#5032). One manual push needed 38 s before the host
 # answered with its size refusal, so GIT_TIMEOUT (15s) cut the push off before the answer and the reason was
 # lost. Not derived from a measured first push of a full split dump: that measurement is still open. Only the
-# worker's own thread uses it; a push that a caller waits for (the direct commit path, the replay inside
-# start_worker) keeps GIT_TIMEOUT.
+# worker's own thread uses it. The direct commit path, whose caller waits, keeps GIT_TIMEOUT; the replay inside
+# start_worker makes no push and leaves one to the thread.
 GIT_PUSH_TIMEOUT = 300
 
 
@@ -3330,9 +3330,9 @@ def _push_head_ensuring_upstream(timeout: Optional[float] = None) -> subprocess.
     install/enrollment step — which matters because a `~/.engram` ($ENGRAM_HOME) repo's remote may
     predate this fix and simply never have had `-u` used against it.
 
-    ``timeout``: the snapshot worker passes GIT_PUSH_TIMEOUT, or GIT_TIMEOUT in a replay that somebody waits for
-    (#5032). Without it (the direct commit path) the push has GIT_TIMEOUT too. A push that ran out of time says so in ``stderr``, with the next step,
-    after the end of what the host had said (known only when ``timeout`` was given).
+    ``timeout``: the snapshot worker passes GIT_PUSH_TIMEOUT (#5032). Without it (the direct commit path) the push
+    has GIT_TIMEOUT. A push that ran out of time says so in ``stderr``, with the next step, after the end of what the
+    host had said (known only when ``timeout`` was given).
     """
     args = ("push", "origin", "HEAD") if _has_upstream() else ("push", "-u", "origin", "HEAD")
     push = _git(*args) if timeout is None else _git(*args, timeout=timeout)

@@ -409,7 +409,8 @@ with an `-alpha` suffix during the alpha phase.
   recorded in `backup-push-status.json` with the new `result` `timeout`, no longer as `error`; the session-start line,
   `engram_checkpoint` and `engram_diagnose` then name the next step (`next_step` in the last two). A snapshot commit
   made without the worker keeps the 15 s limit and says `timeout` in `remote_push`. Jobs left over from an earlier
-  server, which are replayed before the new one goes on, keep 15 s too (part of #5017).
+  server are committed before the new one goes on, but no longer pushed there: the worker makes one push for all of
+  them afterwards, so the start waits for no push (part of #5017).
 
 ## [v0.5.8] - 2026-12-12
 
