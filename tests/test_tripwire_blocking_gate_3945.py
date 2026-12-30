@@ -195,6 +195,15 @@ def test_t3_not_escape_capable_is_never_denied_and_shows_the_nudge(box, tool, to
     assert all("denied" not in row for row in box.rows())
 
 
+@pytest.mark.parametrize("tool", ["engram_diagnose", "engram_focus_sets", "engram_list_focused"])
+def test_t3_a_tool_without_payload_json_is_never_denied(box, tool):
+    """These three take no `payload_json`, so they have nowhere to put an override (the slice 2 peer read)."""
+    box.lesson("ls_0001", tool)
+    r = box.run({"session_id": "s1", "tool_name": f"mcp__plugin_engram_engram__{tool}", "tool_input": {}})
+    assert not r.denied, r.reason
+    assert "NUDGE-ls_0001" in r.context
+
+
 @pytest.mark.parametrize("platform", [None, "codex", "unreadable"])
 def test_t4_a_harness_that_is_not_claude_code_is_advisory(tmp_path, runtime_template, platform):
     box = Box(tmp_path, runtime_template, platform=None if platform in (None, "unreadable") else platform)
