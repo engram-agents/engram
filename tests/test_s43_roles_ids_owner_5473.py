@@ -245,6 +245,8 @@ def test_a_set_of_three_blocks_is_stored_by_role_and_nothing_embeds(env, monkeyp
     got = {r: json.loads(query(env.home, "SELECT embedding FROM nodes WHERE id = ?", (body.ids[r],))[0][0])
            for r in ROLES}
     assert got == {r: distinct(r) for r in ROLES}
+    logged = query(env.home, "SELECT node_id FROM edit_history WHERE action = 'created' ORDER BY id")
+    assert sorted(row[0] for row in logged if row[0] in body.ids.values()) == sorted(body.ids.values())  # one each
     assert len(ledger_rows(env.home, TOOL)) == 1 and fake.embeds == []
 
 
@@ -275,8 +277,29 @@ def test_a_set_without_a_role_the_body_stamps_is_refused_by_name(env, monkeypatc
     with env.owner() as o:
         answer = run(env, o, blocks=blocks)
     assert answer["status"] == "rejected" and answer["reason"] == "no_block_for_role", answer
+    first = "observation" if missing == "all" else missing  # the first stamp that finds no block
+    assert answer["detail"] == f"the call has no vector block for its {first} row", answer
     nothing_written(env, before)
     assert fake.embeds == []
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("roles", [("observation",), ("observation", "evidence"), ("observation", "prediction")])
+def test_a_block_the_call_turns_out_not_to_need_is_left_unused(env, monkeypatch, roles):
+    """R1, R5. The sender prepares all three blocks, and the body makes fewer rows (the evidence row was there
+    already; no prediction). The write succeeds, the rows it made hold their own vectors, and nothing embeds. Wrong
+    build: a block no stamp took refuses the call."""
+    env.arm()
+    fake = env.embedder(monkeypatch)
+    body = Body(env, monkeypatch, roles=roles)
+    with env.owner() as o:
+        answer = run(env, o, blocks=body_blocks())
+    assert answer["status"] == "ok" and answer["verdict"] == env.eo.LEDGER_DURABLE, answer
+    assert set(body.ids) == set(roles)
+    for role in roles:
+        stored = query(env.home, "SELECT embedding FROM nodes WHERE id = ?", (body.ids[role],))[0][0]
+        assert json.loads(stored) == distinct(role), role
+    assert len(ledger_rows(env.home, TOOL)) == 1 and fake.embeds == []
 
 
 @requires_linux_owner
