@@ -15,7 +15,7 @@ import pytest
 
 from _owner_platform import requires_linux_owner
 from _s41_harness import ABSENT, query
-from _s43_harness import env
+from _s43_harness import FLAG_KEY, env
 
 __all__ = ["env"]  # the module fixture, from the harness
 
@@ -96,7 +96,7 @@ def test_a_self_context_id_is_an_unknown_one_on_the_direct_path(env, tool):
 @pytest.mark.parametrize("tool", OWNER_TOOLS)
 def test_a_self_context_id_is_an_unknown_one_under_the_owner(env, tool):
     env.arm()
-    env.set_flag(ABSENT)
+    env.set_flag(True, FLAG_KEY)  # off by default
     with env.owner() as owner:
         _check(env, tool)
         assert [m for m, _ in owner.seen].count(tool) == 2, [m for m, _ in owner.seen]  # the owner served both
