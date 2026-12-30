@@ -835,8 +835,8 @@ def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] 
                 "layout_commit_sha": layout_sha,
                 "files_committed": ["knowledge.sql.d"],
             }
-            push = engram_core._push_head_ensuring_upstream()
-            result["remote_push"] = "success" if push.returncode == 0 else f"failed: {push.stderr.strip()[:200]}"
+            push = engram_core._push_head_ensuring_upstream(timeout=engram_core.GIT_PUSH_TIMEOUT)
+            result["remote_push"] = engram_core._remote_push_text(push)
             _record_push_status(engram_core, push, result["commit_sha"])
             return result
         sha = git("rev-parse", "HEAD")
@@ -867,8 +867,8 @@ def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] 
         result["layout_commit_sha"] = layout_sha
     # Wires up the upstream tracking ref on the first successful push if it's
     # missing, so `git status -sb` can report backlog instead of staying silent (#2046).
-    push = engram_core._push_head_ensuring_upstream()
-    result["remote_push"] = "success" if push.returncode == 0 else f"failed: {push.stderr.strip()[:200]}"
+    push = engram_core._push_head_ensuring_upstream(timeout=engram_core.GIT_PUSH_TIMEOUT)
+    result["remote_push"] = engram_core._remote_push_text(push)
     _record_push_status(engram_core, push, result["commit_sha"])
     return result
 
@@ -880,7 +880,7 @@ def _record_push_status(engram_core, push, commit_sha) -> None:
     try:
         remotes = engram_core._git("remote")
         has_remote = not (remotes.returncode == 0 and not remotes.stdout.strip())
-        result = engram_core._classify_push(push.returncode, push.stderr or "", has_remote)
+        result = engram_core._push_result(push, has_remote)
         if result == "refused":
             # Refresh the tracking ref so `behind` reflects the diverged remote.
             engram_core._git("fetch", "origin")

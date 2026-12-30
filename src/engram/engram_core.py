@@ -3214,11 +3214,58 @@ GIT_TIMEOUT = 15
 GIT_GC_TIMEOUT = 300
 
 
-def _git(*args: str, **kwargs) -> subprocess.CompletedProcess:
-    """Run a git command with timeout and no interactive prompts."""
+# The snapshot worker's push to the off-disk remote (#5032). One manual push needed 38 s before the host
+# answered with its size refusal, so GIT_TIMEOUT (15s) cut the push off before the answer and the reason was
+# lost. Not derived from a measured first push of a full split dump: that measurement is still open. Only the
+# worker uses it; a push that a caller waits for keeps GIT_TIMEOUT.
+GIT_PUSH_TIMEOUT = 300
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """Stop ``proc`` and the children it started. ``proc`` must lead its own group (start_new_session on POSIX,
+    CREATE_NEW_PROCESS_GROUP on Windows). Never raises, and waits at most 5 s for the end."""
+    try:
+        if os.name == "nt":
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, OSError):
+        pass  # process (or group) already gone — nothing left to kill
+    proc.kill()  # make sure the immediate process itself is reaped too
+    try:
+        proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass  # best-effort cleanup — don't hang the caller on a stuck reap
+
+
+def _run_git_in_own_group(args: tuple, timeout: float, env: dict) -> subprocess.CompletedProcess:
+    """Run git with its own time limit; when it runs out, git's children (the transport helper of a push) are
+    stopped with it. Raises what ``subprocess.run`` raises."""
+    group: dict = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+                   else {"start_new_session": True})
+    proc = subprocess.Popen([GIT_EXE, *args], cwd=DATA_DIR, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, env=env, **group)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except BaseException:
+        _kill_process_group(proc)
+        raise
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
+def _git(*args: str, timeout: Optional[float] = None, **kwargs) -> subprocess.CompletedProcess:
+    """Run a git command with timeout and no interactive prompts.
+
+    ``timeout`` replaces GIT_TIMEOUT for this call and stops git's children too when it runs out. The result has
+    ``timed_out = True`` when the time ran out, and only then: the text of a failure cannot tell, because a host
+    can print "timed out" itself."""
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"  # never prompt for credentials/input
     try:
+        if timeout is not None:
+            if kwargs:
+                raise TypeError(f"_git: timeout cannot be combined with {sorted(kwargs)}")
+            return _run_git_in_own_group(args, timeout, env)
         return subprocess.run(
             [GIT_EXE, *args],
             cwd=DATA_DIR,
@@ -3235,6 +3282,7 @@ def _git(*args: str, **kwargs) -> subprocess.CompletedProcess:
         result = subprocess.CompletedProcess(args=[GIT_EXE, *args], returncode=1)
         result.stdout = ""
         result.stderr = str(e)
+        result.timed_out = isinstance(e, subprocess.TimeoutExpired)
         return result
 
 
@@ -3247,7 +3295,7 @@ def _has_upstream() -> bool:
     return r.returncode == 0
 
 
-def _push_head_ensuring_upstream() -> subprocess.CompletedProcess:
+def _push_head_ensuring_upstream(timeout: Optional[float] = None) -> subprocess.CompletedProcess:
     """Push HEAD to origin, wiring up the upstream tracking ref if the current
     branch does not already have one (#2046).
 
@@ -3262,10 +3310,36 @@ def _push_head_ensuring_upstream() -> subprocess.CompletedProcess:
     it's safe to call unconditionally rather than gating this behind a one-time
     install/enrollment step — which matters because a `~/.engram` ($ENGRAM_HOME) repo's remote may
     predate this fix and simply never have had `-u` used against it.
+
+    ``timeout``: the snapshot worker passes GIT_PUSH_TIMEOUT (#5032). Without it the push has GIT_TIMEOUT, for a
+    caller that somebody waits for. A push that ran out of time says so in ``stderr``, with the next step.
     """
-    if _has_upstream():
-        return _git("push", "origin", "HEAD")
-    return _git("push", "-u", "origin", "HEAD")
+    args = ("push", "origin", "HEAD") if _has_upstream() else ("push", "-u", "origin", "HEAD")
+    push = _git(*args) if timeout is None else _git(*args, timeout=timeout)
+    if _push_timed_out(push):
+        limit = GIT_TIMEOUT if timeout is None else timeout
+        push.stderr = f"the push did not finish within {limit:g} s; {BACKUP_PUSH_TIMEOUT_STEP}"
+    return push
+
+
+def _push_timed_out(push) -> bool:
+    return getattr(push, "timed_out", False) is True
+
+
+def _push_result(push, has_remote: bool) -> str:
+    """The ``result`` of one push attempt for the status file: "timeout" when it ran out of time, else what
+    ``_classify_push`` reads from the exit code and the text."""
+    if _push_timed_out(push):
+        return "timeout"
+    return _classify_push(push.returncode, push.stderr or "", has_remote)
+
+
+def _remote_push_text(push) -> str:
+    """The ``remote_push`` value of a commit result: "success", "timeout: ..." or "failed: ..."."""
+    if push.returncode == 0:
+        return "success"
+    word = "timeout" if _push_timed_out(push) else "failed"
+    return f"{word}: {push.stderr.strip()[:200]}"
 
 
 # ── Off-disk backup push status (#4205) ────────────────────────────────────
@@ -3274,6 +3348,8 @@ def _push_head_ensuring_upstream() -> subprocess.CompletedProcess:
 # and engram_diagnose instead of dying in the worker's stderr.
 BACKUP_PUSH_STATUS_NAME = "backup-push-status.json"
 _BACKUP_PUSH_STDERR_CAP = 300
+# At most 120 characters: the SessionStart line shows only the last 120 of the recorded text.
+BACKUP_PUSH_TIMEOUT_STEP = "run `git push -u origin HEAD` once by hand in the ENGRAM home and read the host's answer"
 _BACKUP_PUSH_FLARE_AGE_SECS = 24 * 3600
 
 
@@ -3290,7 +3366,9 @@ def _classify_push(returncode: int, stderr: str, has_remote: bool) -> str:
 
     refused = the remote turned the push away because histories diverged
     (non-fast-forward / [rejected] / fetch first). no-remote = nothing to push
-    to. Anything else non-zero is "error" (network, auth, a remote hook)."""
+    to. Anything else non-zero is "error" (network, auth, a remote hook).
+
+    A push that ran out of time has no answer to classify: ``_push_result`` returns "timeout" for it first."""
     if returncode == 0:
         return "ok"
     low = (stderr or "").lower()
@@ -3373,7 +3451,8 @@ def _write_backup_push_status(*, result: str, stderr: str, commit_sha, ahead, be
 def _backup_push_view():
     """The status file as the readers want it: None when absent; a dict with
     result/last_success_utc/last_attempt_utc/ahead/behind otherwise; result
-    "unreadable" (other fields None) when the file is malformed."""
+    "unreadable" (other fields None) when the file is malformed. A "timeout" also
+    has ``next_step``, what to do about it (#5032)."""
     path = Path(DATA_DIR) / BACKUP_PUSH_STATUS_NAME
     if not path.exists():
         return None
@@ -3384,7 +3463,10 @@ def _backup_push_view():
     except (OSError, ValueError):
         return {"result": "unreadable", "last_success_utc": None, "last_attempt_utc": None,
                 "ahead": None, "behind": None}
-    return {k: doc.get(k) for k in ("result", "last_success_utc", "last_attempt_utc", "ahead", "behind")}
+    view = {k: doc.get(k) for k in ("result", "last_success_utc", "last_attempt_utc", "ahead", "behind")}
+    if view["result"] == "timeout":
+        view["next_step"] = f"the last push did not finish; {BACKUP_PUSH_TIMEOUT_STEP}"
+    return view
 
 
 def _backup_push_flare(view) -> bool:
@@ -12521,18 +12603,7 @@ def _maybe_run_daily_git_gc(data_dir: "Path") -> dict:
             stdout, stderr = proc.communicate(timeout=GIT_GC_TIMEOUT)
             returncode = proc.returncode
         except subprocess.TimeoutExpired:
-            try:
-                if os.name == "nt":
-                    proc.send_signal(signal.CTRL_BREAK_EVENT)
-                else:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except (ProcessLookupError, OSError):
-                pass  # process (or group) already gone — nothing left to kill
-            proc.kill()  # make sure the immediate process itself is reaped too
-            try:
-                proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass  # best-effort cleanup — don't hang the caller on a stuck reap
+            _kill_process_group(proc)
             return {"error": f"git gc timed out after {GIT_GC_TIMEOUT}s"}
         except OSError as e:
             return {"error": str(e)}
@@ -13370,7 +13441,7 @@ def _commit_dump_files(
             "layout_commit_sha": _layout_sha,
             "files_committed": files_to_stage,
             "commit_message": _eb_layout.LAYOUT_COMMIT_SUBJECT,
-            "remote_push": "success" if _push.returncode == 0 else f"failed: {_push.stderr.strip()[:200]}",
+            "remote_push": _remote_push_text(_push),
             **_dump_fields,
             **({"wal_warning": wal_warning} if wal_warning else {}),
         }
@@ -13419,10 +13490,7 @@ def _commit_dump_files(
     # Also wires up the upstream tracking ref on the first successful push if it's
     # missing, so `git status -sb` can report backlog instead of staying silent (#2046).
     push_result = _push_head_ensuring_upstream()
-    if push_result.returncode == 0:
-        result["remote_push"] = "success"
-    else:
-        result["remote_push"] = f"failed: {push_result.stderr.strip()[:200]}"
+    result["remote_push"] = _remote_push_text(push_result)
 
     return result
 
