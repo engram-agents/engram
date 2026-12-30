@@ -124,6 +124,8 @@ def _payload_for(event_name: str, script_name: str, transcript_path: Path) -> di
         "session_id": "0c0de000-1b2c-4d3e-8f40-5a6b7c8d9e0f",
         "transcript_path": str(transcript_path),
     }
+    if script_name == SEAT_STAMP:
+        return {**base, "hook_event_name": event_name, "error": "rate_limit"}
     if event_name == "UserPromptSubmit":
         return {**base, "prompt": "hello world"}
     if event_name == "PreToolUse":
@@ -155,6 +157,9 @@ def _payload_for(event_name: str, script_name: str, transcript_path: Path) -> di
     if event_name == "SessionStart":
         return {**base, "source": "startup"}
     return base
+
+
+SEAT_STAMP = "engram-seat-stamp-hook.py"
 
 
 @pytest.mark.parametrize(("event_name", "script_name"), PY_HOOK_REFS)
@@ -196,6 +201,10 @@ def test_referenced_python_hook_stdout_is_empty_or_json_object(
         # The sweep's ENGRAM_RUNTIME_DIR (the repo root) does not hold the runtime modules; this hook
         # imports engram_config_io from there, so point it at the source package for its fixture.
         env["ENGRAM_RUNTIME_DIR"] = str(REPO_ROOT / "src" / "engram")
+    if script_name == SEAT_STAMP:
+        # Same runtime folder, and the environment of a seat's own session: its silence must be a written stamp.
+        env.update(ENGRAM_RUNTIME_DIR=str(REPO_ROOT / "src" / "engram"), CLAUDE_CODE_SESSION_ATTENDED="1",
+                   CLAUDE_CODE_ENTRYPOINT="cli")
 
     result = subprocess.run(
         [sys.executable, str(hook_path)],
@@ -218,6 +227,10 @@ def test_referenced_python_hook_stdout_is_empty_or_json_object(
         )
 
     stdout = result.stdout.strip()
+    if script_name == SEAT_STAMP:
+        # A failed turn only adds its reason to a stamp that is there, and here there is none.
+        written = (engram_home / "state" / "seat" / "seat-stamp.json").exists()
+        assert (stdout, written) == ("", event_name != "StopFailure")
     if not stdout:
         assert script_name not in PRETOOL_ACTIVE_FIXTURES, (
             f"{script_name} fixture must exercise its non-empty PreToolUse "
