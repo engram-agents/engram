@@ -1006,6 +1006,12 @@
       ]
     },
     {
+      "path_prefix_or_glob": "tools/question_coverage_report.py",
+      "test_globs": [
+        "tests/test_resolution_rule_1824.py"
+      ]
+    },
+    {
       "path_prefix_or_glob": "tools/cites_step3.py",
       "test_globs": [
         "tests/test_cites_step3_2243.py",
