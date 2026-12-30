@@ -264,6 +264,21 @@ def test_a_set_that_is_not_a_dict_is_refused(env, bad):
     assert refused_reason(env, lambda: env.core.check_prepared_blocks(bad)) == "invalid_blocks"
 
 
+def test_none_hides_a_set_lent_outside_until_its_with_ends(env, conn):
+    """R3, None inside a set (written after the code, from a peer's wrong version). Inside `prepared_embeddings(None)`
+    nothing is lent, so a stamp makes its own vector; after it the outer set is lent again. Wrong build: None leaves
+    the outer set lent."""
+    inside, after = add_row(env, conn, "evidence"), add_row(env, conn, "evidence")
+    mine = {**blk(TEXTS["evidence"]), "vector": distinct("outer")}
+    with env.core.prepared_embeddings({"evidence": mine}):
+        with env.core.prepared_embeddings(None):
+            stamp(env, conn, inside, "evidence")
+        stamp(env, conn, after, "evidence")
+    assert embedded_texts(env) == [TEXTS["evidence"]]
+    assert stored(conn, inside) == _vec(TEXTS["evidence"])
+    assert stored(conn, after) == distinct("outer")
+
+
 @pytest.mark.parametrize("value", [[], "block", 3, True])
 def test_a_block_that_is_not_a_dict_is_refused_by_name(env, value):
     """R3, R4, input shape. A value other than a dict or None is refused when the set is checked."""

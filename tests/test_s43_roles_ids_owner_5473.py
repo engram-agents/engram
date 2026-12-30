@@ -109,6 +109,19 @@ def test_each_new_row_is_noticed_alone(env, store, form):
         assert (after != base) == noticed, (form, name)
 
 
+@pytest.mark.parametrize("role", ROLES)
+def test_a_new_row_the_reply_does_not_mention_is_followed_whole(env, store, role):
+    """R7 (written after the code, from a peer's wrong version). `new_ids` alone is enough: with nothing in `ids` a
+    change of the metadata of each new row, which its own text does not show, changes the snapshot. Wrong build:
+    `write_snapshot` given only the first new id."""
+    tw = tool_writes()
+    ids = _trio(env, store)
+    new_ids = [ids[r] for r in ROLES]
+    base = tw.create_snapshot(store, [], new_ids)
+    store.execute("UPDATE nodes SET metadata = '{\"k\": 1}' WHERE id = ?", (ids[role],))
+    assert tw.create_snapshot(store, [], new_ids) != base
+
+
 def test_the_snapshot_holds_the_evidence_and_prediction_texts_as_digests_only(env, store):
     """R7. The url and title of an evidence row and the event of a prediction are held as sha256 only. Wrong
     build: the text itself in the snapshot (it is compared and dropped, never stored or returned)."""

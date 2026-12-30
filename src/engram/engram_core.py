@@ -10546,7 +10546,7 @@ _PREPARED_EMBEDDING: "contextvars.ContextVar[Optional[dict]]" = contextvars.Cont
 class PreparedVectorRefused(RuntimeError):
     """A named refusal of the whole write: the vector sent with the call does not belong to the row or to the store,
     or the call itself is one the owner will not run. `reason` / `detail` / `remedy` are fixed strings and carry
-    nothing the caller sent."""
+    nothing the caller sent; the one exception is the `detail` of `ChangedConcurrentlyRefused`."""
 
     def __init__(self, reason: str, detail: str, remedy: str) -> None:
         super().__init__(detail)
@@ -10555,7 +10555,8 @@ class PreparedVectorRefused(RuntimeError):
 
 class ChangedConcurrentlyRefused(PreparedVectorRefused):
     """The refusal `changed_concurrently`, raised (not returned as JSON) on a connection the owner lent: the owner
-    answers its reason, and rolls the whole call back itself."""
+    answers its reason, and rolls the whole call back itself. Its `detail` is the text of that refusal, which names
+    the id of the changed row; no text of the row and no field of the call."""
 
 
 # A SET of blocks, keyed by role, for a call that makes more than one vector (#5473). Lent for the duration of a
@@ -10592,7 +10593,8 @@ def check_prepared_blocks(blocks) -> None:
 @contextlib.contextmanager
 def prepared_embeddings(blocks: "Optional[dict]"):
     """Lend the SET `blocks` (role -> block) to the stamps of this `with`, in this context only. A set that cannot
-    be lent is refused before anything is lent (`check_prepared_blocks`). None lends nothing."""
+    be lent is refused before anything is lent (`check_prepared_blocks`). None lends nothing, and hides a set lent
+    outside this `with` until it ends."""
     if blocks is not None:
         check_prepared_blocks(blocks)
     token = _PREPARED_BLOCKS.set(blocks)
