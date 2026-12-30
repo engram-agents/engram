@@ -4743,6 +4743,8 @@ def engram_reflect(payload_json: str = "{}") -> str:
 
     Returns:
         JSON report with categorized issues and recommended actions.
+        - summary: each number is the true total; summary.listed holds the
+          number of entries of each list shown in this reply.
         - support_lost_cleared: cornerstones/lessons whose support_lost marker
           was just discharged by this call's recount (see above — this is the
           write this call makes).
