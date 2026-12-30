@@ -1037,12 +1037,14 @@ def _open_db_setup_lock_dir(lock_path: str, unusable=None, acl_check=None) -> in
     longer refers to the locked directory (#3791).
     """
     fd = None
+    created = False
     try:
         import errno as _errno
         import stat as _stat
 
         try:
             os.mkdir(lock_path, 0o700)
+            created = True
         except FileExistsError:
             pass
         try:
@@ -1064,6 +1066,22 @@ def _open_db_setup_lock_dir(lock_path: str, unusable=None, acl_check=None) -> in
             raise OSError(
                 f"is owned by uid {st.st_uid}, not the current uid {os.geteuid()}"
             )
+        if created and _stat.S_IMODE(st.st_mode) != 0o700:
+            # A directory THIS call just created is still umask-filtered (e.g.
+            # 0o500 / 0o600 under an owner-masking umask) and may carry an
+            # inherited default ACL. Normalise it before the ACL check; a
+            # directory already at 0o700 needs no fchmod (#3791 m5), and an
+            # EXISTING directory is left unrepaired until after the check.
+            try:
+                os.fchmod(fd, 0o700)
+            except Exception as exc:
+                mode = _stat.S_IMODE(st.st_mode)
+                what = "wider than 0o700" if mode & 0o077 else "not 0o700"
+                raise OSError(
+                    f"has mode {mode:#o}, {what}, and cannot be set to 0o700: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
+            st = os.fstat(fd)
         if acl_check is not None:
             acl_check(lock_path, fd)
         mode = _stat.S_IMODE(st.st_mode)
@@ -1515,8 +1533,8 @@ def _check_daemon_lock_acl(lock_path: str, fd: int) -> None:
         else "access ACL grants non-owner access"
     )
     raise OSError(
-        f"{lead}: {entry}{mask_note}; strip the ACL from this lock directory with: "
-        f"setfacl -b {lock_path}"
+        f"{lead}: {entry}{mask_note}; clear the effective access with: "
+        f"chmod 700 {lock_path}"
     )
 
 

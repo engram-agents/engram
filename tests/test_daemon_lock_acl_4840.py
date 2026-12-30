@@ -7,8 +7,9 @@ lock directory whose mask is non-zero while every non-owner entry is
 zero-effective reads e.g. ``0o740`` and was falsely refused. A directory whose
 ACL grants a REAL effective permission to another principal (the reported shape:
 ``user:<other>:r--`` under ``mask::r--``) must stay refused, now naming the
-grantor and the ``setfacl -b`` remedy. With no access ACL, the mode fallback
-admits setgid/sticky bits when the owner has rwx and no group/other bits.
+grantor and the ``chmod 700 <lock path>`` remedy. With no access ACL, the mode
+fallback admits setgid/sticky bits when the owner has rwx and no group/other
+bits.
 
 Cells:
   D1a  mask::r--, no named entry (mode reads 0o740) -> acquires, mode 0o700,
@@ -16,13 +17,21 @@ Cells:
   D1b  named group zero-effective under mask::--- -> acquires, mode 0o700.
   D1c  a D1 shape held by this process -> second acquire in another process
        raises DaemonLockHeld, not DaemonLockUnusable.
+  D1d  a fresh lock directory created under an owner-masking umask (0o277 /
+       0o177) is normalised to 0o700 before the ACL check -> acquires, mode
+       0o700, and a second acquire succeeds; a pre-existing 0o500 directory
+       is still refused "has mode 0o500, not 0o700".
   D2a  the reported shape (named user effective r-- under mask::r--) -> refused;
-       message names user:<uid>:r--, mask::r--, setfacl -b and the lock path,
-       and carries no delete/remove remedy word.
+       message names user:<uid>:r--, mask::r--, chmod 700 <lock path> and the
+       lock path, and carries no delete/remove remedy word.
   D2b  plain 0o755, no ACL -> refused, "has mode 0o755, not 0o700".
   D2c  owning group::r-- under mask::r-- -> refused naming group::r--
        (effective r--); the mask is never applied to user:: or other:: in
        the printed effective permission.
+  D2d  the printed ``chmod 700 <lock path>`` remedy leads to an acquire for
+       four refusal shapes: named user under mask::r-- (the reported shape),
+       group::r-- under mask::r--, user::r-x under mask::---, other::r--
+       under mask::---.
   D3a  plain 0o700 -> acquires.
   D3b  symlink at the lock path -> refused.
   D3c  foreign-owned directory -> refused.
@@ -246,6 +255,34 @@ def test_d1c_second_acquire_in_another_process_raises_held(tmp_path):
         os.close(fd)
 
 
+@pytest.mark.parametrize("umask", [0o277, 0o177], ids=["0277", "0177"])
+def test_d1d_fresh_lockdir_under_owner_masking_umask_acquires(tmp_path, umask):
+    d = tmp_path / "lockdir"
+    old_umask = os.umask(umask)
+    try:
+        fd = ec.acquire_daemon_lock(str(d))
+        try:
+            assert stat.S_IMODE(d.stat().st_mode) == 0o700, oct(
+                stat.S_IMODE(d.stat().st_mode)
+            )
+        finally:
+            os.close(fd)
+        fd = ec.acquire_daemon_lock(str(d))
+        os.close(fd)
+    finally:
+        os.umask(old_umask)
+
+
+def test_d1d_existing_mode_0500_directory_is_refused(tmp_path):
+    d = tmp_path / "lockdir"
+    d.mkdir()
+    os.chmod(d, 0o500)
+
+    with pytest.raises(ec.DaemonLockUnusable) as excinfo:
+        ec.acquire_daemon_lock(str(d))
+    assert "has mode 0o500, not 0o700" in str(excinfo.value)
+
+
 # ---------------------------------------------------------------------------
 # D2: real grants stay refused, with the grantor and the remedy
 # ---------------------------------------------------------------------------
@@ -272,7 +309,7 @@ def test_d2a_effective_named_user_read_is_refused_with_grantor_and_remedy(tmp_pa
     assert "r--" in msg, msg
     assert "(effective r--)" in msg, msg
     assert "mask::r--" in msg, msg
-    assert "setfacl -b" in msg, msg
+    assert f"chmod 700 {d}" in msg, msg
     assert str(d) in msg, msg
     assert not _REMEDY_RE.search(msg), msg
 
@@ -306,9 +343,67 @@ def test_d2c_effective_owning_group_read_is_refused_with_grantor_and_remedy(tmp_
     msg = str(excinfo.value)
     assert "group::r-- (effective r--)" in msg, msg
     assert "mask::r--" in msg, msg
-    assert "setfacl -b" in msg, msg
+    assert f"chmod 700 {d}" in msg, msg
     assert str(d) in msg, msg
     assert not _REMEDY_RE.search(msg), msg
+
+
+_D2D_SHAPES = [
+    (
+        "named-user-under-mask",
+        lambda: [
+            (USER_OBJ, 0o7, _NONE),
+            (USER, 0o4, _other_uid()),
+            (GROUP_OBJ, 0o0, _NONE),
+            (MASK, 0o4, _NONE),
+            (OTHER, 0o0, _NONE),
+        ],
+    ),
+    (
+        "owning-group-under-mask",
+        lambda: [
+            (USER_OBJ, 0o7, _NONE),
+            (GROUP_OBJ, 0o4, _NONE),
+            (MASK, 0o4, _NONE),
+            (OTHER, 0o0, _NONE),
+        ],
+    ),
+    (
+        "owner-without-rwx",
+        lambda: [
+            (USER_OBJ, 0o5, _NONE),
+            (GROUP_OBJ, 0o0, _NONE),
+            (MASK, 0o0, _NONE),
+            (OTHER, 0o0, _NONE),
+        ],
+    ),
+    (
+        "other-read",
+        lambda: [
+            (USER_OBJ, 0o7, _NONE),
+            (GROUP_OBJ, 0o0, _NONE),
+            (MASK, 0o0, _NONE),
+            (OTHER, 0o4, _NONE),
+        ],
+    ),
+]
+
+
+@pytest.mark.parametrize("shape,entries", _D2D_SHAPES, ids=[n for n, _ in _D2D_SHAPES])
+def test_d2d_printed_chmod_700_remedy_leads_to_acquire(tmp_path, shape, entries):
+    d = tmp_path / "lockdir"
+    d.mkdir()
+    _set_acl(d, entries())
+
+    with pytest.raises(ec.DaemonLockUnusable) as excinfo:
+        ec.acquire_daemon_lock(str(d))
+    msg = str(excinfo.value)
+    cmd = f"chmod 700 {d}"
+    assert cmd in msg, msg
+
+    subprocess.run(["chmod", "700", str(d)], check=True)
+    fd = ec.acquire_daemon_lock(str(d))
+    os.close(fd)
 
 
 # ---------------------------------------------------------------------------
@@ -448,7 +543,7 @@ def test_d3d_owner_entry_without_rwx_is_refused_naming_user(tmp_path):
     assert "user::r-x" in msg, msg
     assert "(effective r-x)" in msg, msg
     assert "(effective ---)" not in msg, msg
-    assert "setfacl -b" in msg, msg
+    assert f"chmod 700 {d}" in msg, msg
 
 
 def test_d3d_other_read_is_refused_naming_other(tmp_path):
@@ -471,7 +566,7 @@ def test_d3d_other_read_is_refused_naming_other(tmp_path):
     assert "other::r--" in msg, msg
     assert "(effective r--)" in msg, msg
     assert "(effective ---)" not in msg, msg
-    assert "setfacl -b" in msg, msg
+    assert f"chmod 700 {d}" in msg, msg
 
 
 def _raise_getxattr(code):
