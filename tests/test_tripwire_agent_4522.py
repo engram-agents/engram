@@ -61,7 +61,11 @@ def home(tmp_path):
 
 @pytest.fixture
 def hook(home):
-    return _load_hook(str(home))
+    mod = _load_hook(str(home))
+    # The source tree has no platform.json, so the harness reads as None. Without this no call could
+    # be refused here at all, and "no deny" would prove nothing about Agent calls (#3945).
+    mod.DENY_HARNESSES = (None,)
+    return mod
 
 
 def _agent(prompt="do the review", description="review PR", subagent_type=SUBAGENT):
@@ -168,9 +172,7 @@ def test_a6_blocking_lesson_is_advisory_only_on_agent(hook, home):
 
 
 def test_a7_control_same_lesson_on_mcp_still_denies(hook, home):
-    # #3945: only an ENGRAM call with a payload_json object can be refused, on a harness that can deny
-    # (None here: the source tree has no platform.json).
-    hook.DENY_HARNESSES = (None,)
+    # #3945: only an ENGRAM call with a payload_json object can be refused.
     out, code, _ = _run(hook, home,
                         _mcp("mcp__engram__engram_add_observation", payload_json='{"claim": "please frobnicate"}'),
                         prevention=[BLOCKING], tripwires=[TW])

@@ -1720,26 +1720,27 @@ def judge_blocking_lessons(gate_text: str, prevention_lessons, overrides: dict,
 
 
 def build_deny_reason(verdicts: list) -> str:
-    """The permissionDecisionReason of a refusal: each denying lesson with its matched span and nudge,
-    then the ONE line to copy. That line also holds every override the denied call already gave for
-    another matching lesson, so the retry does not lose it."""
-    lines = ["[lesson-tripwire BLOCKING] this call is blocked, not merely advised."]
-    for v in verdicts:
-        if v["state"] == "denying":
-            lines.append(f"- {v['lesson_id']} matched {repr(v['matched_span'])[:_DENY_SPAN_CHARS]}")
-            lines.append(v["nudge"])
+    """The permissionDecisionReason of a refusal: the ONE line to copy, then each denying lesson with
+    its matched span and nudge. The line comes first, so that a long nudge cannot push it out of
+    sight. It also holds every override the denied call already gave for another matching lesson, so
+    the retry does not lose it."""
     entries = [
         f"{v['lesson_id']}: {v['reason'] if v['state'] == 'overridden' else OVERRIDE_PLACEHOLDER}"
         for v in verdicts if v["state"] in ("overridden", "denying")
     ]
-    lines += [
-        "",
-        "If you've reviewed this and the call is correct, retry the same call with this line added, "
+    lines = [
+        "[lesson-tripwire BLOCKING] this call is blocked, not merely advised.",
+        "Read each lesson below. If the call is correct, retry the same call with this line, "
         "your reason in place of each placeholder:",
         f'"{OVERRIDE_KEY}": {json.dumps(entries)}',
-        "It goes to the top level of the object in payload_json. An override already given must stay "
-        "in the list. It counts for this call only.",
+        f"It goes to the top level of the object in payload_json, in place of any {OVERRIDE_KEY} "
+        "already there. An override already given must stay in the list. It counts for this call only.",
+        "",
     ]
+    for v in verdicts:
+        if v["state"] == "denying":
+            lines.append(f"- {v['lesson_id']} matched {repr(v['matched_span'])[:_DENY_SPAN_CHARS]}")
+            lines.append(str(v["nudge"]))
     return "\n".join(lines)
 
 
@@ -2756,6 +2757,12 @@ def _main_impl() -> None:
 
         tripwires = load_tripwires()
         hits = check_command(match_target, tripwires, command_target=command_target) if tripwires else []
+        # #3945: the gate reads the decoded payload, the nudge the raw call. A demoted lesson that
+        # matched only the decoded text must still be shown: it lets the call through, not unseen.
+        shown_ids = {h["node_id"] for h in hits}
+        demoted_ids = {v["lesson_id"] for v in verdicts if v["state"] == "demoted"} - shown_ids
+        hits += [{"nudge": t[1], "node_id": t[2], "pattern": t[0], "priority": t[3] if len(t) > 3 else "normal"}
+                 for t in tripwires if t[2] in demoted_ids]
         # #3503: at most one visible loader-failure line per window; "" when
         # nothing failed (clean path: head/body below stay byte-identical).
         loader_notice, loader_notice_now = _pending_loader_notice()

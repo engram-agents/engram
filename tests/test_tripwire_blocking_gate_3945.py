@@ -290,6 +290,44 @@ def test_t8_a_demoted_lesson_does_not_switch_off_another(box, demoted, other):
     assert [row["lesson_id"] for row in lease] == [demoted]
 
 
+def test_t15_the_line_to_copy_comes_before_the_nudges(box):
+    """Long nudges must not push the way out of sight."""
+    for n in range(4):
+        box.lesson(f"ls_000{n}", "zebrafoo")
+    r = box.run(call({"claim": "zebrafoo"}))
+    assert r.denied
+    line = r.reason.index('"override_lesson": [')
+    assert all(line < r.reason.index(f"NUDGE-ls_000{n}") for n in range(4))
+    assert line < 400
+
+
+def test_t15_the_refusal_says_to_replace_an_old_key(box):
+    """A second key in the same object would lose against the old one, which stands later."""
+    box.lesson("ls_0001", "zebrafoo")
+    r = box.run(call({"claim": "zebrafoo", "override_lesson": "ls_0001:"}))
+    assert r.denied
+    assert "in place of any override_lesson already there" in r.reason
+
+
+def test_t16_a_demoted_lesson_is_shown_when_only_the_decoded_text_matches(box):
+    box.lesson("ls_0001", "façade")
+    escaped = call({"claim": "façade"})
+    assert "façade" not in escaped["tool_input"]["payload_json"]
+    assert box.run(escaped).denied
+    box.seed_overrides("ls_0001")
+    r = box.run(escaped)
+    assert not r.denied
+    assert r.context.count("NUDGE-ls_0001") == 1
+
+
+def test_t16_control_a_demoted_lesson_is_shown_once(box):
+    box.lesson("ls_0001", "zebrafoo")
+    box.seed_overrides("ls_0001")
+    r = box.run(call({"claim": "zebrafoo"}))
+    assert not r.denied
+    assert r.context.count("NUDGE-ls_0001") == 1
+
+
 # --- T9: the ledger and the demotion counter ----------------------------------------------------------------
 
 
