@@ -477,7 +477,7 @@ class EmbeddingManager:
                         # genuine first-time download happens here, lazily,
                         # on first real use — README-AGENT.md's documented
                         # "first cold launch loads the sentence-transformer
-                        # model (~80 MB); later launches hit the warm cache"
+                        # model (about 90 MB); later launches hit the warm cache"
                         # behavior. Fall back to a one-time online download
                         # so a fresh install keeps working; every subsequent
                         # load hits the local_files_only path above.
