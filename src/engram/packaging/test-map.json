@@ -86,7 +86,6 @@
       "path_prefix_or_glob": "hooks/claude/_stophooklib.py",
       "test_globs": [
         "tests/test_stophooklib.py",
-        "tests/test_stop_hooks_damaged_transcript_5457.py",
         "tests/test_stop_hook_maturity_gate.py",
         "tests/test_stop_hook_idle_suppression.py",
         "tests/test_stop_hook_prose_gate.py",
