@@ -1140,7 +1140,7 @@ S2_REPLY_CLASSES: dict = {}  # reply path -> class
 S2_MARKED: dict = {}  # ids -> a payload with a different marker in every text field the caller can type
 
 
-def _without(base, key):
+def _payload_without(base, key):
     return lambda i: {k: v for k, v in base(i).items() if k != key}
 
 
@@ -1234,7 +1234,7 @@ S2_PAYLOADS += [(TRUST_SIGNAL, name, payload) for name, payload in (
     # More digits than a double keeps: the row holds the helper's text, not SQLite's own rounding.
     ("long_float_claim", _with(ts_plain, claim=540300.1930874635)))]
 S2_REFUSALS += [(TRUST_SIGNAL, name, payload, _error(error), embeds_nothing) for name, payload, error, embeds_nothing in (
-    [(f"{f}_absent", _without(ts_full, f), _ts_missing(f), f == "claim") for f in _TS_FIELDS]
+    [(f"{f}_absent", _payload_without(ts_full, f), _ts_missing(f), f == "claim") for f in _TS_FIELDS]
     + [("claim_empty", _with(ts_full, claim=""), _ts_missing("claim"), True),
        ("claim_null", _with(ts_full, claim=None), _ts_missing("claim"), True),
        # Refused since this step: a string of white space only, and a float that is not finite, count as missing.
@@ -1416,7 +1416,7 @@ S2_PAYLOADS += [(PERSON, name, payload) for name, payload in (
     ("suspect", _with(pn_plain, trust_tier="suspect")),
     ("list_context", lambda i: {**pn_plain(i), "context_ids": [i["o1"], i["o0"]]}))]
 S2_REFUSALS += [(PERSON, name, payload, error, embeds_nothing) for name, payload, error, embeds_nothing in (
-    [("name_absent", _without(pn_full, "name"), _error(_NAME_REQUIRED), True),
+    [("name_absent", _payload_without(pn_full, "name"), _error(_NAME_REQUIRED), True),
      ("name_empty", _with(pn_full, name=""), _error(_NAME_REQUIRED), True),
      ("name_blank", _with(pn_full, name=" \n "), _error(_NAME_REQUIRED), True),
      ("name_null", _with(pn_full, name=None), _error(_NAME_REQUIRED), True),
