@@ -54,10 +54,10 @@ TOOL_PATH = REPO_ROOT / "tools" / "cohort_dispatch.py"
 FLAG_KEY = "cohort_dispatch_reads_via_owner"
 SITE = "tools/cohort_dispatch.py:_fetch_nodes"
 FIELDS = ("id", "type", "claim", "quoted_text", "interpretation", "recall_summary",
-          "predicted_event", "resolution_timeframe")
+          "predicted_event", "resolution_timeframe", "status", "resolved_by")
 SQL = (
     "SELECT id, type, claim, quoted_text, interpretation, recall_summary, predicted_event, "
-    "resolution_timeframe FROM nodes WHERE id IN (SELECT value FROM json_each(?))"
+    "resolution_timeframe, status, resolved_by FROM nodes WHERE id IN (SELECT value FROM json_each(?))"
 )
 SQL_SHA256 = hashlib.sha256(SQL.encode("utf-8")).hexdigest()
 N_BULK = 1200  # more than SQLITE_MAX_VARIABLE_NUMBER's old 999
@@ -202,7 +202,8 @@ def test_c1_a_prediction_row_keeps_its_null_claim_and_its_event(seat, monkeypatc
     direct, via_owner, _ = _both(seat, monkeypatch, FakeOwner, ["pr_0001"])
     assert direct == via_owner == [{
         "id": "pr_0001", "type": "prediction", "claim": None, "quoted_text": None, "interpretation": None,
-        "recall_summary": None, "predicted_event": "it rains", "resolution_timeframe": "by friday"}]
+        "recall_summary": None, "predicted_event": "it rains", "resolution_timeframe": "by friday",
+        "status": "active", "resolved_by": None}]  # `active` is the column's default
 
 
 class ShiftedOwner(FakeOwner):
@@ -280,7 +281,7 @@ def _rows_owner(seat, rows):
     return owner
 
 
-GOOD = ["ob_0001", "observation", "c", None, None, None, None, None]
+GOOD = ["ob_0001", "observation", "c", None, None, None, None, None, None, None]
 
 
 @pytest.mark.parametrize("rows", [

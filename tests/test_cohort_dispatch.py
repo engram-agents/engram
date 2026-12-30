@@ -102,7 +102,9 @@ def _make_sqlite_db(
             recall_summary TEXT,
             recall_keywords TEXT,
             predicted_event TEXT,
-            resolution_timeframe TEXT
+            resolution_timeframe TEXT,
+            status TEXT,
+            resolved_by TEXT
         )
         """
     )
