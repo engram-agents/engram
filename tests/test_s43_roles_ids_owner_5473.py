@@ -1,6 +1,6 @@
 """The owner takes a SET of vector blocks by role, and follows several new ids (part of #5473, F1 piece 3b, PR 1).
 
-Written BEFORE the code. No tool sends a set yet and no wire field carries one: the cells call
+Written after the code; what each cell catches was shown with wrong versions. No tool sends a set yet and no wire field carries one: the cells call
 `_tool_write_execute` through the owner's own write scaffold, with a stand-in body where a body must stamp by role.
 Each docstring names the wrong build the cell is there for. "Never embeds" is a counter on the embedder.
 """
