@@ -719,46 +719,41 @@ _WRITE_VERBS = ("BEGIN", "INSERT", "UPDATE", "DELETE", "REPLACE", "SAVEPOINT")
 
 
 def arm_fault(env, target: int, only_item: Optional[int] = None) -> dict:
-    """Make the `target`-th statement of the write fail (sqlite3.OperationalError: interrupted).
+    """Make the `target`-th statement of the write fail (sqlite3.OperationalError, raised before the statement runs).
 
-    Counting starts at the first write statement of any connection and stops at the first COMMIT (so the read-backs
-    after it are not faulted). `only_item`: for a batch, count only while the item with that index is being
-    processed. `target` 0 faults nothing; `state["n"]` is the number of statements counted.
+    The connections are of a class whose `execute` counts. Counting starts at the first write statement of any
+    connection and stops at the first COMMIT (so the read-backs after it are not faulted). `only_item`: for a batch,
+    count only while the item with that index is being processed. `target` 0 faults nothing; `state["n"]` is the
+    number of statements counted. (A fault made with the connection's interrupt would make SQLite roll the whole
+    transaction back by itself, which is not the failure under test.)
     """
     core, obs = env.core, env.obs
-    state = {"started": False, "done": False, "n": 0, "armed": False, "item": -1}
-    real_get = core._get_db
+    state = {"started": False, "done": False, "n": 0, "item": -1, "faulted": None}
+    real_connect = sqlite3.connect
 
-    def faulty():
-        conn = real_get()
+    class Faulty(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if not state["done"] and (only_item is None or state["item"] == only_item):
+                words = sql.lstrip().split(None, 1)
+                verb = words[0].upper().rstrip(";") if words else ""
+                if not state["started"] and verb in _WRITE_VERBS:
+                    state["started"] = True
+                if state["started"]:
+                    if verb == "COMMIT":
+                        state["done"] = True
+                    else:
+                        state["n"] += 1
+                        if state["n"] == target:
+                            state["faulted"] = " ".join(sql.split())
+                            raise sqlite3.OperationalError(f"planted fault at statement {target}")
+            return super().execute(sql, *args)
 
-        def trace(sql):
-            if state["done"] or (only_item is not None and state["item"] != only_item):
-                return
-            words = sql.lstrip().split(None, 1)
-            verb = words[0].upper().rstrip(";") if words else ""
-            if not state["started"]:
-                if verb not in _WRITE_VERBS:
-                    return
-                state["started"] = True
-            if verb == "COMMIT":
+        def commit(self):
+            if state["started"] and (only_item is None or state["item"] == only_item):
                 state["done"] = True
-                return
-            state["n"] += 1
-            if state["n"] == target:
-                state["armed"] = True
+            return super().commit()
 
-        def progress():
-            if state["armed"]:
-                state["armed"] = False
-                return 1
-            return 0
-
-        conn.set_trace_callback(trace)
-        conn.set_progress_handler(progress, 1)
-        return conn
-
-    env.mp.setattr(core, "_get_db", faulty)
+    env.mp.setattr(sqlite3, "connect", lambda *a, **k: real_connect(*a, **{**k, "factory": Faulty}))
     real_impl = obs._add_observation_impl
 
     def counting(*a, **k):
