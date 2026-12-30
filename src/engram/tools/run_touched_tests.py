@@ -50,9 +50,12 @@ Three-layer union, deterministic, stateless (#4358):
     that reaches it, in the forum universe and in tests/ (`_forum_graph_hits`).
     Not followed: a forum module loaded by file path, by `importlib`, by
     `__import__` or by `pytest.importorskip`, a sub-module that only
-    `from forum import *` brings in, what a conftest imports (#5543), one named only in a string (a patch
+    `from forum import *` brings in, what a conftest imports, one named only in a string (a patch
     target such as `"forum.db.x"`), and a module used only as an attribute
-    (`import forum`, then `forum.db`, with nothing else importing `db`).
+    (`import forum`, then `forum.db`, with nothing else importing `db`).  A conftest
+    is left out because the forum's conftest imports `forum.server` for every test,
+    and that reaches nearly all of the package: following it would select the whole
+    directory.  The policy's directory run covers it.
 
   Guard set (`guard_set`):
     The whole-tree guard tests of PR-MERGE-POLICY "Owner merge" item 4 are READ
@@ -66,17 +69,31 @@ Three-layer union, deterministic, stateless (#4358):
     It follows helpers in src/forum/tests by the same function (#4891), with
     the package name `forum.tests`.
 
-  Bound: a helper that only a conftest.py imports is not followed.  pytest loads
-    a conftest by itself, so no test file names the link.
+  A helper that only a conftest.py imports (#5543): pytest loads a conftest by
+    itself, so no test file names the link.  So a module of tests/ or of
+    src/forum/tests that the directory's own conftest.py imports, or loads by its
+    file name (a string that is exactly `_h.py`), directly or through other modules of the same directory, touches every test of that
+    directory.  The two directories differ: a tests/ helper is a full-suite
+    trigger, like a changed conftest.py (exit 7), while a forum helper selects
+    every forum test and names the reason, because the forum runs in its own
+    environment and one forum helper must not take away the tests/ selection.
+    Imports inside functions count; the import forms are those of
+    `_tests_dir_closure`.  The set is read from the source on each run.  The walk
+    stays in the directory: `engram_core.py` or `forum/server.py` that a conftest
+    or helper imports does not count.  A file that is gone but still
+    imported does.  The reason reads `tests/_h.py (imported by tests/conftest.py)`.
+    Only modules directly in the two directories count, not sub-directories, and
+    not the root conftest.py.  A file that cannot be read or parsed is named on
+    stderr and the walk goes on.
 
   Exit codes: 0 ok / test result; 2 unknown ref or bad arguments; 3 a guard
     path named by the policy is absent from the tree; 4 the policy document or
     its anchors are missing; 5 no changed files; 6 a non-full selection equals
     the whole tests/ universe (this is not a subset: run the suite).
 
-  Full-suite triggers (unchanged):
-    Changes to conftest.py, pytest.ini, requirements*, test-map.json itself,
-    or this script → full suite. A convention-map entry marked
+  Full-suite triggers:
+    Changes to conftest.py, a tests/ module its conftest.py imports (above), pytest.ini,
+    requirements*, test-map.json itself, or this script → full suite. A convention-map entry marked
     full_suite_fallback → full suite.
 
   NO full-suite fallback for an unresolved file: a changed file that no layer
@@ -577,6 +594,32 @@ def _tests_dir_package(tests_dir: str) -> str:
     return ".".join(parts)
 
 
+def _node_import_names(node: ast.AST, pkg: str) -> list[str]:
+    """The dotted names one AST node imports, for the module of a tests directory
+    whose package is *pkg*; ``[]`` for any other node.
+
+    ``import a.b`` gives ``a.b``; ``from m import x`` gives ``m`` and ``m.x`` (x may
+    be a module).  One dot is the directory's own package: ``from ._h import a``
+    gives ``pkg._h`` and ``pkg._h.a``, ``from . import _h`` gives ``pkg`` and
+    ``pkg._h``.  Two or more dots leave the directory and give nothing.  Shared by
+    the closure and by the conftest trigger (`_conftest_triggers`), so the two read
+    imports alike.
+    """
+    if isinstance(node, ast.Import):
+        return [a.name for a in node.names]
+    if isinstance(node, ast.ImportFrom) and node.level <= 1:
+        base = ".".join(p for p in (pkg if node.level else "", node.module) if p)
+        return [base] + [f"{base}.{a.name}" for a in node.names]
+    return []
+
+
+def _dotted_stem(dotted: str, pkg: str) -> str:
+    """The first module name of *dotted* once the directory's package *pkg* is
+    taken off: ``tests._h.x`` gives ``_h`` for ``tests``, ``_h.x`` gives ``_h``."""
+    rest = dotted[len(pkg) + 1 :] if dotted.startswith(pkg + ".") else dotted
+    return rest.split(".")[0]
+
+
 # One selection reads each file of a tests directory once (#5528).  Inside a
 # `_scan_memo()` scope the scan of a directory is kept, so layer 1, layer 3 and
 # the changed-module rule share it; outside a scope nothing is kept (stateless).
@@ -671,8 +714,7 @@ def _compute_tests_dir_closure(
     pkg_parts = tuple(p for p in pkg.split(".") if p)
 
     def resolve(dotted: str) -> str | None:
-        rest = dotted[len(pkg) + 1 :] if dotted.startswith(pkg + ".") else dotted
-        return nodes.get(rest.split(".")[0])
+        return nodes.get(_dotted_stem(dotted, pkg))
 
     edges: dict[str, set[str]] = {}
     for rel in by_path:
@@ -692,14 +734,7 @@ def _compute_tests_dir_closure(
         refs = forum_refs[rel] = set()
         for node in ast.walk(tree):
             refs |= _forum_refs_of_node(node, pkg_parts, forum_nodes)
-            names: list[str] = []
-            if isinstance(node, ast.Import):
-                names = [a.name for a in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.level <= 1:
-                # One dot is this directory's own package.
-                base = ".".join(p for p in (pkg if node.level else "", node.module) if p)
-                names = [base] + [f"{base}.{a.name}" for a in node.names]
-            for dotted in names:
+            for dotted in _node_import_names(node, pkg):
                 hit = resolve(dotted)
                 if hit is not None and hit != rel:
                     out.add(hit)
@@ -1127,6 +1162,93 @@ def _matches_full_trigger(changed_file: str) -> bool:
     return False
 
 
+def _named_sibling(node: ast.AST, tests_dir: str) -> list[str]:
+    """The module of *tests_dir* that a string constant names as a file: ``_h`` for
+    ``"_h.py"``, ``"/_h.py"`` or ``"tests/_h.py"``, as in ``Path(__file__).with_name("_h.py")``; ``[]``
+    for any other node.  The WHOLE string must be the name, so prose that mentions a
+    file does not count.  A ``test_*.py`` name does not count either: a conftest may
+    list test files without loading them.  Any other use of the exact name counts, also an
+    ignore list: too many tests is the safe side."""
+    if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+        return []
+    match = re.fullmatch(r"(?:(?:" + re.escape(tests_dir) + r")?/)?(?!test_)(\w+)\.py", node.value)
+    return [match.group(1)] if match else []
+
+
+def _conftest_reached(repo_root: str, tests_dir: str, changed: set[str]) -> set[str]:
+    """Repo-relative paths of the modules of *tests_dir* that its own ``conftest.py``
+    reaches, by import or by naming the file (`_named_sibling`: a helper loaded with
+    ``spec_from_file_location``), directly or through other modules of the same
+    directory (#5543).  Empty when the directory has no conftest.
+
+    Only the conftest and the modules it reaches are read and parsed.  A file of
+    *changed* that is gone from the disk still counts when something reached
+    imports it (a deleted helper breaks the tests that load the conftest).  A file
+    that cannot be read or parsed is named on stderr, once, and the walk goes on.
+    """
+    conftest = f"{tests_dir}/conftest.py"
+    if not os.path.isfile(os.path.join(repo_root, conftest)):
+        return set()
+    pkg = _tests_dir_package(tests_dir)
+    reached: set[str] = set()
+    todo = [conftest]
+    seen = {conftest}
+    while todo:
+        rel = todo.pop()
+        try:
+            with open(os.path.join(repo_root, rel), encoding="utf-8", errors="replace") as f:
+                tree = ast.parse(f.read(), filename=rel)
+        except (OSError, SyntaxError, ValueError) as exc:
+            _err(f"cannot follow the imports of {rel} ({type(exc).__name__}); "
+                 "what it imports is not checked as a full-suite trigger")
+            continue
+        for node in ast.walk(tree):
+            stems = [_dotted_stem(dotted, pkg) for dotted in _node_import_names(node, pkg)]
+            for stem in stems + _named_sibling(node, tests_dir):
+                if stem in ("conftest", "__init__"):
+                    continue
+                cand = f"{tests_dir}/{stem}.py"
+                if cand in seen:
+                    continue
+                if os.path.exists(os.path.join(repo_root, cand)):
+                    seen.add(cand)
+                    reached.add(cand)
+                    todo.append(cand)
+                elif cand in changed:
+                    seen.add(cand)
+                    reached.add(cand)  # deleted: nothing left to read
+    return reached
+
+
+def _conftest_triggers(
+    changed_files: list[str],
+    repo_root: str,
+    tests_dirs: tuple[str, ...] = (TESTS_DIR, FORUM_TESTS_DIR),
+) -> dict[str, str]:
+    """``{changed file: reason}`` for each changed file that the conftest of one of
+    *tests_dirs* imports (#5543), by `_conftest_reached`, in the order of the changed
+    files.  A directory is walked once, and only when a module directly in it
+    changed; a changed ``conftest.py`` and the other always-full files are not
+    handled here (`_matches_full_trigger`).  What a trigger means differs by
+    directory: see `select_tests` (tests/) and `select_forum_tests` (the forum)."""
+    changed = set(changed_files)
+    found: dict[str, str] = {}
+    for tests_dir in tests_dirs:
+        prefix = f"{tests_dir}/"
+        mine = [
+            cf for cf in changed_files
+            if cf.startswith(prefix) and cf.endswith(".py") and "/" not in cf[len(prefix):]
+            and os.path.basename(cf) not in ("conftest.py", "__init__.py")
+        ]
+        if not mine:
+            continue
+        reached = _conftest_reached(repo_root, tests_dir, changed)
+        for cf in mine:
+            if cf in reached:
+                found[cf] = f"{cf} (imported by {prefix}conftest.py)"
+    return found
+
+
 # ---------------------------------------------------------------------------
 # Selection pipeline
 # ---------------------------------------------------------------------------
@@ -1270,9 +1392,18 @@ def select_tests(
     _empty_detail(detail)
 
     # Phase 0: always-full triggers (conftest, pytest.ini, requirements, self, map)
+    # A module that the conftest.py of tests/ imports counts too (#5543); its reason
+    # names the conftest.  (One of src/forum/tests does not stop here: it selects
+    # the whole forum universe, `select_forum_tests`.)
+    conftest_hits: dict[str, str] | None = None
     for cf in changed_files:
         if _matches_full_trigger(cf):
             full_suite_reasons.append(cf)
+            continue
+        if conftest_hits is None:
+            conftest_hits = _conftest_triggers(changed_files, repo_root, (TESTS_DIR,))
+        if cf in conftest_hits:
+            full_suite_reasons.append(conftest_hits[cf])
 
     if full_suite_reasons:
         return [], True, full_suite_reasons, set()
@@ -1444,7 +1575,11 @@ def select_tests(
     return existing, False, [], map_selected_existing
 
 
-def select_forum_tests(changed_files: list[str], repo_root: str) -> list[str]:
+def select_forum_tests(
+    changed_files: list[str],
+    repo_root: str,
+    conftest_hits: dict[str, str] | None = None,
+) -> list[str]:
     """Select from the SEPARATE forum universe (``src/forum/tests/test_*.py``).
 
     Layers 1 and 3 plus "a changed test selects itself" (no convention map, no
@@ -1462,10 +1597,19 @@ def select_forum_tests(changed_files: list[str], repo_root: str) -> list[str]:
     module loaded by file path or by ``importlib``.  Forum files are reported on
     their own and never enter the tests/ pytest command: they run in the forum's
     own environment.
+
+    A changed module that the forum's own ``conftest.py`` imports (`_conftest_reached`,
+    #5543) selects EVERY ``src/forum/tests/test_*.py``: the conftest runs for each of
+    them.  *conftest_hits* is that ``{file: reason}`` map when the caller has it
+    (`_compute_selection` reads it once); None reads it here.
     """
     tests_path = Path(repo_root) / FORUM_TESTS_DIR
     if not tests_path.is_dir() or not changed_files:
         return []
+    if conftest_hits is None:
+        conftest_hits = _conftest_triggers(changed_files, repo_root, (FORUM_TESTS_DIR,))
+    if conftest_hits:
+        return sorted(str(p.relative_to(repo_root)) for p in tests_path.glob("test_*.py"))
     with _scan_memo():
         import_graph = _build_import_graph(repo_root, FORUM_TESTS_DIR)
         importers = _closure_importers(_tests_dir_closure(repo_root, FORUM_TESTS_DIR))
@@ -1559,9 +1703,15 @@ def _tool_check_commands(tools: list[str], base: str | None, head: str | None) -
 _FORUM_LINE = "forum tests: run in the forum's own environment"
 
 
-def _forum_lines(forum_selected: list[str], forum_total: int) -> list[str]:
-    """Human block for the separate forum universe, with its pytest command."""
+def _forum_lines(
+    forum_selected: list[str], forum_total: int, forum_full_reasons: list[str] = ()
+) -> list[str]:
+    """Human block for the separate forum universe, with its pytest command.  A
+    module the forum's conftest imports (#5543) gets one line each: its reason, and
+    that every forum test is selected because of it."""
     lines = [f"[forum] {_FORUM_LINE}"]
+    for reason in forum_full_reasons:
+        lines.append(f"[forum] every forum test is selected because of {reason}")
     if forum_selected:
         lines.append(f"[forum] {len(forum_selected)}/{forum_total} forum test files selected:")
         for t in forum_selected:
@@ -1806,10 +1956,15 @@ def _compute_selection(args, repo_root: str, verbose: bool):
         _err(str(exc))
         return exc.code
 
+    # A module the forum's conftest imports: every forum test (#5543).  Read once
+    # here, so a broken file is named once; it is reported also when a tests/
+    # trigger stops the run.
+    forum_hits = _conftest_triggers(changed, repo_root, (FORUM_TESTS_DIR,))
     out = {
         "changed": changed, "selected": selected, "is_full": is_full,
         "reasons": reasons, "map_selected": map_selected, "detail": detail,
         "forum_selected": [], "tool_checks": [],
+        "forum_full_reasons": list(forum_hits.values()),
     }
     if is_full:
         # A trigger still owes the guard set and the scanners, so the guard set
@@ -1838,10 +1993,11 @@ def _compute_selection(args, repo_root: str, verbose: bool):
         _err(str(exc))
         return exc.code
     out["tool_checks"] = _tool_check_commands(tools, args.base, args.head)
-    out["forum_selected"] = select_forum_tests(changed, repo_root)
-    # A file the forum universe selected (a forum test selecting itself included)
-    # was resolved: it is not "unreferenced".  The tests/ layers are untouched.
-    forum_hit = set(out["forum_selected"])
+    out["forum_selected"] = select_forum_tests(changed, repo_root, forum_hits)
+    # A file the forum universe selected (a forum test selecting itself included, a
+    # module the forum's conftest imports) was resolved: it is not "unreferenced".
+    # The tests/ layers are untouched.
+    forum_hit = set(out["forum_selected"]) | set(forum_hits)
     detail["unreferenced"] = [
         f for f in detail.get("unreferenced") or [] if f not in forum_hit
     ]
@@ -1869,12 +2025,17 @@ def _emit_json_selection(args, repo_root: str) -> int:
           "unreferenced":     [<changed files no layer resolved>],
           "forum_selected":   [<src/forum/tests files>; the separate forum universe],
           "forum_total_test_files": <int>,
+          "forum_full_reasons": [<why every forum test is selected: a changed module
+                               that src/forum/tests/conftest.py imports (#5543);
+                               [] when there is none; also set when a tests/ trigger
+                               stops with exit 7>],
           "tool_checks":      [<commands: the policy's tools/*.py scanners>]
         }
 
     "layers" and "unreferenced" were added in #4358; "forum_selected",
     "forum_total_test_files" and "tool_checks" in the selection-fixes follow-up
-    (additive; no key removed).  Layer counts overlap (not a partition).
+    (additive; no key removed), "forum_full_reasons" in #5543.  Layer counts overlap
+    (not a partition).
 
     full=true means the convergence-gate whole suite is selected (selected is []
     then — the consumer runs `pytest tests/`, not the listed subset). Buckets are
@@ -1899,6 +2060,7 @@ def _emit_json_selection(args, repo_root: str) -> int:
             "total_test_files": total_test_files, "buckets": empty_buckets,
             **_empty_extra(),
             "forum_selected": [], "forum_total_test_files": forum_total,
+            "forum_full_reasons": [],
             "tool_checks": _tool_check_commands(tools, args.base, args.head),
         }
         print(json.dumps(out))
@@ -1916,6 +2078,7 @@ def _emit_json_selection(args, repo_root: str) -> int:
     tail = {
         "forum_selected": res["forum_selected"],
         "forum_total_test_files": forum_total,
+        "forum_full_reasons": res["forum_full_reasons"],
         "tool_checks": res["tool_checks"],
     }
 
@@ -2173,7 +2336,9 @@ def main(argv: list[str] | None = None) -> int:
     test_map = _load_test_map(repo_root)
     allowlist = _get_server_import_allowlist(test_map)
 
-    forum_lines = _forum_lines(res["forum_selected"], forum_total)
+    forum_lines = _forum_lines(
+        res["forum_selected"], forum_total, res["forum_full_reasons"]
+    )
     tool_lines = ["[tool checks] run these too (the policy's scanners):"] + [
         f"  {c}" for c in res["tool_checks"]
     ]
