@@ -15,12 +15,18 @@ from . import snapshot_reader as _sr
 NOT_SHARED = "not in a shared view"  # what a record-text field reads in the full view
 
 
-def search_nodes(snapshot, query: str, limit: int = 20) -> dict:
-    """FTS5-based node search for the /api/search endpoint.
+def _contains(text: str) -> str:
+    """A LIKE pattern (ESCAPE '\\') that finds `text` as typed: its % and _ are no wildcards."""
+    return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
-    Falls back to a LIKE scan when nodes_fts is unavailable (e.g. schema
-    version pre-dates FTS setup). Returns at most `limit` results ordered
-    by FTS rank (best match first) or by recency for the fallback path.
+
+def search_nodes(snapshot, query: str, limit: int = 20) -> dict:
+    """Node search for the /api/search endpoint.
+
+    Finds the current nodes whose claim holds EVERY word of the query, in any order, anywhere in
+    the claim. A published view carries no text index, so this is a scan of the claims (#5447).
+    Returns at most `limit` results: claims that hold the whole query as typed come first, then the
+    newest.
 
     Result shape per node: {id, type, claim, confidence, status}.
     """
@@ -32,54 +38,20 @@ def search_nodes(snapshot, query: str, limit: int = 20) -> dict:
     try:
         conn = snapshot.conn
         conn.row_factory = sqlite3.Row
-
-        # Check whether nodes_fts exists
-        fts_exists = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='nodes_fts'"
-        ).fetchone() is not None
-
-        results = []
-        if fts_exists:
-            # FTS5 path — use MATCH with a simple token sanitization:
-            # strip non-alphanumeric chars that FTS5 doesn't handle well,
-            # append * for prefix matching on the last token.
-            import re as _re
-            tokens = _re.sub(r"[^\w\s]", " ", query).split()
-            if tokens:
-                fts_expr = " ".join(tokens[:-1] + [tokens[-1] + "*"])
-            else:
-                fts_expr = None
-
-            if fts_expr:
-                rows = conn.execute(
-                    """SELECT n.id, n.type, n.claim, n.confidence, n.status
-                       FROM nodes n
-                       JOIN nodes_fts f ON n.rowid = f.rowid
-                       WHERE f.nodes_fts MATCH ?
-                         AND n.is_current = 1
-                         AND (n.status IS NULL OR n.status NOT IN ('retracted'))
-                       ORDER BY rank
-                       LIMIT ?""",
-                    (fts_expr, limit),
-                ).fetchall()
-                results = [dict(r) for r in rows]
-
-        if not results:
-            # Fallback: LIKE scan on claim
-            like_pat = f"%{query.replace('%', '').replace('_', '')}%"
-            rows = conn.execute(
-                """SELECT id, type, claim, confidence, status
-                   FROM nodes
-                   WHERE claim LIKE ?
-                     AND is_current = 1
-                     AND (status IS NULL OR status NOT IN ('retracted'))
-                   ORDER BY created_at DESC
-                   LIMIT ?""",
-                (like_pat, limit),
-            ).fetchall()
-            results = [dict(r) for r in rows]
-
-        return {"results": results, "query": query}
+        words = json.dumps([_contains(w) for w in query.split()])  # one parameter, however many words
+        rows = conn.execute(
+            """SELECT id, type, claim, confidence, status
+               FROM nodes
+               WHERE claim IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM json_each(?) AS w
+                                 WHERE nodes.claim NOT LIKE w.value ESCAPE '\\')
+                 AND is_current = 1
+                 AND (status IS NULL OR status NOT IN ('retracted'))
+               ORDER BY claim LIKE ? ESCAPE '\\' DESC, created_at DESC
+               LIMIT ?""",
+            (words, _contains(query.strip()), limit),
+        ).fetchall()
+        return {"results": [dict(r) for r in rows], "query": query}
 
     except sqlite3.Error as e:
         return {"results": [], **_sr.unreadable_state(snapshot, "search", e)}
