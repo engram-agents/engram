@@ -7718,9 +7718,13 @@ class EngramdOwner:
         if refusal is not None:
             return refusal
         lane = self._heavy
-        if self._client_read_gate is None or lane.closed:
+
+        def stopping() -> dict:
             return _df_rejection("owner_stopping", "the owner is shutting down; its read path is closed",
                                  "retry once the owner has restarted")
+
+        if self._client_read_gate is None or lane.closed:
+            return stopping()
         try:
             core = _engram_core(self.engram_home)
             import engram_revision
@@ -7732,6 +7736,8 @@ class EngramdOwner:
         targets = list(params["targets"])
 
         def run(execution_deadline: float):
+            if lane.closed:  # looked at again under `lane.lock`: `_retire_lane` may have run since the first look
+                return stopping()
             try:
                 conn, lent = self._tool_read_connection(core, lane)
             except Exception as exc:  # noqa: BLE001 -- refused by name
