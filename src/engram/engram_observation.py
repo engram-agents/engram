@@ -973,6 +973,36 @@ def _capture_file_version(url: str, content_hash: str = "", git_sha: str = "", s
     return {"ok": True, "error": None, "content_hash": computed_hash, "git_sha": git_sha}
 
 
+def _match_quote_in_content(quoted_text: str, content: "str | None", filename: str) -> "str | None":
+    """The ONE quote comparison, shared by the write path and the evidence audit (#2474).
+
+    Pure: it reads no file. `filename` only selects the format escaping. Returns "exact" (the quote, escaped
+    for the format, is a substring), "normalised" (equal under the presentation-only normalisation), or None.
+    No content (None) is never a hit.
+    """
+    if content is None:
+        return None
+    # Try multiple escape strategies — different JSON writers use different
+    # Unicode encoding (ensure_ascii=True → \u2014 vs False → literal —).
+    escaped = _escape_for_source(quoted_text, filename)
+    if escaped in content:
+        return "exact"  # Found with primary (UTF-8) escape
+
+    # Fallback: try ASCII-escaped form for files written with ensure_ascii=True
+    if filename.endswith((".jsonl", ".json")):
+        ascii_escaped = json.dumps(quoted_text, ensure_ascii=True)[1:-1]
+        if ascii_escaped != escaped and ascii_escaped in content:
+            return "exact"  # Found with ASCII escape
+
+    # Last resort: equivalence-normalized comparison (#1287). Subsumes NFC and
+    # additionally forgives presentational differences (whitespace runs, curly vs
+    # straight quotes, em/en-dashes, non-breaking spaces). Symmetric — forgives
+    # presentation only, cannot pass a paraphrase (differing words survive).
+    if _normalize_for_equivalence(quoted_text) in _normalize_for_equivalence(content):
+        return "normalised"  # Found via equivalence normalization
+    return None
+
+
 def _verify_quote_in_source(url: str, quoted_text: str) -> Optional[str]:
     """Verify that quoted_text exists in the evidence source file.
 
@@ -1018,25 +1048,10 @@ def _verify_quote_in_source(url: str, quoted_text: str) -> Optional[str]:
     except Exception as e:
         return f"Could not read evidence file for quote verification: {e}"
 
-    # Try multiple escape strategies — different JSON writers use different
-    # Unicode encoding (ensure_ascii=True → — vs False → literal —).
+    if _match_quote_in_content(quoted_text, content, file_path) is not None:
+        return None
+
     escaped = _escape_for_source(quoted_text, file_path)
-    if escaped in content:
-        return None  # Found with primary (UTF-8) escape
-
-    # Fallback: try ASCII-escaped form for files written with ensure_ascii=True
-    if file_path.endswith((".jsonl", ".json")):
-        ascii_escaped = json.dumps(quoted_text, ensure_ascii=True)[1:-1]
-        if ascii_escaped != escaped and ascii_escaped in content:
-            return None  # Found with ASCII escape
-
-    # Last resort: equivalence-normalized comparison (#1287). Subsumes NFC and
-    # additionally forgives presentational differences (whitespace runs, curly vs
-    # straight quotes, em/en-dashes, non-breaking spaces). Symmetric — forgives
-    # presentation only, cannot pass a paraphrase (differing words survive).
-    if _normalize_for_equivalence(quoted_text) in _normalize_for_equivalence(content):
-        return None  # Found via equivalence normalization
-
     # All strategies failed — try to find near matches for the agent
     is_pdf_source = file_path.lower().endswith(".pdf")
     near = _find_near_matches(content, escaped, file_path)

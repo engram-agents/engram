@@ -58,6 +58,13 @@
       ]
     },
     {
+      "key": "26346124bed20d2d72b78c19dff76e287bab83524e08ecffd936b21c24c72f65",
+      "sql": "SELECT o.id, o.status, o.is_current, CASE WHEN substr(e.source_url, 1, 7) = 'file://' THEN e.source_url END, CASE WHEN substr(e.source_url, 1, 7) = 'file://' THEN o.quoted_text END, CASE WHEN substr(e.source_url, 1, 7) = 'file://' THEN o.metadata END FROM nodes o LEFT JOIN nodes e ON e.id = o.evidence_id AND e.type = 'evidence' WHERE substr(o.type, 1, 12) = 'observation_' ORDER BY o.id",
+      "sites": [
+        "tools/inspect_raw.py:read_audit_rows"
+      ]
+    },
+    {
       "key": "2743db24b60c27d0ad4e70e440219d2904a12aa08d4fdca11760b8445b3fdc9c",
       "sql": "SELECT id, recall_summary FROM nodes WHERE id IN (SELECT value FROM json_each(?))",
       "sites": [
