@@ -171,13 +171,6 @@
       ]
     },
     {
-      "key": "6b8a8373e14ff561366c89e57e0e982e4d416d952e467ae44ef2e13e9eb0cd42",
-      "sql": "SELECT id, type, claim, quoted_text, interpretation, recall_summary, predicted_event, resolution_timeframe FROM nodes WHERE id IN (SELECT value FROM json_each(?))",
-      "sites": [
-        "tools/cohort_dispatch.py:_fetch_nodes"
-      ]
-    },
-    {
       "key": "6b93753474b01e7fc71620df964ee442e9b3b6a7c9d679d00c1b24c29c65b76e",
       "sql": "SELECT superseded_by, is_current FROM nodes WHERE id = ?",
       "sites": [
@@ -303,6 +296,13 @@
       "sql": "SELECT e.source_id AS source_id, e.target_id AS target_id, e.relation AS relation FROM edges e JOIN nodes s ON s.id = e.source_id JOIN nodes t ON t.id = e.target_id WHERE e.relation IN (SELECT value FROM json_each(?)) AND (s.is_current = 1 AND s.status != 'retracted') AND (t.is_current = 1 AND t.status != 'retracted') ORDER BY e.source_id, e.target_id, e.relation",
       "sites": [
         "engram_core.py:dag_edge_set"
+      ]
+    },
+    {
+      "key": "cb5935e76c58d8a97dfed2b72ec5c0028f39f3258d47ef6dc3eaa5a46a350cda",
+      "sql": "SELECT id, type, claim, quoted_text, interpretation, recall_summary, predicted_event, resolution_timeframe, status, resolved_by FROM nodes WHERE id IN (SELECT value FROM json_each(?))",
+      "sites": [
+        "tools/cohort_dispatch.py:_fetch_nodes"
       ]
     },
     {
