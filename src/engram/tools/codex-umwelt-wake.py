@@ -994,6 +994,13 @@ class WorldAuthUnavailable(RuntimeError):
         self.already_logged = False
 
 
+class EveryPlaceRefused(RuntimeError):
+    """No place of the sweep could be read. The status shows it on every cycle;
+    the log already has one line per place."""
+
+    already_logged = True
+
+
 def _log_once(logger: Logger | None, key: str, message: str) -> None:
     if key in _LOGGED_ONCE:
         return
@@ -1021,7 +1028,7 @@ def _import_umwelt(name: str, config_path: Path) -> tuple[Any, str | None]:
         if str(root) not in sys.path:
             sys.path.append(str(root))  # never insert: its `tools` must not shadow engram's
         return importlib.import_module(f"umwelt.{name}"), None
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:  # a broken install must not end the watcher
         return None, type(exc).__name__
 
 
@@ -1052,7 +1059,7 @@ def _auth_headers(client_auth: Any, key: tuple[str, str], session: Any) -> dict[
     except Exception as exc:
         reason = getattr(getattr(exc, "reason", None), "name", None)
         raise _auth_failed(key, reason or type(exc).__name__) from None
-    return headers  # the delay is reset by an accepted request, not by a login alone
+    return headers  # the delay is reset by an accepted read, not by a login alone
 
 
 class WorldClient:
@@ -1114,18 +1121,22 @@ class WorldClient:
                     opened = urllib.request.urlopen(req, timeout=10)
                 with opened as response:
                     data = json.load(response)
-                _AUTH_BACKOFF.pop(key, None)
+                if data_bytes is not None:  # the plain place list does not prove the token
+                    _AUTH_BACKOFF.pop(key, None)
                 break
             except urllib.error.HTTPError as exc:
                 if exc.code != 401 or not auth:
-                    _AUTH_BACKOFF.pop(key, None)
+                    line = engine_api.mismatch_line_from_http_error(exc) if engine_api is not None else None
+                    if line:
+                        _log_once(self.logger, "engine_mismatch", " ".join(line.split())[:400]
+                                  + " (after an umwelt upgrade, restart this bridge)")
                     raise
                 if attempt == 0:
                     session.invalidate()
                     continue
-                # A fresh token was rejected too: without a delay every cycle would log in again.
-                _auth_failed(key, "TokenRejected")
-                raise
+                # A fresh token was rejected too. The world judges the token, not the place, so
+                # this is a failed login: it ends the poll, and the next login waits.
+                raise _auth_failed(key, "TokenRejected, HTTP 401") from None
         if not isinstance(data, dict):
             raise RuntimeError(f"unexpected Umwelt payload shape from {path}")
         return data
@@ -1222,7 +1233,8 @@ def crossing_is_after_place_cursor(crossing: dict[str, Any], place_cursor: Any) 
 
 def _read_place(world: WorldClient, place_id: str, since: int | str | None, logger: Logger) -> dict[str, Any] | None:
     """One place of the sweep. None when the world answered with an HTTP error: the
-    place is skipped and its cursor stays as it was. Logged once per change."""
+    place is skipped. Logged once per change. A rejected token is not an answer
+    about the place: it ends the poll as WorldAuthUnavailable."""
     key = (getattr(world.context, "world_url", None), world.context.self_name, place_id)
     try:
         response = world.crossings(place_id, since)
@@ -1257,12 +1269,13 @@ def poll_umwelt_places(world: WorldClient, state: dict[str, Any], logger: Logger
         if places and not seeded:
             # No place gave a position: seed again next cycle. Marked as seeded without any
             # cursor, a later agent-wide read would start at the origin and replay old crossings.
-            return "refused"
+            raise EveryPlaceRefused("every place refused the read")
         state["seeded"] = True
         state["umwelt_coverage"] = "per-place-fallback"
         logger.log(f"armed for {world.context.self_name}: seeded {seeded} places")
         return "seeded"
 
+    read = 0
     for place_id in places:
         place_cursor_present = place_id in cursors
         effective_since = newer_cursor(agent_cursor, cursors.get(place_id))
@@ -1274,11 +1287,16 @@ def poll_umwelt_places(world: WorldClient, state: dict[str, Any], logger: Logger
             resp = _read_place(world, place_id, None, logger)
             if resp is not None:
                 cursors[place_id] = resp.get("to_position")
+                read += 1
             continue
 
         resp = _read_place(world, place_id, effective_since, logger)
         if resp is None:
+            # Everything up to effective_since was handled already. Keeping an older place
+            # cursor would deliver it again when the agent-wide stream is back.
+            cursors[place_id] = effective_since
             continue
+        read += 1
         for crossing in resp.get("crossings", []) or []:
             if not isinstance(crossing, dict):
                 continue
@@ -1288,6 +1306,8 @@ def poll_umwelt_places(world: WorldClient, state: dict[str, Any], logger: Logger
         if "to_position" in resp:
             cursors[place_id] = resp.get("to_position")
     state["umwelt_coverage"] = "per-place-fallback"
+    if places and not read:
+        raise EveryPlaceRefused("every place refused the read")
     return "polled"
 
 

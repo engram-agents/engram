@@ -33,6 +33,12 @@ _LOADS = itertools.count()
 FAKE_ENGINE_API = """
 def client_headers():
     return {"X-Umwelt-Client-API": "@ENGINE@"}
+
+
+def mismatch_line_from_http_error(err):
+    if err.code != 409:
+        return None
+    return "engine API mismatch (client @ENGINE@, server 8):\\n rebuild the plugin"
 """
 
 FAKE_CLIENT_AUTH = """
@@ -129,6 +135,8 @@ class World:
         self.status: dict[str, object] = {"agent": 200}
         self.positions = {place: 9 for place in PLACES}
         self.reject_tokens: set[str] | str = set()
+        self.crossings: list[dict] = []
+        self.agent_position = 9
         world = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -161,10 +169,12 @@ class World:
             return 200, {"places": [{"id": place} for place in PLACES]}
         if path == "/umwelt/crossings_for_agent":
             code = self.status["agent"]
-            return code, {"crossings": [], "to_position": 9}
+            since = payload.get("since") or 0
+            return code, {"crossings": [c for c in self.crossings if c["seq"] > since],
+                          "to_position": self.agent_position}
         place = payload["place"]
         code = self.status.get(place, 200)
-        return code, {"crossings": [], "to_position": self.positions[place]}
+        return code, {"crossings": self.crossings, "to_position": self.positions[place]}
 
     def paths(self):
         return [path for path, _, _ in self.requests]
@@ -427,6 +437,91 @@ def test_c18_a_token_that_is_always_rejected_does_not_log_in_every_cycle(seat):
     clock[0] += 5
     seat.cycle()
     assert seat.events("login") == logins + 1
+
+
+def test_c20_a_token_rejected_in_the_sweep_is_a_failed_login_and_waits_longer(seat):
+    """The place list answers any token, so its 200 must not reset the delay."""
+    clock = [1000.0]
+    seat.seed_state({place: 1 for place in PLACES})
+    seat.mp.setattr(seat.wake, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    seat.world.status.update(agent=404, **{place: 401 for place in PLACES})
+    status = seat.cycle()
+    assert "TokenRejected" in status["detail"]
+    assert not seat.log_lines("skipping")
+    logins = seat.events("login")
+    assert logins == 2
+    for delay in (5, 15, 45):
+        clock[0] += delay - 0.5
+        seat.cycle()
+        assert seat.events("login") == logins, f"logged in again inside the {delay}s delay"
+        clock[0] += 0.5
+        seat.cycle()
+        assert seat.events("login") == logins + 1
+        logins += 1
+
+
+@pytest.mark.parametrize("seeded", [True, False])
+def test_c21_a_sweep_with_every_place_refused_is_not_healthy(seat, seeded):
+    seat.world.status.update(agent=404, **{place: 403 for place in PLACES})
+    if seeded:
+        seat.seed_state({place: 1 for place in PLACES})
+    for _ in range(3):
+        status = seat.cycle()
+        assert "every place refused" in status["detail"]
+    assert len(seat.log_lines("skipping")) == len(PLACES)
+    assert not seat.log_lines("umwelt poll failed")
+
+
+def test_c22_a_refused_place_does_not_bring_old_messages_back(seat):
+    """place_b is refused in a later sweep: what the agent-wide stream delivered stays delivered."""
+    seat.seed_state({**{place: 100 for place in PLACES}, "_agent_seq": 500})
+    assert seat.wake._AGENT_CURSOR_KEY == "_agent_seq"
+    seat.world.positions = {place: 500 for place in PLACES}
+    seat.world.agent_position = 500
+    seat.world.status.update(agent=404, place_b=403)
+    seat.cycle()
+    assert seat.state()["cursors"]["place_b"] == 500
+    seat.world.crossings = [
+        {"seq": n, "place_id": "place_b", "destination": "place_b", "sender": "clio",
+         "to_agent": "mira", "viewer_relation": "addressee", "body": f"message {n}"}
+        for n in (101, 400, 501)
+    ]
+    seat.world.status["agent"] = 200
+    seat.cycle()
+    assert [event["crossing_ref"] for event in seat.state()["queue"]] == ["501"]
+
+
+def test_c23_another_world_gets_its_own_login(seat):
+    """A token must never travel to a different world after a config change."""
+    seat.cycle()
+    other = World()
+    try:
+        seat.configure(other.url)
+        seat.cycle()
+        assert [h.get("authorization") for _, h, _ in other.requests] == ["Bearer tok-2"]
+        assert len(seat.world.requests) == 1
+    finally:
+        other.server.shutdown()
+        other.server.server_close()
+
+
+def test_c24_an_engine_mismatch_says_what_to_do_once(seat):
+    seat.world.status["agent"] = 409
+    seat.cycle()
+    seat.cycle()
+    lines = seat.log_lines("engine API mismatch")
+    assert len(lines) == 1
+    assert "rebuild the plugin" in lines[0] and "restart this bridge" in lines[0]
+
+
+def test_c25_a_package_that_exits_on_import_does_not_end_the_watcher(bench, monkeypatch):
+    write_package(bench.package, client_auth="raise SystemExit(3)")
+    key = bench.tmp / "my.key"
+    key.write_text("x")
+    monkeypatch.setenv("UMWELT_IDENTITY_KEY", str(key))
+    status = bench.cycle()
+    assert "SystemExit" in status["detail"]
+    assert bench.world.requests == []
 
 
 def test_c9_auth_failure_in_the_sweep_ends_the_poll(seat):

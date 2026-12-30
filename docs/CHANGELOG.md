@@ -274,7 +274,7 @@ with an `-alpha` suffix during the alpha phase.
 - The Codex wake bridge now signs in to the Umwelt world the same way the other Umwelt clients do, and tells the
   world which version of the engine interface it speaks. If your seat has an identity key and sign-in is not possible,
   the bridge sends nothing and tries again later. When it checks places one by one, a place that refuses it no longer
-  stops it from checking the others (#5571).
+  stops it from checking the others, and a round in which every place refuses shows as a failed poll (#5571).
 - A damaged feeling-nudge marker (not a JSON object, a source that is no string, a turn or lifetime that is no
   integer, or bytes that are not UTF-8) no longer makes `engram_report_feeling` fail on every call: it is removed
   and counts as no nudge (part of #5473). The marker is now taken in one step, so two reports at once cannot both
