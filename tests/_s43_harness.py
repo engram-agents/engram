@@ -1652,3 +1652,160 @@ def cs_nodes(env) -> list:
 def all_utility(env) -> dict:
     """The utility of every node of the template."""
     return {node_id: utility(env.home, node_id) for node_id in template_ids(env)}
+
+
+# --- `engram_add_task` -------------------------------------------------------------------------------------------
+# Additions only: nothing above this line changes meaning. The template's goal (`goal`) and task (`task`, which
+# serves it, scope routine) are the targets.
+
+TASK = "engram_add_task"  # owner method name = tool name
+TK_ID = "task_id"
+_TK_DESC = f"{PLANT}-desc measure the thing"
+
+
+def tk_plain(i) -> dict:
+    return {"description": _TK_DESC}
+
+
+def tk_goal(i) -> dict:
+    return {"description": _TK_DESC, "goal_id": i["goal"]}
+
+
+def tk_parent(i) -> dict:
+    return {"description": _TK_DESC, "parent_task_id": i["task"]}
+
+
+def tk_full(i) -> dict:
+    """Every field. The description is padded (the body strips none of it); one implemented id is given twice and one
+    names no node."""
+    return {"description": f"  {_TK_DESC}  ", "goal_id": i["goal"],
+            "implements_ids": f" {i['o0']} , {PLANT}-gone ,{i['o1']},, {i['o0']}",
+            "parent_task_id": i["task"], "scope": "milestone"}
+
+
+def tk_other(i) -> dict:
+    return {**tk_full(i), "description": f"{PLANT}-desc another"}
+
+
+TK_PAYLOADS = [
+    ("plain", tk_plain),
+    ("goal", tk_goal),
+    ("parent", tk_parent),
+    ("full", tk_full),
+    ("empty_optionals", lambda i: {**tk_plain(i), "goal_id": "", "implements_ids": "", "parent_task_id": ""}),
+    ("null_optionals", lambda i: {**tk_plain(i), "goal_id": None, "implements_ids": None, "parent_task_id": None}),
+    ("routine", lambda i: {**tk_plain(i), "scope": "routine"}),
+    ("list_implements", lambda i: {**tk_plain(i), "implements_ids": [i["o0"], f"{PLANT}-gone", i["o0"]]}),
+    ("only_missing", lambda i: {**tk_plain(i), "implements_ids": f"{PLANT}-gone,{PLANT}-gone"}),
+    ("goal_among_implements", lambda i: {**tk_goal(i), "implements_ids": f"{i['goal']},{i['o0']},{i['goal']}"}),
+]
+
+
+def tk_implements(payload: dict) -> list:
+    return cs_ids(payload.get("implements_ids"))
+
+
+def tk_reply(payload: dict, node_id: str, i: dict) -> dict:
+    """Today's success reply, key for key in its order, for targets that are current."""
+    scope = payload.get("scope", "routine")
+    reply = {"status": "created", TK_ID: node_id, "description": payload["description"], "scope": scope,
+             "task_status": "planned", "importance_base": 2.0}
+    if payload.get("goal_id"):
+        reply["serves_goal"] = payload["goal_id"]
+    if tk_implements(payload):
+        reply["implements"] = tk_implements(payload)
+    if payload.get("parent_task_id"):
+        reply["parent_task"] = payload["parent_task_id"]
+    return reply
+
+
+TK_ROW_SQL = "SELECT type, claim, status, metadata, importance_base FROM nodes WHERE id = ?"
+
+
+def tk_row(payload: dict) -> tuple:
+    return ("task", payload["description"], "planned", json.dumps({"scope": payload.get("scope", "routine")}), 2.0)
+
+
+def tk_edges(payload: dict, i: dict) -> list:
+    """The edges leaving the new task, as `edges_from` gives them, for targets that are current."""
+    known = set(i.values())
+    edges = {(x, "about") for x in tk_implements(payload) if x in known}
+    if payload.get("goal_id"):
+        edges.add((payload["goal_id"], "serves"))
+    if payload.get("parent_task_id"):
+        edges.add((payload["parent_task_id"], "subtask_of"))
+    return sorted(edges)
+
+
+def tk_rewarded(payload: dict, i: dict) -> set:
+    """The nodes a create rewards: the current goal and each implemented node that exists."""
+    cited = set(tk_implements(payload)) & set(i.values())
+    if payload.get("goal_id"):
+        cited.add(payload["goal_id"])
+    return cited
+
+
+def tk_post(payload: dict) -> list:
+    """The post-commit calls of a create whose goal is current."""
+    return [["triggers"], ["reset", payload["goal_id"]]] if payload.get("goal_id") else []
+
+
+_TK_DESC_REQUIRED = "description is required and cannot be empty."
+
+
+def _tk_bad_scope(scope) -> str:
+    return f"Invalid scope '{scope}'. Must be 'milestone' or 'routine'."
+
+
+def _tk_no_parent(parent: str) -> str:
+    return f"Parent task '{parent}' not found or not a task."
+
+
+#: (name, payload, today's exact reply as a function of the ids, embeds_nothing)
+TK_REFUSALS = [
+    ("description_absent", _payload_without(tk_full, "description"), _error(_TK_DESC_REQUIRED), True),
+    ("description_blank", _with(tk_full, description=" \n "), _error(_TK_DESC_REQUIRED), True),
+    ("description_null", _with(tk_full, description=None), _error(_TK_DESC_REQUIRED), True),
+    ("scope_unknown", _with(tk_full, scope="sometime"), _error(_tk_bad_scope("sometime")), True),
+    ("scope_null", _with(tk_full, scope=None), _error(_tk_bad_scope(None)), True),
+    ("order_description_before_scope", _with(tk_full, description="", scope="x"), _error(_TK_DESC_REQUIRED), True),
+    ("goal_missing", _with(tk_full, goal_id=f"{PLANT}-no-goal"), _error(f"Goal '{PLANT}-no-goal' not found."), False),
+    ("goal_not_a_goal", lambda i: {**tk_full(i), "goal_id": i["o0"]},
+     _error(lambda i: f"'{i['o0']}' is not a goal node."), False),
+    ("parent_missing", _with(tk_full, parent_task_id=f"{PLANT}-no-parent"),
+     _error(_tk_no_parent(f"{PLANT}-no-parent")), False),
+    ("parent_not_a_task", lambda i: {**tk_full(i), "parent_task_id": i["o0"]},
+     _error(lambda i: _tk_no_parent(i["o0"])), False),
+    ("order_goal_before_parent", _with(tk_full, goal_id=f"{PLANT}-no-goal", parent_task_id=f"{PLANT}-no-parent"),
+     _error(f"Goal '{PLANT}-no-goal' not found."), False),
+]
+
+TK_REPLY_CLASSES = {"status": "scalar", TK_ID: "scalar", "scope": "scalar", "task_status": "scalar",
+                    "importance_base": "scalar", "description": "echo", "serves_goal": "echo",
+                    "non_current_goal_id": "echo", "implements": "echo", "parent_task": "echo",
+                    "non_current_parent_task_id": "echo"}
+
+
+def tk_marked(i) -> dict:
+    return {"description": "SENTINEL-desc", "goal_id": i["goal"],
+            "implements_ids": f"SENTINEL-missing,{i['o0']},SENTINEL-missing", "parent_task_id": i["task"]}
+
+
+def tk_block(env, payload: dict, **changes) -> dict:
+    """The params block of a good vector for `payload`, as the server computes it."""
+    text = payload.get("description")
+    text = text if isinstance(text, str) else ""
+    return {BLOCK_VECTOR: fake_vector(text), BLOCK_SHA: sha(text), BLOCK_EPOCH: env.epoch(), **changes}
+
+
+def tk_send(env, owner, payload: dict, rid: str, block: "dict | None" = None) -> dict:
+    """One `engram_add_task` request on the owner's socket, as the server would send it."""
+    block = tk_block(env, payload) if block is None else block
+    return wire(owner, TASK, params(json.dumps(payload), block, rid), rid)
+
+
+def tk_nodes(env) -> list:
+    """(id, claim, embedding) of the tasks the call added: the template's own is left out."""
+    rows = query(env.home, "SELECT id, claim, embedding FROM nodes WHERE type = 'task' ORDER BY id")
+    known = template_ids(env)
+    return [r for r in rows if r[0] not in known]
