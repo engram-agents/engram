@@ -564,6 +564,8 @@ def test_k5_a_target_that_is_not_current_gets_no_edge_no_reward_no_update(env, m
     goal_stale, parent_stale = "goal" in keys, "task" in keys
     assert ("non_current_goal_id" in reply) == goal_stale and ("serves_goal" in reply) != goal_stale, reply
     assert ("non_current_parent_task_id" in reply) == parent_stale and ("parent_task" in reply) != parent_stale, reply
+    assert reply.get("non_current_goal_id") == (env.ids["goal"] if goal_stale else None), reply
+    assert reply.get("non_current_parent_task_id") == (env.ids["task"] if parent_stale else None), reply
     edges = sorted(([] if goal_stale else [(env.ids["goal"], "serves")])
                    + ([] if parent_stale else [(env.ids["task"], "subtask_of")]))
     assert edges_from(env.home, node_id) == edges
