@@ -11,6 +11,7 @@ anything, is not stored, logged or shown. An input over MAX_INPUT is not used at
 It always exits 0. When it cannot write, it shows the person one line per kind of failure and session; the stamp then
 ages, and its reader says so too. That session is the one the environment names, because the input may be what fails;
 when it names none, every failure is shown. `busy` is no failure: another hook of the seat is writing at that moment.
+An input without a usable session id or event name is refused without a line; only the reader shows it, as stale.
 
 `--quiet-until TIME` (ISO 8601 with a zone): the declared next wake of a seat that has no loop marker.
 """

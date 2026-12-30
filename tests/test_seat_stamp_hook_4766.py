@@ -338,16 +338,23 @@ def test_a_closed_output_does_not_fail_the_turn(seat):
     assert done.returncode == 0 and b"Traceback" not in done.stderr
 
 
-def test_a_reason_that_cannot_be_written_is_said(seat, monkeypatch):
+def test_a_reason_that_cannot_be_written_is_said(seat):
+    """The write itself fails: no file of this run may grow."""
     seat.fire("Stop")
-    import engram_state
-
-    def fails(*args, **kwargs):
-        raise OSError("disk full")
-    monkeypatch.setattr(engram_state.StateStore, "update", fails)
     payload = {"hook_event_name": "StopFailure", "session_id": "one", "error": "rate_limit"}
-    with pytest.raises(OSError):
-        stamp.record(str(seat.home), payload, SEAT_ENV, time.time())
+    done = subprocess.run([sys.executable, "-B", str(HOOK)], input=json.dumps(payload).encode(), capture_output=True, timeout=60,
+                          env={"PATH": os.environ["PATH"], "ENGRAM_HOME": str(seat.home), "TMPDIR": str(seat.tmp), **SEAT_ENV},
+                          preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0)))
+    assert done.returncode == 0 and b"not written (the write failed" in done.stdout
+    assert "reason" not in seat.read()
+
+
+@pytest.mark.parametrize("named", [{}, {"CLAUDE_CODE_SESSION_ID": ""}])
+def test_a_failed_write_is_said_every_time_when_the_environment_names_no_session(seat, named):
+    block(seat)
+    payload = {"hook_event_name": "Stop", "session_id": "one"}
+    said = seat.run(payload, env={**SEAT_ENV, **named})
+    assert said and seat.run(payload, env={**SEAT_ENV, **named}) == said
 
 
 @pytest.mark.parametrize("event", [*REFRESH, "StopFailure"])

@@ -3,6 +3,7 @@
 import json
 import os
 import resource
+import stat
 import subprocess
 import sys
 
@@ -146,6 +147,18 @@ def test_the_reader_leaves_a_stricter_mode_alone(home):
     path = put(home, mode=0o400)
     assert s.status(str(home), T) == (False, "awake")
     assert path.stat().st_mode & 0o777 == 0o400
+
+
+def test_a_file_of_another_owner_is_stale(home, monkeypatch):
+    """The folder is the seat's own, only the file is not."""
+    put(home)
+    real = os.fstat
+
+    def fstat(fd):
+        st = real(fd)
+        return os.stat_result((*st[:4], st.st_uid + 1, *st[5:10])) if stat.S_ISREG(st.st_mode) else st
+    monkeypatch.setattr(os, "fstat", fstat)
+    assert s.status(str(home), T) == (True, "the file is not owner-only")
 
 
 def test_a_huge_file_is_not_read_whole(home):

@@ -5,6 +5,7 @@ environment and the clock, and returns the new stamp, or None for "write nothing
 """
 
 import json
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -213,7 +214,10 @@ def test_a_wait_with_no_description_is_no_wait_as_for_the_loop(what):
     assert told({"cadence_seconds": 300, "waiting_on": {"return_by": iso(T + 60), **what}}) == ("awake", 300, None)
 
 
-def test_a_wait_without_a_zone_is_utc_as_for_the_loop():
+def test_a_wait_without_a_zone_is_utc_as_for_the_loop(monkeypatch, request):
+    request.addfinalizer(time.tzset)
+    monkeypatch.setenv("TZ", "XYZ-5")  # not UTC, whatever the host has
+    time.tzset()
     waiting = {"description": "a run", "return_by": iso(T + 3600).rstrip("Z")}
     assert told({"cadence_seconds": 300, "waiting_on": waiting}) == ("waiting", 300, T + 3600)
     assert s.iso_seconds(iso(T)) == T and s.iso_seconds(iso(T).rstrip("Z")) is None
