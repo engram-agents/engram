@@ -1715,11 +1715,12 @@ class TestAuditPatches:
 # ---------------------------------------------------------------------------
 
 _JSON_KEYS = [
-    "base", "buckets", "changed_files", "forum_selected", "forum_total_test_files",
-    "full", "full_reasons", "layers", "selected", "tool_checks", "total_test_files",
-    "unreferenced",
+    "base", "buckets", "changed_files", "forum_full_reasons", "forum_selected",
+    "forum_total_test_files", "full", "full_reasons", "layers", "selected",
+    "tool_checks", "total_test_files", "unreferenced",
 ]  # "layers"/"unreferenced" added additively by #4358; "forum_selected",
-# "forum_total_test_files" and "tool_checks" by the selection-fixes follow-up
+# "forum_total_test_files" and "tool_checks" by the selection-fixes follow-up;
+# "forum_full_reasons" by #5543
 
 
 def _run_json(monkeypatch, argv, *, changed=None, select_ret=None,

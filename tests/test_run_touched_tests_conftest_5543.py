@@ -6,11 +6,15 @@ change to every test of the directory, and the selector did not say so.
 
 The contract, by cell group:
 
-  K1  the real tree: `_hook_load_window.py`, `_owner_store.py` (tests/) and
-      `auth_plumbing.py` (the forum directory) are full-suite triggers, with the exact
-      reason; `engram_core.py`, `forum/server.py` and `tools/forum.py`, which the
-      conftests or their helpers import, are not; a helper that only tests import is not.
-  K2  through the command line, once per universe: exit 7 and the JSON `full_reasons`.
+  K1  the real tree: `_hook_load_window.py`, `_owner_store.py` (tests/) are full-suite
+      triggers, with the exact reason; `auth_plumbing.py` (the forum directory) is not:
+      it selects every forum test and names the reason (amendment 1); `engram_core.py`,
+      `forum/server.py` and `tools/forum.py`, which the conftests or their helpers
+      import, are not; a helper that only tests import is not.
+  K2  through the command line: tests/ helper: exit 7 and the JSON `full_reasons`;
+      forum helper: exit 0, every forum test, `forum_full_reasons`, a banner line,
+      not "unreferenced", the tests/ list as before; both together: exit 7 and both
+      reasons in their keys; `forum_full_reasons` is [] for an ordinary change.
   K3  a planted chain conftest -> _a -> _b: both are triggers, the reason names the
       conftest and not the path between; `_c`, which only a test imports, is not.
   K4  every import form, at top level and inside a function, in both directories.
@@ -74,6 +78,18 @@ def _sel(changed, repo):
     return selected, is_full, reasons
 
 
+def _trig(tests_dir, changed, repo):
+    """``(is_trigger, reasons)`` for one directory under the amended contract: a tests/
+    trigger stops the selection (full suite); a forum one never does, it is reported
+    apart (`forum_full_reasons`) and selects every forum test."""
+    selected, is_full, reasons = _sel(changed, repo)
+    if tests_dir == T:
+        return is_full, reasons
+    assert not is_full, "a forum helper must not stop the tests/ selection"
+    hits = _runner._conftest_triggers(changed, repo, (F,))
+    return bool(hits), list(hits.values())
+
+
 def _why(path: str, tests_dir: str = T) -> str:
     return f"{path} (imported by {tests_dir}/conftest.py)"
 
@@ -93,12 +109,17 @@ def test_k1_real_tests_helper_of_the_conftest_is_a_full_trigger(helper):
     assert _runner._trigger_universe(reasons[0]) == "tests/"
 
 
-def test_k1_real_forum_helper_of_the_conftest_is_a_full_trigger_in_the_forum_universe():
+def test_k1_real_forum_helper_of_the_conftest_selects_every_forum_test_not_the_suite():
     rel = "src/forum/tests/auth_plumbing.py"
-    _selected, is_full, reasons = _sel([rel], str(REPO_ROOT))
-    assert is_full
-    assert reasons == [_why(rel, F)]
-    assert _runner._trigger_universe(reasons[0]) == "src/forum/tests/"
+    root = str(REPO_ROOT)
+    selected, is_full, reasons = _sel([rel], root)
+    assert not is_full and reasons == []
+    hits = _runner._conftest_triggers([rel], root, (F,))
+    assert hits == {rel: _why(rel, F)}
+    every = sorted(str(p.relative_to(REPO_ROOT)) for p in (REPO_ROOT / F).glob("test_*.py"))
+    assert len(every) == _runner._count_forum_test_files(root) and every
+    assert _runner.select_forum_tests([rel], root) == every
+    assert _runner.select_forum_tests([rel], root, hits) == every
 
 
 @pytest.mark.parametrize(
@@ -131,33 +152,127 @@ def test_k1_a_helper_that_only_tests_import_is_not_a_trigger():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "rel,tests_dir",
-    [("tests/_owner_store.py", T), ("src/forum/tests/auth_plumbing.py", F)],
-)
-def test_k2_json_exit_7_and_full_reasons(rel, tests_dir, capsys):
+def _json_main(repo, changed, capsys, extra=()):
     with mock.patch.object(_runner, "guard_set", return_value=([], [])), \
-         mock.patch.object(_runner, "_changed_files", return_value=[rel]):
-        rc = _runner.main(["--json", "--base", "HEAD", "--repo-root", str(REPO_ROOT)])
-    d = json.loads(capsys.readouterr().out)
+         mock.patch.object(_runner, "_changed_files", return_value=changed):
+        rc = _runner.main(["--json", "--base", "HEAD", "--repo-root", repo, *extra])
+    return rc, json.loads(capsys.readouterr().out)
+
+
+def _forum_repo(tmp_path):
+    return _repo(tmp_path, {
+        "tests/conftest.py": "import _a\n",
+        "tests/_a.py": "A = 1\n",
+        "tests/test_t.py": "import _a\n",
+        "src/forum/tests/__init__.py": "",
+        "src/forum/tests/conftest.py": "from forum.tests.auth_plumbing import w\n",
+        "src/forum/tests/auth_plumbing.py": "w = 1\n",
+        "src/forum/tests/test_a.py": "x = 1\n",
+        "src/forum/tests/test_b.py": "x = 1\n",
+    })
+
+
+FORUM_HELPER = "src/forum/tests/auth_plumbing.py"
+ALL_FORUM = ["src/forum/tests/test_a.py", "src/forum/tests/test_b.py"]
+
+
+def test_k2_json_tests_helper_exit_7_and_full_reasons(capsys):
+    rel = "tests/_owner_store.py"
+    rc, d = _json_main(str(REPO_ROOT), [rel], capsys)
     assert rc == 7
     assert d["full"] is True
-    assert d["full_reasons"] == [_why(rel, tests_dir)]
+    assert d["full_reasons"] == [_why(rel)]
     assert d["selected"] == []
+    assert d["forum_full_reasons"] == []
 
 
-@pytest.mark.parametrize(
-    "rel,universe",
-    [("tests/_owner_store.py", "tests/"), ("src/forum/tests/auth_plumbing.py", "src/forum/tests/")],
-)
-def test_k2_banner_names_the_reason_and_the_universe(rel, universe, capsys):
+def test_k2_json_forum_helper_exit_0_every_forum_test_and_the_reason(tmp_path, capsys):
+    repo = _forum_repo(tmp_path)
+    rc, d = _json_main(repo, [FORUM_HELPER], capsys)
+    assert rc == 0
+    assert d["full"] is False and d["full_reasons"] == []
+    assert d["forum_selected"] == ALL_FORUM
+    assert d["forum_selected"] == sorted(
+        str(p.relative_to(tmp_path)) for p in (tmp_path / F).glob("test_*.py"))
+    assert d["forum_full_reasons"] == [_why(FORUM_HELPER, F)]
+    assert FORUM_HELPER not in d["unreferenced"]  # it is resolved
+
+
+def test_k2_forum_helper_leaves_the_tests_list_as_it_was(tmp_path, capsys):
+    repo = _forum_repo(tmp_path)
+    (tmp_path / "tests/_c.py").write_text("C = 1\n")
+    (tmp_path / "tests/test_u.py").write_text("import _c\n")
+    _rc, alone = _json_main(repo, ["tests/_c.py"], capsys)
+    rc, pair = _json_main(repo, ["tests/_c.py", FORUM_HELPER], capsys)
+    assert rc == 0
+    assert "tests/test_u.py" in alone["selected"]
+    assert pair["selected"] == alone["selected"]
+    assert pair["layers"] == alone["layers"]
+    assert pair["forum_selected"] == ALL_FORUM and alone["forum_selected"] == []
+
+
+def test_k2_forum_helper_with_a_tests_trigger_exit_7_and_both_reasons(tmp_path, capsys):
+    repo = _forum_repo(tmp_path)
+    rc, d = _json_main(repo, [FORUM_HELPER, "tests/_a.py"], capsys)
+    assert rc == 7
+    assert d["full"] is True
+    assert d["full_reasons"] == [_why("tests/_a.py")]
+    assert d["forum_full_reasons"] == [_why(FORUM_HELPER, F)]
+    assert d["forum_selected"] == []  # as today: the forum list stays empty on exit 7
+
+
+@pytest.mark.parametrize("changed", [["tests/test_t.py"], ["pytest.ini"], ["docs/x.md"]])
+def test_k2_forum_full_reasons_is_empty_for_an_ordinary_change(tmp_path, capsys, changed):
+    repo = _forum_repo(tmp_path)
+    _rc, d = _json_main(repo, changed, capsys)
+    assert d["forum_full_reasons"] == []
+
+
+def test_k2_forum_full_reasons_is_present_with_the_full_flag(tmp_path, capsys):
+    repo = _forum_repo(tmp_path)
+    with mock.patch.object(_runner, "guard_set", return_value=([], [])):
+        rc = _runner.main(["--json", "--full", "--repo-root", repo])
+    d = json.loads(capsys.readouterr().out)
+    assert rc == 0 and d["forum_full_reasons"] == []
+
+
+def test_k2_banner_tests_helper_names_the_reason_and_the_universe(capsys):
+    rel = "tests/_owner_store.py"
     with mock.patch.object(_runner, "guard_set", return_value=([], [])), \
          mock.patch.object(_runner, "_changed_files", return_value=[rel]):
         rc = _runner.main(["--dry-run", "--base", "HEAD", "--repo-root", str(REPO_ROOT)])
-    out = capsys.readouterr().out
     assert rc == 7
-    tests_dir = F if universe.startswith("src/") else T
-    assert f"trigger: {_why(rel, tests_dir)}  [universe: {universe}]" in out
+    assert f"trigger: {_why(rel)}  [universe: tests/]" in capsys.readouterr().out
+
+
+def test_k2_banner_forum_helper_has_a_line_with_the_reason(tmp_path, capsys):
+    repo = _forum_repo(tmp_path)
+    with mock.patch.object(_runner, "guard_set", return_value=([], [])), \
+         mock.patch.object(_runner, "_changed_files", return_value=[FORUM_HELPER]):
+        rc = _runner.main(["--dry-run", "--base", "HEAD", "--repo-root", repo])
+    out = capsys.readouterr().out
+    assert rc == 0
+    line = f"[forum] every forum test is selected because of {_why(FORUM_HELPER, F)}"
+    assert line in out.splitlines()
+    assert "[forum] 2/2 forum test files selected:" in out
+
+
+def test_k2_banner_without_a_forum_helper_has_no_such_line(tmp_path, capsys):
+    repo = _forum_repo(tmp_path)
+    with mock.patch.object(_runner, "guard_set", return_value=([], [])), \
+         mock.patch.object(_runner, "_changed_files", return_value=["tests/test_t.py"]):
+        _runner.main(["--dry-run", "--base", "HEAD", "--repo-root", repo])
+    assert "every forum test is selected" not in capsys.readouterr().out
+
+
+def test_k2_a_broken_forum_conftest_is_named_once_in_a_whole_run(tmp_path, capsys):
+    repo = _forum_repo(tmp_path)
+    (tmp_path / F / "conftest.py").write_text("def (:\n")
+    with mock.patch.object(_runner, "guard_set", return_value=([], [])), \
+         mock.patch.object(_runner, "_changed_files", return_value=[FORUM_HELPER]):
+        _runner.main(["--json", "--base", "HEAD", "--repo-root", repo])
+    err = capsys.readouterr().err
+    assert len([ln for ln in err.splitlines() if "src/forum/tests/conftest.py" in ln]) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -195,11 +310,11 @@ def test_k3_chain_in_the_forum_directory(tmp_path):
     })
     for helper in ("_a", "_b"):
         rel = f"src/forum/tests/{helper}.py"
-        _s, is_full, reasons = _sel([rel], repo)
-        assert is_full and reasons == [_why(rel, F)]
+        hit, reasons = _trig(F, [rel], repo)
+        assert hit and reasons == [_why(rel, F)]
         assert _runner._trigger_universe(reasons[0]) == "src/forum/tests/"
-    _s, is_full, reasons = _sel(["src/forum/tests/_c.py"], repo)
-    assert not is_full and reasons == []
+    hit, reasons = _trig(F, ["src/forum/tests/_c.py"], repo)
+    assert not hit and reasons == []
 
 
 # ---------------------------------------------------------------------------
@@ -228,7 +343,7 @@ def test_k4_import_forms(tmp_path, tests_dir, form, inside_function):
         f"{tests_dir}/_a.py": "x = 1\n",
     })
     rel = f"{tests_dir}/_a.py"
-    _s, is_full, reasons = _sel([rel], repo)
+    is_full, reasons = _trig(tests_dir, [rel], repo)
     assert is_full, line
     assert reasons == [_why(rel, tests_dir)]
 
@@ -243,7 +358,7 @@ def test_k4_two_hops_with_a_different_form_per_hop(tmp_path, tests_dir):
         f"{tests_dir}/_b.py": "y = 1\n",
     })
     rel = f"{tests_dir}/_b.py"
-    _s, is_full, reasons = _sel([rel], repo)
+    is_full, reasons = _trig(tests_dir, [rel], repo)
     assert is_full and reasons == [_why(rel, tests_dir)]
 
 
@@ -263,9 +378,9 @@ def test_k5_cycle_between_two_helpers_ends(tmp_path, tests_dir):
     })
     for helper in ("_a", "_b"):
         rel = f"{tests_dir}/{helper}.py"
-        _s, is_full, reasons = _sel([rel], repo)
+        is_full, reasons = _trig(tests_dir, [rel], repo)
         assert is_full and reasons == [_why(rel, tests_dir)]
-    _s, is_full, _r = _sel([f"{tests_dir}/_free.py"], repo)
+    is_full, _r = _trig(tests_dir, [f"{tests_dir}/_free.py"], repo)
     assert not is_full
 
 
@@ -291,7 +406,7 @@ def test_k6_deleted_helper_that_the_conftest_still_imports_is_a_trigger(tmp_path
     })
     rel = f"{tests_dir}/_gone.py"
     assert not (tmp_path / rel).exists()
-    _s, is_full, reasons = _sel([rel], repo)
+    is_full, reasons = _trig(tests_dir, [rel], repo)
     assert is_full and reasons == [_why(rel, tests_dir)]
 
 
@@ -327,9 +442,9 @@ def test_k7_test_file_imported_by_the_conftest_is_a_trigger(tmp_path, tests_dir)
         f"{tests_dir}/test_other.py": "O = 1\n",
     })
     rel = f"{tests_dir}/test_shared.py"
-    _s, is_full, reasons = _sel([rel], repo)
+    is_full, reasons = _trig(tests_dir, [rel], repo)
     assert is_full and reasons == [_why(rel, tests_dir)]
-    _s, is_full, _r = _sel([f"{tests_dir}/test_other.py"], repo)
+    is_full, _r = _trig(tests_dir, [f"{tests_dir}/test_other.py"], repo)
     assert not is_full
 
 
@@ -454,9 +569,13 @@ def test_k9_the_walk_does_not_leave_the_directory(tmp_path):
         "tests/_a.py": "import _f\nfrom forum import server\nimport engram_core\n",
         "src/engram_core.py": "E = 1\n",
     })
-    for rel in ("src/forum/tests/_f.py", "src/forum/server.py", "src/engram_core.py"):
+    outside = ["src/forum/tests/_f.py", "src/forum/server.py", "src/engram_core.py"]
+    for rel in outside:
         _s, is_full, reasons = _sel([rel], repo)
         assert not is_full and reasons == [], rel
+    # the walk itself stays in the directory: only the helper of tests/ is reached
+    reached = _runner._conftest_reached(repo, T, set(outside) | {"tests/_a.py"})
+    assert reached == {"tests/_a.py"}
 
 
 # ---------------------------------------------------------------------------
@@ -476,7 +595,7 @@ def test_k10_mixed_list_keeps_both_reasons_in_the_order_of_the_changed_files(tmp
     assert reasons == [_why("tests/_a.py"), "pytest.ini"]
 
 
-def test_k10_both_universes_in_one_list(tmp_path):
+def test_k10_both_universes_in_one_list_each_reason_in_its_own_key(tmp_path, capsys):
     repo = _repo(tmp_path, {
         "tests/conftest.py": "import _a\n",
         "tests/_a.py": "A = 1\n",
@@ -484,9 +603,13 @@ def test_k10_both_universes_in_one_list(tmp_path):
         "src/forum/tests/conftest.py": "import _b\n",
         "src/forum/tests/_b.py": "B = 1\n",
     })
-    _s, is_full, reasons = _sel(["src/forum/tests/_b.py", "tests/_a.py"], repo)
-    assert is_full
-    assert reasons == [_why("src/forum/tests/_b.py", F), _why("tests/_a.py")]
+    changed = ["src/forum/tests/_b.py", "tests/_a.py"]
+    _s, is_full, reasons = _sel(changed, repo)
+    assert is_full and reasons == [_why("tests/_a.py")]
+    rc, d = _json_main(repo, changed, capsys)
+    assert rc == 7
+    assert d["full_reasons"] == [_why("tests/_a.py")]
+    assert d["forum_full_reasons"] == [_why("src/forum/tests/_b.py", F)]
 
 
 def test_k10_a_changed_conftest_keeps_its_plain_reason(tmp_path):
