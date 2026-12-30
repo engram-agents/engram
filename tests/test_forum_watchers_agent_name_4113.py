@@ -424,7 +424,7 @@ def test_w5_refusal_visible_under_real_supervisor(tmp_path):
     after.
 
     Why read both, in either order: this cell is about the two lines being there.
-    Their ORDER (the refusal first) is held by test_monitor_supervisor.py (#4143);
+    Their ORDER (the refusal first) is held by test_supervisor_exit_order_4143.py;
     the supervisor waits for the child's reader for a bounded time only, so under
     heavy load the order can still turn. The supervisor restarts the child with
     backoff (1s, 2s, 4s ...), so the pair comes again well within the cap."""
