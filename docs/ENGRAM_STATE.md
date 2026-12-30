@@ -3,7 +3,7 @@
 This file is generated from `src/engram/engram_state_list.py` by `engram_state.py --readme`.
 Do not edit it by hand.
 
-Five hooks use the state module. At session start the main mind's transcript record is written and then
+Five registered hooks use the state module. At session start the main mind's transcript record is written and then
 cleanup runs. The in-turn recall hook keeps the memory of each mind (`in-turn-recall`) there. That hook
 and the prompt hook keep the ids of the nodes that each mind was shown (`shown`). Both write that mind's
 transcript record first. The deference detector's two hooks keep the note of each main mind

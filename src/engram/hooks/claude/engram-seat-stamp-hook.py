@@ -9,7 +9,8 @@ Of the input it uses the event, the session id and, for StopFailure, the error w
 anything, is not stored, logged or shown. An input over MAX_INPUT is not used at all.
 
 It always exits 0. When it cannot write, it shows the person one line per kind of failure and session; the stamp then
-ages, and its reader says so too. `busy` is no failure: another hook of the seat is writing a stamp at that moment.
+ages, and its reader says so too. That session is the one the environment names, because the input may be what fails;
+when it names none, every failure is shown. `busy` is no failure: another hook of the seat is writing at that moment.
 
 `--quiet-until TIME` (ISO 8601 with a zone): the declared next wake of a seat that has no loop marker.
 """
@@ -29,8 +30,11 @@ def _first_time(session, kind):
     folder, because the data directory may be what fails. When it cannot be made, every failure is shown."""
     import hashlib
     import tempfile
+    if not session:
+        return True
     try:
-        name = hashlib.sha256(f"{os.getuid()}\0{session}\0{kind}".encode("utf-8", "replace")).hexdigest()[:32]
+        home = os.environ.get("ENGRAM_HOME")
+        name = hashlib.sha256(f"{os.getuid()}\0{home}\0{session}\0{kind}".encode("utf-8", "replace")).hexdigest()[:32]
         path = os.path.join(tempfile.gettempdir(), "engram-seat-stamp-told-" + name)
         os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
     except FileExistsError:
@@ -43,8 +47,8 @@ def _first_time(session, kind):
 def _tell(session, kind):
     if _first_time(session, kind):
         line = f"ENGRAM seat stamp: not written ({kind}). While this lasts, this seat reads as stale."
-        sys.stdout.write(json.dumps({"systemMessage": line}) + "\n")
-        sys.stdout.flush()
+        # Not through sys.stdout: with a closed pipe its buffer would fail again at exit, with exit code 120.
+        os.write(1, (json.dumps({"systemMessage": line}) + "\n").encode())
 
 
 def _quiet_until(stamp, argv):
@@ -52,7 +56,7 @@ def _quiet_until(stamp, argv):
 
 
 def main(argv):
-    session = None
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID")
     kind = "the hook could not start"
     try:
         from _hooklib import engram_home, resolve_runtime_dir
@@ -71,7 +75,6 @@ def main(argv):
         payload = json.loads(raw)
         del raw
         payload = {key: payload.get(key) for key in ("hook_event_name", "session_id", "error")}
-        session = payload["session_id"]
         kind = "the write failed"
         stamp.record(home, payload, os.environ, time.time(), _quiet_until(stamp, argv))
     except (Exception, SystemExit) as exc:  # noqa: BLE001 - never fails the turn; _hooklib exits on a relative home

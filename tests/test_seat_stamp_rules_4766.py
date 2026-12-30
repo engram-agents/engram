@@ -5,7 +5,7 @@ environment and the clock, and returns the new stamp, or None for "write nothing
 """
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -200,18 +200,31 @@ def told(marker, now=T, **more):
 def test_a_loop_marker_gives_the_cadence_and_the_wait():
     assert told({"cadence_seconds": 300}) == ("awake", 300, None)
     assert told({"cadence_seconds": 300, "waiting_on": None}) == ("awake", 300, None)
-    assert told({"cadence_seconds": 300, "waiting_on": {"return_by": iso(T + 3600)}}) == ("waiting", 300, T + 3600)
+    assert told({"cadence_seconds": 300, "waiting_on": {"description": "a run", "return_by": iso(T + 3600)}}) == ("waiting", 300, T + 3600)
 
 
-@pytest.mark.parametrize("by", [iso(T), iso(T - 60), "soon", "", None, 7, "2027-01-15T09:00:00", ["x"]])
+@pytest.mark.parametrize("by", [iso(T), iso(T - 60), "soon", "", None, 7, ["x"]])
 def test_a_wait_that_is_over_or_unreadable_is_no_wait(by):
-    assert told({"cadence_seconds": 300, "waiting_on": {"return_by": by}}) == ("awake", 300, None)
+    assert told({"cadence_seconds": 300, "waiting_on": {"description": "a run", "return_by": by}}) == ("awake", 300, None)
+
+
+@pytest.mark.parametrize("what", [{}, {"description": None}, {"description": " "}, {"description": 7}])
+def test_a_wait_with_no_description_is_no_wait_as_for_the_loop(what):
+    assert told({"cadence_seconds": 300, "waiting_on": {"return_by": iso(T + 60), **what}}) == ("awake", 300, None)
+
+
+def test_a_wait_without_a_zone_is_utc_as_for_the_loop():
+    waiting = {"description": "a run", "return_by": iso(T + 3600).rstrip("Z")}
+    assert told({"cadence_seconds": 300, "waiting_on": waiting}) == ("waiting", 300, T + 3600)
+    assert s.iso_seconds(iso(T)) == T and s.iso_seconds(iso(T).rstrip("Z")) is None
+    east = {**waiting, "return_by": datetime.fromtimestamp(T + 3600, timezone(timedelta(hours=2))).isoformat()}
+    assert told({"cadence_seconds": 300, "waiting_on": east}) == ("waiting", 300, T + 3600)
 
 
 def test_a_wait_beyond_the_longest_quiet_is_cut_to_it():
     longest = ("waiting", 300, T + 36 * 3600)
-    assert told({"cadence_seconds": 300, "waiting_on": {"return_by": iso(T + 40 * 3600)}}) == longest
-    assert told({"cadence_seconds": 300, "waiting_on": {"return_by": "9999-12-31T23:59:59-23:59"}}) == longest
+    assert told({"cadence_seconds": 300, "waiting_on": {"description": "a run", "return_by": iso(T + 40 * 3600)}}) == longest
+    assert told({"cadence_seconds": 300, "waiting_on": {"description": "a run", "return_by": "9999-12-31T23:59:59-23:59"}}) == longest
 
 
 @pytest.mark.parametrize("cadence, used", [(None, 900), ("300", 900), (True, 900), (0, 900), (-1, 900), (float("nan"), 900),
@@ -246,7 +259,7 @@ def test_the_notice_after_a_declared_return_time_without_a_loop():
     assert stale and why.endswith("for 90 minutes; no loop was declared; the declared return time has passed")
 
 
-@pytest.mark.parametrize("marker", [None, {}, {"cadence_seconds": 300}, {"cadence_seconds": 10**9, "waiting_on": {"return_by": iso(T + 10**7)}}])
+@pytest.mark.parametrize("marker", [None, {}, {"cadence_seconds": 300}, {"cadence_seconds": 10**9, "waiting_on": {"description": "a run", "return_by": iso(T + 10**7)}}])
 @pytest.mark.parametrize("until", [None, T + 5, T + 10**8])
 def test_whatever_was_declared_a_refresh_is_always_written(marker, until):
     made = s.next_stamp(None, {"hook_event_name": "Stop", "session_id": "main-1"}, SEAT, T, **s.declared(marker, T, until))

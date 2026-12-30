@@ -48,7 +48,7 @@ class Seat:
     def fire(self, event, session="one", *args, env=SEAT_ENV, **more):
         return self.run({"session_id": session, "transcript_path": "/x/" + SECRET, "cwd": "/x", "hook_event_name": event,
                          "tool_name": "Bash", "tool_input": {"command": SECRET}, "tool_response": {"stdout": SECRET},
-                         **more}, *args, env=env)
+                         **more}, *args, env={"CLAUDE_CODE_SESSION_ID": session if isinstance(session, str) else "", **env})
 
     def read(self):
         found, why = stamp.load(self.home)
@@ -178,11 +178,12 @@ def test_a_failed_turn_does_not_repair_a_stamp_others_could_write(seat, open_up)
     assert seat.file.read_text() == text and stat.S_IMODE(place.stat().st_mode) == mode
 
 
-def test_a_reason_is_not_added_to_a_stamp_that_changed_after_the_look(seat, monkeypatch):
+@pytest.mark.parametrize("change", [{"written_at": time.time() + 60}, {"cadence_s": 21600}, {"session": "two"}, {"by": "tool"}])
+def test_a_reason_is_not_added_to_a_stamp_that_changed_after_the_look(seat, monkeypatch, change):
     """The strict look and the store's read are two reads: what the second one finds must be what the first one saw."""
     seat.fire("Stop")
     seen = seat.read()
-    planted = seat.age(-60)
+    planted = seat.age(0, **{"written_at": seen["written_at"], **change})
     monkeypatch.setattr(stamp, "load", lambda home: (seen, None))
     payload = {"hook_event_name": "StopFailure", "session_id": "one", "error": "rate_limit"}
     assert stamp.record(str(seat.home), payload, SEAT_ENV, time.time()) is False
@@ -250,9 +251,9 @@ def test_a_next_wake_that_cannot_be_used_is_not_declared(seat, args):
 
 @pytest.mark.parametrize("data", [b"", b"not json", b"[]", b"7", b"null", b"\xff\xfe", b"[" * 100000])
 def test_a_bad_input_is_one_visible_line_and_no_stamp(seat, data):
-    said = seat.run(data)
+    said = seat.run(data, env={**SEAT_ENV, "CLAUDE_CODE_SESSION_ID": "one"})
     assert said.startswith("ENGRAM seat stamp: not written (the input could not be read)")
-    assert seat.run(data) is None and seat.nothing_there()
+    assert seat.run(data, env={**SEAT_ENV, "CLAUDE_CODE_SESSION_ID": "one"}) is None and seat.nothing_there()
 
 
 def test_an_input_over_the_limit_is_not_used_and_is_said(seat):
@@ -293,14 +294,76 @@ def test_a_failed_write_is_said_once_for_each_session(seat):
 def test_each_kind_of_failure_is_said(seat):
     block(seat)
     assert "the write failed" in seat.fire("Stop")
-    assert "the input could not be read" in seat.run(b"{")
-    assert "the input is too large" in seat.run(b" " * (16 * 1024 * 1024 + 1))
+    named = {**SEAT_ENV, "CLAUDE_CODE_SESSION_ID": "one"}
+    assert "the input could not be read" in seat.run(b"{", env=named)
+    assert "the input is too large" in seat.run(b" " * (16 * 1024 * 1024 + 1), env=named)
+
+
+BROKEN = {"cannot be read": b"{", "too large": b" " * (16 * 1024 * 1024 + 1)}
+
+
+@pytest.mark.parametrize("kind", [*BROKEN, "not start"])
+def test_a_failure_before_the_input_is_known_is_said_once_for_each_session(seat, kind):
+    """The input may be what fails, so the session comes from the environment."""
+    home = {"ENGRAM_HOME": "relative"} if kind == "not start" else {}
+    def said(**env):
+        return seat.run(BROKEN.get(kind, b"{}"), env={**SEAT_ENV, **home, **env})
+    first = said(CLAUDE_CODE_SESSION_ID="one")
+    assert "not written" in first
+    assert said(CLAUDE_CODE_SESSION_ID="one") is None
+    assert said(CLAUDE_CODE_SESSION_ID="two") == first
+    assert said() == said() == first  # no session is named: never silent
+
+
+def test_a_failure_is_said_for_each_data_directory(tmp_path):
+    seats = []
+    for name in "ab":
+        (tmp_path / name).mkdir()
+        seats.append(Seat(tmp_path / name))
+        seats[-1].tmp = tmp_path / "a" / "tmp"
+        block(seats[-1])
+    assert seats[0].fire("Stop") and seats[0].fire("Stop") is None and seats[1].fire("Stop")
+
+
+def test_a_closed_output_does_not_fail_the_turn(seat):
+    block(seat)
+    out, end = os.pipe()
+    os.close(out)
+    try:
+        done = subprocess.run([sys.executable, str(HOOK)], input=b'{"hook_event_name": "Stop", "session_id": "one"}', stdout=end,
+                              stderr=subprocess.PIPE, timeout=60,
+                              env={"PATH": os.environ["PATH"], "ENGRAM_HOME": str(seat.home), "TMPDIR": str(seat.tmp), **SEAT_ENV})
+    finally:
+        os.close(end)
+    assert done.returncode == 0 and b"Traceback" not in done.stderr
+
+
+def test_a_reason_that_cannot_be_written_is_said(seat, monkeypatch):
+    seat.fire("Stop")
+    import engram_state
+
+    def fails(*args, **kwargs):
+        raise OSError("disk full")
+    monkeypatch.setattr(engram_state.StateStore, "update", fails)
+    payload = {"hook_event_name": "StopFailure", "session_id": "one", "error": "rate_limit"}
+    with pytest.raises(OSError):
+        stamp.record(str(seat.home), payload, SEAT_ENV, time.time())
+
+
+@pytest.mark.parametrize("event", [*REFRESH, "StopFailure"])
+@pytest.mark.parametrize("env, session", [(HELPER_ENV, "one"), (SEAT_ENV, None), (SEAT_ENV, "x" * 129)])
+def test_a_run_that_may_not_write_does_not_look_at_the_disk(seat, monkeypatch, env, session, event):
+    def looked(*args):
+        raise AssertionError("looked at the disk")
+    monkeypatch.setattr(stamp, "load", looked)
+    monkeypatch.setattr(stamp, "_marker", looked)
+    assert stamp.record(str(seat.home), {"hook_event_name": event, "session_id": session}, env, time.time()) is False
 
 
 def test_a_failure_that_cannot_be_noted_is_said_every_time(seat):
     block(seat)
     seat.tmp.rmdir()
-    env = {**SEAT_ENV, "TMPDIR": "/proc/none", "TEMP": "/proc/none", "TMP": "/proc/none"}
+    env = {**SEAT_ENV, "CLAUDE_CODE_SESSION_ID": "one", "TMPDIR": "/proc/none", "TEMP": "/proc/none", "TMP": "/proc/none"}
     code = ("import runpy, sys, tempfile; tempfile.tempdir = '/proc/none'; sys.argv = [sys.argv[1]]; "
             "runpy.run_path(sys.argv[0], run_name='__main__')")
     for _ in range(2):

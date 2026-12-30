@@ -2,6 +2,7 @@
 
 import json
 import os
+import resource
 import subprocess
 import sys
 
@@ -145,3 +146,20 @@ def test_the_reader_leaves_a_stricter_mode_alone(home):
     path = put(home, mode=0o400)
     assert s.status(str(home), T) == (False, "awake")
     assert path.stat().st_mode & 0o777 == 0o400
+
+
+def test_a_huge_file_is_not_read_whole(home):
+    path = put(home)
+    os.truncate(path, 1 << 33)  # sparse
+    module = s.__file__
+    done = subprocess.run([sys.executable, module, str(home)], capture_output=True, text=True, timeout=60,
+                          preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30)))
+    assert (done.returncode, done.stdout, done.stderr) == (1, "STALE: too large\n", "")
+
+
+def test_a_folder_in_place_of_the_stamp_leaves_nothing_open(home):
+    (home / "state" / "seat" / "seat-stamp.json").mkdir(mode=0o700)
+    before = len(os.listdir("/dev/fd"))
+    for _ in range(5):
+        assert s.status(str(home), T)[0] is True
+    assert len(os.listdir("/dev/fd")) == before

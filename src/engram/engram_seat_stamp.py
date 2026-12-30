@@ -21,7 +21,7 @@ import os
 import stat
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 STATE_NAME = "seat-stamp"
 FOLDERS = ("state", "seat")  # below the data directory; engram_state writes the file there
@@ -102,15 +102,25 @@ def declared(marker, now, quiet_until=None):
         return {"state": "no_loop", "cadence_s": DEFAULT_CADENCE, "return_by": _quiet_until(quiet_until, now)}
     cadence = marker.get("cadence_seconds")
     cadence = min(cadence, MAX_CADENCE) if _num(cadence) and cadence > 0 else DEFAULT_CADENCE
-    waiting = marker.get("waiting_on")
-    until = _quiet_until(iso_seconds(waiting.get("return_by")) if isinstance(waiting, dict) else None, now)
+    until = _quiet_until(_wait_until(marker.get("waiting_on")), now)
     return {"state": "waiting" if until else "awake", "cadence_s": cadence, "return_by": until}
 
 
-def iso_seconds(text):
-    """An ISO 8601 time with an offset or a Z as seconds, else None."""
+def _wait_until(waiting):
+    """The return time of a `waiting_on`, by the rules of the loop hook: it needs a description, and a time without
+    a zone is UTC. A wait that the loop ignores must not quiet the alarm."""
+    if not isinstance(waiting, dict):
+        return None
+    what = waiting.get("description")
+    return iso_seconds(waiting.get("return_by"), timezone.utc) if isinstance(what, str) and what.strip() else None
+
+
+def iso_seconds(text, zone=None):
+    """An ISO 8601 time as seconds, else None. One without an offset or a Z is taken in `zone`, or not at all."""
     try:
         moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if moment.tzinfo is None and zone is not None:
+            moment = moment.replace(tzinfo=zone)
         return moment.timestamp() if moment.tzinfo else None
     except (AttributeError, ValueError, OverflowError):
         return None
@@ -190,7 +200,12 @@ def load(home):
             fd = os.open(STATE_NAME + ".json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
         finally:
             os.close(folder)
-        with os.fdopen(fd, "rb") as f:
+        try:
+            f = os.fdopen(fd, "rb")
+        except OSError:  # a folder
+            os.close(fd)
+            raise
+        with f:
             st = os.fstat(f.fileno())
             if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
                 return None, "not one regular file"
