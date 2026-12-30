@@ -2407,7 +2407,8 @@ def _observation_write(conn, fields: dict, blocks: dict) -> dict:
     Takes only plain values (`_OBSERVATION_WRITE_FIELDS`; a missing or unknown key raises ValueError before the first
     statement) and the vector blocks of the rows (role -> block, see `core.prepared_embeddings`). It fetches no url,
     opens no file or store, calls no model, reads no config that decides text, and does not commit, roll back, read
-    back, log an anchoring line, print or emit an event: the caller owns all of that.
+    back, log an anchoring line, print or emit an event: the caller owns all of that. Besides `conn` and its arguments
+    it reads the clock (`core._now`) and, from the store, the id counters and the current turn.
 
     It decides again under the lock: the evidence row by url (a row another writer added since the plan is reused),
     and the prediction new or existing. The whole set `blocks` is lent to the stamps; a row it has no block for is
@@ -2428,6 +2429,7 @@ def _observation_write(conn, fields: dict, blocks: dict) -> dict:
 
 
 def _observation_write_rows(conn, f: dict) -> dict:
+    """The statements of `_observation_write`, run while its blocks are lent; see its docstring for the contract."""
     evidence_id = f["evidence_id"]
     evidence_created = False
     ev_emb_outcome = None

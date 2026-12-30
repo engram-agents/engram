@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from observation_recorder_5473 import (  # noqa: E402
     P, _match, arm_recorder, build_env, fx_evidence, fx_session, s_similar, snapshot)
-from test_observation_one_transaction_5473 import CLAIM, INTERP, QUOTE  # noqa: E402
+from test_observation_one_transaction_5473 import CLAIM, INTERP, QUOTE, TITLE, URL  # noqa: E402
 
 
 @pytest.fixture
@@ -84,3 +84,33 @@ def test_a_session_citation_fills_quote_type_and_source_class_each_on_its_own(en
         quoted_text=QUOTE, interpretation=INTERP, claim=CLAIM, session_id=fx_session(env), **given))
     node = env.node(reply["observation_id"])
     assert (node["quote_type"], json.loads(node["metadata"])["source_class"]) == want
+
+
+def test_every_value_the_caller_gives_reaches_its_own_column(env):
+    """Green because no value is lost or swapped between the checks and the write: each one is different, and each
+    is read back from the row it belongs to."""
+    reply = json.loads(env.obs._add_observation_impl(
+        url=URL, title=TITLE, domain="given.example.net", source_date="2026-03-04", quoted_text=QUOTE,
+        interpretation=INTERP, claim=CLAIM, quote_type="official_statement", source_class="introspective",
+        standpoint_author_id="orcid:0000-0002-1825-0097", standpoint_collection_id="a collection",
+        standpoint_override_tag="a tag", standpoint_lineage="anthropic:opus", standpoint_architecture="transformer",
+        fs_class="frozen", lifetime="LASTING", recall_summary="A short summary.", recall_keywords=["alpha", "beta"],
+        evidence_type="web_page", original_url="https://orig.example.org/a",
+        is_predictive=True, predicted_event="the ferry will run again", resolution_timeframe="by december"))
+    evidence, observation, prediction = (
+        env.node(reply[key]) for key in ("evidence_id", "observation_id", "prediction_id"))
+    assert {k: evidence[k] for k in ("source_url", "source_title", "source_domain", "source_date")} == {
+        "source_url": URL, "source_title": TITLE, "source_domain": "given.example.net", "source_date": "2026-03-04"}
+    assert json.loads(evidence["metadata"]) == {
+        "evidence_type": "web_page", "original_url": "https://orig.example.org/a"}
+    want = {
+        "type": "observation_predictive", "claim": CLAIM, "quoted_text": QUOTE, "interpretation": INTERP,
+        "quote_type": "official_statement", "standpoint_author_id": "orcid:0000-0002-1825-0097",
+        "standpoint_collection_id": "a collection", "standpoint_override_tag": "a tag",
+        "standpoint_lineage": "anthropic:opus", "standpoint_architecture": "transformer", "fs_class": "frozen",
+        "lifetime": "LASTING", "recall_summary": "A short summary.", "recall_keywords": '["alpha", "beta"]',
+        "confidence": reply["confidence"], "needs_tightening": 0, "summary_missing": 0}
+    assert {k: observation[k] for k in want} == want
+    assert json.loads(observation["metadata"]) == {"source_class": "introspective", "quote_verified": False}
+    assert (prediction["predicted_event"], prediction["resolution_timeframe"]) == (
+        "the ferry will run again", "by december")
