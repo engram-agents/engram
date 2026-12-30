@@ -14,6 +14,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -208,6 +209,9 @@ class TestStringOpsOnRealTable:
         ("a\\b", "ab"),
         ("%", "x"),
         ("_", "x"),
+        ("a*c", "abc"),
+        ("a?c", "abc"),
+        ("[ab]", "a"),
     ])
     def test_wildcards_are_literal(self, op, value, decoy, case_sensitive):
         rows = _claims(value, decoy)
@@ -285,6 +289,68 @@ class TestStringOpsOnRealTable:
             ("nokey", {"metadata": json.dumps({"other": "Hal"})}),
         ]
         assert _filter_rows(_cond("metadata.who", op, "", case_sensitive), rows) == ["has"]
+
+    @pytest.mark.parametrize("op,value,expected", [
+        ("starts_with", "Hal", ["blob"]),
+        ("ends_with", "ley", ["blob"]),
+        ("starts_with", "hal", []),
+        ("ends_with", "LEY", []),
+    ])
+    def test_blob_cell_in_the_strict_form(self, op, value, expected):
+        rows = [("blob", {"claim": b"Halley"})]
+        assert _filter_rows(_cond("claim", op, value, True), rows) == expected
+
+    @pytest.mark.parametrize("op,expected", [
+        ("contains", ["a5b", "5x", "x5"]),
+        ("starts_with", ["5x"]),
+        ("ends_with", ["x5"]),
+    ])
+    def test_non_string_value_in_the_strict_form(self, op, expected):
+        rows = _claims("a5b", "5x", "x5", "none")
+        assert _filter_rows(_cond("claim", op, 5, True), rows) == expected
+
+
+_NOT_BOOLEANS = ("false", "true", "", 0, 1, None, [])
+
+
+def _refusal(path: str, value) -> str:
+    message = (
+        f"{path}: 'case_sensitive' must be true or false, got {type(value).__name__}"
+    )
+    return "^" + re.escape(message) + "$"
+
+
+class TestCaseSensitiveMustBeBoolean:
+    @pytest.mark.parametrize("value", _NOT_BOOLEANS, ids=repr)
+    @pytest.mark.parametrize("field", ["claim", "metadata.who"])
+    def test_non_boolean_is_refused(self, field, value):
+        cond = {"field": field, "op": "contains", "value": "Hal", "case_sensitive": value}
+        with pytest.raises(FilterError, match=_refusal("filters", value)):
+            parse_filters(cond)
+
+    @pytest.mark.parametrize("op", _STRING_OPS)
+    def test_string_false_is_refused_by_every_string_op(self, op):
+        cond = {"field": "claim", "op": op, "value": "Hal", "case_sensitive": "false"}
+        with pytest.raises(FilterError, match=_refusal("filters", "false")):
+            parse_filters(cond)
+
+    def test_refusal_names_the_nested_path(self):
+        bad = {"field": "claim", "op": "contains", "value": "Hal", "case_sensitive": "false"}
+        tree = {"logic": "AND", "conditions": [
+            {"field": "status", "op": "eq", "value": "active"},
+            {"logic": "NOT", "conditions": [bad]},
+        ]}
+        path = "filters.conditions[1].conditions[0]"
+        with pytest.raises(FilterError, match=_refusal(path, "false")):
+            parse_filters(tree)
+
+    def test_other_ops_ignore_the_key(self):
+        for cond in (
+            {"field": "claim", "op": "eq", "value": "Hal"},
+            {"field": "claim", "op": "in", "value": ["Hal"]},
+            {"field": "claim", "op": "is_null"},
+        ):
+            assert parse_filters({**cond, "case_sensitive": "false"}) == parse_filters(cond)
 
 
 class TestParserCompound:

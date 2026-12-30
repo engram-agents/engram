@@ -16,7 +16,8 @@ AND. Nested lists must be wrapped explicitly with `logic`.
 Optional atomic keys (silently dropped if misspelled — shape validator
 does not enforce a closed key set on atomics):
   - case_sensitive (bool, default False) — applies to `contains`,
-    `starts_with`, `ends_with`. Misspelling silently falls back to the
+    `starts_with`, `ends_with`, where any value other than true or false is
+    refused; other ops ignore it. Misspelling silently falls back to the
     case-insensitive default; double-check spelling when matching mixed-
     case values.
 
@@ -365,14 +366,17 @@ def _exact_case_clause(col: str, op: str, value: str) -> tuple[str, list]:
     `col` exactly once: `_build_scalar_clause` binds the parameters of a
     `metadata.<key>` expression once, ahead of the value parameters.
 
+    substr of a BLOB cell is a BLOB, which never equals text, so starts_with
+    and ends_with cast the cell to TEXT first.
+
     An empty value uses the contains form for all three ops, because
     `substr(col, -0)` is the whole string rather than the empty one.
     """
     if op == "contains" or not value:
         return f"instr({col}, ?) > 0", [value]
     if op == "starts_with":
-        return f"substr({col}, 1, length(?)) = ?", [value, value]
-    return f"substr({col}, -length(?)) = ?", [value, value]
+        return f"substr(CAST({col} AS TEXT), 1, length(?)) = ?", [value, value]
+    return f"substr(CAST({col} AS TEXT), -length(?)) = ?", [value, value]
 
 
 def _scalar_clause_sql(col: str, op: str, cond: dict, path: str) -> tuple[str, list]:
@@ -405,7 +409,13 @@ def _scalar_clause_sql(col: str, op: str, cond: dict, path: str) -> tuple[str, l
         if op == "lte":
             return f"{col} <= ?", [value]
         if op in ("contains", "starts_with", "ends_with"):
-            if bool(cond.get("case_sensitive", False)):
+            case_sensitive = cond.get("case_sensitive", False)
+            if not isinstance(case_sensitive, bool):
+                raise FilterError(
+                    f"{path}: 'case_sensitive' must be true or false, "
+                    f"got {type(case_sensitive).__name__}"
+                )
+            if case_sensitive:
                 return _exact_case_clause(col, op, str(value))
             # LIKE with wildcard escaping per `_like_escape`, to protect against
             # the SQLite `%` and `_` wildcards. ESCAPE '\\' tells SQLite that
