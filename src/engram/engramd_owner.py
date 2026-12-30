@@ -740,6 +740,8 @@ ACCEPT_POLL_INTERVAL = 0.2  # seconds
 # `_owner_lock`. A handler that never ends (a silent client) delays stop() by this much, not more.
 STOP_ANSWER_GRACE_S = 0.2
 STOP_ANSWER_POLL_S = 0.005
+# While accept() keeps failing, at most one log line this often (#5579).
+ACCEPT_ERROR_LOG_INTERVAL_S = 60.0
 
 # Connection handler threads (#3678, U7). Starting a fresh thread for every accepted
 # connection cost ~0.066 ms of each owner round trip (the U7 stage profile). A finished
@@ -4522,9 +4524,10 @@ class EngramdOwner:
         # #3882: the fd of the store-maintenance flock, held from start() to the end of _cleanup().
         self._maint_lock_fd: int | None = None
         self._accept_thread: threading.Thread | None = None
-        # #5579: the wake-up pair of the accept loop, made just before its thread starts.
+        # #5579: the wake-up pair and the selector of the accept loop, made just before its thread starts.
         self._wake_r: "socket.socket | None" = None
         self._wake_w: "socket.socket | None" = None
+        self._selector: "selectors.BaseSelector | None" = None
         # #5579: ids of the threads that are inside stop() now.
         self._stopping_threads: set = set()
         # #3194 round 5: bounds concurrent finalize (fsync + os.replace)
@@ -5159,10 +5162,16 @@ class EngramdOwner:
             self._wake_r, self._wake_w = socket.socketpair()
             self._wake_r.setblocking(False)
             self._wake_w.setblocking(False)
+            # Made and registered here, so that a full descriptor table fails the start (#5579).
+            self._selector = selectors.DefaultSelector()
+            self._selector.register(self._server, selectors.EVENT_READ)
+            self._selector.register(self._wake_r, selectors.EVENT_READ)
             self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
             self._accept_thread.start()
         except BaseException:
             self._accept_thread = None  # never started: nothing to join
+            if self._selector is not None:
+                self._selector.close()
             self._close_wake_pair()
             raise
         self._publish_start_if_configured()  # #5100 slice 3: last, so a failure here never undoes a start
@@ -6307,9 +6316,9 @@ class EngramdOwner:
     def _accept_loop(self) -> None:
         assert self._server is not None
         listener = self._server
-        with selectors.DefaultSelector() as selector:
-            selector.register(listener, selectors.EVENT_READ)
-            selector.register(self._wake_r, selectors.EVENT_READ)
+        last_logged = None  # when the current run of accept() failures was last logged; None = no run
+        unlogged = 0
+        with self._selector as selector:  # made and registered by start(); closed on every exit
             while not self._shutdown.is_set():
                 ready = selector.select(self.accept_poll_interval)
                 if self._shutdown.is_set():
@@ -6322,8 +6331,21 @@ class EngramdOwner:
                     conn, _addr = self._server.accept()
                 except socket.timeout:  # the client went away between the wait and accept()
                     continue
-                except OSError:
-                    break
+                except OSError as exc:  # EMFILE, ECONNABORTED: the owner stays up, so it goes on
+                    if self._shutdown.is_set() or listener.fileno() == -1:
+                        break
+                    now = time.monotonic()
+                    if last_logged is None or now - last_logged >= ACCEPT_ERROR_LOG_INTERVAL_S:
+                        logging.getLogger("engramd_owner").error(
+                            "accept() failed (%s: %s); trying again (%d not logged since the last line)",
+                            type(exc).__name__, exc, unlogged)
+                        last_logged, unlogged = now, 0
+                    else:
+                        unlogged += 1
+                    # A full descriptor table leaves the listener readable: wait, so as not to spin.
+                    self._shutdown.wait(self.accept_poll_interval)
+                    continue
+                last_logged, unlogged = None, 0
                 self._dispatch_connection(conn)
 
     def _dispatch_connection(self, conn: socket.socket) -> None:
@@ -9655,12 +9677,8 @@ class EngramdOwner:
             with self._owner_lock:
                 if self._owner_conn is None:  # #5579: the cleanup ran while this waited for the lock
                     _cleanup_temp()
-                    return {
-                        "status": "rejected",
-                        "reason": "owner_stopping",
-                        "detail": "the owner is shutting down; its read path is closed",
-                        "remedy": "retry once the owner has restarted",
-                    }
+                    return _df_rejection("owner_stopping", "the owner is shutting down; its read path is closed",
+                                         "retry once the owner has restarted")
                 try:
                     dest_conn = sqlite3.connect(str(temp_path))
                     aborted = False

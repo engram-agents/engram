@@ -7,8 +7,10 @@ would be lost.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import re
 import select
 import selectors
 import shutil
@@ -606,6 +608,46 @@ def test_cell_11_a_snapshot_that_gets_the_lock_after_the_cleanup_leaves_no_file(
     assert opened == []
 
 
+class _GatedOwnerLock:
+    """`_owner_lock`, but a thread that takes it from `_handle_snapshot` first reports the attempt and then
+    waits for `may`: it waits for the lock while every other thread gets it."""
+
+    def __init__(self, lock, may: threading.Event):
+        self.lock, self.may = lock, may
+        self.attempted = threading.Event()
+
+    def __enter__(self):
+        if sys._getframe(1).f_code.co_name == "_handle_snapshot":
+            self.attempted.set()
+            assert self.may.wait(WAIT)
+        self.lock.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.lock.release()
+
+    def acquire(self, *a, **kw):
+        return self.lock.acquire(*a, **kw)
+
+    def release(self):
+        self.lock.release()
+
+
+def test_cell_11_a_snapshot_that_already_waits_for_the_lock_at_the_cleanup_leaves_no_file(
+        make_owner, client, tmp_path):
+    owner = _start(make_owner())
+    cleaned = _cleaned_event(owner)
+    gate = _GatedOwnerLock(owner._owner_lock, cleaned)
+    owner._owner_lock = gate
+    c = client(owner).send("snapshot", {"dest_path": str(tmp_path / "copy.db")})
+    assert gate.attempted.wait(WAIT), "the snapshot never asked for the lock"
+    assert list(tmp_path.iterdir()), "the temporary file is not there yet"
+    owner.stop()
+    reply = c.reply()
+    assert (reply["status"], reply["reason"]) == ("rejected", "owner_stopping"), reply
+    assert list(tmp_path.iterdir()) == []
+
+
 # -- 12 ---------------------------------------------------------------------------------------------
 
 _LATE_READS = {
@@ -693,3 +735,182 @@ def test_cell_13_a_handler_thread_that_cannot_start_does_not_end_the_accept_loop
     assert client(owner).send().reply()["status"] == "ok"
     assert _wait_until(lambda: owner._busy == 0)
     assert len([r for r in caplog.records if "handler thread" in r.getMessage()]) == 1
+
+
+# -- the selector is made by start() ----------------------------------------------------------------
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("where", ["constructor", "second_register"])
+def test_a_start_that_cannot_make_the_selector_raises_and_leaves_nothing(make_owner, client, monkeypatch, where):
+    _start(make_owner()).stop()  # the first start may open things that stay
+    before = _fd_count()
+    made = []  # held, so that only close() can free one
+
+    class Full(selectors.DefaultSelector):
+        def __init__(self):
+            if where == "constructor":
+                raise OSError(errno.EMFILE, "no descriptor for the selector")
+            super().__init__()
+            self.registered = 0
+            made.append(self)
+
+        def register(self, *a, **kw):
+            self.registered += 1
+            if self.registered == 2:
+                raise OSError(errno.EMFILE, "the second register fails")
+            return super().register(*a, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(selectors, "DefaultSelector", Full)
+        owner = make_owner()
+        with pytest.raises(OSError) as refused:
+            _start(owner)
+    assert refused.value.errno == errno.EMFILE
+    assert owner._accept_thread is None
+    assert _pair_is_closed(owner)
+    assert [s.get_map() for s in made] == [None] * len(made), "the selector was not closed"
+    assert not owner.socket_path.exists()
+    assert not owner.pid_path.exists()
+    assert _fd_count() == before
+    again = _start(make_owner())  # this needs the maintenance lock to be free
+    assert client(again).send().reply()["status"] == "ok"
+
+
+# -- accept() fails ---------------------------------------------------------------------------------
+
+
+def _failing_accept(monkeypatch, owner, fails=lambda n: True, code=errno.EMFILE) -> list:
+    """accept() on the owner's listener raises for every call number (1, 2, ...) that `fails` picks.
+    -> one entry per call."""
+    calls = []
+    real = socket.socket.accept
+
+    def accept(sock):
+        if sock is owner._server:
+            calls.append(1)
+            if fails(len(calls)):
+                raise OSError(code, os.strerror(code))
+        return real(sock)
+
+    monkeypatch.setattr(socket.socket, "accept", accept)
+    return calls
+
+
+def _accept_lines(caplog) -> list:
+    return [r.getMessage() for r in caplog.records if "accept()" in r.getMessage()]
+
+
+def test_an_accept_that_fails_for_a_while_is_tried_again_and_logged_once(make_owner, client, monkeypatch, caplog):
+    owner = _start(make_owner(accept_poll_interval=0.05))
+    calls = _failing_accept(monkeypatch, owner, lambda n: n <= 3)
+    assert client(owner).send().reply()["status"] == "ok"
+    assert len(calls) == 4
+    assert len(_accept_lines(caplog)) == 1
+
+
+def test_an_aborted_connection_does_not_end_the_accept_loop(make_owner, client, monkeypatch):
+    owner = _start(make_owner())
+    _failing_accept(monkeypatch, owner, lambda n: n == 1, code=errno.ECONNABORTED)
+    assert client(owner).send().reply()["status"] == "ok"
+    assert client(owner).send().reply()["status"] == "ok"
+
+
+def test_an_accept_that_keeps_failing_does_not_spin(make_owner, client, monkeypatch):
+    owner = _start(make_owner())
+    calls = _failing_accept(monkeypatch, owner)
+    client(owner)  # stays queued, so the listener stays readable
+    assert _wait_until(lambda: calls)
+    del calls[:]
+    time.sleep(1.0)
+    tried = len(calls)
+    assert 2 <= tried <= 1.0 / eo.ACCEPT_POLL_INTERVAL + 2, f"{tried} tries in 1 s"
+
+
+def test_stop_ends_the_wait_after_a_failed_accept_at_once(make_owner, client, monkeypatch):
+    owner = _start(make_owner(accept_poll_interval=5.0))
+    calls = _failing_accept(monkeypatch, owner)
+    client(owner)
+    assert _wait_until(lambda: calls)
+    time.sleep(0.1)  # the accept loop is inside its wait
+    assert _timed_stop(owner) < 0.5
+    assert not owner._accept_thread.is_alive()
+    assert len(calls) == 1
+
+
+def test_a_long_run_of_accept_failures_logs_one_line_per_log_interval(make_owner, client, monkeypatch, caplog):
+    monkeypatch.setattr(eo, "ACCEPT_ERROR_LOG_INTERVAL_S", 0.3, raising=False)
+    owner = _start(make_owner(accept_poll_interval=0.02))
+    calls = _failing_accept(monkeypatch, owner)
+    client(owner)
+    assert _wait_until(lambda: len(_accept_lines(caplog)) >= 3)
+    owner.stop()
+    lines = _accept_lines(caplog)
+    assert len(calls) >= 3 * len(lines), f"{len(lines)} lines for {len(calls)} failures"
+    missed = [int(re.search(r"(\d+) not logged", line).group(1)) for line in lines]
+    assert missed[0] == 0 and all(n > 0 for n in missed[1:]), missed
+    assert sum(missed) + len(lines) <= len(calls)
+
+
+def test_an_accept_that_works_ends_the_run_of_failures(make_owner, client, monkeypatch, caplog):
+    owner = _start(make_owner(accept_poll_interval=0.05))
+    calls = _failing_accept(monkeypatch, owner, lambda n: n in (1, 2, 4))
+    assert client(owner).send().reply()["status"] == "ok"
+    assert client(owner).send().reply()["status"] == "ok"
+    assert len(calls) == 5
+    assert len(_accept_lines(caplog)) == 2
+
+
+# -- a second stop() from another thread ------------------------------------------------------------
+
+
+def test_a_stop_from_another_thread_does_not_return_before_the_cleanup_is_done(make_owner):
+    owner = _start(make_owner())
+    held, release = threading.Event(), threading.Event()
+    real = owner._close_store_connections_locked
+
+    def close_locked():
+        held.set()
+        assert release.wait(WAIT)
+        real()
+
+    owner._close_store_connections_locked = close_locked
+    first = threading.Thread(target=owner.stop, daemon=True)
+    first.start()
+    assert held.wait(WAIT)
+    second = threading.Thread(target=owner.stop, daemon=True)
+    second.start()
+    second.join(0.3)
+    returned_early = not second.is_alive()
+    release.set()
+    first.join(WAIT)
+    second.join(WAIT)
+    assert not returned_early, "the second stop() returned while the first was still in the cleanup"
+    assert not first.is_alive() and not second.is_alive()
+    assert not owner.socket_path.exists()
+    assert _pair_is_closed(owner)
+    assert owner._owner_conn is None
+
+
+# -- the grace ends when the handlers are done ------------------------------------------------------
+
+
+def test_stop_returns_as_soon_as_the_busy_handler_has_answered(make_owner, client, monkeypatch):
+    monkeypatch.setattr(eo, "STOP_ANSWER_GRACE_S", 5.0)
+    owner = _start(make_owner())
+    cleaned = _cleaned_event(owner)
+    entered = threading.Event()
+    real = owner._handle_ping
+
+    def ping(params, deadline):
+        entered.set()
+        assert cleaned.wait(WAIT)
+        time.sleep(0.2)
+        return real(params, deadline)
+
+    owner._handle_ping = ping
+    c = client(owner).send()
+    assert entered.wait(WAIT)
+    assert _timed_stop(owner) < 2.0
+    assert c.delivered(), "stop() returned before the answer was sent"
+    assert c.reply()["status"] == "ok"
