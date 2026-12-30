@@ -670,6 +670,30 @@ def test_r1_a_failing_search_is_not_a_failure_of_the_read_in_the_log(fx, monkeyp
     assert "tool_read_body_failed" not in log_text(caplog) and "the body raised" not in log_text(caplog)
 
 
+@requires_linux_owner
+@pytest.mark.parametrize("column", ["claim", "recall_summary", "recall_keywords"])
+def test_r1_a_matched_note_that_json_cannot_carry_costs_the_list_not_the_facts(fx, column):
+    """A damaged row (bytes where text belongs) comes back from the search without an error and cannot be written as
+    JSON. Wrong build: the list is first written with the whole reply, so one such note refuses every read it matches."""
+    with fx.owner() as o:
+        untouched = result(ask(fx, o, params(fx)))
+    assert similar(untouched)["ran"] == "full"
+    stored = fx.sql(f"SELECT {column} FROM nodes WHERE id = ?", (fx.both,))[0][0]
+    try:
+        fx.sql(f"UPDATE nodes SET {column} = ? WHERE id = ?", (b"\xff\xfe", fx.both))
+        with pytest.raises(TypeError):  # control: the search does return the damaged row
+            json.dumps(fx.direct_matches(CLAIM))
+        with fx.owner() as o:
+            reply = ask(fx, o, params(fx))
+    finally:
+        fx.sql(f"UPDATE nodes SET {column} = ? WHERE id = ?", (stored, fx.both))
+    body = result(reply)
+    assert facts(body) == facts(untouched)
+    assert similar(body) == {"ran": "none", "reason": "search_failed", "matches": []}
+    with fx.owner() as o:
+        assert result(ask(fx, o, params(fx))) == untouched, "the store is as it was for the next cell"
+
+
 # ===================================================================================================== the three exceptions that stay defects
 
 

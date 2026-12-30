@@ -237,7 +237,9 @@ _QUERY_PATTERN_FIELDS = frozenset({
 def _author_block(conn, author_id):
     """The author check the observation write makes, as three facts. None for no author. `current` is asked only for
     a `pn_<digits>` id, with the query the write's gate uses; a namespaced id is outside the graph and a badly shaped
-    one is not looked up, so both give None. The hint is the gate's own sentence, built only for a bad shape."""
+    one is not looked up, so both give None. The hint is the gate's own sentence, built only for a bad shape; its
+    builder answers a database error with None, as it does for the write, so a null hint does not prove that nobody
+    is close."""
     if author_id is None:
         return None
     if not _observation_mod._STABLE_ID_RE.match(author_id):
@@ -288,6 +290,7 @@ def _similar_block(conn, claim, window):
             matches = _core._similar_existing_matches(
                 conn, claim, probe_vector=probe_vector, outcome=outcome, **_observation_mod.SIMILAR_OBSERVATION_SEARCH)
             ran, reason = outcome.get("ran", "none"), outcome.get("reason", "search_failed")
+            json.dumps(matches)  # a matched note with a value JSON cannot carry fails here, not in the whole reply
         except (_core.VectorNotLent, _core.LentVectorError, _core.LentConnectionError):
             raise
         except Exception:  # noqa: BLE001 -- advisory: nothing it raises may cost the facts, or quote a parameter
