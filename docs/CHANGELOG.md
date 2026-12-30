@@ -96,6 +96,15 @@ with an `-alpha` suffix during the alpha phase.
   the types of `aliases` and `pronouns`; `engram_add_trust_signal` treats a claim of white
   space only, or a number that is not finite, as missing; and a claim that is a decimal number of more than 15
   significant digits may be stored with another last digit than before [part of #5473].
+- The engramd owner now has an op that writes one `engram_add_observation` call in one transaction: the observation,
+  its evidence row (new, or reused by url or id), its prediction when the call has a predictive event, each with the
+  vector of its own role, recorded in the owner's write ledger (part of unit S-4.3 of #2652). The server does not
+  call it yet and no setting reaches it, so a seat sees no change; the setting `engramd.observation_single_via_owner`
+  (default off) arrives with the server part and will cover the single tool only, not `engram_add_observation_batch`.
+  The owner works out the confidence, whether the source is a file, and the state of the evidence row's metadata
+  inside the transaction, and checks the author again there; it refuses a vector block that is not of the row's text
+  or the store's current model, and a call whose evidence row, author or turn it cannot confirm, each by its own
+  word [part of #5473].
 - `engramd.summaries_via_owner` in `config.json` (default off): with it on, `engram_set_recall_summaries` writes each
   entry (its summary, its keywords and its vector, or the mark that the vector is still to be made) inside the
   engramd owner, one entry in one transaction, recorded in the owner's write ledger (part of unit S-4.3 of #2652).
