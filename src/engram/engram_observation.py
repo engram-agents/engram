@@ -906,7 +906,8 @@ def _capture_file_version(url: str, content_hash: str = "", git_sha: str = "", s
 
 
 def _match_quote_in_content(quoted_text: str, content: "str | None", filename: str) -> "str | None":
-    """The ONE quote comparison, shared by the write path and the evidence audit (#2474).
+    """The plain quote comparison: the write path for any file that is not a session transcript, and the
+    raw-evidence audit for every file (#2474). A transcript on the write path is read by engram_quote_source (#5171).
 
     Pure: it reads no file. `filename` only selects the format escaping. Returns "exact" (the quote, escaped
     for the format, is a substring), "normalised" (equal under the presentation-only normalisation), or None.
@@ -3657,7 +3658,12 @@ def _requote_impl(
             version_info = {"version_check": "none"}
 
         check_url = f"file://{check_path}"
-        verbatim_error = _verify_quote_in_source(check_url, new_quoted_text)
+        # The cited file decides which check applies, not the cut copy: a cut
+        # before the first message row no longer looks like a transcript.
+        if check_path != file_path and _quote_source.is_transcript(file_path):
+            verbatim_error = _verify_quote_in_transcript(check_path, new_quoted_text)
+        else:
+            verbatim_error = _verify_quote_in_source(check_url, new_quoted_text)
         if verbatim_error:
             return _requote_refusal("not_in_source", verbatim_error)
         short_error = _short_quote_error(check_url, new_quoted_text)

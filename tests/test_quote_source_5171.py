@@ -779,6 +779,28 @@ def test_row17_input_nested_in_lists_and_dicts_refused():
     assert check(rows, quote, asc) is not None
 
 
+@pytest.mark.parametrize("form", ["first_field", "middle_field", "last_field",
+                                  "first_in_list", "last_in_list", "first_dict_in_list",
+                                  "last_dict_in_list", "only_a_key"])
+def test_row17_every_string_of_the_input_is_looked_at(form):
+    """The quote stands in one string among several, at each place in turn: a walk
+    that stops after any one string (the first, or the last) misses some of these."""
+    stored, quote, asc = phrase_for("plain", "exact")
+    x, y = "an unrelated word", "another unrelated word"
+    call_input = {
+        "first_field": {"command": stored, "description": x, "note": y},
+        "middle_field": {"description": x, "command": stored, "note": y},
+        "last_field": {"description": x, "note": y, "command": stored},
+        "first_in_list": {"items": [stored, x, y]},
+        "last_in_list": {"items": [x, y, stored]},
+        "first_dict_in_list": {"edits": [{"old": x, "new": stored}, {"old": y, "new": x}]},
+        "last_dict_in_list": {"edits": [{"old": x, "new": y}, {"old": stored, "new": x}]},
+        "only_a_key": {stored: x, "note": y},
+    }[form]
+    rows = BASE + [tu("c1", call_input), tr("c1", stored)]
+    assert check(rows, quote, asc) is not None
+
+
 def test_row17_input_is_a_plain_string_refused():
     stored, quote, asc = phrase_for("plain", "exact")
     rows = BASE + [tu("c1", f"echo {stored}"), tr("c1", stored)]
@@ -1144,6 +1166,24 @@ def test_decision4_requote_does_not_take_an_echo_for_the_row_of_the_old_quote(sr
     r = json.loads(srv.engram_requote(payload_json=json.dumps(
         {"node_id": first["observation_id"], "new_quoted_text": new, "reason": "wider quote"})))
     assert "error" not in r, r
+
+
+@pytest.mark.parametrize("read_row", [False, True], ids=["row_not_read", "row_read"])
+def test_decision4_requote_the_cited_file_decides_that_it_is_a_transcript(srv, monkeypatch, read_row):
+    """The time cut falls before the first message row, so the cut copy alone no longer looks like a transcript.
+    The new quote is still judged by the transcript rule: refused in a row that is not read, taken in one that is."""
+    monkeypatch.setattr(srv._observation_mod, "_quote_claim_similarity", lambda q, c: (0.5, None))
+    n = _n()
+    old, new = f"the old marker heron{n} was queued", f"the new marker heron{n} stands in an early row"
+    early = queued(new) if read_row else {"type": "some-record", "text": new}
+    early["timestamp"] = "2020-01-01T00:00:00Z"
+    path = write_rows([queued(old), early, u("a message written much later", timestamp="2099-01-01T00:00:00Z")])
+    first = json.loads(srv.engram_add_observation(payload_json=json.dumps(
+        _obs_payload(old, n, url="file://" + path, title=f"t d4 cut {n}"))))
+    assert _created(first), first
+    r = json.loads(srv.engram_requote(payload_json=json.dumps(
+        {"node_id": first["observation_id"], "new_quoted_text": new, "reason": "wider quote"})))
+    assert ("error" not in r) is read_row, r
 
 
 # ===========================================================================
