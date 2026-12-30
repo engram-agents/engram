@@ -1104,6 +1104,18 @@ def _checked_letters(tool: str, codes, count: "int | None" = None) -> str:
     return codes
 
 
+#: The one id list a reply may do without: the cornerstone body leaves it out when it is empty.
+_LISTS_LEFT_OUT_WHEN_EMPTY = frozenset({"non_current_supporting_ids"})
+
+
+def _checked_lists(tool: str, form: dict, rebuilt: dict) -> dict:
+    """`rebuilt` if the stored form has a key for each id list of the reply; ValueError otherwise. A reply is built from
+    the form's keys, so a list without one would silently leave it."""
+    if any(key not in form and (ids or key not in _LISTS_LEFT_OUT_WHEN_EMPTY) for key, ids in rebuilt.items()):
+        raise ValueError(f"{tool}: the stored form lacks an id list")
+    return rebuilt
+
+
 def _rebuilt_support_lists(params: dict, codes) -> dict:
     """The three supporting lists from the call's ids and the stored letters. Exactly one letter per id of the call:
     anything else is refused, never rebuilt as far as it goes."""
@@ -1126,7 +1138,7 @@ def _supporting_codes(params: dict, reply: dict) -> str:
             placed.add(node_id)
         else:
             codes += _DROPPED
-    # Rebuilt as a replay rebuilds them, so a wrong letter or a wrong count fails the write too.
+    # Rebuilt as a replay rebuilds them: lists the letters would not give back fail the write.
     rebuilt = _rebuilt_support_lists(params, codes)
     if any(rebuilt[key] != reply.get(key, []) for key in _SUPPORT_LISTS):
         raise ValueError("engram_add_cornerstone: the reply's id lists are not those of the call")
@@ -1144,7 +1156,7 @@ def id_codes(tool: str, params: dict, reply: dict) -> str:
     letter_of = {node_id: letter for key, letter in lists.items() for node_id in reply[key]}
     ids = _focus_ids(params)
     codes = "".join(letter_of[node_id] for node_id in ids)
-    # Rebuilt as a replay rebuilds them, so a wrong letter or a wrong count fails the write too.
+    # Rebuilt as a replay rebuilds them: lists the letters would not give back fail the write.
     rebuilt = _rebuilt_focus_lists(tool, params, codes)
     if any(rebuilt[key] != reply[key] for key in lists):
         raise ValueError(f"{tool}: the reply's id lists are not those of the call")
@@ -1219,7 +1231,9 @@ def _focus_render(tool: str, form: dict, params: dict, stored: dict) -> dict:
     declared = REPLY_FIELDS[tool]
     lists = _ID_LISTS.get(tool, {})
     echoed = _focus_echo_values(tool, params)
-    rebuilt = _rebuilt_focus_lists(tool, params, form.get(_STORED_CODES_KEY)) if lists else {}
+    rebuilt = {}
+    if lists:
+        rebuilt = _checked_lists(tool, form, _rebuilt_focus_lists(tool, params, form.get(_STORED_CODES_KEY)))
     reply: dict = {}
     for key, value in form.items():
         if key == _STORED_CODES_KEY:
@@ -1631,7 +1645,7 @@ def render(tool: str, form: dict, params: dict, post_results: list, stored: dict
     if "context_nodes" in echoed:  # #5524: these come from the params, so the new node's own id is taken out again
         echoed["context_nodes"] = core._without_self_id(echoed["context_nodes"], form.get(CREATED_ID_KEYS[tool]))
     if tool in CODED_CREATES:
-        echoed.update(_rebuilt_support_lists(params, form.get(_STORED_CODES_KEY)))
+        echoed.update(_checked_lists(tool, form, _rebuilt_support_lists(params, form.get(_STORED_CODES_KEY))))
     reply: dict = {}
     for key, value in form.items():
         if key == _STORED_CODES_KEY:

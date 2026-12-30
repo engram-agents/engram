@@ -834,6 +834,50 @@ def test_the_reader_refuses_bad_letters_with_a_value_error_that_names_only_the_t
     assert LETTER_CALLS[tool][1] not in rest and repr(form.get("$ids")) not in rest, said
 
 
+LOST_KEYS = [(tool, lost) for tool, keys in sorted(LETTER_LISTS.items()) for lost in [*((k,) for k in keys), keys]]
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("tool,lost", LOST_KEYS, ids=[f"{t}-{'-'.join(k)}" for t, k in LOST_KEYS])
+def test_a_replay_of_a_focus_row_that_lost_an_id_list_is_refused(env, tool, lost):
+    """Wrong build: the letters are whole, but a list whose key is gone from the row silently leaves the reply."""
+    env.arm()
+    with env.owner() as o:
+        assert _letter_call(env, o, tool)["status"] == "ok"
+        column, held = _letter_row(env, tool)
+        stored = json.loads(held)
+        for key in lost:
+            del stored["result"]["form"][key]
+        _put_row(env, tool, column, json.dumps(stored, separators=(",", ":")))
+        after = store_rows(env.home)
+        replay = _letter_call(env, o, tool)
+    assert replay["status"] == "rejected" and replay["reason"] == "committed_reply_unbuildable", replay
+    assert replay["commit"] == "committed", replay
+    said = json.dumps(replay)
+    assert not any(key in said for key in LETTER_LISTS[tool]) and "no-such-node" not in said, said
+    assert store_rows(env.home) == after
+
+
+@pytest.mark.parametrize("tool", sorted(LETTER_CALLS))
+def test_a_lost_list_is_refused_when_it_was_empty_too(tool):
+    """Wrong build: only a list with ids in it is missed. These tools always answer with all three lists."""
+    form = {"status": "ok", **{key: None for key in LETTER_LISTS[tool][1:]}, "$ids": "m"}
+    with pytest.raises(ValueError) as refused:
+        tool_writes().render(tool, form, {"node_ids": "no-such-node", "reason": "r"}, [], {})
+    assert str(refused.value) == f"{tool}: the stored form lacks an id list"
+
+
+@pytest.mark.parametrize("tool", sorted(LETTER_CALLS))
+def test_lists_that_the_letters_would_not_rebuild_fail_the_write(tool):
+    """Wrong build: the letters stored without a look at the lists they give. Here the reply's order is not the call's."""
+    first, *others = LETTER_LISTS[tool]
+    params = {"node_ids": "ob_0001,ob_0002"}
+    good = {first: ["ob_0001", "ob_0002"], **{key: [] for key in others}}
+    assert len(tool_writes().id_codes(tool, params, good)) == 2
+    with pytest.raises(ValueError, match="not those of the call"):
+        tool_writes().id_codes(tool, params, {**good, first: ["ob_0002", "ob_0001"]})
+
+
 @requires_linux_owner
 @pytest.mark.parametrize("change", [c for n, c in BAD_FOCUS_LETTERS if c], ids=[n for n, c in BAD_FOCUS_LETTERS if c])
 @pytest.mark.parametrize("tool", sorted(LETTER_CALLS))
