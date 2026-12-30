@@ -860,23 +860,32 @@ def test_4_and_r4_a_stop_in_the_search_says_deadline_and_the_facts_arrive(fx, mo
 
 
 @requires_linux_owner
+@pytest.mark.parametrize("claim, left", [(CLAIM, ["both", "filler"]), ("filler000 filler001 absentword", [])])
 @pytest.mark.parametrize("where", ["keyword_half", "word_splitting"])
-def test_4_a_stop_with_the_embedder_down_still_says_deadline(fx, monkeypatch, where):
+def test_4_a_stop_with_the_embedder_down_still_says_deadline(fx, monkeypatch, where, claim, left):
     """Two causes at once: no vector was lent, and the search was stopped. `no_query_vector` alone would tell the
     writer that the keyword half is complete. Wrong build: the stop replaces only a reason that is not
     `no_query_vector`."""
-    p = params(fx, author_id=fx.person, vectors=fx.vectors(available=False))
+    # A word is a search word of its own from an IDF of 4 on, which needs about 55 notes; on this small store the
+    # untouched search would be the every-word query already, and the stop would change nothing.
+    idf = sys.modules["engram_idf"]
+    real = idf.extract_keywords
+    monkeypatch.setattr(idf, "extract_keywords", lambda conn, text, **k: real(conn, text, **{**k, "min_idf": 0.0}))
+    p = params(fx, claim=claim, author_id=fx.person, vectors=fx.vectors(available=False))
     with fx.owner() as o:
         untouched = result(ask(fx, o, p))
     assert similar(untouched)["reason"] == "no_query_vector", "control: without the stop"
+    assert fx.filler in {m["id"] for m in similar(untouched)["matches"]}, "control: the untouched read finds the row"
     skew = Skew(fx.eo, monkeypatch)
     put_in_stop(fx, monkeypatch, skew, where)
     with fx.owner() as o:
         body = result(ask(fx, o, p))
     assert facts(body) == facts(untouched)
     assert similar(body)["reason"] == "deadline" and similar(body)["ran"] != "full", similar(body)
-    # a stop in the word splitting leaves the query that needs every word: fewer matches, never one of another kind
-    assert {m["id"] for m in similar(body)["matches"]} <= {m["id"] for m in similar(untouched)["matches"]}
+    # a stop in the word splitting leaves the query that needs EVERY word of the claim: the rows that hold them all are
+    # still listed, and a row that holds only two of the three words, found by the untouched read, is not
+    expected = {getattr(fx, name) for name in left} if where == "word_splitting" else set()
+    assert {m["id"] for m in similar(body)["matches"]} == expected
 
 
 @requires_linux_owner
@@ -1204,6 +1213,34 @@ def test_17_the_near_person_of_the_hint_and_an_evidence_id_are_in_no_log_line(fx
         body = result(ask(fx, o, params(fx, author_id="Quilon Marsh", evidence={"id": "zebra5473evidence"})))
     assert fx.person in body["author"]["hint"] and "Quillon Marsh" in body["author"]["hint"]  # the control
     assert_no_mark(caplog, fx.person, "Quillon Marsh", "Quilon Marsh", "zebra5473evidence")
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("form", ["author_current", "author_unknown_id", "author_namespaced", "evidence_id_found",
+                                  "evidence_url_found", "vector_model"])
+def test_17_no_form_of_an_input_is_in_a_log_line(fx, caplog, form):
+    """The forms of each input that the cells above do not send: an author id of good shape (a person, nobody) or with
+    a namespace, an evidence that IS in the store (by id, by url), and the model named with the vectors. Wrong builds:
+    the author logged when it is found; the evidence row logged when it is found; the model logged on its refusal."""
+    caplog.set_level(logging.DEBUG)
+    sent, change = {
+        "author_current": (fx.person, {"author_id": fx.person}),
+        "author_unknown_id": ("pn_5473", {"author_id": "pn_5473"}),
+        "author_namespaced": ("orcid:zebra5473", {"author_id": "orcid:zebra5473"}),
+        "evidence_id_found": (fx.ev, {"evidence": {"id": fx.ev}}),
+        "evidence_url_found": ("https://example.com/dup", {"evidence": {"url": "https://example.com/dup"}}),
+        "vector_model": ("zebra5473model", {"vectors": fx.vectors(CLAIM, model="zebra5473model")}),
+    }[form]
+    with fx.owner() as o:
+        reply = ask(fx, o, params(fx, **{"evidence": {"url": MARK_URL}, **change}))
+    if form == "vector_model":
+        assert refused(reply, "model_mismatch"), reply
+    else:  # controls: the row is found exactly in the forms that say so
+        body = result(reply)
+        assert (body["evidence"] is not None) == form.startswith("evidence"), body
+        assert (form == "author_current") == bool(body["author"] and body["author"]["current"]), body
+        assert not form.startswith("author") or body["author"]["shape_ok"], body
+    assert_no_mark(caplog, sent)
 
 
 @requires_linux_owner
