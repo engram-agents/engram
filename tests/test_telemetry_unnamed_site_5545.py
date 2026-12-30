@@ -113,6 +113,15 @@ def test_cell_f_positional_site_is_a_finding_even_when_a_plain_string(tmp_path, 
     assert not gate.check_ok(report)
 
 
+@pytest.mark.parametrize("args", ['"e", 1, {}, None, None', '*kw, "m.f", 1, 2, 3, 4, 5'])
+def test_cell_f_the_position_reason_is_given_only_when_a_sixth_argument_is_in_plain_view(tmp_path, args):
+    # five arguments hold no site; behind a star the place of the others is not known
+    report = _gate_on(tmp_path, _body(f"emit_if_initialized({args})"))
+    assert len(report.unnamed_site_calls) == 1, report.unnamed_site_calls
+    assert "by position" not in report.unnamed_site_calls[0]
+    assert not gate.check_ok(report)
+
+
 # ---------------------------------------------------------------------------
 # cell g: where the call stands
 # ---------------------------------------------------------------------------
@@ -131,6 +140,34 @@ def test_cell_g_class_method_call_names_the_method(tmp_path):
     assert len(report.unnamed_site_calls) == 1
     assert "C.m" in report.unnamed_site_calls[0]
     assert not gate.check_ok(report)
+
+
+PLACES = '''\
+x = lambda s: emit("e", 1, {}, site=s)
+@deco(emit("e", 2, {}))
+def f(a=emit("e", 3, {})):
+    y = lambda: emit("e", 4, {})
+    def inner():
+        emit("e", 5, {})
+    [emit("e", 6, {}) for _ in a]
+async def g():
+    emit("e", 7, {})
+class C:
+    z = emit("e", 8, {})
+if x:
+    def h():
+        emit("e", 9, {})
+'''
+
+
+def test_cell_g_every_place_a_call_can_stand_is_seen_and_named(tmp_path):
+    report = _gate_on(tmp_path, PLACES)
+    where = {line.split(": ", 1)[0] for line in report.unnamed_site_calls}
+    assert len(report.unnamed_site_calls) == 9, report.unnamed_site_calls
+    assert where == {
+        "m.py:1 in <module>", "m.py:2 in f", "m.py:3 in f", "m.py:4 in f", "m.py:6 in f.inner",
+        "m.py:7 in f", "m.py:9 in g", "m.py:11 in C", "m.py:14 in h",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -220,10 +257,17 @@ def test_cell_k_cli_exits_one_and_names_each_call_with_place_function_and_call_t
     assert "telemetry-manifest-gate: FAILED" in err
 
 
-def test_cell_k_report_prints_the_count_and_the_finding():
-    root_report = _cli("--report")
-    assert root_report.returncode == 0, root_report.stdout + root_report.stderr
-    assert "without a plain-string site: 0" in root_report.stdout
+def test_cell_k_report_prints_a_zero_count_on_the_real_tree():
+    res = _cli("--report")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "without a plain-string site: 0" in res.stdout
+
+
+def test_cell_k_report_prints_the_count_and_the_finding(tmp_path):
+    (tmp_path / "zz_probe.py").write_text(_body('emit_if_initialized("e", 1, {})'), encoding="utf-8")
+    res = _cli("--report", "--manifest", gate.MANIFEST_PATH, "--src-root", str(tmp_path))
+    assert "without a plain-string site: 1" in res.stdout, res.stdout + res.stderr
+    assert 'zz_probe.py:2 in f: emit_if_initialized("e", 1, {})' in res.stdout
 
 
 # ---------------------------------------------------------------------------
