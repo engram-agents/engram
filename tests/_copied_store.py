@@ -24,14 +24,18 @@ The key holds: whether the vector extension is loaded on the connection and swit
 `engram_core`; the store's journal mode, page size, application id and `auto_vacuum` (the set-up
 leaves them as they are, and a copy would overwrite them); whether an `outcome` was asked for; every
 keyword argument; the real function object; `LATEST_SCHEMA_VERSION`; and the identity of every
-callable in `engram_core`, by name. So a test that patches a function there builds its own template,
-with its patch running, and leaves no template for a test without the patch.
+callable in `engram_core`, by name. So a test that patches a function there with an object of its own
+builds its own template, with its patch running, and leaves no template for a test without the patch.
+Two tests that install the SAME object (a function at module level, say) share one template: the
+second gets a copy, and its replacement is not called.
 
 That is not everything the set-up's result can depend on. A callable patched on another module, or
 on an object `engram_core` holds (`_embedder.is_available`, say), is not seen by the key; neither is
-a changed plain value in `engram_core` other than the two named above (paths differ in every test,
-so keying on values would end all sharing). A file whose tests patch such a thing and then build an
-empty store must not opt in.
+another object put in the place of one that is not callable (`_embedder` itself), nor a changed plain
+value in `engram_core` other than the two named above (paths differ in every test, so keying on values
+would end all sharing). A file whose tests patch such a thing must not opt in if the set-up reaches it
+on an empty store. (`test_engramd_fill_embeddings_3879.py` patches `_embedder.is_available` and is in:
+the set-up does not ask it on an empty store.)
 
 The one thing a fresh set-up leaves that differs from store to store is the time in
 `embedding_restore_state.updated_at`; it is written anew on every copy.
