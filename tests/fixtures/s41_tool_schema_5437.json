@@ -55,7 +55,7 @@
   "signature": "payload_json: str"
  },
  "engram_update_lesson": {
-  "docstring_sha256": "8fd4732a459fdadf289628def9247559584ef0695b2a0f14d354395faf22e85e",
+  "docstring_sha256": "ce907591af2bb0287e3c02dbe27018de20ca61971a0f859277751b0a2e9429e3",
   "returns": "str",
   "signature": "payload_json: str"
  },
