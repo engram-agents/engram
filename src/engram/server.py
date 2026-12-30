@@ -2492,9 +2492,10 @@ def _summaries_apply_via_owner(entries: list) -> tuple:
     per chunk of at most `SUMMARIES_READ_CHUNK` distinct ids, ONE read of the nodes; then, per entry, its vector made from
     its own text just before ONE write with a request id of its own. A missing or superseded node is answered here, in
     today's words, with no write. What each write came to is one of `WRITE_OUTCOMES`: `written` goes into `ok`;
-    `unverified` is an error, is never sent again, and puts its node into `needs_reembed`; `refused` is that entry's own
-    error and the batch goes on; `unavailable`, `not_served` and `unknown` stop it: that entry says why and what to do,
-    each entry after it says `not attempted`. So one row of `ok` or `errors` stands for each entry."""
+    `unverified` is an error, is never sent again, and puts its node into `needs_reembed`; `refused` with a known
+    reason is that entry's own error and the batch goes on; `unavailable`, `not_served`, `unknown` and a `refused` without
+    one stop it: that entry says why and what to do, each entry after it says `not attempted`. So one row of `ok` or
+    `errors` stands for each entry."""
     rs = _recall_summaries_mod
     ok, errors, debt = [], [], {}
     ids = [entry["node_id"].strip() for entry in entries]

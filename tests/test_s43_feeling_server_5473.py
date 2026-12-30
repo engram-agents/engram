@@ -225,8 +225,9 @@ ODD_FACTS = [("session_long", "ctx_session_id", "SENTINEL" * 40), ("session_newl
 def test_a_fact_the_block_cannot_hold_is_sent_as_null_and_the_report_is_created(env, monkeypatch, caplog, key, value):
     """The function that captures the facts is patched here, so the cell shows the server's filter and not what a real
     source can hold (the two cells below put the odd value there). The direct path stores such a captured value, so the
-    owner path must not refuse the report for it: every report of that server would fail. Named difference: that one field is null. Wrong builds: the value sent as it is; the whole
-    fingerprint dropped for one odd field; the value written to the log."""
+    owner path must not refuse the report for it: every report of that server would fail. Named difference: that one
+    field is null. Wrong builds: the value sent as it is; the whole fingerprint dropped for one odd field; the value
+    written to the log."""
     module = sys.modules["engram_tasks"]
     real = module._capture_feeling_context
     good = {"ctx_claude_md_sha": "a" * 40, "ctx_skill_md_sha": "dirty", "ctx_turn": real()["ctx_turn"],
@@ -251,8 +252,8 @@ def test_a_fact_the_block_cannot_hold_is_sent_as_null_and_the_report_is_created(
 @pytest.mark.parametrize("key,value", [("ctx_session_id", "SENTINEL\udcff"), ("ctx_turn", 2 ** 63)],
                          ids=["session_half_a_character", "turn_over_the_column"])
 def test_a_fact_the_store_cannot_hold_is_sent_as_null_and_the_report_is_created(env, monkeypatch, key, value):
-    """Only the captured fact is odd here; for a turn over the column in config.json itself see the next cell. Wrong build: a value that passes the block's check and then fails the
-    insert, so the whole report is lost."""
+    """Only the captured fact is odd here; for a turn over the column in config.json itself see the next cell. Wrong
+    build: a value that passes the block's check and then fails the insert, so the whole report is lost."""
     module = sys.modules["engram_tasks"]
     good = {**module._capture_feeling_context(), "ctx_session_id": "cell-session"}
     monkeypatch.setattr(module, "_capture_feeling_context", lambda: {**good, key: value})
