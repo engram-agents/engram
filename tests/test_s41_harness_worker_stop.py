@@ -50,8 +50,13 @@ def no_refused_worker_left():
 def _take_snapshot(env) -> dict:
     """One checkpoint on the current home; the reply's snapshot block."""
     env.core._init_git()
-    reply = json.loads(env.call("engram_checkpoint", json.dumps({"message": "worker-stop cell"})))
+    # The daily `git gc` off: it removes empty object folders under the worker's `git add`, which then fails.
+    off = {"skipped": "off in these cells"}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(env.core, "_maybe_run_daily_git_gc", lambda data_dir: off)
+        reply = json.loads(env.call("engram_checkpoint", json.dumps({"message": "worker-stop cell"})))
     assert "error" not in reply, reply
+    assert reply["version_control"].get("git_gc") == off, reply
     return reply["version_control"]
 
 
