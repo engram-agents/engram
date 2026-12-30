@@ -4252,7 +4252,7 @@ def engram_checkpoint(payload_json: str) -> str:
         _bp = core._backup_push_view()
         result_dict["backup_push"] = (
             None if _bp is None
-            else {k: _bp[k] for k in ("result", "last_success_utc", "ahead", "behind")}
+            else {k: _bp[k] for k in ("result", "last_success_utc", "ahead", "behind", "next_step") if k in _bp}
         )
     except Exception:
         result_dict["backup_push"] = None
@@ -5019,7 +5019,7 @@ def engram_diagnose() -> str:
           {result, last_success_utc, last_attempt_utc, ahead, behind, flare}
           read from $ENGRAM_HOME/backup-push-status.json (written by the snapshot
           worker after every push to the off-disk remote). result is "ok" |
-          "refused" | "rejected-size" | "error" | "no-remote" | "unreadable", or null when the file
+          "refused" | "rejected-size" | "timeout" | "error" | "no-remote" | "unreadable", or null when the file
           does not exist yet. flare is true when result != ok and the last
           success is older than 24 h (or never), or when behind > 0.
           Repair a refused remote with tools/backup_remote_repair.py.

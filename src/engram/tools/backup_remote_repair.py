@@ -40,7 +40,7 @@ network.  Refuses (non-zero exit, one line on stderr, nothing changed) in this o
   3. the upstream is not an ancestor of the branch (the same condition as behind > 0) -> exit 3 (use --repair first);
      ahead 0 -> "nothing to squash", exit 0.
   4. no blob larger than ``--max-blob-bytes`` in the unpushed commits -> exit 6.  The gate is the fact, never
-     ``backup-push-status.json`` (a slow seat's push times out and records ``error``, never ``rejected-size``);
+     ``backup-push-status.json`` (a push that runs out of time records ``timeout``, never the host's reason);
      the file's ``result`` is printed as context only.
   5. a blob larger than ``--max-blob-bytes`` in HEAD's own tree -> exit 4, paths printed: squashing cannot help.
   6. ``--dry-run`` prints the plan and stops.
@@ -51,7 +51,7 @@ with a compare-and-swap, ``git update-ref refs/heads/<branch> NEW OLD``: a commi
 sync snapshot path takes no lock) makes the swap refuse -> the kept ref is deleted, exit 8, nothing lost.  The
 index and the working tree are never read or written.  (10) the result is verified (tree equal to OLD's,
 parent == upstream, no oversize blob left); (11) the new HEAD, the kept ref and the size of the pack the next
-push sends are printed.  A hand push is then needed (the worker's push has a 15 s timeout).
+push sends are printed.  A hand push is then needed (the worker's push has a time limit, 300 s, and a first push can need longer).
 
 Transition shape (#5039): when the upstream still tracks the single ``knowledge.sql`` and the branch tip holds the
 split layout, the squash keeps the two-commit shape.  A layout-only commit L, cut from the upstream's own committed
@@ -596,7 +596,7 @@ def cmd_squash(home, max_blob_bytes, dry_run) -> int:
         print(f"squashed {ahead} commits into {new}")
         print(f"kept the old tip at {kept} ({old})")
         print(f"the next push sends a pack of {size if size is not None else 'unknown'} bytes")
-        print("the worker's push has a 15 s timeout; if the next push is recorded as 'error' (timed out), "
+        print("the worker's push has a time limit (300 s); if the next push is recorded as 'timeout', "
               f"push once by hand: git -C {home} push origin HEAD")
         return 0
     finally:

@@ -412,6 +412,16 @@ def test_checkpoint_carries_backup_push_equal_to_file(monkeypatch):
     }
 
 
+def test_checkpoint_names_the_next_step_of_a_timeout(monkeypatch):
+    """#5032: a push that ran out of time is the one result whose remedy is the same for every seat."""
+    server = fresh_server()
+    silence_snapshot_worker(monkeypatch)
+    write_status(TEST_DIR, result="timeout")
+    r = json.loads(server.engram_checkpoint(payload_json=json.dumps({"message": "c5032"})))
+    assert r["backup_push"]["result"] == "timeout"
+    assert "git push -u origin HEAD" in r["backup_push"]["next_step"]
+
+
 def test_checkpoint_backup_push_null_when_file_absent(monkeypatch):
     server = fresh_server()
     silence_snapshot_worker(monkeypatch)
