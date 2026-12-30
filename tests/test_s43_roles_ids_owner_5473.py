@@ -303,6 +303,26 @@ def test_a_block_the_call_turns_out_not_to_need_is_left_unused(env, monkeypatch,
 
 
 @requires_linux_owner
+def test_a_role_sent_with_a_null_value_is_a_role_with_no_block(env, monkeypatch):
+    """R2, R4 at the owner. A null role the body does not stamp is left alone and the write succeeds; a null role it
+    does stamp is refused by name. Wrong build: the check before BEGIN takes the null for a block that is no block
+    (`invalid_blocks`)."""
+    env.arm()
+    fake = env.embedder(monkeypatch)
+    only = {"observation": body_blocks()["observation"], "evidence": None, "prediction": None}
+    before = store_rows(env.home)
+    with env.owner() as o:
+        Body(env, monkeypatch)
+        refused = run(env, o, blocks=only, rid="stamped")
+        assert refused["status"] == "rejected" and refused["reason"] == "no_block_for_role", refused
+        nothing_written(env, before)
+        Body(env, monkeypatch, roles=("observation",))
+        answer = run(env, o, blocks=only, rid="not-stamped")
+    assert answer["status"] == "ok" and answer["verdict"] == env.eo.LEDGER_DURABLE, answer
+    assert fake.embeds == []
+
+
+@requires_linux_owner
 def test_an_unknown_role_is_refused_before_the_body_runs(env, monkeypatch):
     """R3. An unknown role beside good blocks: refused by name before BEGIN (the body never ran), nothing written.
     The refusal does not repeat the role name."""
