@@ -491,6 +491,20 @@ def test_c22_a_refused_place_does_not_bring_old_messages_back(seat):
     assert [event["crossing_ref"] for event in seat.state()["queue"]] == ["501"]
 
 
+def test_c22_a_refused_place_keeps_its_own_newer_cursor(seat):
+    seat.seed_state({"place_a": 9, "place_b": 600, "place_c": 9, "_agent_seq": 500})
+    seat.world.status.update(agent=404, place_b=403)
+    seat.cycle()
+    assert seat.state()["cursors"]["place_b"] == 600
+
+
+def test_c23_another_agent_gets_its_own_login(seat):
+    seat.cycle()
+    seat.config.write_text(json.dumps({"agent": "clio", "world_url": seat.world.url}))
+    seat.cycle()
+    assert [h.get("authorization") for _, h, _ in seat.world.requests] == ["Bearer tok-1", "Bearer tok-2"]
+
+
 def test_c23_another_world_gets_its_own_login(seat):
     """A token must never travel to a different world after a config change."""
     seat.cycle()
