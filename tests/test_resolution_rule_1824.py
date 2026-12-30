@@ -19,6 +19,8 @@ Cells (the name of each test carries its cell):
         contradiction and goal_tension unchanged
   23-25 the callers: no question resolve call without coverage in the shipped tree; the dream master's
         findings; needs_tightening only on a real status change
+  26-36 found by wrong versions the cells above let through: ties; a stored value or history row that states no
+        verdict; a stamp without a zone; the start-up backfill and the repeat call's repair; the reply lines
 
 Old edges are written the way the old code wrote them (an edge without metadata plus its `resolved` history
 row), never by calling the new code and deleting keys. Fixtures use a temporary store only.
@@ -914,6 +916,138 @@ def test_cell_26_two_full_resolvers_at_the_same_confidence_keep_the_pointer_on_t
     assert _state(core, q2) == ("resolved", e)
 
 
+def test_cell_27_a_stored_coverage_that_is_neither_value_is_never_read_as_full():
+    rev, obs, derive, epi, core = _env()
+    q = _question(derive)
+    a, _ = _two_derivations(derive, core, obs, 0.95, 0.5)
+    _old_edge(core, q, a, coverage="mostly")
+    _recompute(core, q)
+    assert _state(core, q) == ("partially_resolved", a)
+
+
+@pytest.mark.parametrize("case", ["a_backfilled_row", "a_word_outside_the_kinds_set"])
+def test_cell_28_what_is_not_a_stated_outcome_of_this_kind_counts_as_unknown(case):
+    """A `backfilled` history row carries the target's status of that day, not a call's outcome; and a stored
+    word another kind uses is not an outcome of a conjecture. Neither may become the verdict."""
+    rev, obs, derive, epi, core = _env()
+    cj = _conjecture(epi)
+    a, _ = _two_derivations(derive, core, obs, 0.9, 0.5)
+    if case == "a_backfilled_row":
+        _old_edge(core, cj, a, created_at=T1)
+        _sql(core, "INSERT INTO edit_history (timestamp, turn, action, node_id, node_type, details) "
+                   "VALUES (?, 0, 'resolved', ?, 'conjecture', ?)",
+             (T2, cj, json.dumps({"resolved_by": a, "resolution_status": "supported", "backfilled": True})))
+    else:
+        _stated(core, a, cj, "confirmed", T2)  # a prediction's word
+    _set_state(core, cj, "refuted", None)
+    res = _recompute(core, cj)
+    assert _state(core, cj) == ("refuted", None)
+    assert res["unknown_outcome_resolver"] == a
+
+
+def test_cell_29_a_history_row_belongs_to_the_resolver_of_the_call_not_to_the_winner_it_names():
+    rev, obs, derive, epi, core = _env()
+    cj = _conjecture(epi)
+    winner, caller = _two_derivations(derive, core, obs, 0.9, 0.5)
+    _old_edge(core, cj, winner, "supported", created_at=T1, history_at=T1)
+    _old_edge(core, cj, caller, created_at=T2)
+    _sql(core, "INSERT INTO edit_history (timestamp, turn, action, node_id, node_type, details) "
+               "VALUES (?, 0, 'resolved', ?, 'conjecture', ?)",
+         (T3, cj, json.dumps({"resolved_by": winner, "resolution_status": "refuted",
+                              "resolving_node_id": caller})))
+    _set_state(core, cj, "open", None)
+    _recompute(core, cj)
+    assert _state(core, cj) == ("refuted", caller)
+
+
+def test_cell_30_a_stated_time_without_a_zone_is_read_as_utc_not_dropped():
+    rev, obs, derive, epi, core = _env()
+    cj = _conjecture(epi)
+    a, b = _two_derivations(derive, core, obs, 0.5, 0.9)
+    _stated(core, a, cj, "refuted", T3.replace("+00:00", ""))  # the later one; its edge is as old as the other
+    _stated(core, b, cj, "supported", T2)
+    _recompute(core, cj)
+    assert _state(core, cj) == ("refuted", a)
+
+
+def test_cell_31_the_start_up_backfill_leaves_a_resolved_node_without_a_live_resolver_alone():
+    rev, obs, derive, epi, core = _env()
+    q = _question(derive)
+    _set_state(core, q, "resolved", None)  # closed by hand: no resolver edge at all
+    assert _backfill(core) == 0
+    assert _state(core, q) == ("resolved", None)
+    assert _rows(core, "resolution_recomputed", q) == []
+
+
+@pytest.mark.parametrize("pointer", ["empty", "dead"])
+def test_cell_32_a_repeat_call_repairs_a_pointer_that_names_no_live_node_and_the_repair_is_stored(pointer):
+    rev, obs, derive, epi, core = _env()
+    q = _question(derive)
+    a, dead = _two_derivations(derive, core, obs, 0.9, 0.8)
+    _resolve(rev, q, a, coverage="full")
+    _sql(core, "UPDATE nodes SET is_current = 0 WHERE id = ?", (dead,))
+    _set_state(core, q, "resolved", None if pointer == "empty" else dead)
+    r = _resolve(rev, q, a, coverage="full")
+    assert r["status"] == "no_op", r
+    assert _state(core, q) == ("resolved", a)  # read through another connection: it was committed
+
+
+def test_cell_33_a_reply_names_a_turn_only_when_the_verdict_turned_and_an_unknown_outcome_from_both_verbs():
+    rev, obs, derive, epi, core = _env()
+    # the pointer moves, the verdict does not: no "turned" line
+    cj = _conjecture(epi)
+    a, b = _two_derivations(derive, core, obs, 0.9, 0.5)
+    _resolve(rev, cj, a, outcome="supported")
+    _resolve(rev, cj, b, outcome="supported")
+    r = _retract(rev, b)
+    assert _state(core, cj) == ("supported", a)
+    assert "resolution_turned" not in r and "resolution_turned_prompt" not in r, r
+    # what is left has no recorded outcome: supersede says so, as retract does (cell 5)
+    cj2 = _conjecture(epi, "Another hunch.")
+    unknown, last = _two_derivations(derive, core, obs, 0.9, 0.5)
+    _old_edge(core, cj2, unknown, created_at=T1)
+    _old_edge(core, cj2, last, "refuted", created_at=T3, history_at=T3)
+    _set_state(core, cj2, "refuted", last)
+    r2 = _supersede(rev, last, _dv(derive, core, _ob(obs), "Resolver two, restated.", 0.9))
+    assert _state(core, cj2) == ("refuted", None)
+    assert r2["resolution_unknown_outcome"] == [{"target_id": cj2, "resolving_node_id": unknown}], r2
+
+
+def test_cell_34_the_disagreement_line_names_no_resolver_whose_outcome_is_unknown():
+    rev, obs, derive, epi, core = _env()
+    cj = _conjecture(epi)
+    unknown, b = _two_derivations(derive, core, obs, 0.9, 0.5)
+    _old_edge(core, cj, unknown, created_at=T1)
+    r = _resolve(rev, cj, b, outcome="refuted")
+    assert _state(core, cj) == ("refuted", b)
+    assert "earlier_resolver_disagrees" not in r, r
+
+
+def test_cell_35_an_outcome_on_a_kind_that_takes_none_is_refused_with_nothing_written():
+    rev, obs, derive, epi, core = _env()
+    d, _ = _two_derivations(derive, core, obs)
+    for target, kw in ((_question(derive), {"coverage": "full"}), (_contradiction(derive, obs), {}),
+                       (_goal_tension(core, epi), {})):
+        before = _state(core, target)
+        r = _resolve(rev, target, d, outcome="confirmed", **kw)
+        assert "error" in r and "prediction_outcome" in r["error"], r
+        assert _edge(core, d, target) is None and _state(core, target) == before
+
+
+@pytest.mark.parametrize("stored,shown", [("full", '"coverage": "full"'), (None, '"coverage": "<full or partial>"')])
+def test_cell_36_the_wiring_call_of_a_question_carries_the_stored_coverage_and_never_a_guess(stored, shown):
+    rev, obs, derive, epi, core = _env()
+    q = _question(derive)
+    low, high = _two_derivations(derive, core, obs, 0.6, 0.9)
+    _old_edge(core, q, low, coverage="partial")
+    _old_edge(core, q, high, coverage=stored)
+    _recompute(core, q)
+    assert _state(core, q) == ("resolved", high)
+    r = _supersede(rev, high, _dv(derive, core, _ob(obs), "Resolver two, restated.", 0.9))
+    assert _state(core, q) == ("partially_resolved", low)
+    assert shown in r["resolution_turned"][0]["wire_call"], r
+
+
 def test_cell_13_a_relative_engram_home_ends_as_a_short_refusal_not_a_traceback(capsys, monkeypatch, tmp_path):
     copy = tmp_path / "copy.db"
     sqlite3.connect(str(copy)).close()
@@ -1030,8 +1164,8 @@ def test_cell_13_the_report_finds_a_planted_old_edge_lists_none_with_coverage_an
     rev, obs, derive, epi, core = _env()
     monkeypatch.setenv("ENGRAM_HOME", str(Path(core.DB_PATH).parent))
     ob = _ob(obs)
-    planted_q, plain_q, covered_q, low_q = (_question(derive, t) for t in (
-        "Planted?", "Plain?", "Covered?", "Low?"))
+    planted_q, plain_q, covered_q, low_q, dead_q = (_question(derive, t) for t in (
+        "Planted?", "Plain?", "Covered?", "Low?", "Dead?"))
     partial_words = _dv(derive, core, ob, "This settles the mechanical half; the residual still open needs a human.", 0.92)
     plain = _dv(derive, core, ob, "This settles the whole question.", 0.92)
     covered = _dv(derive, core, ob, "This answers a part of it; the rest remains open.", 0.92)
@@ -1040,8 +1174,11 @@ def test_cell_13_the_report_finds_a_planted_old_edge_lists_none_with_coverage_an
     _old_edge(core, plain_q, plain)
     _old_edge(core, covered_q, covered, coverage="partial")
     _old_edge(core, low_q, low)
-    for q, d in ((planted_q, partial_words), (plain_q, plain), (covered_q, covered), (low_q, low)):
+    dead = _dv(derive, core, ob, "This settles one part; the residual is still open here too.", 0.92)
+    _old_edge(core, dead_q, dead)
+    for q, d in ((planted_q, partial_words), (plain_q, plain), (covered_q, covered), (low_q, low), (dead_q, dead)):
         _set_state(core, q, "resolved", d)
+    _sql(core, "UPDATE nodes SET is_current = 0 WHERE id = ?", (dead,))  # not a live resolver: not listed, not counted
     live = str(core.DB_PATH)
     db = str(Path(live).with_name("copy-for-the-report.db"))
     shutil.copyfile(live, db)  # the tool takes a COPY: it refuses this home's live store
