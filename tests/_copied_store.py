@@ -20,10 +20,18 @@ For the length of one test the fixture replaces `engram_core._run_db_one_time_se
   * later copies that template onto the empty store, fills `outcome` and returns the same value;
   * raises when a copy fails. It never builds instead: that would hide a broken helper as a slow test.
 
-The key is everything the set-up's result depends on: whether the vector extension is loaded on the
-connection and switched on in `engram_core`; the store's journal mode, page size and application id
-(the set-up leaves them as they are, and a copy would overwrite them); whether an `outcome` was asked
-for; every keyword argument; the real function object; and `LATEST_SCHEMA_VERSION`.
+The key holds: whether the vector extension is loaded on the connection and switched on in
+`engram_core`; the store's journal mode, page size, application id and `auto_vacuum` (the set-up
+leaves them as they are, and a copy would overwrite them); whether an `outcome` was asked for; every
+keyword argument; the real function object; `LATEST_SCHEMA_VERSION`; and the identity of every
+callable in `engram_core`, by name. So a test that patches a function there builds its own template,
+with its patch running, and leaves no template for a test without the patch.
+
+That is not everything the set-up's result can depend on. A callable patched on another module, or
+on an object `engram_core` holds (`_embedder.is_available`, say), is not seen by the key; neither is
+a changed plain value in `engram_core` other than the two named above (paths differ in every test,
+so keying on values would end all sharing). A file whose tests patch such a thing and then build an
+empty store must not opt in.
 
 The one thing a fresh set-up leaves that differs from store to store is the time in
 `embedding_restore_state.updated_at`; it is written anew on every copy.
@@ -143,15 +151,24 @@ def _vector_loaded(conn) -> bool:
     return True
 
 
-def _key(core, real, conn, outcome, kwargs):
+def _callables(core) -> dict:
+    """Every callable `core` holds now, by name. The set-up itself is left out: its replacement is
+    new for each test, and the real one is in the key already."""
+    return {name: value for name, value in list(vars(core).items())
+            if name != "_run_db_one_time_setup" and callable(value)}
+
+
+def _key(core, real, conn, outcome, kwargs, callables):
     return (
         _vector_loaded(conn),
         bool(core._VEC_BACKEND_AVAILABLE),
-        *(conn.execute(f"PRAGMA {p}").fetchone()[0] for p in ("journal_mode", "page_size", "application_id")),
+        *(conn.execute(f"PRAGMA {p}").fetchone()[0] for p in ("journal_mode", "page_size", "application_id", "auto_vacuum")),
         outcome is None,
         tuple(sorted(kwargs.items())),
         real,
         core.LATEST_SCHEMA_VERSION,
+        # By identity: a replacement may be unhashable, or claim to equal anything.
+        tuple((name, id(value)) for name, value in sorted(callables.items())),
     )
 
 
@@ -179,10 +196,11 @@ def _replacement(core, real, label):
         counts = COUNTS.setdefault(label, {"copies": 0, "built": 0, "passed": 0})
         with _lock:
             if not outcome and _is_empty_file_store(conn):
-                key = _key(core, real, conn, outcome, kwargs)
+                callables = _callables(core)
+                key = _key(core, real, conn, outcome, kwargs, callables)
                 kept = _templates.get(key)
                 if kept is not None:
-                    template, value, filled = kept
+                    template, value, filled, _ = kept
                     _copy(core, template, conn)
                     if outcome is not None:
                         outcome.update(copy.deepcopy(filled))
@@ -194,9 +212,10 @@ def _replacement(core, real, label):
                 if conn.execute("PRAGMA user_version").fetchone()[0] >= core.LATEST_SCHEMA_VERSION:
                     template = sqlite3.connect(":memory:", check_same_thread=False)
                     conn.backup(template)
-                    _templates[key] = (template, value, copy.deepcopy(outcome))
+                    # `callables` is kept so that no id in the key can be reused.
+                    _templates[key] = (template, value, copy.deepcopy(outcome), callables)
                 return value
-        counts["passed"] += 1
+            counts["passed"] += 1
         return run_the_real_one(conn, outcome, kwargs)
 
     return set_up_or_copy
