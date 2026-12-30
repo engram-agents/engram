@@ -384,11 +384,15 @@ class _Quote:
                 return form, -1
         return None
 
-    def anywhere(self, obj) -> bool:
+    def anywhere(self, obj, tested=()) -> bool:
         """True when ANY string of a parsed row, key or value, at any depth,
         matches (with the extra level). This decides "stands only outside the
-        read texts"; it says nothing about a source."""
-        return any(self.holds(s, extra_level=True) for s in _walk_strings(obj))
+        read texts"; it says nothing about a source. `tested` holds the ids of
+        strings of this row that were already tried WITH the extra level and did
+        not match (the same objects, so identity is enough): they are not tried
+        twice, which halves the work on a large transcript."""
+        return any(self.holds(s, extra_level=True) for s in _walk_strings(obj)
+                   if id(s) not in tested)
 
     def anywhere_raw(self, raw: bytes) -> bool:
         """The same for a row that cannot be parsed (a cut last row): the quote
@@ -432,17 +436,25 @@ class QuoteScan:
         echo, or None. Looks at every text of the row until one counts."""
         if not isinstance(obj, dict):
             return None
+        tested: set = set()   # ids of strings of this row tried with the extra level, no match
         for call_id, call_input in row_calls(obj):
-            if call_id not in self.echo_ids and any(
-                    self.q.holds(s, extra_level=True) for s in _walk_strings(call_input)):
-                self.echo_ids.add(call_id)
+            if call_id in self.echo_ids:
+                continue
+            for s in _walk_strings(call_input):
+                if self.q.holds(s, extra_level=True):
+                    self.echo_ids.add(call_id)
+                    break
+                tested.add(id(s))
         for src in row_texts(obj):
             if src.kind == "tool_result" and src.call_id in self.echo_ids:
                 continue
-            found = self.q.holds(src.text, extra_level=(src.kind == "tool_result"))
+            extra = src.kind == "tool_result"
+            found = self.q.holds(src.text, extra_level=extra)
             if found:
                 return Hit(src.kind, found[0], found[1], -1)
-        if not self.outside and self.q.anywhere(obj):
+            if extra:
+                tested.add(id(src.text))
+        if not self.outside and self.q.anywhere(obj, tested):
             self.outside = True
         return None
 
