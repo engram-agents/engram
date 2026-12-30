@@ -177,7 +177,7 @@ def _add_cornerstone_impl(
             row = conn.execute(
                 "SELECT id, is_current FROM nodes WHERE id = ?", (sid,)
             ).fetchone()
-            if not row:
+            if not row or sid == node_id:  # #5548: the new node's own id counts as unknown
                 missing.append(sid)
             elif not row["is_current"]:
                 non_current.append(sid)
@@ -441,7 +441,7 @@ def _outgrow_cornerstone_impl(
             row = conn.execute(
                 "SELECT id, is_current FROM nodes WHERE id = ?", (sid,)
             ).fetchone()
-            if not row:
+            if not row or sid == new_id:  # #5548: the new node's own id counts as unknown
                 missing_supports.append(sid)
                 continue
             if not row["is_current"]:
