@@ -278,6 +278,32 @@ def test_a_good_call_stores_the_row_of_the_block_and_the_edges(env, name, payloa
 
 
 @requires_linux_owner
+def test_the_claim_of_a_created_feeling_report_is_held_by_the_read_back(env, monkeypatch):
+    """Green because the read-back of a created feeling report holds its claim text: after the commit, one writer
+    changes the claim before the read-back, and the verdict is no longer `durable`. Wrong build: the claim of a
+    created row of this kind is not part of what the read-back compares (only its type and the other columns)."""
+    env.arm()
+    _set_turn(env)
+    tw = tool_writes()
+    real, calls = tw.create_snapshot, []
+
+    def snapshot(conn, ids, new_ids):
+        calls.append(1)
+        if len(calls) == 2:  # the first read is the owner's, inside the transaction; the second is after the commit
+            other = sqlite3.connect(str(env.home / "knowledge.db"))
+            other.execute("UPDATE nodes SET claim = 'PLANT-changed claim' WHERE id = ?", (new_ids[0],))
+            other.commit()
+            other.close()
+        return real(conn, ids, new_ids)
+
+    monkeypatch.setattr(tw, "create_snapshot", snapshot)
+    with env.owner() as o:
+        answer = fl_send(env, o, fl_plain(env.ids), "cell-claim-readback")
+    assert answer["status"] == "ok", answer
+    assert answer["verdict"] != "durable", answer
+
+
+@requires_linux_owner
 def test_an_unknown_payload_field_is_refused_on_the_wire(env):
     """Wrong builds: the closed field set checked in the server only; the block taken from the payload."""
     env.arm()
