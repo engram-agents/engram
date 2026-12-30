@@ -103,6 +103,22 @@ scanned tree, when the manifest names it as a component, or when any file has
 an emit call in a function of the transport function's name (the emitter was
 renamed or moved). A tree with none of these (a synthetic one) is not asked
 for it. A match is exact text: a call that only wraps differently fails too.
+A second emit call inside the transport function, whose text differs from the
+transport call, is not the transport: it is declarable like any other call.
+
+NAMING THE SITE (issue #5545)
+=============================
+Every declarable call must pass `site` as a plain string constant keyword
+(`site="mod.func"`). A call whose `site` is absent, a name, an f-string (even
+one with no fields), a concatenation, a bytes or number constant, or hidden in
+a `**kwargs`, gives the gate no literal to read: it would join neither L nor
+UNDECLARED, and `--check` would say CLEAN about an emitter nobody declared.
+So `--check` fails once per such call and names it: file, line, enclosing
+scope (`Class.method`, `<module>`) and call text. `site` passed by position
+(the 6th argument) counts too, even when it is a plain string: pass it as a
+keyword. `site=""` is a plain string; it stays an UNDECLARED finding. There is
+no exclusion key for such a call; give it a plain string, or add a declared
+exclusion kind to the gate first.
 
 REACHED-LITERAL JOIN-KEY CHECK (issue #3136, WS7)
 ===================================================
@@ -245,6 +261,8 @@ class EmitCallSite:
     enclosing: str | None  # nearest enclosing top-level function name, or
     # None for module-scope calls (no top-level def wraps it)
     call: str  # source text of the whole call, whitespace normalised
+    scope: str = "<module>"  # qualified name of the scope holding the call, for people
+    site_problem: str | None = None  # why the call has no plain-string site keyword, or None
 
     @property
     def key(self):
@@ -273,7 +291,21 @@ def _extract_site_kwarg(call: ast.Call) -> str | None:
     return None
 
 
-def _scan_calls_for_emits(node: ast.AST, file_rel: str, enclosing: str | None, sites: list, src: str):
+# `site` is the 6th parameter of emit() and emit_if_initialized() (the bound
+# method's `self` not counted).
+SITE_POSITION = 5
+
+
+def _site_problem(call: ast.Call) -> str | None:
+    """Why this emit call has no plain-string `site` keyword, or None if it has."""
+    if _extract_site_kwarg(call) is not None:
+        return None
+    if len(call.args) > SITE_POSITION and not any(isinstance(a, ast.Starred) for a in call.args[:SITE_POSITION]):
+        return "site is passed by position: pass site as a keyword, with a plain string"
+    return "no plain-string `site` keyword"
+
+
+def _scan_calls_for_emits(node: ast.AST, file_rel: str, enclosing: str | None, sites: list, src: str, scopes: dict):
     for child in ast.walk(node):
         if isinstance(child, ast.Call):
             name = _call_func_name(child.func)
@@ -285,6 +317,8 @@ def _scan_calls_for_emits(node: ast.AST, file_rel: str, enclosing: str | None, s
                         site_literal=_extract_site_kwarg(child),
                         enclosing=enclosing,
                         call=_call_text(src, child),
+                        scope=scopes.get(id(child), "<module>"),
+                        site_problem=_site_problem(child),
                     )
                 )
 
@@ -303,11 +337,12 @@ def find_emit_call_sites(src_root: str) -> list:
         if tree is None:
             continue
         rel = relpath(full, src_root)
+        scopes = {id(c): q for calls, _ in _collect_function_scopes(tree) for c, q in calls}
         for top in tree.body:
             if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                _scan_calls_for_emits(top, rel, top.name, sites, src)
+                _scan_calls_for_emits(top, rel, top.name, sites, src, scopes)
             else:
-                _scan_calls_for_emits(top, rel, None, sites, src)
+                _scan_calls_for_emits(top, rel, None, sites, src, scopes)
     return sites
 
 
@@ -1077,6 +1112,7 @@ class GateReport:
     transport_matches: list  # "file:line" of every site that is the transport exclusion
     transport_required: bool  # see transport_required() below
     transport_live_calls: list  # "file:line text" of every emit call in a function of that name, any file
+    unnamed_site_calls: list  # "file:line in scope: call -- why" of every declarable call without a plain-string site
 
 
 def transport_required(manifest: dict, src_root_path: str, sites: list) -> bool:
@@ -1140,7 +1176,22 @@ def run_gate(src_root_path: str, manifest: dict) -> GateReport:
             for s in sites
             if s.enclosing == TRANSPORT_EXCLUSION_FUNCTION
         ],
+        unnamed_site_calls=unnamed_site_calls(sites),
     )
+
+
+def unnamed_site_calls(sites: list) -> list:
+    """One line per declarable emit call that has no plain-string `site`
+    keyword: place, scope, the call text (uncut) and the reason."""
+    return [
+        f"{s.file}:{s.lineno} in {s.scope}: {s.call} -- {s.site_problem}"
+        for s in declarable_sites(sites)
+        if s.site_problem is not None
+    ]
+
+
+def unnamed_site_ok(report: GateReport) -> bool:
+    return not report.unnamed_site_calls
 
 
 def transport_ok(report: GateReport) -> bool:
@@ -1168,6 +1219,7 @@ def check_ok(report: GateReport) -> bool:
         and not report.reached_not_derived
         and not report.derived_not_reached
         and transport_ok(report)
+        and unnamed_site_ok(report)
     )
 
 
@@ -1596,6 +1648,30 @@ def _self_test_reached_join_key_missing(tmp: str) -> list:
     return failures
 
 
+def _self_test_unnamed_site(tmp: str) -> list:
+    """A call without a plain-string `site` must fail check_ok, one finding per
+    call. The fixture has no plain-string call, so nothing else (UNDECLARED)
+    can fail check_ok: removing the check turns this red."""
+    failures = []
+    _write(
+        os.path.join(tmp, "mod_u.py"),
+        (
+            "def bare():\n"
+            '    emit_if_initialized("engram.x.y", 1, {})\n\n'
+            "def by_name(s):\n"
+            '    emit_if_initialized("engram.x.y", 1, {}, site=s)\n'
+        ),
+    )
+    report = run_gate(tmp, {"source_root": ".", "mechanisms": [{"path": "mod_u.py", "tier": "essential"}]})
+    if len(report.unnamed_site_calls) != 2:
+        failures.append(
+            f"unnamed-site self-test: expected 2 findings (bare, by_name), got {report.unnamed_site_calls}"
+        )
+    if check_ok(report):
+        failures.append("unnamed-site self-test: check_ok passed with emit calls that have no plain-string site")
+    return failures
+
+
 def self_test() -> list:
     """Run every synthetic positive/negative fixture. Returns a list of
     failure strings (empty = all passed)."""
@@ -1615,6 +1691,8 @@ def self_test() -> list:
         failures += _self_test_reached_join_key_typo(tmp)
     with tempfile.TemporaryDirectory(prefix="telemetry-gate-selftest-") as tmp:
         failures += _self_test_reached_join_key_missing(tmp)
+    with tempfile.TemporaryDirectory(prefix="telemetry-gate-selftest-") as tmp:
+        failures += _self_test_unnamed_site(tmp)
     return failures
 
 
@@ -1661,6 +1739,21 @@ def _print_transport_findings(report: GateReport, out) -> None:
               "the file, the function or the call is gone.", file=out)
 
 
+def _unnamed_site_summary(report: GateReport) -> str:
+    return f"Emit calls without a plain-string site: {len(report.unnamed_site_calls)}"
+
+
+def _print_unnamed_site_findings(report: GateReport, out) -> None:
+    """One line per declarable emit call with no plain-string `site` keyword."""
+    if unnamed_site_ok(report):
+        return
+    print("  These emit calls have no plain-string `site` keyword, so the gate cannot read which "
+          "site they declare. Give each call a plain string (`site=\"mod.func\"`, as a keyword), "
+          "or add a declared exclusion kind in the gate first:", file=out)
+    for text in report.unnamed_site_calls:
+        print(f"    {text}", file=out)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--self-test", action="store_true", help="run only the detector self-test and exit")
@@ -1683,7 +1776,7 @@ def main() -> int:
     if args.self_test:
         print("telemetry-manifest-gate: self-test OK (emit extraction, NOT_WIRED/UNDECLARED, "
               "call-graph walk, wrapper non-inflation, dynamic-dispatch shapes, discriminating "
-              "control, reached-join-key typo/missing controls).")
+              "control, reached-join-key typo/missing controls, unnamed-site call).")
         return 0
 
     manifest = load_manifest(args.manifest)
@@ -1733,12 +1826,15 @@ def main() -> int:
         print()
         print(_transport_summary(report))
         _print_transport_findings(report, sys.stdout)
+        print(_unnamed_site_summary(report))
+        _print_unnamed_site_findings(report, sys.stdout)
 
     if args.check:
         ok = check_ok(report)
         if ok:
             print("telemetry-manifest-gate: CLEAN — NOT_WIRED/UNDECLARED empty, "
-                  "no unresolved dynamic-dispatch hits, reached join-key check clean.")
+                  "no unresolved dynamic-dispatch hits, reached join-key check clean, "
+                  "every emit call names a plain-string site.")
             return 0
         print("telemetry-manifest-gate: FAILED", file=sys.stderr)
         if report.not_wired:
@@ -1769,6 +1865,9 @@ def main() -> int:
         if not transport_ok(report):
             print(f"  {_transport_summary(report)}", file=sys.stderr)
         _print_transport_findings(report, sys.stderr)
+        if not unnamed_site_ok(report):
+            print(f"  {_unnamed_site_summary(report)}", file=sys.stderr)
+        _print_unnamed_site_findings(report, sys.stderr)
         return 1
 
     if not args.report:
