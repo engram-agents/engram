@@ -7,9 +7,9 @@ Five hooks use the state module. At session start the main mind's transcript rec
 cleanup runs. The in-turn recall hook keeps the memory of each mind (`in-turn-recall`) there. That hook
 and the prompt hook keep the ids of the nodes that each mind was shown (`shown`). Both write that mind's
 transcript record first. The deference detector's two hooks keep the note of each main mind
-(`deference-detected`) there; its Stop hook writes the transcript record first. Those four states and the
-note of cleanup's looks (`cleanup-seen`) are the only ones under `state/`; no other state has moved
-(engram 5368).
+(`deference-detected`) there; its Stop hook writes the transcript record first. Those four states, the
+note of cleanup's looks (`cleanup-seen`) and the seat's stamp (`seat-stamp`, whose hook is not registered
+yet) are the only ones under `state/`; no other state has moved (engram 5368).
 
 ## The question
 
@@ -405,6 +405,15 @@ What cleanup noted of the session folders it found due, as {"seen": {<session id
 - Written by: `hooks/claude/engram-state-start-hook.py`
 - Shape: `json`; grows: can grow; can hold words from the work: no
 - Limit: 1048576 bytes; on compaction: keep; when corrupt: set_aside
+
+#### `seat-stamp`
+
+When the seat's own session last finished a turn or got a tool result, with what it declared (its state, cadence and return time), its session id and the kind of its last failure. Read it with `engram_seat_stamp.py`, which believes nothing it cannot check, and not with `read` here. The hook that writes it is not registered yet.
+
+- Where: `state/`
+- Written by: `hooks/claude/engram-seat-stamp-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+- Limit: 4096 bytes; on compaction: keep; when corrupt: set_aside
 
 #### `deference-cooldown-at`
 

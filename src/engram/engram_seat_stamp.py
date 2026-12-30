@@ -6,7 +6,9 @@ clock alone. Everything the reader cannot read or does not understand is STALE, 
 
 `next_stamp` and `judge` are pure. `load` and `status` read the stamp from the disk. They do not use the reader of
 `engram_state`, which repairs a file that others may write to and then believes what it holds: here such a file is
-stale. Nothing in ENGRAM calls this module yet.
+stale. `record` writes through `engram_state`; `hooks/claude/engram-seat-stamp-hook.py` calls it. That hook is not
+registered yet. `python3 engram_seat_stamp.py DATA_DIR` prints one line, "fresh: ..." or "STALE: ...", and exits
+with 0 or 1; it needs no other ENGRAM module.
 
 Limits, by design: any process of the seat's account can write the stamp; a SECOND interactive session on the same
 account counts as the seat; the two environment values that tell a helper run from the seat were measured on Claude
@@ -17,6 +19,8 @@ goes stale: a false alarm, never a false "alive".
 import json
 import os
 import stat
+import sys
+import time
 from datetime import datetime
 
 STATE_NAME = "seat-stamp"
@@ -69,9 +73,14 @@ def problem(d):
     return None
 
 
+def interactive(env):
+    """Whether the hook runs in an interactive session, not in a helper run (exact values only)."""
+    return env.get("CLAUDE_CODE_SESSION_ATTENDED") == "1" and env.get("CLAUDE_CODE_ENTRYPOINT") == "cli"
+
+
 def seat_session(payload, env):
-    """The session id when the hook runs in the seat's own interactive session, else None (exact values only)."""
-    if env.get("CLAUDE_CODE_SESSION_ATTENDED") != "1" or env.get("CLAUDE_CODE_ENTRYPOINT") != "cli":
+    """The session id when the hook runs in the seat's own interactive session, else None."""
+    if not interactive(env):
         return None
     session = payload.get("session_id")
     return session if _good_session(session) else None
@@ -94,11 +103,11 @@ def declared(marker, now, quiet_until=None):
     cadence = marker.get("cadence_seconds")
     cadence = min(cadence, MAX_CADENCE) if _num(cadence) and cadence > 0 else DEFAULT_CADENCE
     waiting = marker.get("waiting_on")
-    until = _quiet_until(_seconds(waiting.get("return_by")) if isinstance(waiting, dict) else None, now)
+    until = _quiet_until(iso_seconds(waiting.get("return_by")) if isinstance(waiting, dict) else None, now)
     return {"state": "waiting" if until else "awake", "cadence_s": cadence, "return_by": until}
 
 
-def _seconds(text):
+def iso_seconds(text):
     """An ISO 8601 time with an offset or a Z as seconds, else None."""
     try:
         moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
@@ -206,3 +215,67 @@ def status(home, now):
     """-> (stale, why) for the stamp below the data directory `home`. Never raises on what it finds there."""
     stamp, why = load(home)
     return (True, why) if stamp is None else judge(stamp, now)
+
+
+def _marker(home, session):
+    """The loop marker for `declared`: its content, None (none, or another session's), {} when it cannot be read."""
+    import engram_loop_marker
+    look = engram_loop_marker.Look(os.path.join(home, "loop-mode.json"))
+    if look.kind == "absent":
+        return None
+    if look.kind != "ok":
+        return {}
+    return None if engram_loop_marker.ownership(look.data, session) == "other" else look.data
+
+
+class _WriteNothing(Exception):
+    """Leaves the stored stamp as it is."""
+
+
+def record(home, payload, env, now, quiet_until=None):
+    """Write what this event shows. -> True when written, False when there is nothing to write.
+
+    Raises `engram_state.StateNotWritten` when the write failed (`busy`: another hook of the seat is writing). An
+    event that writes nothing makes no file or folder.
+    """
+    session = seat_session(payload, env)
+    event = payload.get("hook_event_name")
+    if session is None or not isinstance(event, str):
+        return False
+    if event in REFRESHES:
+        new = next_stamp(None, payload, env, now, **declared(_marker(home, session), now, quiet_until))
+        if new is None:
+            return False
+        import engram_state
+        engram_state.StateStore(home).write(STATE_NAME, engram_state.SEAT, new)
+        return True
+    # A failure adds its reason to a stamp the reader believes. The store would repair a file that others may write
+    # to and keep what it holds, so the strict reader looks first, and the store must then find the same stamp.
+    old, _ = load(home)
+    if next_stamp(old, payload, env, now, DEFAULT_CADENCE) is None:
+        return False
+    import engram_state
+
+    def add_reason(stored):
+        if stored != old:
+            raise _WriteNothing
+        return next_stamp(old, payload, env, now, DEFAULT_CADENCE)
+
+    try:
+        engram_state.StateStore(home).update(STATE_NAME, engram_state.SEAT, add_reason)
+    except _WriteNothing:
+        return False
+    return True
+
+
+def main(argv):
+    if len(argv) != 1 or argv[0].startswith("-"):
+        sys.stderr.write("usage: engram_seat_stamp.py DATA_DIR\n")
+        return 2
+    stale, why = status(argv[0], time.time())
+    sys.stdout.write(("STALE: " if stale else "fresh: ") + why + "\n")
+    return 1 if stale else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
