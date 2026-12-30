@@ -210,8 +210,7 @@
         "tests/test_resolve_runtime_dir_plugin.py",
         "tests/test_engine_phase3.py",
         "tests/test_engine_unit.py",
-        "tests/test_probe_unknown_state_3521.py",
-        "tests/test_vec_backend_off_3142.py"
+        "tests/test_probe_unknown_state_3521.py"
       ],
       "note": "focus_block() moved here from engram-postcompact-hook.py (#1732, 2026-07-09) -- test_focus_block.py and the new test_session_start_hook_focus_render.py added accordingly."
     },

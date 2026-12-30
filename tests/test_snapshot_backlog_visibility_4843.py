@@ -37,6 +37,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from _vec_probe_ok import pin_vec_probe
+
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SRC = _REPO_ROOT / "src" / "engram"
 _HOOK_PATH = _SRC / "hooks" / "claude" / "engram-session-start-hook.py"
@@ -249,7 +251,9 @@ def _load_hook(home: Path):
 
 
 def _hook_context(tmp_path, home: Path) -> str:
-    mod = _load_hook(home)
+    with pytest.MonkeyPatch.context() as mp:
+        pin_vec_probe(mp)  # #3142: no sqlite-vec warning, whatever the host Python
+        mod = _load_hook(home)
     client = MagicMock()
     client.call.side_effect = lambda *a, **k: {}
     buf = io.StringIO()

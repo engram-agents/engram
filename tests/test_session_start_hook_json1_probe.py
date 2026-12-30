@@ -30,6 +30,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from _vec_probe_ok import vec_probe_ok  # noqa: F401 -- autouse: same output on every host
+
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _HOOK_PATH = _REPO_ROOT / "src" / "engram" / "hooks" / "claude" / "engram-session-start-hook.py"
@@ -111,10 +113,7 @@ def _factory(conn=None, raises=None):
 def mod(tmp_path, monkeypatch):
     home = tmp_path / "engram"
     (home / "sessions").mkdir(parents=True)
-    module = _load_hook_module(monkeypatch, home)
-    # #3142: the sqlite-vec line depends on the host Python; keep it out of these cells.
-    monkeypatch.setattr(module, "_probe_vec", lambda: ("ok", ""))
-    return module
+    return _load_hook_module(monkeypatch, home)
 
 
 # ---------------------------------------------------------------- J1 / ok
