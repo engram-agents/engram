@@ -113,12 +113,16 @@ Every declarable call must pass `site` as a plain string constant keyword
 one with no fields), a concatenation, a bytes or number constant, or hidden in
 a `**kwargs`, gives the gate no literal to read: it would join neither L nor
 UNDECLARED, and `--check` would say CLEAN about an emitter nobody declared.
-So `--check` fails once per such call and names it: file, line, enclosing
-scope (`Class.method`, `<module>`) and call text. `site` passed by position
+So `--check` fails once per such call and names it: file, line, scope
+(`Class.method`, `<module>`) and call text. A call in a decorator or a default
+value is named with the def it belongs to. `site` passed by position
 (the 6th argument) counts too, even when it is a plain string: pass it as a
 keyword. `site=""` is a plain string; it stays an UNDECLARED finding. There is
 no exclusion key for such a call; give it a plain string, or add a declared
-exclusion kind to the gate first.
+exclusion kind to the gate first. Calls are found by name only: any call of a
+function or method named `emit` counts, also one that is no telemetry (a
+logging handler's, a signal's). A call through another name (an import alias,
+`functools.partial`) is not seen. The tree has neither today.
 
 REACHED-LITERAL JOIN-KEY CHECK (issue #3136, WS7)
 ===================================================
@@ -300,7 +304,7 @@ def _site_problem(call: ast.Call) -> str | None:
     """Why this emit call has no plain-string `site` keyword, or None if it has."""
     if _extract_site_kwarg(call) is not None:
         return None
-    if len(call.args) > SITE_POSITION and not any(isinstance(a, ast.Starred) for a in call.args[:SITE_POSITION]):
+    if len(call.args) > SITE_POSITION and not any(isinstance(a, ast.Starred) for a in call.args[:SITE_POSITION + 1]):
         return "site is passed by position: pass site as a keyword, with a plain string"
     return "no plain-string `site` keyword"
 

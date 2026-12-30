@@ -113,9 +113,9 @@ def test_cell_f_positional_site_is_a_finding_even_when_a_plain_string(tmp_path, 
     assert not gate.check_ok(report)
 
 
-@pytest.mark.parametrize("args", ['"e", 1, {}, None, None', '*kw, "m.f", 1, 2, 3, 4, 5'])
+@pytest.mark.parametrize("args", ['"e", 1, {}, None, None', '*kw, "m.f", 1, 2, 3, 4, 5', '"e", 1, {}, None, None, *kw'])
 def test_cell_f_the_position_reason_is_given_only_when_a_sixth_argument_is_in_plain_view(tmp_path, args):
-    # five arguments hold no site; behind a star the place of the others is not known
+    # five arguments hold no site; behind a star, or in one, the place of the site is not known
     report = _gate_on(tmp_path, _body(f"emit_if_initialized({args})"))
     assert len(report.unnamed_site_calls) == 1, report.unnamed_site_calls
     assert "by position" not in report.unnamed_site_calls[0]
