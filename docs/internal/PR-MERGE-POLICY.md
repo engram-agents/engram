@@ -399,10 +399,14 @@ seat can run it and any other seat can check that it ran.
    case has two moments. **Before the peer:** the round counts as converged, and the
    peer pass may start, once the head sent to the peer no longer conflicts with the
    base, the required check has run green on that head, and the round's suggestions
-   are folded or answered as in the second case; the author says so on the PR, and
-   names every file in which a conflict was resolved by hand. If one of those files
-   is source or a test, the resolution is content no round has read and this case
-   does not apply: the PR takes another round. **At the press:** the merge seat
+   are folded or answered as in the second case. Nothing else may differ from the
+   head that round read: only the rebase or merge itself, conflicts resolved by hand
+   in the changelog or another plain record, and the folds of that round's
+   suggestions. A conflict resolved by hand anywhere else (source, a test, a skill,
+   an agent spec, a workflow, this policy, `CLAUDE.md`), or any other commit (an edit
+   made to turn a first red run green, for one), is content no round has read, and
+   the PR takes another round. The author says on the PR which of these happened and
+   names every file with a conflict resolved by hand, or writes "none". **At the press:** the merge seat
    reads `mergeStateStatus` `CLEAN` on the head being merged, and the merge comment
    names the blockers and the reads that show them cleared. *(Kepler, 2026-12-30,
    ruled for PR #5577, whose round 2 blocked only on a conflict with `dev` and a
