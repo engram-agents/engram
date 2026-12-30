@@ -59,6 +59,12 @@ Extracted here:
     engram-stop-hook.py's all-garbage-sentinel path; preserved here as a
     first-class return value rather than a side-channel constant).
 
+  - transcript_message() / block_text(): one raw transcript line as
+    `(type, content)`, and a block's text, for the two hooks that walk the
+    lines themselves (engram-deference-detector-stop.py and
+    engram-utility-credit-mention-stop.py). A damaged line or block is
+    skipped, never raised on (#5457).
+
   - walk_content_blocks(): normalize a `message.content` (or a tool_result
     block's own `content` field -- same shape) payload that may be a bare
     string OR a list of block dicts, yielding each block dict in turn. A
@@ -287,6 +293,37 @@ def parse_jsonl_records(delta_bytes: bytes) -> tuple[list[dict], bool]:
         if isinstance(rec, dict):
             records.append(rec)
     return records, any_record_parsed
+
+
+def transcript_message(line: bytes) -> Optional[tuple]:
+    """`(type, content)` of one raw transcript line, or None for a line to skip (#5457).
+
+    Never raises on what a line holds. None: not JSON, nested too deeply to
+    parse, not an object, or a `message` that is neither an object nor
+    missing/empty (an empty one gives `content` None). A byte that is not
+    UTF-8 is replaced, so the rest of its line is still used.
+
+    For a caller that walks the lines itself (backwards, or up to a turn
+    boundary) and so must not parse the whole file, as parse_jsonl_records
+    does. Read the lines from `open_regular_text(path).buffer`: a text-mode
+    read raises on a bad byte before any line can be skipped.
+    """
+    try:
+        rec = json.loads(line.decode("utf-8", errors="replace"))
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(rec, dict):
+        return None
+    message = rec.get("message") or {}
+    if not isinstance(message, dict):
+        return None
+    return rec.get("type"), message.get("content")
+
+
+def block_text(block: dict) -> str:
+    """The `text` of a content block; "" when it is missing or not a string (#5457)."""
+    text = block.get("text")
+    return text if isinstance(text, str) else ""
 
 
 def walk_content_blocks(content) -> list[dict]:

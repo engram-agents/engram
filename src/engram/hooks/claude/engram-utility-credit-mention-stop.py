@@ -85,6 +85,7 @@ from _hooklib import read_state_json_classified  # #3521 row 40
 from _hooklib import import_owner_flags as _hooklib_import_owner_flags  # #3822 Stage B
 # #3628: every read and the log append are non-blocking and regular-file-only.
 from _hooklib import open_regular_text, open_regular_text_append
+from _stophooklib import block_text, transcript_message  # #5457
 
 # Resolves the directory containing engram_ids.py -- hoisted to
 # _hooklib.resolve_runtime_dir (gh#2570); this hook's own sentinel
@@ -459,22 +460,20 @@ def collect_turn_text(transcript_path: str, last_assistant_message: str) -> str:
     (the just-emitted block from stdin that hasn't flushed to the JSONL yet).
 
     Returns the combined string. Falls back to `last_assistant_message` alone
-    on any read/parse error.
+    when the file cannot be read; a damaged line is skipped and the others
+    are used.
     """
     collected: list[str] = []
     if transcript_path and os.path.exists(transcript_path):
         try:
             with open_regular_text(transcript_path) as f:
-                lines = f.readlines()
+                lines = f.buffer.readlines()  # bytes: a bad byte must not end the read (#5457)
             for line in reversed(lines):
-                try:
-                    obj = json.loads(line)
-                except (ValueError, json.JSONDecodeError):
+                entry = transcript_message(line)
+                if entry is None:
                     continue
-                entry_type = obj.get("type")
+                entry_type, content = entry
                 if entry_type == "assistant":
-                    msg = obj.get("message") or {}
-                    content = msg.get("content")
                     if content is None:
                         continue
                     if isinstance(content, str):
@@ -483,12 +482,10 @@ def collect_turn_text(transcript_path: str, last_assistant_message: str) -> str:
                     elif isinstance(content, list):
                         for block in content:
                             if isinstance(block, dict) and block.get("type") == "text":
-                                t = block.get("text") or ""
+                                t = block_text(block)
                                 if t:
                                     collected.append(t)
                 elif entry_type == "user":
-                    msg = obj.get("message") or {}
-                    content = msg.get("content")
                     if _is_real_user_message(content):
                         break  # reached the boundary of this turn
                     # tool_result user entry — part of the same turn, keep walking

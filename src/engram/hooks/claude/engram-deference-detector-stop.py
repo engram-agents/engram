@@ -89,6 +89,8 @@ try:
     from _stophooklib import (
         resolve_transcript_path as _resolve_transcript_path,
         walk_content_blocks as _walk_content_blocks,
+        block_text as _block_text,
+        transcript_message as _transcript_message,
     )
     _STOPHOOKLIB_OK = True
 except Exception:
@@ -231,15 +233,11 @@ def _last_assistant_structure(jsonl_path: str | None = None, session_id: str | N
     last_msg_content = None
     try:
         with open_regular_text(jsonl) as f:
-            for line in f:
-                try:
-                    obj = json.loads(line)
-                except (ValueError, json.JSONDecodeError):
+            for line in f.buffer:  # bytes: a bad byte must not end the read (#5457)
+                entry = _transcript_message(line)
+                if entry is None or entry[0] != "assistant":
                     continue
-                if obj.get("type") != "assistant":
-                    continue
-                msg = obj.get("message") or {}
-                content = msg.get("content")
+                content = entry[1]
                 if content is not None:
                     last_msg_content = content
     except OSError:
@@ -268,7 +266,7 @@ def _last_assistant_structure(jsonl_path: str | None = None, session_id: str | N
         for block in _walk_content_blocks(last_msg_content):
             btype = block.get("type")
             if btype == "text":
-                t = block.get("text") or ""
+                t = _block_text(block)
                 if t:
                     parts.append(t)
                     last_text_seen = t
