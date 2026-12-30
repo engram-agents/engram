@@ -1809,3 +1809,164 @@ def tk_nodes(env) -> list:
     rows = query(env.home, "SELECT id, claim, embedding FROM nodes WHERE type = 'task' ORDER BY id")
     known = template_ids(env)
     return [r for r in rows if r[0] not in known]
+
+
+# --- `engram_report_feeling` ---------------------------------------------------------------------------------------
+# Additions only: nothing above this line changes meaning. The one create whose call carries a second block beside the
+# vector: `server_facts`, what the MCP server read about its own process.
+
+FEELING = "engram_report_feeling"  # owner method name = tool name
+FL_ID = "feeling_id"
+FL_FACTS_KEY = "server_facts"
+FL_REASON_FACTS = "invalid_server_facts"
+FL_HEDGE = "I reported feeling: "
+FL_FINGERPRINT_KEYS = ("ctx_claude_md_sha", "ctx_skill_md_sha", "ctx_turn", "ctx_session_id", "ctx_had_prior_summary")
+_FL_STATE = f"{PLANT}-state a quiet relief"
+_FL_TRIGGER = f"{PLANT}-trigger a cell passed"
+
+#: A block with a value in every field, so a field that is dropped or swapped shows.
+FL_FACTS = {"nudge_source": "nap_checkpoint", "ctx_claude_md_sha": "0123456789abcdef" * 2 + "01234567",
+            "ctx_skill_md_sha": "dirty", "ctx_turn": 41, "ctx_session_id": "cell-session",
+            "ctx_had_prior_summary": True}
+
+
+def fl_facts(**changes) -> dict:
+    return {**FL_FACTS, **changes}
+
+
+def fl_plain(i) -> dict:
+    return {"reported_state": _FL_STATE, "trigger": _FL_TRIGGER}
+
+
+def fl_full(i) -> dict:
+    """Every field, with what the body normalises: the texts and the tag are stripped; the context ids are split,
+    one names no node and one is given twice."""
+    return {"reported_state": f"  {_FL_STATE}  ", "trigger": f"  {_FL_TRIGGER}\n", "categorical_tag": f" {PLANT}-tag ",
+            "intensity_hint": "0.5", "context_ids": f" {i['o0']} , {PLANT}-gone ,{i['o1']}, {i['o0']}"}
+
+
+def fl_hedged(i) -> dict:
+    return {**fl_plain(i), "reported_state": f"{FL_HEDGE}{_FL_STATE}"}
+
+
+FL_PAYLOADS = [
+    ("plain", fl_plain),
+    ("full", fl_full),
+    ("hedged_state", fl_hedged),
+    ("null_optionals", lambda i: {**fl_plain(i), "categorical_tag": None, "intensity_hint": None, "context_ids": None}),
+    ("empty_optionals", lambda i: {**fl_plain(i), "categorical_tag": "", "context_ids": ""}),
+    ("blank_tag", lambda i: {**fl_plain(i), "categorical_tag": "  ", "intensity_hint": -1.0}),
+    ("list_ids", lambda i: {**fl_plain(i), "context_ids": [i["goal"], f"{PLANT}-gone", i["goal"]],
+                            "intensity_hint": 0}),
+    ("only_missing", lambda i: {**fl_plain(i), "context_ids": f"{PLANT}-gone,{PLANT}-gone", "intensity_hint": 1}),
+]
+
+
+def fl_intensity(payload: dict) -> "float | None":
+    """What today's body stores for an accepted `intensity_hint`."""
+    value = payload.get("intensity_hint", -1.0)
+    if value is None or float(value) != float(value) or float(value) < 0.0:
+        return None
+    return float(value)
+
+
+def fl_context(payload: dict, i: dict) -> list:
+    """The ids that get an edge, in the call's order, each once."""
+    known = set(i.values())
+    return [x for x in dict.fromkeys(cs_ids(payload.get("context_ids"))) if x in known]
+
+
+def fl_tag(payload: dict) -> "str | None":
+    tag = payload.get("categorical_tag")
+    return tag.strip() if tag else None
+
+
+def fl_reply(payload: dict, node_id: str, i: dict, facts: dict) -> dict:
+    """Today's success reply, key for key in its order."""
+    return {"status": "created", FL_ID: node_id, "claim": FL_HEDGE + payload["reported_state"].strip(),
+            "no_confidence": True, "nudge_source": facts["nudge_source"], "categorical_tag": fl_tag(payload),
+            "intensity_hint": fl_intensity(payload), "context_nodes": fl_context(payload, i),
+            "context_fingerprint": {key: facts[key] for key in FL_FINGERPRINT_KEYS}}
+
+
+FL_ROW_SQL = ("SELECT type, claim, reported_state, trigger_text, categorical_tag, intensity_hint, nudge_source, "
+              "ctx_claude_md_sha, ctx_skill_md_sha, ctx_turn, ctx_session_id, ctx_had_prior_summary, confidence, "
+              "importance_base FROM nodes WHERE id = ?")
+
+
+def fl_row(payload: dict, facts: dict) -> tuple:
+    prior = facts["ctx_had_prior_summary"]
+    return ("feeling_report", FL_HEDGE + payload["reported_state"].strip(), payload["reported_state"].strip(),
+            payload["trigger"].strip(), fl_tag(payload), fl_intensity(payload), facts["nudge_source"],
+            facts["ctx_claude_md_sha"], facts["ctx_skill_md_sha"], facts["ctx_turn"], facts["ctx_session_id"],
+            None if prior is None else int(prior), None, 2.0)
+
+
+def fl_edges(payload: dict, i: dict) -> list:
+    return sorted((x, "about") for x in fl_context(payload, i))
+
+
+def fl_vector_text(payload: dict) -> str:
+    """The text today's row is embedded from: the claim without the hedge it starts with, taken off once."""
+    return (FL_HEDGE + payload["reported_state"].strip()).removeprefix(FL_HEDGE)
+
+
+_FL_STATE_REQUIRED = "reported_state is required and cannot be empty."
+_FL_TRIGGER_REQUIRED = "trigger is required and cannot be empty."
+
+#: (name, payload, today's exact reply as a function of the ids)
+FL_REFUSALS = [
+    ("state_absent", _payload_without(fl_full, "reported_state"), _error(_FL_STATE_REQUIRED)),
+    ("state_blank", _with(fl_full, reported_state=" \n "), _error(_FL_STATE_REQUIRED)),
+    ("state_null", _with(fl_full, reported_state=None), _error(_FL_STATE_REQUIRED)),
+    ("trigger_absent", _payload_without(fl_full, "trigger"), _error(_FL_TRIGGER_REQUIRED)),
+    ("trigger_blank", _with(fl_full, trigger="  "), _error(_FL_TRIGGER_REQUIRED)),
+    ("intensity_above", _with(fl_full, intensity_hint=1.01),
+     _error("intensity_hint must be in [0.0, 1.0], got 1.01.")),
+    ("intensity_text", _with(fl_full, intensity_hint="x"),
+     _error("intensity_hint must be a number in [0.0, 1.0] or -1.0 to omit, got str: 'x'.")),
+    ("order_state_first", _with(fl_full, reported_state="", trigger="", intensity_hint="x"),
+     _error(_FL_STATE_REQUIRED)),
+    ("order_trigger_before_intensity", _with(fl_full, trigger="", intensity_hint="x"), _error(_FL_TRIGGER_REQUIRED)),
+]
+
+FL_REPLY_CLASSES = {"status": "scalar", FL_ID: "scalar", "no_confidence": "scalar", "context_nodes": "scalar",
+                    "claim": "echo", "nudge_source": "echo", "categorical_tag": "echo", "intensity_hint": "echo",
+                    "context_fingerprint.ctx_session_id": "echo", "context_fingerprint.ctx_turn": "echo"}
+
+
+def fl_block(env, payload: dict, **changes) -> dict:
+    """The params block of a good vector for `payload`, as the server computes it."""
+    state = payload.get("reported_state")
+    text = fl_vector_text(payload) if isinstance(state, str) else ""
+    return {BLOCK_VECTOR: fake_vector(text), BLOCK_SHA: sha(text), BLOCK_EPOCH: env.epoch(), **changes}
+
+
+def fl_params(env, payload: dict, rid: str, block: "dict | None" = None, facts=None) -> dict:
+    block = fl_block(env, payload) if block is None else block
+    return {**params(json.dumps(payload), block, rid), FL_FACTS_KEY: fl_facts() if facts is None else facts}
+
+
+def fl_send(env, owner, payload: dict, rid: str, block: "dict | None" = None, facts=None) -> dict:
+    """One `engram_report_feeling` request on the owner's socket, as the server would send it."""
+    return wire(owner, FEELING, fl_params(env, payload, rid, block, facts), rid)
+
+
+def fl_nodes(env) -> list:
+    """(id, claim, embedding) of the feeling reports the calls added."""
+    return query(env.home, "SELECT id, claim, embedding FROM nodes WHERE type = 'feeling_report' ORDER BY id")
+
+
+def fl_marker(env):
+    return env.home / "feeling-nudge-active.json"
+
+
+def fl_arm_marker(env, source: str = "post_compact", age: int = 2, raw: "bytes | None" = None) -> bytes:
+    """A marker that is `age` turns old, with a field no writer of today would give it, so a marker written anew
+    cannot equal it byte for byte."""
+    if raw is None:
+        turn = env.core._get_current_turn()
+        raw = (json.dumps({"source": source, "fired_at_turn": turn - age, "ttl_turns": 5,
+                           "cell": f"{source} é"}) + "\n").encode("utf-8")
+    fl_marker(env).write_bytes(raw)
+    return raw

@@ -9295,59 +9295,87 @@ def _write_feeling_nudge(source: str) -> bool:
         return False
 
 
+def _take_feeling_nudge() -> "tuple[Optional[str], Optional[bytes]]":
+    """Take the feeling-nudge marker: (source, the file's bytes) for a valid, unexpired marker; else (None, None).
+
+    Taken in ONE step: the marker is renamed to a new name in the same folder, then that file is read and removed,
+    so of two processes one gets it and the other sees no file. A process that dies between the two leaves a stray
+    `<marker>.taken-*` file that nothing reads.
+
+    Expiry rule: if `current_turn - fired_at_turn > ttl_turns`, the marker is treated as absent, so stale markers
+    cannot bleed across compactions or long idle periods. A damaged marker (not a JSON object, a source that is no
+    string, a turn or lifetime that is no int, bytes that are not UTF-8) is removed and counts as no marker.
+
+    The bytes are for `_put_back_feeling_nudge`: a marker that was expired, of an unknown source or damaged gives
+    none, so it is never put back.
+
+    The turn is read before the marker is touched: a turn that cannot be read raises, and the marker stays."""
+    if not FEELING_NUDGE_MARKER.exists():
+        return None, None
+    current_turn = _get_current_turn()
+    if not isinstance(current_turn, (int, float)):
+        raise TypeError("config.json holds a current_turn that is no number")
+    taken = FEELING_NUDGE_MARKER.with_name(f"{FEELING_NUDGE_MARKER.name}.taken-{os.getpid()}-{_uuid.uuid4().hex[:8]}")
+    try:
+        os.rename(FEELING_NUDGE_MARKER, taken)
+    except OSError:
+        return None, None
+    try:
+        raw = taken.read_bytes()
+    except OSError:
+        return None, None
+    finally:
+        with contextlib.suppress(OSError):
+            taken.unlink()
+    try:
+        marker = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):  # ValueError: bad JSON and bytes that are not UTF-8
+        return None, None
+    if not isinstance(marker, dict):
+        return None, None
+    source = marker.get("source")
+    fired_at_turn = marker.get("fired_at_turn", 0)
+    ttl_turns = marker.get("ttl_turns", FEELING_NUDGE_TTL_TURNS)
+    if not isinstance(source, str) or type(fired_at_turn) is not int or type(ttl_turns) is not int:
+        return None, None
+    if source not in FEELING_NUDGE_SOURCES or (current_turn - fired_at_turn) > ttl_turns:
+        return None, None
+    return source, raw
+
+
+def _put_back_feeling_nudge(raw: bytes) -> None:
+    """Put a taken marker back with the same bytes (its turn and lifetime unchanged), only if no marker is there:
+    a temp file in the same folder, then a hard link to the marker's name, so it is never seen half written and
+    never overwrites a newer one. Never raises. On a filesystem without hard links the nudge is lost, and a log
+    line says so."""
+    temp = FEELING_NUDGE_MARKER.with_name(f"{FEELING_NUDGE_MARKER.name}.put-{os.getpid()}-{_uuid.uuid4().hex[:8]}")
+    try:
+        with open(temp, "xb") as handle:
+            handle.write(raw)
+        try:
+            os.link(temp, FEELING_NUDGE_MARKER)
+        except FileExistsError:
+            pass  # a newer marker is there: it stays
+    except OSError as exc:
+        logging.getLogger(__name__).warning("the feeling nudge could not be put back and is lost (%s)",
+                                            type(exc).__name__)
+    finally:
+        with contextlib.suppress(OSError):
+            temp.unlink()
+
+
 def _read_and_clear_feeling_nudge() -> Optional[str]:
     """Read the feeling-nudge marker and clear it atomically.
 
     Returns the source string ("post_compact" / "nap_checkpoint" /
     "dream_review") if a valid, unexpired marker exists; otherwise None.
+    See `_take_feeling_nudge` for the expiry and damage rules.
 
-    Expiry rule: if `current_turn - fired_at_turn > ttl_turns`, the marker
-    is treated as absent (and removed if present), so stale markers cannot
-    bleed across compactions or long idle periods.
-
-    This is the ONLY path that clears the marker — no other code should
-    delete it. Read-and-clear keeps the trust model simple: each marker
-    can drive at most one feeling report.
+    Apart from `_take_feeling_nudge`, no code removes the marker. Read-and-clear
+    keeps the trust model simple: each marker can drive at most one feeling
+    report.
     """
-    try:
-        if not FEELING_NUDGE_MARKER.exists():
-            return None
-        raw = FEELING_NUDGE_MARKER.read_text(encoding="utf-8")
-        marker = json.loads(raw)
-    except (OSError, json.JSONDecodeError):
-        # Corrupt or unreadable — try to remove so it doesn't fester.
-        try:
-            FEELING_NUDGE_MARKER.unlink()
-        except OSError:
-            pass
-        return None
-
-    source = marker.get("source")
-    fired_at_turn = marker.get("fired_at_turn", 0)
-    ttl_turns = marker.get("ttl_turns", FEELING_NUDGE_TTL_TURNS)
-    current_turn = _get_current_turn()
-
-    if source not in FEELING_NUDGE_SOURCES:
-        try:
-            FEELING_NUDGE_MARKER.unlink()
-        except OSError:
-            pass
-        return None
-
-    # Expiry check (current_turn − fired_at_turn > ttl_turns).
-    if (current_turn - fired_at_turn) > ttl_turns:
-        try:
-            FEELING_NUDGE_MARKER.unlink()
-        except OSError:
-            pass
-        return None
-
-    # Valid + unexpired — clear and return.
-    try:
-        FEELING_NUDGE_MARKER.unlink()
-    except OSError:
-        pass
-    return source
+    return _take_feeling_nudge()[0]
 
 
 def _git_sha_for_file(path: Path) -> Optional[str]:

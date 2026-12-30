@@ -3,7 +3,7 @@ the six focus tools that write (#5449, unit S-4.2; flag `engramd.focus_via_owner
 (unit S-4.3 of #2652; flag `engramd.creates_via_owner`; `engram_ask`, `engram_goal_tension`,
 `engram_add_conjecture`, `engram_contradict`, `engram_add_axiom`, `engram_add_definition`,
 `engram_add_goal`, `engram_derive`, `engram_add_trust_signal`, `engram_add_person`,
-`engram_add_cornerstone` and `engram_add_task` so far).
+`engram_add_cornerstone`, `engram_add_task` and `engram_report_feeling` so far).
 
 The decorated wrappers stay in `server.py` with the same name, signature and docstring. Each calls `run_body` here
 (flag `engramd.updates_via_owner` OFF, the default) or asks the engramd owner to run it (flag ON). The owner calls
@@ -23,6 +23,8 @@ This module must import NEITHER `server` NOR `fastmcp`: the owner imports it laz
 import hashlib
 import json
 import logging
+import re
+import unicodedata
 
 import engram_core as core
 import engram_cornerstone as _cornerstone_mod
@@ -54,7 +56,8 @@ CREATED_ID_KEYS = {"engram_ask": "question_id", "engram_goal_tension": "tension_
                    "engram_add_definition": "definition_id", "engram_add_goal": "goal_id",
                    "engram_derive": "derivation_id",
                    "engram_add_trust_signal": "trust_signal_id", "engram_add_person": "person_id",
-                   "engram_add_cornerstone": "cornerstone_id", "engram_add_task": "task_id"}
+                   "engram_add_cornerstone": "cornerstone_id", "engram_add_task": "task_id",
+                   "engram_report_feeling": "feeling_id"}
 #: The key of a blocked derive's unblock targets in the body's reply; the owner moves it out of the reply.
 REFUSAL_TARGETS_KEY = _derive_mod._REFUSAL_TARGETS_KEY
 
@@ -119,6 +122,35 @@ _ADD_CORNERSTONE_FIELDS = frozenset({
     "prior_frame", "triggering_experience", "supporting_ids", "generalized_by",
 })
 _ADD_TASK_FIELDS = frozenset({"description", "goal_id", "implements_ids", "parent_task_id", "scope"})
+_REPORT_FEELING_FIELDS = frozenset({
+    "reported_state", "trigger", "categorical_tag",
+    "intensity_hint", "context_ids",
+})
+
+#: The keys of the `server_facts` block of `engram_report_feeling`: what the server read about its own process.
+_SERVER_FACT_KEYS = frozenset({"nudge_source", *_tasks_mod._FINGERPRINT_KEYS})
+_GIT_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_SESSION_ID_MAX_CHARS = 256
+_TURN_MAX = 2 ** 63 - 1  # the largest integer a column holds
+
+
+def server_facts_ok(facts) -> bool:
+    """True when `facts` is the closed `server_facts` block. This checks type, length and vocabulary, NOT truth:
+    nothing security-relevant may gate on the block."""
+    if not isinstance(facts, dict) or set(facts) != _SERVER_FACT_KEYS:
+        return False
+    source = facts["nudge_source"]
+    if not (isinstance(source, str) and (source == "voluntary" or source in core.FEELING_NUDGE_SOURCES)):
+        return False
+    for key in ("ctx_claude_md_sha", "ctx_skill_md_sha"):
+        sha = facts[key]
+        if not (sha is None or (isinstance(sha, str) and (sha == "dirty" or _GIT_SHA.fullmatch(sha)))):
+            return False
+    turn, session, prior = facts["ctx_turn"], facts["ctx_session_id"], facts["ctx_had_prior_summary"]
+    return ((turn is None or (type(turn) is int and 0 <= turn <= _TURN_MAX))
+            and (session is None or (isinstance(session, str) and len(session) <= _SESSION_ID_MAX_CHARS
+                                     and not any(unicodedata.category(char) in ("Cc", "Cs") for char in session)))
+            and (prior is None or type(prior) is bool))
 
 
 # --- the bodies -------------------------------------------------------------------------------------------
@@ -517,6 +549,13 @@ def engram_add_task(payload_json, finish):
     return finish(_tasks_mod._add_task_impl(**params))
 
 
+def engram_report_feeling(payload_json, finish, server_facts=None):
+    params, err = _checked(payload_json, _REPORT_FEELING_FIELDS)
+    if err:
+        return err
+    return finish(_tasks_mod._report_feeling_impl(**params, server_facts=server_facts))
+
+
 def _filled(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -598,6 +637,12 @@ def new_node_fields(tool: str, params: dict) -> "dict | None":
         # refused.
         if _filled(params.get("description")) and params.get("scope", "routine") in ("milestone", "routine"):
             return {"node_type": "task", "claim": params["description"]}
+    if tool == "engram_report_feeling":
+        # The body's own tests of the fields. A tag that is no string raises there.
+        state, tag = params.get("reported_state"), params.get("categorical_tag")
+        if (_filled(state) and _filled(params.get("trigger")) and (not tag or isinstance(tag, str))
+                and _tasks_mod._feeling_intensity(params.get("intensity_hint", -1.0))[1] is None):
+            return {"node_type": "feeling_report", "claim": _tasks_mod._feeling_claim(state)}
     return None
 
 
@@ -622,9 +667,9 @@ def _derivation_fields(params: dict) -> "dict | None":
             "recall_keywords": json.dumps(keywords) if keywords else None}
 
 
-def run_body(tool: str, payload_json: str, finish=None) -> str:
+def run_body(tool: str, payload_json: str, finish=None, server_facts=None) -> str:
     """Run the body of one of the fourteen tools, the six focus tools or the creating tools by name. KeyError for any
-    other name.
+    other name. `server_facts`: the block of `engram_report_feeling`; no other tool takes it.
 
     STATIC calls, one per tool (no `getattr`, no table of functions): the telemetry gate of
     tests/test_tiers_manifest.py refuses an undeclared dynamic dispatch."""
@@ -695,6 +740,8 @@ def run_body(tool: str, payload_json: str, finish=None) -> str:
         return engram_add_cornerstone(payload_json, finish)
     if tool == "engram_add_task":
         return engram_add_task(payload_json, finish)
+    if tool == "engram_report_feeling":
+        return engram_report_feeling(payload_json, finish, server_facts)
     raise KeyError(tool)
 
 
@@ -737,6 +784,7 @@ RETRY_CLASSES = {
     SUMMARIES_WRITE_OP: "converges",  # a second run leaves the same summary, keywords and vector
     "engram_add_cornerstone": "appends",  # a second run creates a second cornerstone
     "engram_add_task": "appends",  # a second run creates a second task
+    "engram_report_feeling": "appends",  # a second run creates a second report
 }
 
 _LIST_FOCUSED, _FOCUS_SETS = "engram_list_focused", "engram_focus_sets"
@@ -787,7 +835,8 @@ _CREATED_TEXT_FIELDS = {"engram_ask": "question", "engram_goal_tension": "descri
                         "engram_add_definition": "term", "engram_add_goal": "claim",
                         "engram_derive": "claim",
                         "engram_add_trust_signal": "claim", "engram_add_person": "name",
-                        "engram_add_cornerstone": "title", "engram_add_task": "description"}
+                        "engram_add_cornerstone": "title", "engram_add_task": "description",
+                        "engram_report_feeling": "reported_state"}
 
 
 def search_step(tool: str) -> str:
@@ -998,6 +1047,12 @@ REPLY_FIELDS = {
         "status task_id scope task_status importance_base embedding_failure",
         "description serves_goal non_current_goal_id implements parent_task non_current_parent_task_id "
         "embedding_failure.detail embedding_failure.message"),
+    # `nudge_source` and the fingerprint are refilled from the call's `server_facts`, so the session id is never in
+    # the row. `context_nodes` holds only ids of rows that exist, never an unknown id as typed.
+    "engram_report_feeling": _fields(
+        "status feeling_id no_confidence context_nodes embedding_failure",
+        "claim nudge_source categorical_tag intensity_hint context_fingerprint embedding_failure.detail "
+        "embedding_failure.message"),
 }
 
 # --- the focus replies ------------------------------------------------------------------------------------
@@ -1231,6 +1286,37 @@ def _checked_task_keys(form: dict, params: dict) -> None:
         raise ValueError("engram_add_task: the stored form of the reply is not one of this call")
 
 
+#: The keys of a feeling report's reply, `embedding_failure` aside.
+_FEELING_KEYS = frozenset({
+    "status", "feeling_id", "claim", "no_confidence", "nudge_source", "categorical_tag", "intensity_hint",
+    "context_nodes", "context_fingerprint"})
+#: The keys of its `embedding_failure` block.
+_FEELING_FAILURE_KEYS = frozenset({
+    "status", "detail", "revive_attempted_at", "revive_result", "next_revive_not_before", "message"})
+
+
+def _checked_feeling(form: dict, params: dict) -> None:
+    """ValueError unless `form` has the keys and values that the body gives for this call: a lost or added key, and a
+    node that the call does not name, are refused. The text holds no value of the form. Used when the row is written
+    and when it is read."""
+    node_id, nodes = form.get("feeling_id"), form.get("context_nodes")
+    failure = form.get(_FAILURE_KEY)
+    if not (set(form) - {_FAILURE_KEY} == _FEELING_KEYS and form["status"] == "created"
+            and (_FAILURE_KEY not in form
+                 or (isinstance(failure, dict) and set(failure) == _FEELING_FAILURE_KEYS))
+            and isinstance(node_id, str) and node_id and form["no_confidence"] is True
+            and isinstance(nodes, list) and all(isinstance(n, str) for n in nodes) and len(set(nodes)) == len(nodes)
+            and set(nodes) <= set(_csv_ids(params.get("context_ids")))):
+        raise ValueError("engram_report_feeling: the stored form of the reply is not one of this call")
+
+
+def check_reply(tool: str, params: dict, reply: dict) -> None:
+    """The check of a create's reply that needs the call, inside the write's transaction: a ValueError fails the
+    write as a whole."""
+    if tool == "engram_report_feeling":
+        _checked_feeling(reply, params)
+
+
 _REBUILD_KEY = "cache_rebuild"
 _STORED_REBUILD_KEY = "$rebuild"
 
@@ -1247,12 +1333,17 @@ def trace_indexes(conn, reply: dict) -> dict:
 
 
 _FAILURE_KEY = "embedding_failure"
+#: The values of a failure block's `revive_result`. "recovered" is none of them: it goes with an embedded node only.
+_REVIVE_RESULTS = (None, "still-failing", "cooldown")
 
 
 def _failure_block(form: dict, block: "dict | None") -> dict:
     """The `embedding_failure` of a create's reply, built by the one function from the stored fields. The outcome is
     what happened when the node was written; an embedder's exception text comes from the call's own block, and is
-    left out when this call's block holds none."""
+    left out when this call's block holds none. A stored status or revive result that the body never gives raises
+    ValueError, whose text holds no value of the form."""
+    if form.get("status") != "failed" or form.get("revive_result") not in _REVIVE_RESULTS:
+        raise ValueError("embedding_failure: the stored form holds a value this block never has")
     stored_code = form.get("detail") == core.EMBED_STORE_FAILED_CODE
     sent = None if stored_code else (block or {}).get("failure")
     reply = core._embedding_response_block(core.EmbeddingOutcome(
@@ -1326,8 +1417,15 @@ def minimal_form(tool: str, reply: dict, indexes: "dict | None" = None) -> dict:
     return form
 
 
-def echo_values(tool: str, params: dict) -> dict:
-    """The `echo` fields of this call's reply, from its own params (and the body's own normalisation)."""
+def echo_values(tool: str, params: dict, facts: "dict | None" = None) -> dict:
+    """The `echo` fields of this call's reply, from its own params (and the body's own normalisation). `facts`: the
+    call's `server_facts` block, for `engram_report_feeling`."""
+    if tool == "engram_report_feeling":
+        return {"claim": _tasks_mod._feeling_claim(params["reported_state"]),
+                "nudge_source": facts["nudge_source"],
+                "categorical_tag": _tasks_mod._feeling_tag(params.get("categorical_tag")),
+                "intensity_hint": _tasks_mod._feeling_intensity(params.get("intensity_hint", -1.0))[0],
+                "context_fingerprint": {key: facts[key] for key in _tasks_mod._FINGERPRINT_KEYS}}
     if tool == "engram_update_person":
         updates = params.get("updates") or {}
         return {"updated_fields": {f: _trust_mod._person_field_value(f, v) for f, v in updates.items()}}
@@ -1494,14 +1592,19 @@ def _old_values(conn, form: dict) -> dict:
 
 
 def render(tool: str, form: dict, params: dict, post_results: list, stored: dict,
-           block: "dict | None" = None) -> dict:
+           block: "dict | None" = None, facts: "dict | None" = None) -> dict:
     """The agent's reply from the stored form, the call's params, the post-commit results and the values read
     from the store (`stored`, from `store_values`). The fresh answer and a replay both come through here.
-    `block`: the vector block of a create's call."""
+    `block`: the vector block of a create's call. `facts`: its `server_facts` block, if it has one."""
     if tool in FOCUS_WRITES:
         return _focus_render(tool, form, params, stored)
     declared = REPLY_FIELDS[tool]
-    echoed = echo_values(tool, params)
+    echoed = echo_values(tool, params, facts)
+    if tool == "engram_report_feeling":
+        _checked_feeling(form, params)
+        # A stored form holds no value in an `echo` field; one that does is not a row this code wrote.
+        if any(value is not None for key, value in form.items() if declared.get(key) == _E):
+            raise ValueError("engram_report_feeling: the stored form of the reply holds a value in an echo field")
     if tool == "engram_add_task":
         _checked_task_keys(_checked_task_form(form), params)
         echoed["implements"] = _task_implements(form, params)  # needs the new id, so it is not in `echo_values`

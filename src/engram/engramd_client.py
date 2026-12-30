@@ -852,6 +852,7 @@ def _call(
     request_id: str | None,
     timeout: float,
     socket_path: Path,
+    late_params=None,
 ) -> EngramdResult:
     """The one place that touches the socket. NEVER RAISES (#3717): it returns Ok,
     Unavailable or Rejected on every path, by construction. Every transport
@@ -928,7 +929,8 @@ def _call(
     # closed by _call_mapped's own `finally`, so this path cannot leak it.
     try:
         return _call_mapped(
-            method, params, request_id=request_id, timeout=timeout, socket_path=socket_path
+            method, params, request_id=request_id, timeout=timeout, socket_path=socket_path,
+            late_params=late_params,
         )
     except Exception as exc:  # noqa: BLE001 -- the guard is the point
         try:
@@ -948,6 +950,30 @@ def _call(
         )
 
 
+def _late_payload(request: dict, late_params) -> "tuple[bytes | None, Rejected | None]":
+    """(the request line with `late_params()` added to its params, None), or (None, the refusal): the callable
+    raised, gave no dict, gave a key that is no text or is already in `params`, or the line cannot be encoded or is
+    too large. The detail names no value."""
+    def refused(what: str):
+        return None, Rejected(reason="late_params_refused", detail=what,
+                              remedy="nothing was sent: report this with the detail text",
+                              request_id=request["request_id"])
+
+    try:
+        extra = late_params()
+        if not isinstance(extra, dict):
+            return refused(f"late_params gave a {type(extra).__name__}, not a dict")
+        params = request["params"]
+        if any(not isinstance(key, str) or key in params for key in extra):
+            return refused("late_params gave a key that is no text or is already in params")
+        line = (json.dumps({**request, "params": {**params, **extra}}, allow_nan=False) + "\n").encode("utf-8")
+    except Exception as exc:  # noqa: BLE001 -- the caller's code runs here: never a raise out of the client
+        return refused(f"the late part of the request failed ({type(exc).__name__})")
+    if len(line) > MAX_REQUEST_BYTES:
+        return refused(f"request is {len(line)} bytes, over the {MAX_REQUEST_BYTES}-byte cap")
+    return line, None
+
+
 def _call_mapped(
     method: str,
     params: dict,
@@ -955,6 +981,7 @@ def _call_mapped(
     request_id: str | None,
     timeout: float,
     socket_path: Path,
+    late_params=None,
 ) -> EngramdResult:
     """`_call`'s body: every known exception is mapped here (see `_call`'s table).
     Call `_call`, never this, so the last-resort guard applies."""
@@ -1090,6 +1117,10 @@ def _call_mapped(
         )
         if exhausted is not None:
             return exhausted
+        if late_params is not None:  # after the connect, directly before the bytes go out
+            payload, refusal = _late_payload(request, late_params)
+            if refusal is not None:
+                return refusal
         sock.sendall(payload)
 
         data = b""
@@ -1257,6 +1288,7 @@ def write(
     request_id: str | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     socket_path: Path | None = None,
+    late_params=None,
 ) -> EngramdResult:
     """A WRITE that comes back `Unavailable` (reason `timeout` or `protocol`) is INDETERMINATE: the owner may have
     committed before the reply was lost, so it is never "failed". The one remedy is ONE retry with the
@@ -1280,6 +1312,12 @@ def write(
     Unavailable, AND Rejected) so a caller that got Unavailable can retry
     by passing that same id back in.
 
+    `late_params`: a callable without arguments that gives a dict. It is called at most once, after the connect
+    and after the timeout is armed, directly before the bytes go out, and its keys are added to the `params` sent
+    (the caller's `params` is not changed). If it never ran, the connect did not happen. A dict that cannot go out
+    is `Rejected(reason="late_params_refused")` and nothing is sent. A resend passes the same dict in `params`
+    and no callable.
+
     Raises ValueError (naming the value) when socket_path=None and ENGRAM_HOME is RELATIVE (#3863 step 2),
     before any request_id is minted or any byte is sent."""
     rid = request_id or str(uuid.uuid4())
@@ -1289,6 +1327,7 @@ def write(
         request_id=rid,
         timeout=timeout,
         socket_path=_resolve_socket_path(socket_path),
+        late_params=late_params,
     )
 
 

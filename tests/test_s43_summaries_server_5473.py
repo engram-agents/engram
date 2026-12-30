@@ -722,6 +722,10 @@ def ok_with(**over):
     return lambda ec, rid, p: ec.Ok(ack(p, **over), rid)
 
 
+def ok_without_a_verdict(ec, rid, p):
+    return ec.Ok({k: v for k, v in ack(p).items() if k != "verdict"}, rid)
+
+
 def ok_raw(result):
     return lambda ec, rid, p: ec.Ok(result, rid)
 
@@ -749,7 +753,7 @@ ROWS = {
     "written_after_a_lost_answer": ([timeout()], None, "written", None, 2, True),
     "unverified_not_read_back": ([ok_with(verdict="indeterminate")], None, "unverified", None, 1, True),
     "unverified_not_durable": ([ok_with(verdict="not_durable")], None, "unverified", None, 1, True),
-    "unverified_no_verdict": ([ok_with(verdict=None)], None, "unverified", None, 1, True),
+    "unverified_verdict_key_missing": ([ok_without_a_verdict], None, "unverified", None, 1, True),
     "unverified_rejected_after_commit": ([refuse("readback_mismatch", "committed_unverified")], None,
                                          "unverified", None, 1, True),
     "unverified_committed_rejection": ([refuse("committed_reply_unbuildable", "committed")], None,
@@ -759,6 +763,8 @@ ROWS = {
     "unverified_ok_without_a_reply": ([ok_raw({})], None, "unverified", None, 1, True),
     "unverified_ok_not_a_dict": ([ok_raw("fine")], None, "unverified", None, 1, True),
     **{f"refused_{r}": ([refuse(r)], None, "refused", r, 1, True) for r in REFUSED_REASONS},
+    # the body's own refusal: nothing was written. The loop has no words for it, so it stops, and never says committed
+    "refused_null_verdict": ([ok_with(verdict=None)], None, "refused", None, 1, False),
     "unavailable_down": ([timeout("down")], None, "unavailable", None, 1, False),
     # reasons the client gives before it has sent a byte; the last two when the owner takes no new connection
     **{f"unavailable_{r}": ([timeout(r)], None, "unavailable", None, 1, False)
@@ -769,6 +775,7 @@ ROWS = {
     "not_served_another_store": ([], elsewhere, "not_served", "owner_store_mismatch", 0, False),
     **{f"not_served_{r}": ([refuse(r)], None, "not_served", r, 1, False) for r in NOT_SERVED},
     "unknown_both_sends_lost": ([timeout(), timeout()], None, "unknown", None, 2, False),
+    "unknown_resend_null_verdict": ([timeout(), ok_with(verdict=None)], None, "unknown", None, 2, False),
     "unknown_resend_refused": ([timeout(), refuse("busy")], None, "unknown", None, 2, False),
     "unknown_resend_owner_busy": ([timeout(), timeout("busy")], None, "unknown", None, 2, False),
     "unknown_resend_too_large": ([timeout(), refuse("request_too_large")], None, "unknown", None, 2, False),
@@ -806,6 +813,8 @@ def test_s1_the_function_sets_the_word_of_its_row_and_nothing_else_changes(env, 
     assert len(wire.sends) == sends, wire.sends
     if name.startswith("written"):
         assert len(acks) == 1 and acks[0][1] == (name == "written_after_a_lost_answer"), acks
+    elif name in ("refused_null_verdict", "unknown_resend_null_verdict"):  # the owner answered ok
+        assert len(acks) == 1, acks
     elif word in ("refused", "unavailable", "not_served", "unknown"):
         assert acks == [], acks
 
@@ -840,7 +849,7 @@ def test_s1_the_loop_prints_the_rows_error_and_goes_on_or_stops(env, monkeypatch
         assert third in ok_ids
         return
     assert set(row) == {"node_id", "error", "reason"} and row["error"], row
-    if word == "refused":
+    if word == "refused" and reason:
         assert row["reason"] == reason and third in ok_ids and third not in errors
     elif word == "unverified":
         assert row["reason"] == "unverified" and "not confirmed" in row["error"] and "committed" in row["error"]
@@ -848,8 +857,9 @@ def test_s1_the_loop_prints_the_rows_error_and_goes_on_or_stops(env, monkeypatch
     else:
         assert third not in ok_ids and errors[third]["reason"] == "not_attempted"
         assert errors[third]["error"].startswith("not attempted") and "nothing was sent" in errors[third]["error"]
-        assert FLAG_KEY in row["error"] if word != "unknown" else UNKNOWN_SAID in row["error"]
-        if word == "unknown":
+        said_unknown = word in ("unknown", "refused")  # a refusal with no reason has no words of its own here
+        assert UNKNOWN_SAID in row["error"] if said_unknown else FLAG_KEY in row["error"]
+        if said_unknown:
             assert row["reason"] == "outcome_unknown" and "not attempted" not in row["error"]
         elif word == "not_served":
             assert row["reason"] == reason
@@ -1141,7 +1151,7 @@ def test_s6_the_placing_functions_only_ever_give_a_closed_word(env):
     for sent in (True, False):
         for resent in (True, False):
             for a in answers_:
-                word, _reason = srv._place_ok(a.result) if isinstance(a, ec.Ok) else ("unknown", None)
+                word, _reason = srv._place_ok(a, resent) if isinstance(a, ec.Ok) else ("unknown", None)
                 assert word in WORDS
             for reason in ("down", "timeout", "protocol", "internal", "permission", "weird"):
                 assert srv._place_unavailable(ec.Unavailable("/x", 1.0, ["a"], ["h"], reason=reason), sent,
