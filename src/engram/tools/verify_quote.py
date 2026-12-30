@@ -45,8 +45,6 @@ def _load_quote_source():
     plugin_root = os.environ.get("CLAUDE_PLUGIN_ROOT")
     if plugin_root:
         roots.append(plugin_root)
-    home = os.environ.get("ENGRAM_HOME") or os.path.join(os.path.expanduser("~"), ".engram")
-    roots.append(os.path.join(home, "marketplace", "plugins", "engram"))
     for root in roots:
         candidate = os.path.join(root, "engram_quote_source.py")
         if os.path.isfile(candidate):
