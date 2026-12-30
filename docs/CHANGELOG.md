@@ -275,6 +275,9 @@ with an `-alpha` suffix during the alpha phase.
   integer, or bytes that are not UTF-8) no longer makes `engram_report_feeling` fail on every call: it is removed
   and counts as no nudge (part of #5473). The marker is now taken in one step, so two reports at once cannot both
   use it.
+- With `engramd.focus_via_owner` on, a repeated `engram_focus` or `engram_unfocus` call no longer leaves ids out of
+  its reply when the stored ledger row is damaged. The stored letters are checked on write and on read: a damaged
+  row is answered as committed with no list, and a write with wrong letters stores nothing (part of #5473).
 - A replaced vector in the vector index now stays where it is, so `publish_prepared_embeddings` no longer refuses a
   whole batch when a replacement would open or drop a sqlite-vec chunk (part of #5530). The step looks for the row
   first: a node with no row gets an insert, a node with a row gets an `UPDATE` of its vector. A row that is not found
