@@ -8,6 +8,7 @@ would be lost.
 from __future__ import annotations
 
 import errno
+import fcntl
 import json
 import os
 import re
@@ -153,17 +154,31 @@ def _pair_is_closed(owner) -> bool:
     return all(end is None or end.fileno() == -1 for end in ends)
 
 
+def _fd_dir() -> str:
+    """The folder that lists this process's open descriptors: a Mac has no /proc."""
+    return "/dev/fd" if sys.platform == "darwin" else "/proc/self/fd"
+
+
+def _fd_path(name: str) -> str:
+    """The path behind the entry `name` of `_fd_dir()`. Raises OSError or ValueError if it cannot be asked."""
+    if sys.platform != "darwin":
+        return os.readlink(f"{_fd_dir()}/{name}")
+    # A Mac's /dev/fd entries are no links: F_GETPATH (50) asks the descriptor itself.
+    raw = fcntl.fcntl(int(name), getattr(fcntl, "F_GETPATH", 50), bytes(1024))
+    return os.fsdecode(raw.split(b"\0", 1)[0])
+
+
 def _fd_count() -> int:
-    return len(os.listdir("/proc/self/fd"))
+    return len(os.listdir(_fd_dir()))
 
 
 def _store_files_open(home: Path) -> list:
     store = os.path.realpath(home / "knowledge.db")
     found = []
-    for name in os.listdir("/proc/self/fd"):
+    for name in os.listdir(_fd_dir()):
         try:
-            target = os.readlink(f"/proc/self/fd/{name}")
-        except OSError:
+            target = _fd_path(name)
+        except (OSError, ValueError):
             continue
         if target in (store, store + "-wal", store + "-shm"):
             found.append(target)
@@ -461,6 +476,13 @@ def test_cell_07_thirty_starts_and_stops_leave_the_number_of_open_files(make_own
     for _ in range(30):
         cycle()
     assert _fd_count() == before
+
+
+def test_the_open_store_file_helper_names_a_file_that_is_open(tmp_path):
+    """Not blind: an empty answer from `_store_files_open` must mean that no store file is open."""
+    with open(tmp_path / "knowledge.db", "wb"):
+        assert _store_files_open(tmp_path) == [os.path.realpath(tmp_path / "knowledge.db")]
+    assert _store_files_open(tmp_path) == []
 
 
 # -- 8 ----------------------------------------------------------------------------------------------
@@ -839,11 +861,12 @@ def test_stop_ends_the_wait_after_a_failed_accept_at_once(make_owner, client, mo
 
 
 def test_a_long_run_of_accept_failures_logs_one_line_per_log_interval(make_owner, client, monkeypatch, caplog):
-    monkeypatch.setattr(eo, "ACCEPT_ERROR_LOG_INTERVAL_S", 0.3, raising=False)
+    # 1.5 s: on a Mac a 20 ms wait can take about 115 ms, and each line needs several failures before it.
+    monkeypatch.setattr(eo, "ACCEPT_ERROR_LOG_INTERVAL_S", 1.5, raising=False)
     owner = _start(make_owner(accept_poll_interval=0.02))
     calls = _failing_accept(monkeypatch, owner)
     client(owner)
-    assert _wait_until(lambda: len(_accept_lines(caplog)) >= 3)
+    assert _wait_until(lambda: len(_accept_lines(caplog)) >= 3, timeout=3 * WAIT)  # three lines: about 3.5 s
     owner.stop()
     lines = _accept_lines(caplog)
     assert len(calls) >= 3 * len(lines), f"{len(lines)} lines for {len(calls)} failures"
