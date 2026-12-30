@@ -142,6 +142,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -1242,11 +1243,25 @@ def build_argparser() -> argparse.ArgumentParser:
     return p
 
 
+# The same rule as forum-updates-monitor.sh and forum-mention-monitor.sh, which
+# receive --purpose from here: both refuse an empty value or any other character.
+_PURPOSE_RE = re.compile(r"[a-zA-Z0-9_-]+")
+EXIT_BAD_PURPOSE = 2
+
+
 def main(argv: list[str] | None = None) -> None:
     args = build_argparser().parse_args(argv)
 
     if args.check:
         sys.exit(run_check(args.pidfile, args.status_file, args.max_status_age))
+
+    # #5378: refuse before the reap, the pidfile and the children. A value the
+    # forum monitors refuse would leave both of them restarting forever.
+    if not _PURPOSE_RE.fullmatch(args.purpose):
+        print(f"monitor-supervisor: refusing to start: --purpose "
+              f"{ascii(args.purpose)} must be one or more of [a-zA-Z0-9_-]; "
+              f"nothing was started", file=sys.stderr, flush=True)
+        sys.exit(EXIT_BAD_PURPOSE)
 
     reap_stale_supervisor(args.pidfile)
     # R5: become our own process-group leader before spawning children -- but
