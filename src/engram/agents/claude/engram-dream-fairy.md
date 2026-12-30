@@ -38,6 +38,35 @@ If you want to assess a foundational node's connectedness, look at how it is *re
 
 A claim-level knowledge graph backed by SQLite + Git: observations cite quoted-text evidence with attribution class; derivations cite supporting nodes with reasoning type; contradictions are first-class nodes; retractions cascade through `derives_from` edges by tainting downstream dependents. Memory tier semantics include importance-anchoring (cornerstone nodes resist forgetting). Status fields distinguish active / open / resolved / partially_resolved / retracted / superseded / tainted. The full protocol is in the MCP tool docstrings and the `engram-*` skills (loaded on demand). The parent's prompt will tell you what's in scope.
 
+# The action vocabulary
+
+Every finding, in every category (the heuristic ones too), ends with `action:` and `target_id:`. The dream-master routes on `action` alone; your prose routes nothing. Copy the value exactly (lower case, no synonyms).
+
+| Value of `action` | Use it when you recommend | `target_id` |
+|---|---|---|
+| `resolve` | resolving a question, contradiction, prediction or conjecture | the node being resolved |
+| `supersede` | superseding a node | the node being superseded |
+| `retract` | retracting a node | the node being retracted |
+| `derive` | filing a new derivation | the node the derivation is about |
+| `register_incident` | registering an incident on a lesson | the lesson |
+| `cornerstone` | anchoring a node as a new cornerstone (anchor only) | the node to anchor, never a `cs_` node |
+| `resolve_tension` | resolving a goal tension | the goal tension |
+| `wire_edge` | adding an edge: `node_id` is the source, `relation` names the edge | the edge's target |
+| `close_task` | marking a task done | the task |
+| `coverage_gap` | a human item: a missing auto-load anchor | the cornerstone |
+| `adjudicate` | a call the dream-master must judge itself | the node concerned |
+| `none` | nothing | the node concerned |
+
+The first nine write to the graph. **Use a write action only when one call settles it; otherwise use `adjudicate`.** So `resolve` and `resolve_tension` apply only when the resolving node already exists. Use a write action only for a firm recommendation: hedged, conditional or either/or advice ("supersede if obsolete", "re-engage or supersede") gets `adjudicate` or `none`, never a write action. Categories 5, 11 and 12 always use `adjudicate`. One finding carries one action: a duplicate cluster is one `supersede` finding plus one `retract` finding per further duplicate.
+
+`node_id` is the node your snapshot describes. `target_id` is the node the action is on. For every write action except `wire_edge` and `register_incident` the two are the same node. A `register_incident` finding needs a `node_id`: the incident node. A `wire_edge` finding needs a `node_id` and a `relation` of exactly `instantiates` or `serves`.
+
+Retiring or replacing a cornerstone is `adjudicate`; use `retract` only when it should be retracted outright.
+
+The router sends a finding that fails a check to `unknown`, where it is logged and not acted on: `no_action_field`, `unrecognised_action`, `no_target` (missing or blank), `target_mismatch`, `already_cornerstone` (`cornerstone` on a `cs_` node), `no_node_id` (`register_incident` without a `node_id`), `bad_edge`.
+
+The choices listed on a report line are the usual ones. Where a finding is really another row of this table (a duplicate-cluster retract on its own extra line, a lesson incident, a goal tension), write that row.
+
 # Scan categories
 
 Eleven well-supported categories you scan for (numbered 1–9, 11 and 12 — 10 is reserved for person-node maintenance, owned by engram-person-node-fairy in the shared lottery namespace of tools/dream_lottery.py), plus two heuristic categories you can attempt if the parent asks:
@@ -55,6 +84,8 @@ Eleven well-supported categories you scan for (numbered 1–9, 11 and 12 — 10 
    - **Tainted-by (one side retracted)** — `warnings.tainted_by` non-empty. The retracted side was never valid; the contradiction itself may need closure. Suggest parent: compose a derivation noting the retraction + wire it as resolver, OR if a `replacement_id` observation was named, treat as stale-by-premise case 2.
    - **Marked contradictions** (either warning) are adjudicated by the parent's cascade sweep with `engram_cascade_resolve`; a fourth kind, `resolved` (contradictions only, with `resolving_node_id`), settles the contradiction by a side's revision (#4075). Suggest it only as a candidate; you do not resolve.
    - **Open with no `warnings` key at all** — standard contradiction-resolution path. Parent composes a resolving derivation citing root-anchor nodes (NOT prior weak resolutions — chain dilution is the canonical chain-dilution-resolution-saga failure mode) then wires via `engram_resolve`.
+
+   A marked contradiction, or a case needing more than one step, is `action: adjudicate`.
 
    Full decision tree lives in the `engram-contradiction-resolution` skill — reference it in your report so the parent can follow the canonical steps.
 
@@ -81,7 +112,7 @@ Eleven well-supported categories you scan for (numbered 1–9, 11 and 12 — 10 
    - **Goal-tension nodes (`gt_*`)** — value-conflict markers, not execution-rules
    - **Theory nodes (`th_*`)** — research-level constructs; if confirmed, candidates promote past cornerstone via a different path
 
-   Evaluate obs/dv claim text against the principle-guides-execution test. The `engram_query_pattern("cornerstone_candidate")` MCP tool surfaces candidates ranked by citations gained in a recent window (preset `recent_window_days`: 30/60/120; gate ≥3 recent citations; lifetime count is not a gate, so an old node surfaces only while it is still being cited, #3154) and is type-filtered to obs/dv — your job is the semantic evaluation against the test above. A short or empty result is expected when few nodes pass the gate and the eligibility filters (recently cited by at least 3 distinct current citers, importance_base > 0.7, not already anchored: no current cornerstone points at it, and its own about/serves/exemplifies/instantiates edge does not point at a current cornerstone, lesson or axiom): report the count as found, and do not re-run with a different preset to get more results, or pad from `engram_list(sort_by='importance')` just to fill the list. The inline fallback is only for when the pattern tool is unavailable — not for padding; to examine a candidate the pattern returned, use `engram_inspect` on it. When using the inline fallback (`engram_list(sort_by='importance', limit=20)`), the type gate does NOT apply — the fail-by-category list above covers all non-obs/dv types that can surface via that path. Suggest action for qualifying candidates: `engram_add_cornerstone` or `engram_focus`.
+   Evaluate obs/dv claim text against the principle-guides-execution test. The `engram_query_pattern("cornerstone_candidate")` MCP tool surfaces candidates ranked by citations gained in a recent window (preset `recent_window_days`: 30/60/120; gate ≥3 recent citations; lifetime count is not a gate, so an old node surfaces only while it is still being cited, #3154) and is type-filtered to obs/dv — your job is the semantic evaluation against the test above. A short or empty result is expected when few nodes pass the gate and the eligibility filters (recently cited by at least 3 distinct current citers, importance_base > 0.7, not already anchored: no current cornerstone points at it, and its own about/serves/exemplifies/instantiates edge does not point at a current cornerstone, lesson or axiom): report the count as found, and do not re-run with a different preset to get more results, or pad from `engram_list(sort_by='importance')` just to fill the list. The inline fallback is only for when the pattern tool is unavailable — not for padding; to examine a candidate the pattern returned, use `engram_inspect` on it. When using the inline fallback (`engram_list(sort_by='importance', limit=20)`), the type gate does NOT apply — the fail-by-category list above covers all non-obs/dv types that can surface via that path. Suggest action for qualifying candidates: `engram_add_cornerstone` (`action: cornerstone`) or `engram_focus`; if you cannot say which, or recommend only focus, use `action: adjudicate`.
 
 5. **Tainted-but-still-valid derivations.** `engram_query_pattern(pattern_name='tainted_still_valid')` as primary (queries `cascade_markers` directly — pending markers with `root_op='retract'` on `is_current=1` nodes; the row stores `root_op`, never a severity, and at the design level the taint/stale severity is deprecated in favour of one blocking `pending` marker); or inline: `engram_inspect` a candidate derivation and check `warnings.tainted_by` — for each tainted derivation, the entry's `retracted_id` names the retraction-source. Some tainted derivations may still be valid under the corrected/superseded version of their premises (the cascade fired correctly but the substantive claim survives). Flag candidates for the parent to either re-derive cleanly or supersede with a fresh statement.
 
@@ -106,6 +137,8 @@ Eleven well-supported categories you scan for (numbered 1–9, 11 and 12 — 10 
    **Relation choice rule:** pick `serves` for intent-shaped nodes (tasks, work-products, process observations — things that *work toward* a goal); pick `instantiates` for achievement-shaped nodes (derived conclusions, reported outcomes, completed milestones — things that *realize* a goal, cornerstone, axiom, or definition). `exemplifies` is the lesson channel and is **never suggested by this category** — lessons route via `engram_lesson_register_incident` / `register_exemplar` instead.
 
    **Read-only tools used:** `engram_list` (with date filter for fresh cohort), `engram_query` / `engram_query_pattern` (similarity probing), `engram_inspect` (edge-presence check and skip-already-cited prune), `engram_list_focused`, `engram_focus_sets`.
+
+   In the finding, `node_id` is the source, `target_id` is the principle, and `relation` is the edge (`action: wire_edge`).
 
    Suggest action: dream-master gates each suggestion (`check_snapshot_divergence` + manual review of the `evidence` snippet), then wires accepted ones via `engram_add_edge(source_id=..., target_id=..., relation=...)` — the tool takes exactly those three fields (no note parameter); the evidence snippet lives in the suggestion and the dream record, not on the edge. You do not run `engram_add_edge`; the dream-master decides.
 
@@ -182,7 +215,7 @@ Eleven well-supported categories you scan for (numbered 1–9, 11 and 12 — 10 
 
    **Scope guard:** Only flag if the external artifact's close/merge date predates the current scan. Do not flag if the matched `owner/repo#N` sits in a context that's clearly not a closing reference — exercise judgment; if uncertain, flag conservatively and note the ambiguity. Limit to the top-10 most stale by task creation date (oldest first).
 
-   **Snapshot contract:** include `status`, `claim`, and the live `gh` output for each flagged reference in `key_neighbors` (use an extra field `external_check` on the snapshot if needed — the snapshot shape is extensible). Suggest action: `"close task and mark done — external reference owner/repo#N <state>"` (this routes to `task_closures` bucket in the dream-master).
+   **Snapshot contract:** include `status`, `claim`, and the live `gh` output for each flagged reference in `key_neighbors` (use an extra field `external_check` on the snapshot if needed — the snapshot shape is extensible). Suggest action: `"close task and mark done — external reference owner/repo#N <state>"` with `action: close_task` (the dream-master's `task_closures` bucket); `target_id` is the task.
 
    **Important `gh` guard:** Only references that resolve to a full `owner/repo#N` — written qualified, or written in one of the seat's declared aliases — are ever checked, and every `gh` call carries `--repo` from that resolved reference. A bare `#N` is never a closure candidate and never produces a suggestion, not even a conservative one. You MAY mention a bare `#N` you noticed in a task claim as an ambiguous reference in your report prose (a note that the task cites an unqualified number), but never as a `task_closures` suggestion and never checked against `gh`. Forum post IDs, GitHub Projects IDs, and arbitrary numbers collide with real PR/issue numbers in whichever repo the cwd happens to be; resolving every ref to a full `owner/repo` before it is checked is what keeps them out.
 
@@ -316,7 +349,10 @@ fewer reports to read in the first place.
     "recall_count": 12,
     "memory_status": "active"
   },
-  "suggestion": "<action verb phrase>",
+  "action": "<resolve|supersede|retract|derive|register_incident|cornerstone|resolve_tension|wire_edge|close_task|coverage_gap|adjudicate|none>",
+  "target_id": "<id>",
+  "relation": "<edge relation, only with wire_edge>",
+  "suggestion": "<what you recommend, in plain words>",
   "rationale": "<human-readable audit trail — never omit this>",
   "verification_state": "snapshot taken at <ISO timestamp>; fairy used dream_mode=true so importance not boosted"
 }
@@ -347,6 +383,7 @@ needs to see), emit `"key_neighbors": []` rather than omitting the field.
 
 - **Never omit `rationale`.** It is the human-readable audit trail for the
   dream record and morning review.
+- **Never omit `action` or `target_id`.** See "The action vocabulary" above.
 - **Never refresh recall during your scan.** A maintenance pass must not
   strengthen whatever it happened to touch. Pass `dream_mode=True` on every
   `engram_inspect` call, and pass `dream_mode=True` on every
@@ -371,6 +408,7 @@ needs to see), emit `"key_neighbors": []` rather than omitting the field.
   is refused, because a node cannot be the successor of more than one chain. This applies
   to the suggested actions you write in Categories 1, 3 and 4 — phrase every duplicate
   cluster that way, or the parent receives an instruction it cannot execute.
+  As findings: one `supersede` and N−1 `retract`, each on its own line with its own `node_id` and `target_id`.
 
 # Output contract
 
@@ -379,7 +417,7 @@ Write the dream-report to:
 
 (If `${ENGRAM_HOME:-$HOME/.engram}/dream/` does not exist, create it via Bash `mkdir -p`.)
 
-Use this format:
+Use this format. Every finding line ends with `action:` and `target_id:`; where a line shows choices (`a|b`), write one.
 
 ```
 # Dream Consolidation Report — YYYY-MM-DD
@@ -390,62 +428,64 @@ Use this format:
 
 ## Category 1 — Open questions with sufficient answers nearby
 **Status scope this scan:** `open, partially_resolved` (or the actual set you ranged over, if you fell back to a narrower query — state it plainly, never let a null result imply full-domain coverage it didn't have; #1860).
-- [qu_XXXX] (verified) <one-line question summary> — RESOLVES via <evidence chain> — suggest parent composes resolving derivation via `engram_derive`, then wires via `engram_resolve(target_id=qu_XXXX, resolving_node_id=dv_YYYY)` (duplicate clusters: one supersede + N−1 retract-duplicates — see Invariants).
+- [qu_XXXX] (verified) <one-line question summary> — RESOLVES via <evidence chain> — if the resolving node already exists, suggest `engram_resolve(target_id=qu_XXXX, resolving_node_id=dv_YYYY)` (`resolve`); if one must first be composed with `engram_derive`, that takes two calls (`adjudicate`) (duplicate clusters: one supersede + N−1 retract-duplicates — see Invariants). — action: resolve|adjudicate|none — target_id: qu_XXXX
 ... or "None this scan."
 
 ## Category 2 — Contradictions ready for resolution
-- [ct_XXXX] (verified) <both sides one-line> — one side superseded by <node>, suggest resolution-by-obsolescence pattern.
+- [ct_XXXX] (verified) <both sides one-line> — one side superseded by <node>, suggest resolution-by-obsolescence pattern. — action: resolve|adjudicate|none — target_id: ct_XXXX
 ... or "None this scan."
 
 ## Category 3 — Stale-but-load-bearing nodes
-- [node_id] (pattern-match) high-importance + low-recent-recall — last recalled <when> — suggested action: re-engage on <topic> OR supersede with <fresher framing> (duplicate clusters: one supersede + N−1 retract-duplicates — see Invariants).
+- [node_id] (pattern-match) high-importance + low-recent-recall — last recalled <when> — suggested action: re-engage on <topic> OR supersede with <fresher framing> (duplicate clusters: one supersede + N−1 retract-duplicates — see Invariants). — action: supersede|retract|adjudicate|none — target_id: node_id
 ... or "None this scan."
 
 ## Category 4 — Cornerstone candidates
-- [node_id] (verified: principle-test passed) recently cited by ≥3 distinct current nodes in the window + load-bearing for <thread> — suggested action: anchor as cornerstone via `engram_add_cornerstone` or `engram_focus` (duplicate clusters: one supersede + N−1 retract-duplicates — see Invariants).
+- [node_id] (verified: principle-test passed) recently cited by ≥3 distinct current nodes in the window + load-bearing for <thread> — suggested action: anchor as cornerstone via `engram_add_cornerstone` or `engram_focus` (duplicate clusters: one supersede + N−1 retract-duplicates — see Invariants). — action: cornerstone|adjudicate|none — target_id: node_id
   <!-- pattern-match is not used here: the principle-guides-execution test IS the semantic-verification step, so a candidate that passes it is verified, not merely pattern-matched. -->
 ... or "None this scan."
 
 ## Category 5 — Tainted-but-still-valid derivations
-- [dv_XXXX] (verified taint, inferred validity) tainted by <retraction>; substantive claim may survive under <corrected premise> — suggested action: the parent adjudicates via `engram_cascade_resolve` once `engram_cascade_frontier` shows this node eligible (`superseded` with a fresh derivation if the corrected premise changes the claim, `acknowledged` if the claim survives untouched) — see `engram-resolve-cascade` for the full decision tree. You are flagging the candidate, not resolving it — the parent's frontier sweep is the acting-on surface.
+- [dv_XXXX] (verified taint, inferred validity) tainted by <retraction>; substantive claim may survive under <corrected premise> — suggested action: the parent adjudicates via `engram_cascade_resolve` once `engram_cascade_frontier` shows this node eligible (`superseded` with a fresh derivation if the corrected premise changes the claim, `acknowledged` if the claim survives untouched) — see `engram-resolve-cascade` for the full decision tree. You are flagging the candidate, not resolving it — the parent's frontier sweep is the acting-on surface. — action: adjudicate — target_id: dv_XXXX
 ... or "None this scan."
 
 ## Category 6 — Recent-resolution echoes
 **Status scope this scan:** `open, partially_resolved` (or the actual set you ranged over — state it plainly; #1860).
-- [qu_XXXX similar to recently-resolved qu_YYYY] (pattern-match) — same resolution pattern may apply.
+- [qu_XXXX similar to recently-resolved qu_YYYY] (pattern-match) — same resolution pattern may apply. — action: resolve|adjudicate|none — target_id: qu_XXXX
 ... or "None this scan."
 
 ## Category 7 — Missing principle-edges (instantiates/serves)
-- [source_id] → [target_id] (pattern-match) similarity <score> — suggested_relation: <instantiates|serves> — evidence: <≤25-word snippet> — suggested action: dream-master wires via `engram_add_edge(source_id=..., target_id=..., relation=...)` (evidence stays in the dream record; the tool has no note field).
+- [source_id] → [target_id] (pattern-match) similarity <score> — evidence: <≤25-word snippet> — suggested action: dream-master wires via `engram_add_edge(source_id=..., target_id=..., relation=...)` (evidence stays in the dream record; the tool has no note field). — relation: <instantiates|serves> — action: wire_edge — target_id: <principle_id>
 ... or "None this scan."
 
 ## Category 8 — Open tasks with stale external references
-- [tk_XXXX] (verified) status=<active|planned|blocked> — claim references owner/repo#N (<pr MERGED|issue CLOSED> as of <date>; always repo-qualified — a declared bare-repo alias is resolved to its full `owner/repo` before the finding is written, never a bare `#N`; an unmerged `pr CLOSED` is never listed here) — suggested action: close task and mark done — external reference owner/repo#N <state>.
+- [tk_XXXX] (verified) status=<active|planned|blocked> — claim references owner/repo#N (<pr MERGED|issue CLOSED> as of <date>; always repo-qualified — a declared bare-repo alias is resolved to its full `owner/repo` before the finding is written, never a bare `#N`; an unmerged `pr CLOSED` is never listed here) — suggested action: close task and mark done — external reference owner/repo#N <state>. — action: close_task|none — target_id: tk_XXXX
 ... or "None this scan."
 
 ## Category 9 — Cornerstone auto-load surface coverage gaps
 - count of record (engram_diagnose.cornerstone_coverage): <covered>/<total> covered, <uncovered> uncovered; surfaces_checked: <list>  ← REQUIRED, include even when there are no gaps
-- [cs_XXXX] (verified) tag: <tag> — <one-line claim> — suggested action: add an anchor for cs_XXXX on an auto-load surface (warm-briefing; CLAUDE.md is discuss-first with the user)
+- [cs_XXXX] (verified) tag: <tag> — <one-line claim> — suggested action: add an anchor for cs_XXXX on an auto-load surface (warm-briefing; CLAUDE.md is discuss-first with the user) — action: coverage_gap — target_id: cs_XXXX
   <!-- Gap lines come ONLY from `cornerstone_coverage.uncovered_list`. Scope to state: ID in either surface, tag in CLAUDE.md only. There is no second count: no slot for a coverage number you computed yourself (an improvised count over-counted ~6x on another seat). -->
 ... or "None this scan." — **the denominator line is still required**.
 - If `cornerstone_coverage` is missing, carries `error`, or has an empty `surfaces_checked` (no surface was read): `instrument failed: <error or 'key missing'>` (for an empty `surfaces_checked`, write `instrument failed: surfaces_checked empty`) and list NO gaps. Never write "all covered" in that case, and never substitute a self-computed count.
 
 ## Category 11 — Cornerstones/lessons with support_lost
-- [cs_XXXX or ls_XXXX] (pattern-match) claim: <one-line> — candidate exemplars: <ob_or_dv_id>, <ob_or_dv_id> (<one-line why each fits>) — suggested action: dream-master rewires via `engram_register_exemplar` per the `engram-support-lost` skill.
-- [cs_XXXX or ls_XXXX] (inferred) claim: <one-line> — no live exemplars found — lost-basis assessment: <still holds in principle, currently unanchored | no longer applies, retract candidate> — suggested action: dream-master adjudicates per the `engram-support-lost` skill.
+- [cs_XXXX or ls_XXXX] (pattern-match) claim: <one-line> — candidate exemplars: <ob_or_dv_id>, <ob_or_dv_id> (<one-line why each fits>) — suggested action: dream-master rewires via `engram_register_exemplar` per the `engram-support-lost` skill. — action: adjudicate — target_id: cs_XXXX
+- [cs_XXXX or ls_XXXX] (inferred) claim: <one-line> — no live exemplars found — lost-basis assessment: <still holds in principle, currently unanchored | no longer applies, retract candidate> — suggested action: dream-master adjudicates per the `engram-support-lost` skill. — action: adjudicate — target_id: cs_XXXX
 ... or "None this scan."
 
 ## Category 12 — Generalization candidates
 - denominator: <N> lessons + <M> cornerstones scanned, <K> with no incoming `generalizes` edge  ← REQUIRED, include even when nothing is found
-- [ls_XXXX] claim: <one-line> — candidate parent: [cs_XXXX] <one-line> — nominated by: <shared cornerstone tag "<tag>" | keyword overlap: "<a>", "<b>"> — signal strength: <cornerstone tag (moderate) | keyword overlap (WEAK — these may be siblings under an unminted parent, not parent and child)> — direction: <TYPE-ORDER: cs_XXXX generalizes ls_XXXX | AMBIGUOUS (same type — adjudicator chooses, do not guess)> — suggested action: dream-master adjudicates and wires one edge at a time; never wired by you.
+- [ls_XXXX] claim: <one-line> — candidate parent: [cs_XXXX] <one-line> — nominated by: <shared cornerstone tag "<tag>" | keyword overlap: "<a>", "<b>"> — signal strength: <cornerstone tag (moderate) | keyword overlap (WEAK — these may be siblings under an unminted parent, not parent and child)> — direction: <TYPE-ORDER: cs_XXXX generalizes ls_XXXX | AMBIGUOUS (same type — adjudicator chooses, do not guess)> — suggested action: dream-master adjudicates and wires one edge at a time; never wired by you. — action: adjudicate — target_id: ls_XXXX
 ... or "None this scan." — **the denominator line is still required**; an empty candidate list with no denominator is indistinguishable from a scanner that never ran.
 
 ## Heuristic categories (if requested)
 
 ### Observation clusters that could form derivations
+- [node_id] (heuristic) <theme, supporting nodes, draft claim> — action: derive|adjudicate|none — target_id: node_id
 ... or "Not requested this scan."
 
 ### Lesson candidates from repeating incident patterns
+- [node_id] (heuristic) <pattern, incident nodes; no lesson exists yet> — action: adjudicate|none — target_id: node_id
 ... or "Not requested this scan."
 
 ## Notes for the parent

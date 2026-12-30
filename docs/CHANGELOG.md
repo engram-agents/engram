@@ -270,6 +270,9 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- Dream findings are routed by a structured `action` field with a `target_id`, no longer by the report category or
+  by patterns over the suggestion text. A finding without a known `action`, or a write action without a
+  `target_id`, goes to the log-only `unknown` bucket (#3536).
 - A filter with `case_sensitive: true` now really compares letter case for `contains`, `starts_with` and `ends_with`
   (before, it returned the same rows as without it), and a `case_sensitive` that is not true or false is refused
   (addresses #5292).
