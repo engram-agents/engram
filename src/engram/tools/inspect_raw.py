@@ -25,10 +25,26 @@ Available stripped fields:
     git_sha            Git commit SHA when the file was read (file:// obs only)
     parsed_metadata    Full parsed metadata dict (superset of metadata string)
 
+    python inspect_raw.py --audit-evidence [--map OLD=NEW]... [--search-root DIR]...
+        Read-only audit of observations whose file:// evidence is no longer a regular file (#2474).
+
 Honors ENGRAM_HOME environment variable (same pattern as server.py).
 Does NOT honor the #348 hardcoded-path bug — uses the env-var correctly.
 
-Reading the row (#2652, tools-7): the tool reads ONE row, through the shared owner-read helper
+The dead-evidence audit (#2474). It changes nothing: no node, no access refresh, no file, in the store or in
+a searched tree. "Dead" means the cited path is not a regular file now. Looked at, and nothing else: the cited
+path rewritten by each --map prefix; for the git pin, the repository holding the nearest directory of the
+cited path that still exists; the repositories and files under each --search-root (symlinks there are not
+followed or read). Each dead observation gets one class, ranked over all those places:
+  verifies_at_pin  the quote is in the blob at the stored git_sha, or in a file whose sha256 is the stored
+                   content_hash
+  candidate_only   the quote is in a file found through --map or --search-root, with no pin that verified.
+                   For a person to look at; never a basis for a repair
+  unrecoverable    the rest, with a reason
+Output is one JSON object: population counts, the roots and maps used, one row per dead observation.
+Exit 0 when the audit ran, whatever it found; 2 usage; 3 the store could not be read (stdout empty).
+
+Reading the store (#2652, tools-7): apart from the audit, the tool reads ONE row, through the shared owner-read helper
 (tools/_owner_read.py). Behind engramd.inspect_raw_reads_via_owner (default OFF) the read goes to the
 engramd owner; with the flag OFF the store is opened mode=ro. Neither path holds a write-capable handle.
 With the flag ON and the owner down, refusing or answering malformed, the tool exits 3 with an empty
@@ -46,9 +62,14 @@ Examples:
 """
 
 import argparse
+import contextlib
+import hashlib
 import json
 import os
+import re
 import sqlite3
+import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -96,6 +117,19 @@ ALL_STRIPPED_FIELDS = _TABLE_STRIPPED_COLS | _METADATA_STRIPPED_KEYS | _SYNTHETI
 # _ROW_COLUMNS: the owner's read connection has no row_factory, so sqlite3.Row names are never available.
 _ROW_COLUMNS = ("id", "type", "embedding", "confidence_history", "metadata")
 _ROW_SQL = "SELECT id, type, embedding, confidence_history, metadata FROM nodes WHERE id = ?"
+
+# The audit's one statement (#2474), registered the same way under tools/inspect_raw.py:read_audit_rows. Every
+# observation is a row (the population), and the url, quote and metadata travel only for file:// evidence, so
+# the answer stays small under the owner's response cap.
+_AUDIT_COLUMNS = ("id", "status", "is_current", "source_url", "quoted_text", "metadata")
+_AUDIT_SQL = (
+    "SELECT o.id, o.status, o.is_current, "
+    "CASE WHEN substr(e.source_url, 1, 7) = 'file://' THEN e.source_url END, "
+    "CASE WHEN substr(e.source_url, 1, 7) = 'file://' THEN o.quoted_text END, "
+    "CASE WHEN substr(e.source_url, 1, 7) = 'file://' THEN o.metadata END "
+    "FROM nodes o LEFT JOIN nodes e ON e.id = o.evidence_id AND e.type = 'evidence' "
+    "WHERE substr(o.type, 1, 12) = 'observation_' ORDER BY o.id"
+)
 
 OWNER_FLAG_KEY = "inspect_raw_reads_via_owner"
 OWNER_READ_FAILED_EXIT = 3  # 1 means "node not found" and stays that; argparse uses 2
@@ -145,6 +179,27 @@ def _checked_row(rows, node_id: str) -> "dict | None":
     return cells
 
 
+def _checked_audit_rows(rows) -> list:
+    """The audit's rows as dicts. A shape that does not fit raises ValueError, as _checked_row does."""
+    if not isinstance(rows, (list, tuple)):
+        raise ValueError("the answer is not a list of rows")
+    out, seen = [], set()
+    for row in rows:
+        if isinstance(row, (str, bytes)) or not isinstance(row, (list, tuple)) or len(row) != len(_AUDIT_COLUMNS):
+            raise ValueError(f"a row is not {len(_AUDIT_COLUMNS)} cells")
+        cells = dict(zip(_AUDIT_COLUMNS, row))
+        if not isinstance(cells["id"], str) or cells["id"] in seen:
+            raise ValueError("a row's id is not a string, or is repeated")
+        seen.add(cells["id"])
+        if cells["is_current"] is not None and not isinstance(cells["is_current"], int):
+            raise ValueError("a row's is_current is neither an integer nor NULL")
+        for name in ("status", "source_url", "quoted_text", "metadata"):
+            if not _is_str_or_none(cells[name]):
+                raise ValueError(f"a row's {name} is neither text nor NULL")
+        out.append(cells)
+    return out
+
+
 def read_row(db_path, node_id: str, use_owner: "bool | None" = None) -> "dict | None":
     """The raw row of `node_id` in the store at `db_path`, read through the shared owner-read helper only.
 
@@ -155,6 +210,37 @@ def read_row(db_path, node_id: str, use_owner: "bool | None" = None) -> "dict | 
 
     `use_owner`: None (default) reads the flag here, once; a caller that has already decided passes that
     decision (computed by `owner_read.flag_applies`, never any other way)."""
+    with _reader(db_path, use_owner) as (conn, via_owner):
+        rows = conn.execute(_ROW_SQL, (node_id,)).fetchall()
+    return _checked(lambda answer: _checked_row(answer, node_id), rows, via_owner)
+
+
+def read_audit_rows(db_path, use_owner: "bool | None" = None) -> list:
+    """Every observation as a dict keyed by _AUDIT_COLUMNS, read the way read_row reads (same flag, same
+    errors). The url, quote and metadata are NULL unless the evidence row's url is file://."""
+    with _reader(db_path, use_owner) as (conn, via_owner):
+        rows = conn.execute(_AUDIT_SQL).fetchall()
+    return _checked(_checked_audit_rows, rows, via_owner)
+
+
+def _checked(check, rows, use_owner: bool):
+    """`check(rows)`, its ValueError turned into the typed error (both statements)."""
+    try:
+        return check(rows)
+    except ValueError as exc:
+        spec = _owner_spec()
+        via = "the engramd owner answered" if use_owner else "the store answered"
+        remedy = (f"retry once the owner is healthy, or set engramd.{spec.flag_key} to false to read "
+                  "the store directly" if use_owner else "check the store")
+        raise InspectRawOwnerReadError(
+            f"{via} a row that does not match the node schema ({exc}); {remedy}. {spec.never_empty}"
+        ) from exc
+
+
+@contextlib.contextmanager
+def _reader(db_path, use_owner: "bool | None"):
+    """Yields (read connection, use_owner). Each caller sends its own statement by name, so the read-template
+    scanner sees which one it is."""
     db_path = Path(db_path)
     spec = _owner_spec()
     if use_owner is None:
@@ -192,33 +278,34 @@ def read_row(db_path, node_id: str, use_owner: "bool | None" = None) -> "dict | 
         raise _unreadable(exc) from exc
     try:
         try:
-            rows = conn.execute(_ROW_SQL, (node_id,)).fetchall()
+            yield conn, use_owner
         except sqlite3.Error as exc:
             if use_owner:
                 raise
             raise _unreadable(exc) from exc
-        try:
-            return _checked_row(rows, node_id)
-        except ValueError as exc:
-            via = "the engramd owner answered" if use_owner else "the store answered"
-            remedy = (f"retry once the owner is healthy, or set engramd.{spec.flag_key} to false to read "
-                      "the store directly" if use_owner else "check the store")
-            raise InspectRawOwnerReadError(
-                f"{via} a row that does not match the node schema ({exc}); {remedy}. {spec.never_empty}"
-            ) from exc
     finally:
         conn.close()
+
+
+def _refuse_relative_home() -> None:
+    try:
+        owner_read.engram_home()  # a RELATIVE ENGRAM_HOME is refused here (alpha #3863), the one resolution for tools
+    except ValueError as exc:
+        print(f"ERROR: {' '.join(str(exc).split())}", file=sys.stderr)
+        sys.exit(BAD_HOME_EXIT)
+
+
+def _exit_read_failed(exc: Exception) -> None:
+    # Empty stdout, one stderr line (the helper's own message, verbatim), a code of its own: never 1.
+    print(f"ERROR: {type(exc).__name__}: {' '.join(str(exc).split())}", file=sys.stderr)
+    sys.exit(OWNER_READ_FAILED_EXIT)
 
 
 def _get_row(node_id: str) -> dict | None:
     # Two usage refusals, each by its own narrow check BEFORE the read, so no handler around the read has to
     # guess which of its ValueErrors it is looking at (a handler as wide as ValueError once reported a node id
     # sqlite could not encode as a relative home).
-    try:
-        owner_read.engram_home()  # a RELATIVE ENGRAM_HOME is refused here (alpha #3863), the one resolution for tools
-    except ValueError as exc:
-        print(f"ERROR: {' '.join(str(exc).split())}", file=sys.stderr)
-        sys.exit(BAD_HOME_EXIT)
+    _refuse_relative_home()
     try:
         node_id.encode("utf-8")  # a lone surrogate (a stray non-UTF-8 argv byte) cannot name a node: ids are UTF-8 text
     except UnicodeEncodeError:
@@ -231,9 +318,7 @@ def _get_row(node_id: str) -> dict | None:
         print(f"  Set ENGRAM_HOME to point at your engram data directory.", file=sys.stderr)
         sys.exit(1)
     except InspectRawOwnerReadError as exc:
-        # Empty stdout, one stderr line (the helper's own message, verbatim), a code of its own: never 1.
-        print(f"ERROR: {type(exc).__name__}: {' '.join(str(exc).split())}", file=sys.stderr)
-        sys.exit(OWNER_READ_FAILED_EXIT)
+        _exit_read_failed(exc)
 
 
 def _get_field_value(row: dict, field: str):
@@ -309,13 +394,333 @@ def _list_available(node_id: str, row: dict) -> None:
     print(f"Access a specific field: python inspect_raw.py {node_id} --field <name>")
 
 
+# ---- the dead-evidence audit (#2474) ------------------------------------------------------------
+
+_VERIFIES, _CANDIDATE, _UNRECOVERABLE = "verifies_at_pin", "candidate_only", "unrecoverable"
+_R_BLOB = "quote found in the blob at the stored git_sha"
+_R_HASH = "a file matching the stored content_hash holds the quote"
+_R_NOPIN = "quote found in a file at a new path; no pin is stored"
+_R_PINFAIL = "the pin did not verify; quote found only in today's file"
+_R_NOFILE = "no file found"
+_R_ABSENT = "quote absent"
+_R_NOREV = "pinned revision not found in the repositories searched"
+_R_NOQUOTE = "no quote stored"
+_R_RELATIVE = "relative path"
+
+_HEX_SHA = re.compile(r"[0-9a-fA-F]{4,64}")
+
+
+def _is_regular_file(path: str) -> bool:
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def _git(directory: str, *args: str) -> "bytes | None":
+    """stdout of one read-only git command (rev-parse, cat-file) run in `directory`, or None if it failed.
+    No lazy fetch and no transport (a partial clone must not write into a searched repository), no replace
+    refs (they would swap the content at the pin), and no inherited GIT_DIR and friends."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_OPTIONAL_LOCKS="0",
+               GIT_ALLOW_PROTOCOL="none", GIT_TERMINAL_PROMPT="0")
+    try:
+        done = subprocess.run(["git", "-C", directory, *args], capture_output=True, env=env, timeout=60)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def _repo_of(directory: str) -> "tuple[str, str] | None":
+    """(git dir, directory to run git in) for the repository holding `directory`, or None."""
+    git_dir = _git(directory, "rev-parse", "--absolute-git-dir")
+    if git_dir is None:
+        return None
+    top = _git(directory, "rev-parse", "--show-toplevel")  # fails in a bare repository
+    git_dir_s = os.fsdecode(git_dir).rstrip("\n")
+    return git_dir_s, (os.fsdecode(top).rstrip("\n") if top else git_dir_s)
+
+
+def _nearest_existing_dir(path: str) -> str:
+    directory = os.path.dirname(path)
+    while directory != os.path.dirname(directory):
+        try:
+            if os.path.isdir(directory):
+                break
+        except ValueError:
+            pass
+        directory = os.path.dirname(directory)
+    return directory
+
+
+def _parts(path: str) -> list:
+    return [p for p in path.split("/") if p not in ("", ".")]
+
+
+def _common_tail(a: list, b: list) -> int:
+    n = 0
+    while n < min(len(a), len(b)) and a[-1 - n] == b[-1 - n]:
+        n += 1
+    return n
+
+
+class _Root:
+    """One --search-root: the repositories at or below it and its regular files, listed once. Symlinks are
+    neither followed nor read, so nothing outside the root is reached through one."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.repos: list = []
+        self.files: list = []  # (scope directory, path): the scope is the nearest repository, else the root
+        self.unreadable = 0
+        self._hashes: "dict | None" = None
+        scopes = {path: path}
+
+        def _count(_exc):
+            self.unreadable += 1
+
+        for directory, dirs, names in os.walk(path, onerror=_count):
+            scope = scopes.get(directory) or scopes.get(os.path.dirname(directory), path)
+            bare = "HEAD" in names and "objects" in dirs and "refs" in dirs
+            if ".git" in dirs or ".git" in names or bare:
+                found = _repo_of(directory)
+                if found:
+                    self.repos.append(found)
+                    scope = directory
+            scopes[directory] = scope
+            dirs[:] = [] if bare else sorted(d for d in dirs if d != ".git")
+            if bare:
+                continue
+            for name in sorted(names):
+                full = os.path.join(directory, name)
+                try:
+                    if name != ".git" and stat.S_ISREG(os.lstat(full).st_mode):
+                        self.files.append((scope, full))
+                except OSError:
+                    self.unreadable += 1
+
+    def like(self, old_parts: list) -> list:
+        """The files that look like the cited one: in each scope, those sharing the longest tail of the cited
+        path (at least the file name). No fallback to a shorter tail when that file lacks the quote."""
+        best: dict = {}
+        for scope, full in self.files:
+            n = _common_tail(_parts(os.path.relpath(full, scope)), old_parts)
+            if not n:
+                continue
+            if n > best.get(scope, (0, []))[0]:
+                best[scope] = (n, [full])
+            elif n == best[scope][0]:
+                best[scope][1].append(full)
+        return sorted(f for _n, files in best.values() for f in files)
+
+    def with_hash(self, digest: str, hash_of) -> list:
+        if self._hashes is None:
+            self._hashes = {}
+            for _scope, full in self.files:
+                self._hashes.setdefault(hash_of(full), []).append(full)
+        return self._hashes.get(digest, [])
+
+
+class _Audit:
+    def __init__(self, maps: list, search_roots: list, match, normalise):
+        self.maps = maps
+        self.roots = [_Root(r) for r in search_roots]
+        self._match, self._normalise = match, normalise
+        self._repo_at: dict = {}
+        self._commits: dict = {}
+        self._hashes: dict = {}
+
+    def _bytes(self, path: str) -> "bytes | None":
+        if not _is_regular_file(path):
+            return None
+        try:
+            with open(path, "rb") as fh:
+                return fh.read()
+        except OSError:
+            return None
+
+    def _hash_of(self, path: str) -> "str | None":
+        if path not in self._hashes:
+            data = self._bytes(path)
+            self._hashes[path] = None if data is None else hashlib.sha256(data).hexdigest()
+        return self._hashes[path]
+
+    def _quote_in(self, data: "bytes | None", quote: str, filename: str) -> "str | None":
+        if data is None:
+            return None
+        # The write path reads with Path.read_text: utf-8 with replacement and universal newlines.
+        text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        return self._match(quote, text, filename)
+
+    def _repo_near(self, path: str) -> "tuple[str, str] | None":
+        directory = _nearest_existing_dir(path)
+        if directory not in self._repo_at:
+            self._repo_at[directory] = _repo_of(directory)
+        return self._repo_at[directory]
+
+    def _commit(self, repo: str, sha: str) -> "str | None":
+        """The full id of the commit `sha` names in `repo`. A ref that merely spells like it is not the pin."""
+        if (repo, sha) not in self._commits:
+            out = _git(repo, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}")
+            oid = out.decode("ascii", "replace").strip() if out else ""
+            self._commits[(repo, sha)] = oid if oid.startswith(sha.lower()) else None
+        return self._commits[(repo, sha)]
+
+    def _longest_at(self, repo: str, oid: str, paths: list) -> list:
+        """The longest suffix (or suffixes of equal length) of any of `paths` that is a blob at the commit."""
+        all_parts = [_parts(p) for p in paths]
+        for length in range(max(len(p) for p in all_parts), 0, -1):
+            found = []
+            for parts in all_parts:
+                if len(parts) < length or ".." in parts[-length:]:
+                    continue
+                rel = "/".join(parts[-length:])
+                kind = _git(repo, "cat-file", "-t", f"{oid}:{rel}")
+                if rel not in found and kind is not None and kind.strip() == b"blob":
+                    found.append(rel)
+            if found:
+                return found
+        return []
+
+    def classify(self, old: str, quote: "str | None", git_sha: str, content_hash: str) -> dict:
+        row = {"class": _UNRECOVERABLE, "reason": None, "found_path": None, "found_repo": None,
+               "git_sha": None, "content_hash": None, "match": None}
+
+        def done(cls, reason, **extra):
+            row.update({"class": cls, "reason": reason}, **extra)
+            return row
+
+        if not os.path.isabs(old):
+            return done(_UNRECOVERABLE, _R_RELATIVE)
+        if quote is None or not self._normalise(quote):
+            return done(_UNRECOVERABLE, _R_NOQUOTE)
+
+        sha = git_sha if _HEX_SHA.fullmatch(git_sha) else ""
+        digest = content_hash.lower()
+        mapped = []
+        for src, dst in self.maps:
+            prefix = src.rstrip("/")
+            if old == src or old.startswith(prefix + "/"):
+                mapped.append(os.path.abspath(dst.rstrip("/") + old[len(prefix):]))
+        old_parts = _parts(old)
+        seen_repos: set = set()
+        state = {"commit": False, "read": False}
+
+        def blob_hit(found) -> bool:
+            if not sha or found is None or found[0] in seen_repos:
+                return False
+            seen_repos.add(found[0])
+            repo = found[1]
+            oid = self._commit(repo, sha)
+            if oid is None:
+                return False
+            state["commit"] = True
+            for rel in self._longest_at(repo, oid, [old, *mapped]):
+                data = _git(repo, "cat-file", "blob", f"{oid}:{rel}")
+                state["read"] = state["read"] or data is not None
+                how = self._quote_in(data, quote, rel)
+                if how:
+                    done(_VERIFIES, _R_BLOB, found_repo=repo, found_path=rel, git_sha=git_sha, match=how)
+                    return True
+            return False
+
+        def hash_hit(path: str) -> bool:
+            if not digest or self._hash_of(path) != digest:
+                return False
+            how = self._quote_in(self._bytes(path), quote, path)
+            state["read"] = True
+            if how:
+                done(_VERIFIES, _R_HASH, found_path=path, content_hash=content_hash, match=how)
+            return bool(how)
+
+        # Every place is searched for a pin hit before anything settles on candidate_only.
+        for path in mapped:
+            if blob_hit(self._repo_near(path)) or hash_hit(path):
+                return row
+        if blob_hit(self._repo_near(old)):
+            return row
+        for root in self.roots:
+            if any(blob_hit(repo) for repo in root.repos):
+                return row
+            if digest and any(hash_hit(path) for path in root.with_hash(digest, self._hash_of)):
+                return row
+
+        candidates = list(mapped)
+        for root in self.roots:
+            candidates.extend(root.like(old_parts))
+        for path in candidates:
+            data = self._bytes(path)
+            if data is None:
+                continue
+            state["read"] = True
+            how = self._quote_in(data, quote, path)
+            if how:
+                return done(_CANDIDATE, _R_PINFAIL if (git_sha or content_hash) else _R_NOPIN,
+                            found_path=path, match=how)
+        if sha and not state["commit"]:
+            return done(_UNRECOVERABLE, _R_NOREV)
+        return done(_UNRECOVERABLE, _R_ABSENT if state["read"] else _R_NOFILE)
+
+
+def audit_evidence(rows: list, maps: list, search_roots: list) -> dict:
+    """The audit's report over `rows` (read_audit_rows). Reads files and git objects; writes nothing."""
+    observation = owner_read.import_runtime("engram_observation")
+    metadata_dict = owner_read.import_runtime("engram_core")._metadata_dict
+    audit = _Audit(maps, search_roots, observation._match_quote_in_content, observation._normalize_for_equivalence)
+    counts = {_VERIFIES: 0, _CANDIDATE: 0, _UNRECOVERABLE: 0}
+    with_file, dead = 0, []
+    for node in rows:
+        url = node["source_url"]
+        if url is None:
+            continue
+        with_file += 1
+        old = url[len("file://"):]
+        if os.path.isabs(old) and _is_regular_file(old):
+            continue
+        meta = metadata_dict(node["metadata"])
+        git_sha, content_hash = (v if isinstance(v, str) else "" for v in (meta.get("git_sha"),
+                                                                           meta.get("content_hash")))
+        result = audit.classify(old, node["quoted_text"], git_sha, content_hash)
+        counts[result["class"]] += 1
+        dead.append({"id": node["id"], "status": node["status"], "is_current": node["is_current"],
+                     "class": result.pop("class"), "reason": result.pop("reason"), "old_path": old, **result})
+    note = None
+    if not maps and not search_roots:
+        note = ("no --search-root or --map was given: a relocated repository or file reads as unrecoverable, "
+                "which does not mean the source is lost")
+    return {
+        "population": {"observations": len(rows), "with_file_evidence": with_file, "dead": len(dead), **counts},
+        "search_roots": list(search_roots),
+        "maps": [{"old": o, "new": n} for o, n in maps],
+        "note": note,
+        "unreadable_paths": sum(r.unreadable for r in audit.roots),
+        "rows": dead,
+    }
+
+
+def _run_audit(maps: list, search_roots: list) -> None:
+    _refuse_relative_home()
+    try:
+        rows = read_audit_rows(DB_PATH)
+    except (FileNotFoundError, InspectRawOwnerReadError) as exc:
+        _exit_read_failed(exc)  # a missing store is "could not be read" here: the audit has no "not found"
+    print(json.dumps(audit_evidence(rows, maps, search_roots), indent=2))
+
+
+def _map_arg(value: str) -> tuple:
+    old, sep, new = value.partition("=")
+    if not sep or not old or not new:
+        raise argparse.ArgumentTypeError(f"expected OLD=NEW, got {value!r}")
+    return old, new
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Raw access to ENGRAM fields stripped from agent-facing MCP returns.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
-    parser.add_argument("node_id", help="Node ID to inspect (e.g. ob_NNNN, dv_NNNN)")
+    parser.add_argument("node_id", nargs="?", help="Node ID to inspect (e.g. ob_NNNN, dv_NNNN)")
     parser.add_argument(
         "--field", "-f",
         choices=sorted(ALL_STRIPPED_FIELDS),
@@ -328,7 +733,26 @@ def main() -> None:
         dest="as_json",
         help="Output as JSON (useful for piping). Default: human-readable.",
     )
+    parser.add_argument("--audit-evidence", action="store_true",
+                        help="Read-only audit of observations whose file:// evidence is gone (JSON output).")
+    parser.add_argument("--map", action="append", default=[], type=_map_arg, metavar="OLD=NEW",
+                        help="With --audit-evidence: also look for a cited path with prefix OLD under NEW.")
+    parser.add_argument("--search-root", action="append", default=[], metavar="DIR",
+                        help="With --audit-evidence: also search the repositories and files under DIR.")
     args = parser.parse_args()
+
+    if args.audit_evidence:
+        if args.node_id is not None or args.field is not None:
+            parser.error("--audit-evidence takes no node_id and no --field")
+        for root in args.search_root:
+            if not os.path.isdir(root):
+                parser.error(f"--search-root is not a directory: {root}")
+        _run_audit(args.map, [os.path.abspath(r) for r in args.search_root])
+        return
+    if args.map or args.search_root:
+        parser.error("--map and --search-root need --audit-evidence")
+    if args.node_id is None:
+        parser.error("the following arguments are required: node_id")
 
     row = _get_row(args.node_id)
     if row is None:

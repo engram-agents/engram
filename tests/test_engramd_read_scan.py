@@ -508,7 +508,9 @@ _LINE_KEY = _re.compile(r":\d+$")
 # id population, 23ce2be5...) and :read_axiom_count (first-session's seed-empty count, 5ee7819d...).
 # #4616: the model-switch read's keyset-paged whole-graph read, tools/model_switch_read.py:fetch_nodes (73de74c4...).
 # #5473: the recall-summaries tool's node read, server.py:_summaries_node_rows (6501ba38...).
+# #2474: the dead-evidence audit's read, tools/inspect_raw.py:read_audit_rows (26346124...).
 _FROZEN_TEMPLATE_KEYS = frozenset({
+    "26346124bed20d2d72b78c19dff76e287bab83524e08ecffd936b21c24c72f65",
     "6501ba386be546ebe2fbe7ad82a73cc378c811db286c73b2aba166a400a947a8",
     "73de74c4aad9014d7752a64207a73e615cfc75f43c27b2e211be956f8a575503",
     "25c988d6449b53650b086cf16e62444881dde4258eefc476a78f1b701e23f857",

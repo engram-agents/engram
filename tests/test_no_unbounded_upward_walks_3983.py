@@ -79,6 +79,8 @@ PY_ALLOW = {
         "B: source-checkout finder (<ancestor>/src/engram), reached only after the plugin root and home",
     "hooks/claude/engram-lesson-tripwire-hook.py:_resolve_runtime_dir":
         "B: source-checkout finder (<ancestor>/src/engram), reached only after the plugin root and home",
+    "tools/inspect_raw.py:_nearest_existing_dir":
+        "C: nearest EXISTING ancestor of a dead cited path (the evidence audit, #2474), not a runtime-file lookup",
     "tools/release-cutover.py:main":
         "B: finds the VCS root of the source checkout (5 steps)",
     "tools/run_matrix.py:<module>":

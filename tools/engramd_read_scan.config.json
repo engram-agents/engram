@@ -784,6 +784,7 @@
   "tools/study_queue.py:store_candidates",
   "tools/lesson-pattern-audit.py:read_lesson_rows",
   "tools/inspect_raw.py:read_row",
+  "tools/inspect_raw.py:read_audit_rows",
   "tools/store_read.py:read_ids",
   "tools/store_read.py:read_axiom_count",
   "tools/store_read.py:read_node_count",
