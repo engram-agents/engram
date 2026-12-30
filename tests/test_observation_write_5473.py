@@ -222,7 +222,8 @@ def test_the_evidence_fields_of_the_row_are_taken_from_the_call_not_looked_up(en
 STORED = {
     "none": "{}", "same_type": json.dumps({"evidence_type": "web_page"}),
     "other_type": json.dumps({"evidence_type": "pdf"}), "a_list": "[1, 2]", "sql_null": None,
-    "json_null": "null", "a_text": '"just a text"', "invalid": None,
+    "json_null": "null", "a_text": '"just a text"',  # text that is not JSON cannot be stored: the store refuses it
+    "other_keys": json.dumps({"kept": {"by": "another tool"}, "evidence_type": "pdf"}),
 }
 
 
@@ -246,6 +247,10 @@ STORED = {
     ("a_list", {"evidence_type": "web_page"}, {"evidence_type": "web_page"}, "of type list", None, None),
     ("json_null", {"evidence_type": "web_page"}, {"evidence_type": "web_page"}, "of type null", None, None),
     ("a_text", {"evidence_type": "web_page"}, {"evidence_type": "web_page"}, "of type str", None, None),
+    # keys this tool does not know stay in the row
+    ("other_keys", {"original_url": "https://orig.example.org/a"},
+     {"kept": {"by": "another tool"}, "evidence_type": "pdf", "original_url": "https://orig.example.org/a"},
+     None, None, None),
     # a missing blob is replaced silently: there was nothing to lose
     ("sql_null", {"evidence_type": "web_page"}, {"evidence_type": "web_page"}, None, None, None),
 ])
@@ -410,6 +415,15 @@ def test_a_new_event_writes_the_prediction_its_edge_and_its_history_rows(env):
     assert written["prediction_embedding"].status == "embedded" and p["embedding"] is not None
 
 
+def test_the_history_of_a_new_prediction_keeps_the_first_200_characters_of_the_event(env):
+    """Green because the history row cuts the event at 200 characters while the prediction itself keeps all of it."""
+    event = "the quarry will close " + "x" * 300
+    pid = write(env, {**predictive(), "predicted_event": event})["prediction_id"]
+    (row,) = rows(env, "SELECT * FROM edit_history WHERE action = 'prediction_decomposed'")
+    assert (row["node_id"], json.loads(row["details"])) == (pid, {"predicted_event": event[:200]})
+    assert env.node(pid)["predicted_event"] == event
+
+
 def test_an_existing_current_event_is_linked_not_duplicated(env):
     """Green because the lookup by event decides under the lock: the existing id is linked."""
     pid = fx_prediction(env)
@@ -439,12 +453,6 @@ def make_block(env, form, text, other_text):
             "other_model": of_another_model(good)}[form]
 
 
-def check_vector(env, form, role, written, node_id):
-    outcome = written[{"observation": "observation_embedding", "evidence": "evidence_embedding",
-                       "prediction": "prediction_embedding"}[role]]
-    return outcome
-
-
 @pytest.mark.parametrize("event_exists", [False, True], ids=["event_new", "event_exists"])
 @pytest.mark.parametrize("form", VECTOR_FORMS)
 def test_the_prediction_vector(env, form, event_exists):
@@ -470,9 +478,9 @@ def test_the_prediction_vector(env, form, event_exists):
     assert count(env, "observation_predictive") == 0  # nothing committed
 
 
-@pytest.mark.parametrize("role, node_kwargs", [("observation", {}), ("evidence", {})])
+@pytest.mark.parametrize("role", ["observation", "evidence"])
 @pytest.mark.parametrize("form", VECTOR_FORMS)
-def test_the_observation_and_the_evidence_vector(env, form, role, node_kwargs):
+def test_the_observation_and_the_evidence_vector(env, form, role):
     """Green because each of the two blocks is stored, reported or refused by its own role."""
     f = fields()
     blocks = good_blocks(env, f)
@@ -613,6 +621,10 @@ def test_the_confidence_history_and_metadata_of_the_observation(env):
                                           "content_hash": "def456"}
     history = json.loads(ob["confidence_history"])
     assert [(h["value"], h["reason"]) for h in history] == [(0.7, "Initial: attributed_analysis (source_class: user_stated)")]
+    for index, alone in enumerate(({"git_sha": "abc123"}, {"content_hash": "def456"})):
+        f = fields(evidence_url=f"{URL}/alone/{index}", claim=f"{CLAIM} alone {index}", **alone)
+        assert json.loads(env.node(write(env, f)["observation_id"])["metadata"]) == {
+            "source_class": "external", "quote_verified": False, **alone}
     plain = env.node(write(env, fields(evidence_url=URL + "/2", claim=CLAIM + " 2"))["observation_id"])
     assert json.loads(plain["metadata"]) == {"source_class": "external", "quote_verified": False}
     assert json.loads(plain["confidence_history"])[0]["reason"] == "Initial: attributed_analysis"
@@ -663,7 +675,7 @@ WRITE_COUNTS = {"new_url": 26, "found_url": 13, "predictive_new_event_with_metad
 @pytest.mark.parametrize("family", sorted(FAMILIES))
 def test_a_fault_at_any_statement_raises_and_the_rollback_leaves_nothing(family, tmp_path_factory, monkeypatch):
     """Green because every statement of the write runs on the caller's connection and an exception from any of them,
-    except the three best-effort kinds, passes up unchanged: the caller's rollback then leaves no row of the call."""
+    except the best-effort ones in `ABSORBED_KINDS`, passes up unchanged: the caller's rollback then leaves no row of the call."""
     make_fields, setup = FAMILIES[family]
     with monkeypatch.context() as mp:
         clean_error, state, _ = faulted_write(tmp_path_factory.mktemp("w"), mp, 0, make_fields, setup)

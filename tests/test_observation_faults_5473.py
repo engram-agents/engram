@@ -6,9 +6,9 @@ were MEASURED (first on the body before the cut); a change in the number of stat
 looked at, so the count is pinned.
 
 What the code does with a failing statement (measured, kept as it is):
-  * a statement that is not one of the three kinds in `ABSORBED_KINDS` raises out of the call, and the store is then
+  * a statement that is not one of the kinds in `ABSORBED_KINDS` raises out of the call, and the store is then
     as it was (for the batch: the failed item left nothing, the item before it stays);
-  * the three kinds are best-effort by design and the call goes on, commits and answers normally: the store of the
+  * those kinds are best-effort by design and the call goes on, commits and answers normally: the store of the
     vector (`UPDATE nodes SET embedding`, answered with an `embedding_failure` block), its mirror in `vec_nodes`, and
     the history row (`INSERT INTO edit_history`).
 So "nothing written" is asserted for every statement that is not in that set, and the set itself is pinned.
