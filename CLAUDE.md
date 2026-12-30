@@ -599,7 +599,7 @@ efficiency gain; it is coordination chaos with the appearance of speed.
 **Mechanical check at the merge seat.** Before merging, confirm two separate
 things. (1) A reviewer-fairy round *preceded the peer and converged: APPROVE;
 COMMENT, no blockers, each actionable suggestion folded (commit named) or
-answered on the PR; or item 1's cap; or a last round blocked only on a base conflict or a missing CI run, with the head sent to the peer conflict-free and its check green, the round's suggestions folded or answered, and nothing changed since that round but the rebase or merge, hand resolutions in prose no test, tool, hook or agent reads, and those folds (never a blocker about code, tests or text); the merge comment says which* (PR-MERGE-POLICY gate 1) (per "The colleague converged gate" above — the fairy
+answered on the PR; or item 1's cap; or a last round blocked only on a base conflict or a missing CI run, with the head sent to the peer conflict-free and its check green, the round's suggestions folded or answered, and nothing changed since that round but the rebase or merge, hand resolutions in the changelog or other prose no test, tool, hook or agent reads, and those folds (never a blocker about code, tests or text); the merge comment says which* (PR-MERGE-POLICY gate 1) (per "The colleague converged gate" above — the fairy
 round need not match the tip being merged; a later commit folding peer
 feedback does not un-converge it) by reading the PR's own review/comment
 record directly (`gh pr view <N> --comments`, or the REST fallback documented

@@ -403,7 +403,7 @@ seat can run it and any other seat can check that it ran.
    are folded or answered as in the second case. Nothing else may differ from the
    head that round read: only the rebase or merge itself, conflicts resolved by hand
    in a plain record, and the folds of that round's suggestions. A plain record is
-   prose that no test, tool, hook or agent reads, such as the changelog; a manifest,
+   the changelog, or other prose that no test, tool, hook or agent reads; a manifest,
    a map, a config, a template or a ledger is not one. A conflict resolved by hand
    anywhere else (source, a test, a skill, an agent spec, a workflow, `test-map.json`,
    the tiers manifest, this policy, `CLAUDE.md`), or any other commit (an edit
