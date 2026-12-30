@@ -188,6 +188,10 @@ class TestSearchNodesWords(unittest.TestCase):
     def test_a_very_long_query_is_answered(self):
         self.assertEqual(self._ids("merge " * 3000), ["ob_one", "ob_newest", "ob_phrase", "ob_apart"])
 
+    def test_many_different_words_are_answered(self):
+        """One SQL clause per word would fail from about 1,000 different words on."""
+        self.assertEqual(self._ids("merge " + " ".join(f"w{i}" for i in range(1100))), [])
+
 
 class TestSearchEndpointHTTP(unittest.TestCase):
     """Verify /api/search HTTP route returns 200 + valid JSON with expected shape."""
