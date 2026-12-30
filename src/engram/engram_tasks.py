@@ -41,6 +41,10 @@ TASK_IMPORTANCE = {
 # J-local helpers
 # ---------------------------------------------------------------------------
 
+#: The fields of the context fingerprint, in the order a reply holds them.
+_FINGERPRINT_KEYS = ("ctx_claude_md_sha", "ctx_skill_md_sha", "ctx_turn", "ctx_session_id",
+                     "ctx_had_prior_summary")
+
 def _capture_feeling_context() -> dict:
     """Capture the operating-context fingerprint for a new feeling report.
 
@@ -593,6 +597,7 @@ def _report_feeling_impl(
     categorical_tag: str = "",
     intensity_hint: float = -1.0,
     context_ids: str = "",
+    server_facts: Optional[dict] = None,
 ) -> str:
     """Internal implementation — see engram_report_feeling MCP tool for the
     public payload schema. Kept callable with named kwargs for in-server
@@ -670,6 +675,13 @@ def _report_feeling_impl(
         context_ids: Optional comma-separated node IDs the report cites
             (e.g. an observation or exchange that precipitated it).
             Creates 'about' edges (cites is observation->evidence only).
+        server_facts: the nudge source and the context fingerprint as the
+            MCP server read them: `nudge_source` and the five `ctx_*` keys.
+            None: they are read here, in this process. Given: this function
+            reads no environment, no git and no marker for them. Inside an
+            owner write None is an error, so the owner's own environment is
+            never stored. The owner checks type, length and vocabulary of the
+            block, NOT truth: nothing security-relevant may gate on it.
 
     Returns:
         JSON with the new feeling node ID, formatted claim, captured
@@ -724,12 +736,18 @@ def _report_feeling_impl(
     state_clean = reported_state.strip()
     formatted_claim = f"I reported feeling: {state_clean}"
 
-    # Mechanical nudge_source determination — read-and-clear the marker.
-    # Done BEFORE any DB writes so a corrupt marker can't half-create a node.
-    nudge_source = core._read_and_clear_feeling_nudge() or "voluntary"
+    if server_facts is None:
+        if core.in_owner_write():
+            raise RuntimeError("engram_report_feeling: an owner write needs the server's facts")
+        # Mechanical nudge_source determination — read-and-clear the marker.
+        # Done BEFORE any DB writes so a corrupt marker can't half-create a node.
+        nudge_source = core._read_and_clear_feeling_nudge() or "voluntary"
 
-    # Context fingerprint — best-effort, never raises.
-    fingerprint = _capture_feeling_context()
+        # Context fingerprint — best-effort, never raises.
+        fingerprint = _capture_feeling_context()
+    else:
+        nudge_source = server_facts["nudge_source"]
+        fingerprint = {key: server_facts[key] for key in _FINGERPRINT_KEYS}
 
     conn = core._get_db()
     try:
