@@ -401,6 +401,34 @@ def test_c9_login_backs_off_and_success_resets_the_delay(seat):
     assert seat.events("header") == calls + 1, "the delay did not restart at 5s"
 
 
+def test_c18_a_token_that_is_always_rejected_does_not_log_in_every_cycle(seat):
+    clock = [1000.0]
+    wake = seat.load()
+    seat.mp.setattr(wake, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    seat.world.reject_tokens = "all"
+    seat.cycle()
+    logins, sent = seat.events("login"), len(seat.world.requests)
+    assert (logins, sent) == (2, 2)
+    for delay in (5, 15, 45):  # a login that works does not reset the delay
+        clock[0] += delay - 0.5
+        status = seat.cycle()
+        assert (seat.events("login"), len(seat.world.requests)) == (logins, sent)
+        assert "TokenRejected" in status["detail"]
+        clock[0] += 0.5
+        seat.cycle()
+        assert seat.events("login") == logins + 1
+        logins, sent = seat.events("login"), len(seat.world.requests)
+    seat.world.reject_tokens = set()
+    clock[0] += 120
+    assert seat.cycle()["mode"] == "idle"
+    seat.world.reject_tokens = "all"  # an accepted request reset it: 5 s again
+    seat.cycle()
+    logins = seat.events("login")
+    clock[0] += 5
+    seat.cycle()
+    assert seat.events("login") == logins + 1
+
+
 def test_c9_auth_failure_in_the_sweep_ends_the_poll(seat):
     seat.world.status["agent"] = 404
     seat.seed_state({place: 1 for place in PLACES})
@@ -535,6 +563,22 @@ def test_c12_first_seed_goes_past_a_refused_place(seat):
     assert seat.state()["cursors"]["place_b"] == 9
     assert len(seat.log_lines("place_b")) == 2
     assert len(seat.log_lines("place_b reads again")) == 1
+
+
+def test_c19_a_first_seed_with_every_place_refused_is_not_a_seed(seat):
+    seat.world.status.update(agent=404, **{place: 403 for place in PLACES})
+    seat.cycle()
+    assert not seat.state()["seeded"]
+    assert seat.state()["cursors"] == {}
+    assert not seat.log_lines("armed for")
+    # The agent-wide stream comes up: it is seeded forward, so the next read has a lower bound.
+    seat.world.status["agent"] = 200
+    seat.cycle()
+    seat.cycle()
+    assert seat.state()["seeded"] is True
+    assert [p.get("since") for path, _, p in seat.world.requests
+            if path == "/umwelt/crossings_for_agent"][-1] == 9
+    assert len(seat.log_lines("seeded 1 agent-wide stream")) == 1
 
 
 def test_c12_a_changed_status_is_logged_again(seat):

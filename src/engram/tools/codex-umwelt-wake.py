@@ -1052,8 +1052,7 @@ def _auth_headers(client_auth: Any, key: tuple[str, str], session: Any) -> dict[
     except Exception as exc:
         reason = getattr(getattr(exc, "reason", None), "name", None)
         raise _auth_failed(key, reason or type(exc).__name__) from None
-    _AUTH_BACKOFF.pop(key, None)
-    return headers
+    return headers  # the delay is reset by an accepted request, not by a login alone
 
 
 class WorldClient:
@@ -1115,11 +1114,17 @@ class WorldClient:
                     opened = urllib.request.urlopen(req, timeout=10)
                 with opened as response:
                     data = json.load(response)
+                _AUTH_BACKOFF.pop(key, None)
                 break
             except urllib.error.HTTPError as exc:
-                if exc.code == 401 and attempt == 0 and auth:
+                if exc.code != 401 or not auth:
+                    _AUTH_BACKOFF.pop(key, None)
+                    raise
+                if attempt == 0:
                     session.invalidate()
                     continue
+                # A fresh token was rejected too: without a delay every cycle would log in again.
+                _auth_failed(key, "TokenRejected")
                 raise
         if not isinstance(data, dict):
             raise RuntimeError(f"unexpected Umwelt payload shape from {path}")
@@ -1249,6 +1254,10 @@ def poll_umwelt_places(world: WorldClient, state: dict[str, Any], logger: Logger
                 continue
             cursors[place_id] = resp.get("to_position")
             seeded += 1
+        if places and not seeded:
+            # No place gave a position: seed again next cycle. Marked as seeded without any
+            # cursor, a later agent-wide read would start at the origin and replay old crossings.
+            return "refused"
         state["seeded"] = True
         state["umwelt_coverage"] = "per-place-fallback"
         logger.log(f"armed for {world.context.self_name}: seeded {seeded} places")
