@@ -471,6 +471,10 @@ def _unknown_protocol_shape(env, o, mp):
     _answers(env, mp, lambda rid: env.ec.Ok(result={"banner": False}, request_id=rid))
 
 
+def _unknown_no_verdict_key(env, o, mp):
+    _answers(env, mp, lambda rid: env.ec.Ok(result={"reply": '{"error": "cell"}', "banner": False}, request_id=rid))
+
+
 def _unknown_type(env, o, mp):
     _answers(env, mp, lambda rid: object())
 
@@ -500,6 +504,7 @@ def _unknown_resend_refused_by_body(env, o, mp):
 NOT_PUT_BACK = [("internal_error", _unknown_internal), ("readback_mismatch", _written_unverified_reason),
                 ("reply_unbuildable", _written_unbuildable), ("committed_internal", _written_internal),
                 ("verdict_indeterminate", _written_indeterminate), ("ok_without_a_reply", _unknown_protocol_shape),
+                ("ok_without_a_verdict_key", _unknown_no_verdict_key),
                 ("unknown_answer_type", _unknown_type), ("client_raised", _unknown_raised),
                 ("both_answers_lost", _unknown_both_lost), ("resend_refused", _unknown_resend_refused),
                 ("resend_refused_by_body", _unknown_resend_refused_by_body)]

@@ -2137,9 +2137,10 @@ def _feeling_server_facts(payload_json: str, taken: dict) -> tuple:
     return {}, take
 
 
-def _tool_write_outcome(answer, resent: bool) -> str:
+def _tool_write_fact(answer, resent: bool) -> str:
     """"written", "not_written" or "unknown" for the answer to a tool write, from the client's result objects, never
-    from a reply's text. After a resend nothing is definitely "not written": the first send may have committed."""
+    from a reply's text: the one base fact under the outcome words below and under the feeling marker's put-back. After
+    a resend nothing is definitely "not written": the first send may have committed."""
     import engramd_client as ec
 
     if isinstance(answer, ec.Ok):
@@ -2231,11 +2232,18 @@ def _done(outcome, word, text, reason=None):
     return text
 
 
-def _place_ok(result) -> tuple:
-    """(word, reason) of an ok answer: `written` only for an ack that has a reply and says `durable`; a committed write
-    that was not read back, or whose ack has no usable reply, is `unverified`."""
+def _place_ok(answer, resent: bool) -> tuple:
+    """(word, reason) of an ok answer: `written` only for an ack that has a reply and says `durable`; `refused` for the
+    body's own refusal, which the owner answers with a null verdict (nothing was written), and `unknown` for the same
+    answer to a resend (the first send may have committed); a committed write that was not read back, or an ack that
+    the owner does not build (no usable reply, no verdict key), is `unverified`."""
+    if _tool_write_fact(answer, resent) == "not_written":
+        return "refused", None
+    result = answer.result
     if not isinstance(result, dict) or not isinstance(result.get("reply"), str):
         return "unverified", None
+    if "verdict" in result and result["verdict"] is None:  # not "not_written" above, so the call went out twice
+        return "unknown", None
     return ("written" if result.get("verdict") == "durable" else "unverified"), None
 
 
@@ -2248,17 +2256,15 @@ def _place_unavailable(answer, sent: bool, resent: bool) -> tuple:
 
 
 def _place_rejected(answer, sent: bool, resent: bool) -> tuple:
-    """(word, reason) of a `Rejected`. The owner's own `commit` says first whether anything was committed; then a
-    resend leaves it unknown; then the closed reasons of the summaries tool place it. A reason that cannot be placed is
-    `unknown` if something was sent and `unavailable` if not: never `written`."""
-    if answer.commit in ("committed", "committed_unverified"):
+    """(word, reason) of a `Rejected`: the base fact first, then the closed reasons of the summaries tool place what
+    was not written. A reason that cannot be placed is `unknown` if something was sent and `unavailable` if not:
+    never `written`."""
+    fact, reason = _tool_write_fact(answer, resent), answer.reason
+    if fact == "written":
         return "unverified", None
-    if answer.commit == "indeterminate" or resent:
-        return "unknown", None
-    reason = answer.reason
-    if reason in _recall_summaries_mod.NOT_SERVED_REASONS:
+    if fact == "not_written" and reason in _recall_summaries_mod.NOT_SERVED_REASONS:
         return "not_served", reason
-    if reason in _recall_summaries_mod.REFUSED_REASONS:
+    if fact == "not_written" and reason in _recall_summaries_mod.REFUSED_REASONS:
         return "refused", reason
     return ("unknown" if sent else "unavailable"), None
 
@@ -2344,12 +2350,12 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
             ["Do not retry in a loop: the client raised rather than reporting the owner down."],
             ["This is a client-side bug: report the Detail line."],
         ))
-    if taken.get("raw") is not None and _tool_write_outcome(answer, resent) == "not_written":
+    if taken.get("raw") is not None and _tool_write_fact(answer, resent) == "not_written":
         core._put_back_feeling_nudge(taken["raw"])
     if isinstance(answer, ec.Ok):
         if acks is not None:
             acks.append((answer.result, resent))
-        return _done(outcome, _place_ok(answer.result), _tool_write_reply(tool, payload_json, answer.result))
+        return _done(outcome, _place_ok(answer, resent), _tool_write_reply(tool, payload_json, answer.result))
     if isinstance(answer, ec.Unavailable):
         return _done(outcome, _place_unavailable(answer, sent, resent), _tool_write_unavailable(
             tool, answer.reason or "unavailable", answer.detail or "", answer.agent_steps, answer.human_steps,
