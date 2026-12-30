@@ -10,6 +10,11 @@ Three-layer union, deterministic, stateless (#4358):
     state — a stale selection DB would itself be a silent-green axis). Build
     a reverse map from source module → all test files that transitively import
     it. Changed module → selected test set.
+    A test also inherits what every module of its own tests directory that it
+    reaches imports (#5528): a helper `_x.py`, or another test file, followed
+    transitively (`_tests_dir_closure`).  A changed module of the tests
+    directory itself selects every test whose closure holds it.  Not a node:
+    `__init__.py` and `conftest.py`.
 
   Layer 2 — Convention map (packaging/test-map.json):
     Non-imported surfaces (hooks, skills, templates, shell scripts) are mapped
@@ -25,7 +30,10 @@ Three-layer union, deterministic, stateless (#4358):
     digit or `_`); (b') if that basename is not unique among `git ls-files`,
     the test file must also contain f's parent directory name as a whole word.
     It runs even when layer 1 or 2 resolved the file: a test that only reads a
-    file's text is invisible to both of them.
+    file's text is invisible to both of them.  A test inherits the name
+    references of every module in its closure (see layer 1).  Rules (a) and (b')
+    are applied to each file's own text, never to joined text: a name in one file
+    and the parent word in another do not meet.
 
   Layer 1 identity is (import root, stem): a changed .py maps to a module only
     when its directory is one of the module dirs (`_module_dirs`).
@@ -39,6 +47,11 @@ Three-layer union, deterministic, stateless (#4358):
   Forum universe: src/forum/tests/test_*.py is a separate universe (layers 1
     and 3 plus "a changed test selects itself"), reported separately and never
     put into the tests/ pytest command: it runs in the forum's own environment.
+    It follows helpers in src/forum/tests by the same function (#4891), with
+    the package name `forum.tests`.
+
+  Bound: a helper that only a conftest.py imports is not followed.  pytest loads
+    a conftest by itself, so no test file names the link.
 
   Exit codes: 0 ok / test result; 2 unknown ref or bad arguments; 3 a guard
     path named by the policy is absent from the tree; 4 the policy document or
@@ -74,6 +87,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import fnmatch
 import glob
 import json
@@ -518,8 +532,152 @@ def _package_root_stem(path: str, roots_rel: tuple[str, ...] = ("",)) -> str | N
     return None
 
 
-def _build_import_graph(
+def _tests_dir_nodes(repo_root: str, tests_dir: str = TESTS_DIR) -> dict[str, str]:
+    """Modules of a tests directory: stem -> repo-relative path.
+
+    Every ``*.py`` directly in the directory except ``__init__.py`` and
+    ``conftest.py``: the ``test_*.py`` files and the helpers (``_x.py``, any other
+    module) that tests import.
+    """
+    d = Path(repo_root) / tests_dir
+    if not d.is_dir():
+        return {}
+    return {
+        p.stem: str(p.relative_to(repo_root))
+        for p in sorted(d.glob("*.py"))
+        if p.name not in ("__init__.py", "conftest.py")
+    }
+
+
+def _tests_dir_package(tests_dir: str) -> str:
+    """The dotted package name tests use for *tests_dir*: ``tests`` for ``tests``,
+    ``forum.tests`` for ``src/forum/tests`` (a leading ``src/`` is not a package)."""
+    parts = [p for p in tests_dir.split("/") if p]
+    if parts and parts[0] == "src":
+        parts = parts[1:]
+    return ".".join(parts)
+
+
+# One selection reads each file of a tests directory once (#5528).  Inside a
+# `_scan_memo()` scope the scan of a directory is kept, so layer 1, layer 3 and
+# the changed-module rule share it; outside a scope nothing is kept (stateless).
+_SCAN_MEMO: dict[tuple[str, str], tuple[dict, dict]] | None = None
+
+
+@contextlib.contextmanager
+def _scan_memo():
+    global _SCAN_MEMO
+    outer = _SCAN_MEMO
+    if outer is None:
+        _SCAN_MEMO = {}
+    try:
+        yield
+    finally:
+        if outer is None:
+            _SCAN_MEMO = None
+
+
+def _tests_dir_scan(
     repo_root: str, tests_dir: str = TESTS_DIR
+) -> tuple[dict[str, set[str]], dict[str, tuple[str, set[str]]]]:
+    """``(closure, scan)`` of one tests directory; see `_tests_dir_closure`.
+
+    *scan* is ``{path: (text, top-level imported stems)}`` for every node.
+    """
+    key = (os.path.abspath(repo_root), tests_dir)
+    if _SCAN_MEMO is not None and key in _SCAN_MEMO:
+        return _SCAN_MEMO[key]
+    scan: dict[str, tuple[str, set[str]]] = {}
+    closure = _compute_tests_dir_closure(repo_root, tests_dir, scan)
+    if _SCAN_MEMO is not None:
+        _SCAN_MEMO[key] = (closure, scan)
+    return closure, scan
+
+
+def _tests_dir_closure(
+    repo_root: str, tests_dir: str = TESTS_DIR
+) -> dict[str, set[str]]:
+    """For one universe: test file -> the modules of the SAME tests directory it
+    imports, transitively (#5528, #4891).
+
+    Keys are the ``test_*.py`` files, values repo-relative paths of the modules
+    (helpers and other test files; never the key itself).  Nodes are
+    `_tests_dir_nodes`: ``conftest.py`` is not one (a changed conftest, of either
+    directory, already triggers the full suite).
+
+    Import forms that count, at top level or inside a function: ``import _h``,
+    ``from _h import a``, ``from tests._h import a``, ``from tests import _h``
+    (for ``src/forum/tests`` the package is ``forum.tests``), ``from ._h import a``,
+    ``from . import _h``.  Two or more dots leave the directory and do not count.
+    Cycles end.  A file that does not parse has no imports, as in
+    `_parse_imports`.
+    """
+    return _tests_dir_scan(repo_root, tests_dir)[0]
+
+
+def _compute_tests_dir_closure(
+    repo_root: str, tests_dir: str, scan: dict[str, tuple[str, set[str]]]
+) -> dict[str, set[str]]:
+    """The work of `_tests_dir_closure`.  Each node is read and parsed once;
+    *scan* is filled with ``{path: (text, top-level imported stems)}`` so layers 1
+    and 3 do not read or parse it again."""
+    nodes = _tests_dir_nodes(repo_root, tests_dir)
+    if not nodes:
+        return {}
+    pkg = _tests_dir_package(tests_dir)
+    by_path = set(nodes.values())
+
+    def resolve(dotted: str) -> str | None:
+        rest = dotted[len(pkg) + 1 :] if dotted.startswith(pkg + ".") else dotted
+        return nodes.get(rest.split(".")[0])
+
+    edges: dict[str, set[str]] = {}
+    for rel in by_path:
+        out: set[str] = set()
+        edges[rel] = out
+        try:
+            with open(os.path.join(repo_root, rel), encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        try:
+            tree = ast.parse(text, filename=rel)
+        except (SyntaxError, ValueError):
+            scan[rel] = (text, set())
+            continue
+        scan[rel] = (text, {m.split(".")[0] for m in _iter_imports(tree)})
+        for node in ast.walk(tree):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level <= 1:
+                # One dot is this directory's own package.
+                base = ".".join(p for p in (pkg if node.level else "", node.module) if p)
+                names = [base] + [f"{base}.{a.name}" for a in node.names]
+            for dotted in names:
+                hit = resolve(dotted)
+                if hit is not None and hit != rel:
+                    out.add(hit)
+
+    closure: dict[str, set[str]] = {}
+    for rel in sorted(by_path):
+        if not os.path.basename(rel).startswith("test_"):
+            continue
+        seen: set[str] = set()
+        todo = list(edges[rel])
+        while todo:
+            m = todo.pop()
+            if m in seen or m == rel:
+                continue
+            seen.add(m)
+            todo.extend(edges[m] - seen)
+        closure[rel] = seen
+    return closure
+
+
+def _build_import_graph(
+    repo_root: str,
+    tests_dir: str = TESTS_DIR,
 ) -> dict[str, set[str]]:
     """Build the reverse import graph: module_stem → set of test files.
 
@@ -528,6 +686,14 @@ def _build_import_graph(
     transitive deps so that if test_foo imports module_a and module_a imports
     module_b, changing module_b also selects test_foo.
 
+    A test also inherits the source modules imported by every module of its own
+    tests directory that it reaches (`_tests_dir_closure`: a helper, or another
+    test file), then the same transitive walk over source modules.  A stem that
+    is both a source module and a module of the tests directory is two nodes:
+    the source one is keyed by its stem here, the tests-directory one by its
+    path in the closure; an import of the stem counts for both.
+    The scan of the tests directory comes from the `_scan_memo` scope, if one is open.
+
     Returns {module_stem: {relative_test_file_path, ...}}.
     """
     tests_path = Path(repo_root) / tests_dir
@@ -535,13 +701,22 @@ def _build_import_graph(
         return {}
 
     repo_module_stems = _discover_repo_modules(repo_root, tests_dir)
+    closure, scan = _tests_dir_scan(repo_root, tests_dir)
 
-    # Map: test_file → directly-imported repo module stems
+    def stems_of(rel: str) -> set[str]:
+        if rel in scan:
+            return scan[rel][1] & repo_module_stems
+        return _parse_imports(os.path.join(repo_root, rel)) & repo_module_stems
+
+    # Map: test_file → directly-imported repo module stems, plus those of every
+    # module of its own tests directory it reaches
     test_direct: dict[str, set[str]] = {}
     for tf in sorted(tests_path.glob("test_*.py")):
         rel = str(tf.relative_to(repo_root))
-        raw = _parse_imports(str(tf))
-        test_direct[rel] = raw & repo_module_stems
+        direct = stems_of(rel)
+        for mod in closure.get(rel, ()):
+            direct = direct | stems_of(mod)
+        test_direct[rel] = direct
 
     # Map: module_stem → directly-imported repo module stems (for transitive walk).
     # Same stem in two directories (e.g. a repo-root tools/ symlink and its
@@ -576,6 +751,15 @@ def _build_import_graph(
             reverse.setdefault(mod, set()).add(test_file)
 
     return reverse
+
+
+def _closure_importers(closure: dict[str, set[str]]) -> dict[str, set[str]]:
+    """Reverse of `_tests_dir_closure`: module path -> the tests whose closure holds it."""
+    rev: dict[str, set[str]] = {}
+    for test_file, mods in closure.items():
+        for m in mods:
+            rev.setdefault(m, set()).add(test_file)
+    return rev
 
 
 # ---------------------------------------------------------------------------
@@ -786,15 +970,20 @@ def _name_patterns(cf: str, index: dict[str, set[str]]) -> tuple[re.Pattern, re.
 
 
 def _name_reference_hits(
-    changed_files: list[str], repo_root: str, tests_dir: str = TESTS_DIR
+    changed_files: list[str],
+    repo_root: str,
+    tests_dir: str = TESTS_DIR,
 ) -> dict[str, set[str]]:
     """Layer 3: changed file → test files (in *tests_dir*) that name it.
 
-    A test names a changed file when rule (a) AND (b') hold (see
-    `_name_patterns`).  Basename-with-parent, not path: tests build paths (no
+    A file names a changed file when rule (a) AND (b') hold (see
+    `_name_patterns`), applied to that file's OWN text, never to joined text.
+    A test names it when it, or any module of its tests directory that it
+    reaches (`_tests_dir_closure`), does.
+    Basename-with-parent, not path: tests build paths (no
     test spells out ``engram-nap/SKILL.md``), so a path match under-selects, and
     a bare substring over-selects (``viz_server.py`` is not ``server.py``).
-    Each test file is read once.
+    Each file is read once.
     """
     tests_path = Path(repo_root) / tests_dir
     hits: dict[str, set[str]] = {cf: set() for cf in changed_files}
@@ -802,14 +991,29 @@ def _name_reference_hits(
         return hits
     index = _basename_index(repo_root)
     pats = {cf: _name_patterns(cf, index) for cf in changed_files if os.path.basename(cf)}
-    for tf in sorted(tests_path.glob("test_*.py")):
-        try:
-            text = tf.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        rel = str(tf.relative_to(repo_root))
+    closure, scan = _tests_dir_scan(repo_root, tests_dir)
+    # Files whose own text names each changed file: the test files, and the
+    # helpers (modules of the tests directory) that tests import.
+    paths = {str(tf.relative_to(repo_root)) for tf in tests_path.glob("test_*.py")}
+    for mods in closure.values():
+        paths |= mods
+    own: dict[str, set[str]] = {cf: set() for cf in changed_files}
+    for rel in sorted(paths):
+        if rel in scan:
+            text = scan[rel][0]
+        else:
+            try:
+                text = (Path(repo_root) / rel).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
         for cf, (rule_a, rule_b) in pats.items():
             if rule_a.search(text) and (rule_b is None or rule_b.search(text)):
+                own[cf].add(rel)
+    for tf in sorted(tests_path.glob("test_*.py")):
+        rel = str(tf.relative_to(repo_root))
+        chain = {rel} | closure.get(rel, set())
+        for cf in pats:
+            if chain & own[cf]:
                 hits[cf].add(rel)
     return hits
 
@@ -866,8 +1070,14 @@ def select_tests(
     if not changed_files:
         return [], False, [], set()
 
-    # Build layer-1 reverse import graph (stateless per run)
-    import_graph = _build_import_graph(repo_root)
+    # Build layer-1 reverse import graph (stateless per run).  The scan of tests/
+    # (each file read once) is shared by layers 1 and 3 and the changed-module
+    # rule below.
+    with _scan_memo():
+        import_graph = _build_import_graph(repo_root)
+        importers = _closure_importers(_tests_dir_closure(repo_root))
+        # Layer 3: name reference — always runs, for every changed file
+        name_hits = _name_reference_hits(changed_files, repo_root)
     repo_norm = os.path.abspath(repo_root)
     roots_rel = tuple(
         "" if r == repo_norm else os.path.relpath(r, repo_norm).replace(os.sep, "/")
@@ -878,9 +1088,6 @@ def select_tests(
 
     # Load layer-2 convention map
     test_map = _load_test_map(repo_root)
-
-    # Layer 3: name reference — always runs, for every changed file
-    name_hits = _name_reference_hits(changed_files, repo_root)
 
     selected: set[str] = set()
     l1_all: set[str] = set()
@@ -923,6 +1130,17 @@ def select_tests(
                         f"  [L1-pkg] {cf} → {len(l1_hits)} test(s) via package root "
                         f'"{pkg_root}" key'
                     )
+
+        # — A changed module of tests/ itself (a helper, another test file):
+        # every test whose closure holds it.  Counted with layer 1. —
+        holders = importers.get(cf, set())
+        if holders:
+            l1_hits = l1_hits | holders
+            selected |= holders
+            l1_all |= holders
+            resolved = True
+            if verbose:
+                print(f"  [L1-tests] {cf} → {len(holders)} test(s) import it")
 
         # — Layer 2: convention map —
         # Applied even when L1 found something (hook file may BOTH be imported
@@ -1007,7 +1225,12 @@ def select_forum_tests(changed_files: list[str], repo_root: str) -> list[str]:
     """Select from the SEPARATE forum universe (``src/forum/tests/test_*.py``).
 
     Layers 1 and 3 plus "a changed test selects itself" (no convention map, no
-    guard set).  Layer 1 uses the import roots ``src/forum/tests/conftest.py``
+    guard set).  A test inherits the imports and the name references of every
+    module of ``src/forum/tests`` it reaches, transitively (`_tests_dir_closure`,
+    the same function as for tests/; #4891), and a changed module of that
+    directory selects every test whose closure holds it.  ``conftest.py`` is not
+    a node: a changed one asks for the full suite (`select_tests`).  Layer 1 uses
+    the import roots ``src/forum/tests/conftest.py``
     puts on sys.path, falling back to ``src/forum`` when that conftest is absent
     or yields nothing.  Bound: the forum tests mostly spell their imports
     ``from forum import X``, which layer 1 cannot map to a module stem, so layer
@@ -1018,11 +1241,14 @@ def select_forum_tests(changed_files: list[str], repo_root: str) -> list[str]:
     tests_path = Path(repo_root) / FORUM_TESTS_DIR
     if not tests_path.is_dir() or not changed_files:
         return []
-    import_graph = _build_import_graph(repo_root, FORUM_TESTS_DIR)
+    with _scan_memo():
+        import_graph = _build_import_graph(repo_root, FORUM_TESTS_DIR)
+        importers = _closure_importers(_tests_dir_closure(repo_root, FORUM_TESTS_DIR))
+        name_hits = _name_reference_hits(changed_files, repo_root, FORUM_TESTS_DIR)
     module_dirs = {os.path.realpath(d) for d in _module_dirs(repo_root, FORUM_TESTS_DIR)}
-    name_hits = _name_reference_hits(changed_files, repo_root, FORUM_TESTS_DIR)
     selected: set[str] = set()
     for cf in changed_files:
+        selected |= importers.get(cf, set())
         if _in_module_dirs(cf, repo_root, module_dirs):
             stem = _path_to_module_stem(cf)
             if stem and stem in import_graph:
