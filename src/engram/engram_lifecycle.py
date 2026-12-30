@@ -71,6 +71,32 @@ _REFLECT_TOP_N = {
     "retracted_nodes": 3,
     "open_predictions": 3,
 }
+# `summary` key -> the report list it counts. Every one of these lists can be cut
+# in the reply (by _REFLECT_TOP_N; some by a query LIMIT first), so the summary
+# holds the true total and `summary.listed` the number of entries shown.
+_REFLECT_SUMMARY_LISTS = {
+    "contradictions": "unresolved_contradictions",
+    "open_questions": "open_questions",
+    "active_goals": "active_goals",
+    "goal_tensions": "unresolved_goal_tensions",
+    "open_conjectures": "open_conjectures",
+    "overdue_predictions": "overdue_predictions",
+    "weakly_grounded": "weakly_grounded",
+    "thin_support": "thin_support_derivations",
+    "sources_to_review": "same_source_review",
+    "uncited_observations": "uncited_observations",
+    "tainted_nodes": "tainted_nodes",
+    "stale_nodes": "stale_nodes",
+    "retracted_nodes": "retracted_nodes",
+    "support_lost_nodes": "support_lost_nodes",
+    "support_lost_cleared": "support_lost_cleared",
+    "support_lost_marked": "support_lost_marked",
+    "recent_feeling_reports": "recent_feeling_reports",
+}
+_UNCITED_MEANING = (
+    "observations no derivation has used as a premise yet; this is normal, "
+    "and says nothing about their evidence"
+)
 _REFLECT_FIELD_MAX = 200
 _REFLECT_ACTIONS_MAX = 5
 _REFLECT_TRUNC_FIELDS = {
@@ -931,6 +957,9 @@ def _slim_reflect_briefing(report: dict) -> dict:
     - Always preserves `summary`, `memory_counts`, `recommended_actions`.
     - Drops list categories with zero items (counts remain in `summary`).
     - Truncates each list to `_REFLECT_TOP_N[key]` with a `truncated` marker.
+      A list's `total` is its `summary` count where it has one, so a list that a
+      query LIMIT already cut still says how many there are.
+    - Adds `summary.listed`: the number of entries shown, per summary key.
     - Shortens long string fields (claim/question/reason/etc) to _REFLECT_FIELD_MAX chars (currently 200).
     """
     def trunc_str(s):
@@ -954,24 +983,44 @@ def _slim_reflect_briefing(report: dict) -> dict:
     if "feeling_report_nudge" in report:
         out["feeling_report_nudge"] = report["feeling_report_nudge"]
 
+    summary = report.get("summary", {})
+    totals = {
+        name: summary[skey]
+        for skey, name in _REFLECT_SUMMARY_LISTS.items() if skey in summary
+    }
+    shown_counts = {}
+
     for key in _REFLECT_LIST_ORDER:
         v = report.get(key)
         if not v:
             continue
         n = _REFLECT_TOP_N.get(key, 5)
         slimmed = [trunc_entry(e) for e in v[:n]]
-        if len(v) > n:
+        shown_counts[key] = len(slimmed)
+        total = totals.get(key, len(v))
+        if total > len(slimmed):
             out[key] = {
                 "shown": slimmed,
-                "total": len(v),
-                "truncated": len(v) - n,
+                "total": total,
+                "truncated": total - len(slimmed),
                 "hint": (
-                    f"Showing top {n} of {len(v)}; use engram_query "
+                    f"Showing top {len(slimmed)} of {total}; use engram_query "
                     "or engram_inspect to drill into the rest."
                 ),
             }
         else:
             out[key] = slimmed
+        if key == "uncited_observations":
+            out["uncited_observations_note"] = _UNCITED_MEANING
+
+    if "summary" in out:
+        out["summary"] = {
+            **summary,
+            "listed": {
+                skey: shown_counts.get(name, 0)
+                for skey, name in _REFLECT_SUMMARY_LISTS.items() if skey in summary
+            },
+        }
 
     if "recommended_actions" in report:
         actions = report["recommended_actions"]
@@ -1193,14 +1242,17 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
         #     human word fit at write time)
         #   - different_context: ctx_claude_md_sha differs from current SHA,
         #     candidates for longitudinal cross-context comparison
+        _feeling_where = "type = 'feeling_report' AND is_current = 1 AND status = 'active'"
         recent_feelings = conn.execute(
-            """SELECT id, claim, reported_state, trigger_text, categorical_tag,
+            f"""SELECT id, claim, reported_state, trigger_text, categorical_tag,
                       nudge_source, ctx_claude_md_sha, ctx_turn, created_at
                FROM nodes
-               WHERE type = 'feeling_report' AND is_current = 1
-                 AND status = 'active'
+               WHERE {_feeling_where}
                ORDER BY id DESC LIMIT 5"""
         ).fetchall()
+        feeling_total = conn.execute(
+            f"SELECT COUNT(*) as c FROM nodes WHERE {_feeling_where}"
+        ).fetchone()["c"]
         current_claude_sha = core._git_sha_for_file(
             Path(os.environ.get(
                 "CLAUDE_PROJECT_DIR",
@@ -1233,14 +1285,20 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
         # HIGH-VOLUME: tiered by importance_score DESC. Top summary_top_k get
         # summary-style (claim from recall_summary OR claim); remainder get
         # keyword-style (keywords from recall_keywords; no "claim" key).
+        _weak_where = (
+            "is_current = 1 AND confidence IS NOT NULL "
+            "AND confidence < 0.5 AND type NOT IN ('evidence', 'contradiction', 'question')"
+        )
         weak = conn.execute(
-            """SELECT id, type, claim, recall_summary, recall_keywords,
+            f"""SELECT id, type, claim, recall_summary, recall_keywords,
                       confidence, COALESCE(importance_score, 0) AS imp
                FROM nodes
-               WHERE is_current = 1 AND confidence IS NOT NULL
-               AND confidence < 0.5 AND type NOT IN ('evidence', 'contradiction', 'question')
+               WHERE {_weak_where}
                ORDER BY imp DESC, confidence ASC LIMIT 10"""
         ).fetchall()
+        weak_total = conn.execute(
+            f"SELECT COUNT(*) as c FROM nodes WHERE {_weak_where}"
+        ).fetchone()["c"]
         weakly_grounded = []
         for i, w in enumerate(weak):
             if i < summary_top_k:
@@ -1344,6 +1402,11 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
         # #5325: the "no derivation or theory cites it" test is one shared
         # helper that joins the source node on its primary key, not an id list.
         _cited_sql, _cited_params = core.no_citing_derivation_sql("n.id")
+        _uncited_where = f"""n.type IN ('observation_factual', 'observation_predictive')
+               AND n.is_current = 1
+               AND {_cited_sql}
+               AND {_pred_pairing_sql}"""
+        _uncited_params = (*_cited_params, *_pred_pairing_params)
         uncited = conn.execute(
             # #2252 Stage 1.0b: relation set here is citation-coverage
             # (CITATION_SUPPORT_RELATIONS), NOT cascade — deliberately
@@ -1352,14 +1415,15 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
             f"""SELECT n.id, n.claim, n.recall_summary, n.recall_keywords,
                       n.confidence, COALESCE(n.importance_score, 0) AS imp
                FROM nodes n
-               WHERE n.type IN ('observation_factual', 'observation_predictive')
-               AND n.is_current = 1
-               AND {_cited_sql}
-               AND {_pred_pairing_sql}
+               WHERE {_uncited_where}
                ORDER BY imp DESC, n.id ASC
                LIMIT 15""",
-            (*_cited_params, *_pred_pairing_params),
+            _uncited_params,
         ).fetchall()
+        uncited_total = conn.execute(
+            f"SELECT COUNT(*) as c FROM nodes n WHERE {_uncited_where}",
+            _uncited_params,
+        ).fetchone()["c"]
         uncited_observations = []
         for i, u in enumerate(uncited):
             if i < summary_top_k:
@@ -1548,24 +1612,14 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
             "SELECT COUNT(*) as c FROM nodes WHERE is_current = 1"
         ).fetchone()["c"]
         report["summary"] = {
-            "contradictions": len(report["unresolved_contradictions"]),
-            "open_questions": len(report["open_questions"]),
-            "active_goals": len(report["active_goals"]),
-            "goal_tensions": len(report["unresolved_goal_tensions"]),
-            "open_conjectures": len(report["open_conjectures"]),
-            "overdue_predictions": len(report["overdue_predictions"]),
-            "weakly_grounded": len(report["weakly_grounded"]),
-            "thin_support": len(report["thin_support_derivations"]),
-            "sources_to_review": len(report["same_source_review"]),
-            "uncited_observations": len(report["uncited_observations"]),
-            "tainted_nodes": len(report["tainted_nodes"]),
-            "stale_nodes": len(report["stale_nodes"]),
-            "retracted_nodes": len(report["retracted_nodes"]),
-            "support_lost_nodes": len(report["support_lost_nodes"]),
-            "support_lost_cleared": len(report["support_lost_cleared"]),
-            "support_lost_marked": len(report["support_lost_marked"]),
-            "recent_feeling_reports": len(report["recent_feeling_reports"]),
+            skey: len(report[name]) for skey, name in _REFLECT_SUMMARY_LISTS.items()
         }
+        # The lists with a query LIMIT: their length is the cap, so count them.
+        report["summary"].update(
+            uncited_observations=uncited_total,
+            weakly_grounded=weak_total,
+            recent_feeling_reports=feeling_total,
+        )
         report["memory_counts"] = {
             "searchable": core._count_searchable(conn),
             "total_current": total_current,
@@ -1611,7 +1665,10 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
         if report["same_source_review"]:
             actions.append("Audit same-source observations — verify you extracted balanced, representative claims from each source.")
         if report["uncited_observations"]:
-            actions.append("Integrate uncited observations — consider whether they support or challenge existing derivations.")
+            actions.append(
+                f"Integrate uncited observations ({_UNCITED_MEANING}) — consider whether "
+                "they support or challenge existing derivations."
+            )
         if report["tainted_nodes"]:
             actions.append("Review tainted nodes — these depend on retracted nodes and may need correction or re-derivation from clean sources.")
         if report["stale_nodes"]:
