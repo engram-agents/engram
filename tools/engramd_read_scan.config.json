@@ -156,6 +156,8 @@
   "hooks/claude/_stophooklib.py:write_offset_state",
   "hooks/claude/_stophooklib.py:read_delta",
   "hooks/claude/_stophooklib.py:parse_jsonl_records",
+  "hooks/claude/_stophooklib.py:transcript_message",
+  "hooks/claude/_stophooklib.py:block_text",
   "hooks/claude/_stophooklib.py:walk_content_blocks",
   "hooks/claude/_stophooklib.py:emit_context",
   "hooks/claude/context_tracker.py:find_active_jsonl",

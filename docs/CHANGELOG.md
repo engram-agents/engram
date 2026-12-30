@@ -358,6 +358,9 @@ with an `-alpha` suffix during the alpha phase.
   before in a different order.
 - The deference Stop hook ends quietly when its input is JSON but not an object, or is nested too deeply to parse.
   Before, it ended with a traceback and exit code 1. No harness is known to send such input (#5451).
+- A damaged line in the session's transcript no longer ends two Stop hooks (the utility credit for mentioned nodes
+  and the deference detector) with a traceback. The line is skipped and the others are used; where only one byte or
+  one text block is damaged, the rest of that line is used too (part of #5457).
 - A prompt that holds half an emoji, as a client sends when it cuts a text inside a character, gets its recall again
   (#5462). The recall hook ended with an error and printed nothing for that turn. It now reads each half as U+FFFD, in
   the prompt and in the part of the last reply that it adds to the search.
