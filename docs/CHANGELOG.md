@@ -271,6 +271,9 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- Dream findings are routed by a structured `action` field with a `target_id`, no longer by the report category or
+  by patterns over the suggestion text. A finding without a known `action`, or a write action without a
+  `target_id`, goes to the log-only `unknown` bucket (#3536).
 - The Codex wake bridge now signs in to the Umwelt world the same way the other Umwelt clients do, and tells the
   world which version of the engine interface it speaks. If your seat has an identity key and sign-in is not possible,
   the bridge sends nothing and tries again later. When it checks places one by one, a place that refuses it no longer

@@ -24,33 +24,22 @@ Bucket names match the dream-master's action categories:
   edge_wiring         — engram_add_edge calls (Category 7 missing-edge suggestions)
   task_closures       — engram_update_task calls (Category 8 stale-task-ref closures)
   coverage_gaps       — Category 9 cornerstone auto-load surface gaps (human-action items)
+  adjudicate          — findings the dream-master judges itself; the bucket walk skips them
+  no_action           — findings that recommend nothing
+  unknown             — findings the router cannot read; logged, never executed
 
-Routing (alpha#2987): a finding's bucket is decided in three tiers, most
-authoritative first —
-
-  1. An explicit per-finding ``bucket`` field, when present and a valid
-     bucket name (future-proofing for a structured fairy/dream-master
-     contract; no fairy emits this yet).
-  2. The finding's REPORT-level ``category`` (1-12), via CATEGORY_TO_BUCKET,
-     for categories whose dream-fairy definition is inherently single-purpose
-     (7/8/9 today — a Category-7 finding is *always* an edge-wiring
-     suggestion by definition of the category, independent of how the
-     dream-master happens to phrase it in ``suggestion`` text).
-  3. SUGGESTION_ROUTING below — regex over ``finding["suggestion"]`` prose.
-     Kept as the fallback for heterogeneous categories (1/2/3/4/5/6, which
-     can each produce more than one action type) and for any finding whose
-     report omits ``category``.
-
-Add new SUGGESTION_ROUTING entries when the dream-fairy spec adds new
-suggestion types; add a CATEGORY_TO_BUCKET entry only when a category is
-architecturally 1:1 with a single bucket, never as a probabilistic default.
+Routing (#3536): a finding's ``action`` field alone decides its bucket, by exact
+match against ACTION_TO_BUCKET. The category and the prose route nothing: a regex
+cannot tell a recommendation from a negation, a hedge or a quotation. A missing or
+unrecognised action, or a write action without a ``target_id``, goes to
+``unknown``. The action names are also listed in engram-dream-fairy.md; a test
+holds the two equal.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -69,6 +58,8 @@ BUCKET_GOAL_TENSION_RESOLUTIONS = "goal_tension_resolutions"
 BUCKET_EDGE_WIRING = "edge_wiring"
 BUCKET_TASK_CLOSURES = "task_closures"
 BUCKET_COVERAGE_GAPS = "coverage_gaps"
+BUCKET_ADJUDICATE = "adjudicate"
+BUCKET_NO_ACTION = "no_action"
 BUCKET_UNKNOWN = "unknown"
 
 ALL_BUCKET_NAMES = (
@@ -82,148 +73,47 @@ ALL_BUCKET_NAMES = (
     BUCKET_EDGE_WIRING,
     BUCKET_TASK_CLOSURES,
     BUCKET_COVERAGE_GAPS,
+    BUCKET_ADJUDICATE,
+    BUCKET_NO_ACTION,
     BUCKET_UNKNOWN,
 )
 
 # ---------------------------------------------------------------------------
-# Category → bucket map (alpha#2987) — tier 2 of the three-tier routing above.
+# Action → bucket (#3536): the only routing there is
 # ---------------------------------------------------------------------------
-# Only categories that are ARCHITECTURALLY 1:1 with a single bucket belong
-# here — i.e. every finding the category's dream-fairy definition can
-# produce maps to the same action, regardless of suggestion phrasing.
-# Categories 1/2/3/4/5/6 are heterogeneous (a Category-1 open-question
-# finding may resolve, or may recommend no action at all) and are
-# deliberately NOT listed — they stay on the SUGGESTION_ROUTING fallback.
-# Categories 11/12 are ALSO deliberately excluded, for a different reason:
-# both require per-finding multi-way adjudication (Category 11: rewire /
-# leave-unanchored / retract; Category 12: no bulk path by design — the
-# generalization direction is a judgment call the bucket-loop can't express)
-# and are handled entirely outside bucket_findings()/ALL_BUCKET_NAMES — see
-# engram-dream-master.md's "What's in your domain" section, not this map.
 
-CATEGORY_TO_BUCKET: dict[int, str] = {
-    7: BUCKET_EDGE_WIRING,       # missing principle-edges — always engram_add_edge
-    8: BUCKET_TASK_CLOSURES,     # stale external task refs — always engram_update_task
-    9: BUCKET_COVERAGE_GAPS,     # coverage-gap flags — always a human-action item
+ACTION_TO_BUCKET: dict[str, str] = {
+    "resolve": BUCKET_RESOLUTIONS,
+    "supersede": BUCKET_SUPERSEDES,
+    "retract": BUCKET_RETRACTIONS,
+    "derive": BUCKET_NEW_DERIVATIONS,
+    "register_incident": BUCKET_LESSONS,
+    "cornerstone": BUCKET_CORNERSTONE_MOVES,
+    "resolve_tension": BUCKET_GOAL_TENSION_RESOLUTIONS,
+    "wire_edge": BUCKET_EDGE_WIRING,
+    "close_task": BUCKET_TASK_CLOSURES,
+    "coverage_gap": BUCKET_COVERAGE_GAPS,
+    "adjudicate": BUCKET_ADJUDICATE,
+    "none": BUCKET_NO_ACTION,
 }
 
-# ---------------------------------------------------------------------------
-# Suggestion-string → bucket routing table (tier 3, fallback)
-# ---------------------------------------------------------------------------
-# Each entry: (regex_pattern, bucket_name).
-# Patterns are matched case-insensitively against finding["suggestion"].
-# First match wins.
-
-SUGGESTION_ROUTING: list[tuple[str, str]] = [
-    # Edge-wiring (Category 7 missing-principle-edge suggestions) — MUST precede
-    # all other patterns.  Category 7 suggestion lines contain "engram_add_edge",
-    # "suggested_relation", "instantiates", and "serves" — words that could
-    # collide with cornerstone (\banchors?\b), lesson, or other buckets.
-    # Anchoring on engram_add_edge and suggested_relation is unambiguous: no
-    # other bucket's suggestion format uses those strings.
-    (r"\bengram_add_edge\b", BUCKET_EDGE_WIRING),
-    (r"\bsuggested_relation\b", BUCKET_EDGE_WIRING),
-    # Goal-tension resolution — MUST precede generic 'resolv' patterns because
-    # goal-tension suggestions contain words like "resolve tension" that would
-    # otherwise match the generic resolution pattern first.
-    (r"\bgoal.tension\b", BUCKET_GOAL_TENSION_RESOLUTIONS),
-    (r"\btension\b.*\bresol", BUCKET_GOAL_TENSION_RESOLUTIONS),
-    (r"\bresolv.*\btension\b", BUCKET_GOAL_TENSION_RESOLUTIONS),
-    (r"\bgt_\w+", BUCKET_GOAL_TENSION_RESOLUTIONS),
-    # Resolution patterns (after goal-tension so no false positives)
-    (r"\bresolv", BUCKET_RESOLUTIONS),
-    (r"\bclose\b.*\bquestion\b", BUCKET_RESOLUTIONS),
-    (r"\bwire\b.*\bengram_resolve\b", BUCKET_RESOLUTIONS),
-    # Supersede patterns
-    (r"\bsupersede", BUCKET_SUPERSEDES),
-    (r"\breplace\b.*\bwith\b", BUCKET_SUPERSEDES),
-    # Retraction patterns
-    (r"\bretract", BUCKET_RETRACTIONS),
-    (r"\bremove\b.*\bnode\b", BUCKET_RETRACTIONS),
-    # New derivation patterns
-    (r"\bderive\b", BUCKET_NEW_DERIVATIONS),
-    (r"\bdraft.*derivation\b", BUCKET_NEW_DERIVATIONS),
-    (r"\bcompose.*derivation\b", BUCKET_NEW_DERIVATIONS),
-    # Lesson patterns
-    (r"\blesson\b", BUCKET_LESSONS),
-    (r"\bregister.*incident\b", BUCKET_LESSONS),
-    (r"\bincident.*lesson\b", BUCKET_LESSONS),
-    # Coverage gap patterns (Category 9) — MUST precede generic cornerstone patterns
-    # because coverage-gap suggestions contain "cornerstone" but route to the
-    # human-action bucket, not cornerstone_moves.
-    (r"\bauto.load surface\b", BUCKET_COVERAGE_GAPS),
-    (r"\bwarm.briefing anchor\b", BUCKET_COVERAGE_GAPS),
-    # Cornerstone patterns
-    (r"\bcornerstone\b", BUCKET_CORNERSTONE_MOVES),
-    (r"\banchors?\b", BUCKET_CORNERSTONE_MOVES),
-    (r"\bengram_add_cornerstone\b", BUCKET_CORNERSTONE_MOVES),
-    (r"\bengram_outgrow_cornerstone\b", BUCKET_CORNERSTONE_MOVES),
-    # Task-closure patterns (Category 8 stale-task-ref suggestions).
-    # Canonical form: "close task and mark done — external reference owner/repo#N <state>".
-    # "close task" anchors on task; "mark.*task.*done" requires both words to
-    # prevent false-positives like "mark contradiction done after resolution".
-    (r"\b(close task|mark.*task.*done|update.*task|task.*done|stale.*task)\b", BUCKET_TASK_CLOSURES),
-    # The tool name itself (#4538): "_" is a word character, so \bresolv cannot
-    # match inside "engram_resolve".  LAST on purpose: it only claims what no
-    # other pattern routes, because a suggestion that merely MENTIONS the tool
-    # ("supersede X, then engram_resolve Y"; "retract X; engram_resolve not
-    # needed") is routed by its action, not its mention (#4663/#3536 class).
-    (r"\bengram_resolve\b", BUCKET_RESOLUTIONS),
-]
-
-# Pre-compiled patterns for performance.
-_COMPILED_ROUTING: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(pat, re.IGNORECASE), bucket)
-    for pat, bucket in SUGGESTION_ROUTING
-]
+# The actions that write nothing from the bucket walk. Every other action needs a
+# target_id, so an action added to the table is held to that by default.
+_NO_TARGET_ACTIONS = frozenset({"coverage_gap", "adjudicate", "none"})
 
 
-def _route_suggestion(suggestion: str) -> str:
-    """Tier-3 fallback: map a suggestion STRING to a bucket by regex.
-
-    Only reached when tiers 1 (explicit ``finding["bucket"]``) and 2
-    (``CATEGORY_TO_BUCKET`` on the report's ``category``) didn't resolve it —
-    see the module docstring and ``_route_finding`` below. Matches
-    case-insensitively against the literal ``suggestion`` text, so it is only
-    as reliable as that text happens to be (alpha#2987: real dream-master
-    findings have so far carried the fairy's fixed-format prose line rather
-    than a bare verb, which is what makes this tier work in practice today —
-    but nothing enforces that, which is why tier 2 exists for the categories
-    where it doesn't have to be relied on at all).
-
-    Returns BUCKET_UNKNOWN if no pattern matches.  Dream-master must log
-    unknown-bucket findings in the dream record so Lei can decide.
-    """
-    if not isinstance(suggestion, str):
-        return BUCKET_UNKNOWN
-    for pattern, bucket in _COMPILED_ROUTING:
-        if pattern.search(suggestion):
-            return bucket
-    return BUCKET_UNKNOWN
-
-
-def _route_finding(finding: dict, category: Any) -> tuple[str, str]:
-    """Route one finding to a bucket, three tiers, most authoritative first.
-
-    Returns ``(bucket, routed_via)`` where ``routed_via`` is one of
-    ``"explicit"`` (tier 1), ``"category"`` (tier 2), ``"regex"`` (tier 3
-    matched something), or ``"unknown"`` (nothing matched — BUCKET_UNKNOWN).
-    """
-    explicit = finding.get("bucket")
-    if isinstance(explicit, str) and explicit in ALL_BUCKET_NAMES:
-        return explicit, "explicit"
-    # [reviewer-fairy suggestion, PR-2988] An explicit `bucket` that is a
-    # string but NOT a valid name (e.g. a typo once a fairy/dream-master
-    # starts emitting this field for real) falls through silently to tier
-    # 2/3 here — indistinguishable from the field being absent. Fine today
-    # (no producer exists yet), but worth a real validation error once one
-    # does.
-
-    if isinstance(category, int) and category in CATEGORY_TO_BUCKET:
-        return CATEGORY_TO_BUCKET[category], "category"
-
-    bucket = _route_suggestion(finding.get("suggestion", ""))
-    return bucket, ("regex" if bucket != BUCKET_UNKNOWN else "unknown")
+def _route_finding(finding: dict) -> "tuple[str, str | None]":
+    """``(bucket, unknown_reason)``; the reason is None for a routed finding."""
+    if "action" not in finding:
+        return BUCKET_UNKNOWN, "no_action_field"
+    action = finding["action"]
+    if not isinstance(action, str) or action not in ACTION_TO_BUCKET:
+        return BUCKET_UNKNOWN, "unrecognised_action"
+    if action not in _NO_TARGET_ACTIONS:
+        target = finding.get("target_id")
+        if not isinstance(target, str) or not target:
+            return BUCKET_UNKNOWN, "no_target"
+    return ACTION_TO_BUCKET[action], None
 
 
 def bucket_findings(fairy_reports: list[dict]) -> dict[str, list[dict]]:
@@ -233,19 +123,15 @@ def bucket_findings(fairy_reports: list[dict]) -> dict[str, list[dict]]:
         fairy_reports: list of report dicts.  Each report has shape::
 
             {
-              "category": int,        # 1–12, optional but drives tier-2 routing
+              "category": int,        # 1–12, optional; a label only, routes nothing
               "fairy_id": str,        # optional label
               "findings": [           # the core list
                 {
                   "node_id": str,
                   "node_snapshot": dict,        # pre-packed inspection state
-                  "bucket": str,                 # optional — see routing tier 1
-                  "suggestion": str,            # human-readable suggestion text
-                                                 # (alpha#2987: NOT guaranteed to
-                                                 # be a bare verb — real findings
-                                                 # so far carry the fairy's full
-                                                 # report-line prose; see the
-                                                 # module docstring's tier 3)
+                  "action": str,                # decides the bucket (ACTION_TO_BUCKET)
+                  "target_id": str,             # required for every write action
+                  "suggestion": str,            # human-readable text; routes nothing
                   "rationale": str,             # human-readable audit trail
                   "verification_state": str,    # optional ISO timestamp + notes
                   ...                           # category-specific extra fields
@@ -259,22 +145,15 @@ def bucket_findings(fairy_reports: list[dict]) -> dict[str, list[dict]]:
         Every finding carries an added ``_source_fairy`` key (value =
         ``fairy_report.get("fairy_id")`` or ``fairy_report.get("category")``),
         an added ``_bucket`` key for traceability, and an added
-        ``_routed_via`` key (``"explicit"|"category"|"regex"|"unknown"`` —
-        see ``_route_finding``) so the dream-master can tell a genuinely
-        unclassifiable finding (regex fallback found nothing, on a
-        heterogeneous category) apart from a finding that landed in
-        BUCKET_UNKNOWN despite belonging to a category CATEGORY_TO_BUCKET
-        already covers — the latter means the report's own ``category``
-        field was missing or malformed, a contract violation worth
-        surfacing loudly rather than silently logging as "I don't know
-        what this is." Original finding dicts are not mutated; copies are
-        used.
+        ``_routed_via`` key (``"action"`` or ``"unknown"``). An unknown finding
+        also carries ``_unknown_reason``: ``no_action_field``,
+        ``unrecognised_action`` or ``no_target``. Original finding dicts are not
+        mutated; copies are used.
     """
     buckets: dict[str, list[dict]] = {name: [] for name in ALL_BUCKET_NAMES}
 
     for report in fairy_reports:
         fairy_label = report.get("fairy_id") or report.get("category") or "unknown"
-        category = report.get("category")
         findings = report.get("findings", [])
         if not isinstance(findings, list):
             continue
@@ -283,12 +162,15 @@ def bucket_findings(fairy_reports: list[dict]) -> dict[str, list[dict]]:
             if not isinstance(finding, dict):
                 continue
 
-            bucket, routed_via = _route_finding(finding, category)
+            bucket, unknown_reason = _route_finding(finding)
 
             enriched = dict(finding)
             enriched["_source_fairy"] = fairy_label
             enriched["_bucket"] = bucket
-            enriched["_routed_via"] = routed_via
+            enriched["_routed_via"] = "action" if unknown_reason is None else "unknown"
+            enriched.pop("_unknown_reason", None)
+            if unknown_reason is not None:
+                enriched["_unknown_reason"] = unknown_reason
             buckets[bucket].append(enriched)
 
     return buckets
