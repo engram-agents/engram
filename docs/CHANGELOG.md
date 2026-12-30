@@ -378,6 +378,11 @@ with an `-alpha` suffix during the alpha phase.
   lesson's tripwire: a string or a list of strings. Any other value was dropped without a word; it is now refused with
   an error that names the field, and nothing is written to the graph. `engram_set_recall_summaries`, which reads its
   own payload, applies the same rule and no longer keeps the key (part of #3944).
+- `engram_reflect`'s summary now gives true totals for uncited observations, weakly grounded nodes and recent feeling
+  reports. Before, each was the length of a list cut at 15, 10 and 5, so these numbers can jump on a large graph. The
+  new `summary.listed` says how many entries of each list the reply shows. With more than 5 feeling reports,
+  `recent_feeling_reports` is an object `{shown, total, truncated, hint}`; otherwise it is a plain list. What
+  "uncited" means is explained in `uncited_observations_note` (#5153).
 
 ## [v0.5.8] - 2026-12-12
 
