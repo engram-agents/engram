@@ -6,8 +6,8 @@ change to every test of the directory, and the selector did not say so.
 
 The contract, by cell group:
 
-  K1  the real tree: `_hook_load_window.py`, `_owner_store.py` (tests/) are full-suite
-      triggers, with the exact reason; `auth_plumbing.py` (the forum directory) is not:
+  K1  the real tree: `_hook_load_window.py`, `_owner_store.py`, and the two release
+      helpers that tests/conftest.py loads by file name, are full-suite triggers, with the exact reason; `auth_plumbing.py` (the forum directory) is not:
       it selects every forum test and names the reason (amendment 1); `engram_core.py`,
       `forum/server.py` and `tools/forum.py`, which the conftests or their helpers
       import, are not; a helper that only tests import is not.
@@ -99,7 +99,10 @@ def _why(path: str, tests_dir: str = T) -> str:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("helper", ["_hook_load_window.py", "_owner_store.py"])
+@pytest.mark.parametrize("helper", [
+    "_hook_load_window.py", "_owner_store.py",
+    "_release_server_copies.py", "_release_instance_modules.py",  # loaded by file name
+])
 def test_k1_real_tests_helper_of_the_conftest_is_a_full_trigger(helper):
     rel = f"tests/{helper}"
     selected, is_full, reasons = _sel([rel], str(REPO_ROOT))
@@ -373,6 +376,74 @@ def test_k4_import_forms(tmp_path, tests_dir, form, inside_function):
     is_full, reasons = _trig(tests_dir, [rel], repo)
     assert is_full, line
     assert reasons == [_why(rel, tests_dir)]
+
+
+# A helper loaded by its file name (`spec_from_file_location`) has no import statement.
+FILE_FORMS = [
+    'P = Path(__file__).with_name("_a.py")',
+    'P = Path(__file__).parent / "_a.py"',
+    'P = os.path.dirname(__file__) + "/_a.py"',
+    'P = ROOT / "{dir}/_a.py"',
+]
+
+
+@pytest.mark.parametrize("inside_function", [False, True], ids=["top", "function"])
+@pytest.mark.parametrize("form", FILE_FORMS)
+@pytest.mark.parametrize("tests_dir", [T, F])
+def test_k4_helper_loaded_by_its_file_name(tmp_path, tests_dir, form, inside_function):
+    line = form.format(dir=tests_dir)
+    repo = _repo(tmp_path, {
+        f"{tests_dir}/conftest.py": f"def fx():\n    {line}\n" if inside_function else f"{line}\n",
+        f"{tests_dir}/_a.py": 'Q = "_b.py"\n',  # a second hop, also by name
+        f"{tests_dir}/_b.py": "x = 1\n",
+    })
+    for rel in (f"{tests_dir}/_a.py", f"{tests_dir}/_b.py"):
+        is_full, reasons = _trig(tests_dir, [rel], repo)
+        assert is_full, (line, rel)
+        assert reasons == [_why(rel, tests_dir)]
+
+
+def test_k4_one_line_that_imports_one_helper_and_names_another(tmp_path):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": 'import _a; P = "_b.py"\n',
+        "tests/_a.py": "",
+        "tests/_b.py": "",
+    })
+    assert _sel(["tests/_a.py", "tests/_b.py"], repo)[2] == [_why("tests/_a.py"), _why("tests/_b.py")]
+
+
+def test_k6_deleted_helper_that_the_conftest_names_as_a_file_is_a_trigger(tmp_path):
+    repo = _repo(tmp_path, {"tests/conftest.py": 'P = "_gone.py"\n'})
+    assert _sel(["tests/_gone.py"], repo)[1:] == (True, [_why("tests/_gone.py")])
+
+
+@pytest.mark.parametrize("line", [
+    '"""Copies _a.py into the tree."""',   # prose, not a name
+    'P = "sub/_a.py"',
+    'P = "src/forum/tests/_a.py"',        # the other directory's helper
+    'P = "x_a.py"',
+    'P = "_a.pyc"',
+    'P = "_a"',
+    'P = b"_a.py"',
+    '# "_a.py"',
+])
+def test_k9_text_that_is_not_the_file_name_is_not_a_trigger(tmp_path, line):
+    repo = _repo(tmp_path, {"tests/conftest.py": f"{line}\n", "tests/_a.py": "x = 1\n"})
+    assert _sel(["tests/_a.py"], repo)[1:] == (False, [])
+
+
+def test_k9_a_test_file_that_the_conftest_only_lists_is_not_a_trigger(tmp_path):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": 'SLOW = {"test_a.py"}\n',
+        "tests/test_a.py": "x = 1\n",
+    })
+    assert _sel(["tests/test_a.py"], repo)[1:] == (False, [])
+
+
+# `types` is a module of the standard library; a helper of that name is still a helper.
+def test_k9_helper_named_like_a_standard_module_is_a_trigger(tmp_path):
+    repo = _repo(tmp_path, {"tests/conftest.py": "import types\n", "tests/types.py": "x = 1\n"})
+    assert _sel(["tests/types.py"], repo)[1:] == (True, [_why("tests/types.py")])
 
 
 @pytest.mark.parametrize("tests_dir", [T, F])

@@ -967,9 +967,9 @@ different places.
   selection did not close transitively over test-to-test imports (#4891), it did not follow
   `forum.X` imports of the package's source files (#5546), and it did not follow what a
   `conftest.py` imports (#5543). The third is closed for **test helpers** only: a changed module of
-  `src/forum/tests/` that the forum's `conftest.py` imports, directly or through other modules of
-  that directory, selects every forum test and names the reason (a `tests/` helper behind
-  `tests/conftest.py` is a full-suite trigger instead, exit 7). It is not closed for the
+  `src/forum/tests/` that the forum's `conftest.py` imports or loads by its file name, directly or
+  through other modules of that directory, selects every forum test and names the reason (a `tests/`
+  helper behind `tests/conftest.py` is a full-suite trigger instead, exit 7). It is not closed for the
   package's **source files**: a fixture in the forum's `conftest.py` imports `forum.server`, which
   reaches most of the package, so a change to one of those files can touch every forum test while
   the selection lists only the tests that import it. The forum directory run is the cover for

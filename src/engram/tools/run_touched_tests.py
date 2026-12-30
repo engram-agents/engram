@@ -71,8 +71,8 @@ Three-layer union, deterministic, stateless (#4358):
 
   A helper that only a conftest.py imports (#5543): pytest loads a conftest by
     itself, so no test file names the link.  So a module of tests/ or of
-    src/forum/tests that the directory's own conftest.py imports, directly or
-    through other modules of the same directory, touches every test of that
+    src/forum/tests that the directory's own conftest.py imports, or loads by its
+    file name (a string that is exactly `_h.py`), directly or through other modules of the same directory, touches every test of that
     directory.  The two directories differ: a tests/ helper is a full-suite
     trigger, like a changed conftest.py (exit 7), while a forum helper selects
     every forum test and names the reason, because the forum runs in its own
@@ -1162,10 +1162,23 @@ def _matches_full_trigger(changed_file: str) -> bool:
     return False
 
 
+def _named_sibling(node: ast.AST, tests_dir: str) -> list[str]:
+    """The module of *tests_dir* that a string constant names as a file: ``_h`` for
+    ``"_h.py"``, ``"/_h.py"`` or ``"tests/_h.py"``, as in ``Path(__file__).with_name("_h.py")``; ``[]``
+    for any other node.  The WHOLE string must be the name, so prose that mentions a
+    file does not count.  A ``test_*.py`` name does not count either: a conftest may
+    list test files without loading them."""
+    if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+        return []
+    match = re.fullmatch(r"(?:(?:" + re.escape(tests_dir) + r")?/)?(?!test_)(\w+)\.py", node.value)
+    return [match.group(1)] if match else []
+
+
 def _conftest_reached(repo_root: str, tests_dir: str, changed: set[str]) -> set[str]:
     """Repo-relative paths of the modules of *tests_dir* that its own ``conftest.py``
-    reaches by import, directly or through other modules of the same directory
-    (#5543).  Empty when the directory has no conftest.
+    reaches, by import or by naming the file (`_named_sibling`: a helper loaded with
+    ``spec_from_file_location``), directly or through other modules of the same
+    directory (#5543).  Empty when the directory has no conftest.
 
     Only the conftest and the modules it reaches are read and parsed.  A file of
     *changed* that is gone from the disk still counts when something reached
@@ -1189,8 +1202,8 @@ def _conftest_reached(repo_root: str, tests_dir: str, changed: set[str]) -> set[
                  "what it imports is not checked as a full-suite trigger")
             continue
         for node in ast.walk(tree):
-            for dotted in _node_import_names(node, pkg):
-                stem = _dotted_stem(dotted, pkg)
+            stems = [_dotted_stem(dotted, pkg) for dotted in _node_import_names(node, pkg)]
+            for stem in stems + _named_sibling(node, tests_dir):
                 if stem in ("conftest", "__init__"):
                     continue
                 cand = f"{tests_dir}/{stem}.py"
