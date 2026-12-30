@@ -1175,9 +1175,10 @@ def test_own_the_text_of_a_failed_tool_call_is_read():
 
 @pytest.mark.parametrize("holds_first", [True, False])
 def test_own_a_call_written_twice_counts_as_holding_the_quote_when_either_copy_does(holds_first):
-    """A streamed message can stand in the file more than once under one id, the first copy still empty."""
+    """A streamed message can stand in the file more than once under one id, the first copy cut short. The
+    cut copy holds the longest word of the quote, so its row is parsed and not skipped by the quick no."""
     stored, quote, _ = phrase_for("plain", "exact")
-    inputs = [{"command": stored}, {}]
+    inputs = [{"command": stored}, {"command": stored[:-5]}]
     if not holds_first:
         inputs.reverse()
     assert check(BASE + [tu("c1", i) for i in inputs] + [tr("c1", stored)], quote) is not None
