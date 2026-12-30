@@ -895,6 +895,30 @@ def test_s1_a_client_that_raises_after_the_send_is_an_unknown_outcome(env, monke
     assert [r["reason"] for r in reply["errors"][1:]] == ["not_attempted"] * 2
 
 
+def test_s1_a_reply_that_cannot_be_built_after_the_owners_ok_is_an_unknown_outcome(env, monkeypatch):
+    """The owner committed entry 2 and building the reply raises. The loop holds no reply, so it says the outcome is
+    unknown and stops; the row shows the write did land. Mutant: the word noted before the reply is built, which
+    calls the entry written."""
+    entries = three(env)
+    real = env.srv._tool_write_reply
+
+    def reply_of(tool, payload_json, result):
+        if json.loads(payload_json)["summaries"][0]["node_id"] == entries[1]["node_id"]:
+            raise RuntimeError("cell")
+        return real(tool, payload_json, result)
+
+    with on(env):
+        env.embedder(monkeypatch)
+        monkeypatch.setattr(env.srv, "_tool_write_reply", reply_of)
+        reply = call(env, entries)
+    assert [i["node_id"] for i in reply["ok"]] == [entries[0]["node_id"]], reply
+    unknown, rest = reply["errors"]
+    assert unknown["node_id"] == entries[1]["node_id"] and unknown["reason"] == "outcome_unknown", unknown
+    assert UNKNOWN_SAID in unknown["error"] and rest["reason"] == "not_attempted", reply
+    assert State(env.home, entries[1]["node_id"]).summary == entries[1]["recall_summary"]  # it WAS written
+    assert State(env.home, entries[2]["node_id"]).summary != entries[2]["recall_summary"]
+
+
 def test_s1_the_function_places_a_client_that_raises_by_whether_it_had_sent(env, monkeypatch):
     """The function, not the loop: a client that raises before anything is sent is `unavailable`; one that raises once
     the request is sent is `unknown`. Mutant: either word for both."""

@@ -302,6 +302,39 @@ def test_a_vector_the_store_cannot_hold_is_refused_before_any_write(env, kind):
 
 
 @requires_linux_owner
+@pytest.mark.parametrize("where", ["vector", "epoch", "skipped", "failure"])
+def test_a_block_with_one_unknown_key_is_refused_and_writes_nothing(env, where):
+    """The three kinds of block are closed: a good block with one more key is no block. Two checks refuse it
+    with the same answer, so either one hides a fault of the other on the wire. The cell sends the block, then asks
+    each check directly: the owner's check of the request (`_create_block_ok`) and the body's own (`_block_kind`).
+    Mutants: a subset test in place of the equality, in either."""
+    import engram_recall_summaries as rs
+    import engramd_owner
+
+    env.arm()
+    node = env.ids["o0"]
+    seed_old(env, node, mirror=False)
+    e = entry(node)
+    before = snapshot(env)
+    with env.owner() as o:
+        block = {"skipped": dict(SKIPPED), "failure": failure_block()}.get(where) or vblock(env, e)
+        assert engramd_owner._create_block_ok(block)  # the control: the block is good without the key
+        (block["epoch"] if where == "epoch" else block)[f"{PLANT}-key"] = 1
+        assert not engramd_owner._create_block_ok(block)
+        rejected(send(env, o, e, "cell-block-key", block=block), "invalid_params")
+    assert snapshot(env) == before
+    conn = env.core._get_db()
+    try:
+        with pytest.raises(env.core.PreparedVectorRefused) as refused:
+            rs.write_summary_entry(conn, node, e["recall_summary"], e["recall_keywords"], block=block)
+        assert refused.value.reason == "invalid_params" and not conn.in_transaction
+    finally:
+        conn.rollback()
+        conn.close()
+    assert snapshot(env) == before
+
+
+@requires_linux_owner
 def test_a_vector_that_is_no_vector_of_this_store_is_refused_whole(env, monkeypatch):
     """`invalid_vector`: refused whole, where flag OFF would write the summary and mark the vector pending. A vector
     that passes the owner's rules but not the primitive's is not reachable by the wire, so the check is driven
