@@ -19,7 +19,8 @@ and the snapshot lag). No id is normalised.
 
 No network: DNS and internet sockets are blocked for the whole module. No model: `ENGRAM_NO_EMBEDDINGS=1`.
 `engram_requote` refuses without a quote-claim similarity, so that one function is replaced by a constant.
-The unblock-run tools keep their run in the owner, so their arms start one even with the flags off.
+The unblock-run tools keep their run in the owner: the arms that compare answers start one for them even with the
+flags off, and their wrong values have a cell of their own, which also looks at the run's file.
 """
 from __future__ import annotations
 
@@ -40,7 +41,10 @@ SERVER_PY = Path(__file__).resolve().parents[1] / "src" / "engram" / "server.py"
 KEY = "override_lesson"
 STRING_FORM = "ls_0000: checked, this call is safe"
 LIST_FORM = ["ls_0000: checked, this call is safe", "ls_0000: a second reason"]
-MALFORMED = [("number", 5), ("object", {"ls_0000": "x"}), ("null", None), ("list_with_number", ["ls_0000: x", 3])]
+MALFORMED = [("number", 5), ("float", 1.5), ("boolean", True), ("object", {"ls_0000": "x"}), ("null", None),
+             ("list_with_number", ["ls_0000: x", 3])]
+#: The whole answer to a malformed value: it names the field and repeats nothing of the value.
+REFUSAL = {"error": f"{KEY} must be a string or a list of strings"}
 OWNER_FLAGS = ("updates_via_owner", "focus_via_owner", "creates_via_owner", "tool_reads_via_owner",
                "embedding_reads_via_owner", "summaries_via_owner")
 SESSION = "11111111-2222-3333-4444-555555555555"
@@ -390,6 +394,13 @@ def _compare(env, tools: list, value, *, owner: bool = False) -> list:
     return failures
 
 
+def _is_refusal(answer: str) -> bool:
+    try:
+        return json.loads(answer) == REFUSAL
+    except ValueError:
+        return False
+
+
 def _malformed(env, tools: list, *, owner: bool = False) -> list:
     """One line for each (tool, value) that is not refused by naming the field, and one for each tool that wrote."""
     failures = []
@@ -404,11 +415,7 @@ def _malformed(env, tools: list, *, owner: bool = False) -> list:
         with env.owner() if owner else _no_owner():
             for label, value in MALFORMED:
                 answer = _call(env, tool, {**PAYLOADS[tool](env.ids), KEY: value})
-                try:
-                    error = json.loads(answer).get("error", "")
-                except (ValueError, AttributeError):
-                    error = ""
-                if f"{KEY} must be" not in str(error):
+                if not _is_refusal(answer):
                     failures.append(f"{tool} [{label}]: not refused by name: {answer[:200]}")
         if store_rows(env.home) != before:
             changed = sorted(t for t, rows in store_rows(env.home).items() if rows != before.get(t))
@@ -462,6 +469,53 @@ def test_t2_the_list_form_is_answered_as_without_the_key(env):
 def test_t3_a_malformed_value_is_refused_by_name_and_writes_nothing(env):
     """C2."""
     _report(_malformed(env, _payload_tools(env)))
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("tool", sorted(NEEDS_OWNER))
+def test_t3_a_malformed_value_leaves_the_unblock_run_alone(env, tool):
+    """C2 for the two tools whose state is a file of the owner and no row. A run is active: a start would replace
+    its targets, an end would remove it."""
+    env.arm()
+    run_file = env.home / "unblock-runs.json"
+    with env.owner():
+        started = _call(env, "engram_cascade_start_unblock", {"node_ids": [env.ids["flagged"], env.ids["derivation"]]})
+        assert _why_not_success(started) is None, started
+        before = run_file.read_bytes()
+        for label, value in MALFORMED:
+            answer = _call(env, tool, {**PAYLOADS[tool](env.ids), KEY: value})
+            assert _is_refusal(answer), (label, answer)
+            assert run_file.read_bytes() == before, label
+        answer = _call(env, tool, PAYLOADS[tool](env.ids))
+        assert _why_not_success(answer) is None and run_file.read_bytes() != before, answer
+
+
+@pytest.mark.parametrize("value", ["", []], ids=["empty_string", "empty_list"])
+def test_t3_an_empty_value_has_the_right_shape(env, value):
+    """C2, the edge: whether a value names a lesson is the hook's question. One read, one create, and the tool that
+    parses for itself."""
+    _report(_compare(env, ["engram_inspect", "engram_ask", "engram_set_recall_summaries"], value))
+
+
+def test_t3_the_key_beside_a_summaries_file(env):
+    """C1 and C2 for the other input form of engram_set_recall_summaries: the list comes from a file, the key from
+    the payload."""
+    tool, answers = "engram_set_recall_summaries", []
+    path = env.base / "summaries.json"
+    path.write_text(json.dumps(PAYLOADS[tool](env.ids)), encoding="utf-8")
+    for extra in ({}, {KEY: STRING_FORM}, {KEY: LIST_FORM}):
+        env.arm()
+        before = store_rows(env.home)
+        answer = _call(env, tool, {"summaries_file": str(path), **extra})
+        assert _why_not_success(answer) is None and store_rows(env.home) != before, answer
+        answers.append(_normalised(answer, env.home))
+    assert answers[0] == answers[1] == answers[2]
+    env.arm()
+    before = store_rows(env.home)
+    for label, value in MALFORMED:
+        answer = _call(env, tool, {"summaries_file": str(path), KEY: value})
+        assert _is_refusal(answer), (label, answer)
+    assert store_rows(env.home) == before
 
 
 @pytest.mark.parametrize("tool,body", [("engram_inspect", "_inspect_impl"), ("engram_ask", "_ask_impl")],
