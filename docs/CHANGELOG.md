@@ -343,6 +343,9 @@ with an `-alpha` suffix during the alpha phase.
   reports, closed nodes and paused goals are excluded, and each type gets at most a third of the places unless places
   would stay empty. A node also counts as cited in a doc only when its whole id appears there, no longer when the id
   is part of a longer one [addresses #5316].
+- The search box of the graph page finds a node whose text holds every word you type, in any order. Before, two words
+  that did not stand next to each other found nothing (addresses #5447). A `_` or `%` in the search is now searched as
+  typed: before, `content_hash` was searched as `contenthash`.
 - A Python hook started with stderr closed no longer writes its diagnostic lines into its response, so the response
   stays valid JSON (#5408). The lines go to the null device. With a relative `ENGRAM_HOME` five hooks still end with
   exit code 1 and no response, as before. The daemon, the server and the shell hooks are not changed by this.
