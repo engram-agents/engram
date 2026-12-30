@@ -72,15 +72,16 @@ Three-layer union, deterministic, stateless (#4358):
   A helper that only a conftest.py imports (#5543): pytest loads a conftest by
     itself, so no test file names the link.  So a module of tests/ or of
     src/forum/tests that the directory's own conftest.py imports, directly or
-    through other modules of the same directory, is a full-suite trigger, like a
-    changed conftest.py.  The two directories differ: a tests/ helper stops the
-    run (exit 7), while a forum helper selects every forum test and names the
-    reason, because the forum runs in its own environment and one forum helper must
-    not take away the tests/ selection.  Imports
-    inside functions count; the import forms are those of `_tests_dir_closure`.  The
-    set is read from the source on each run.  The walk stays in the directory: `engram_core.py` or `forum/server.py` that a
-    conftest or helper imports is not a trigger.  A file that is gone but still
-    imported is one.  The reason reads `tests/_h.py (imported by tests/conftest.py)`.
+    through other modules of the same directory, touches every test of that
+    directory.  The two directories differ: a tests/ helper is a full-suite
+    trigger, like a changed conftest.py (exit 7), while a forum helper selects
+    every forum test and names the reason, because the forum runs in its own
+    environment and one forum helper must not take away the tests/ selection.
+    Imports inside functions count; the import forms are those of
+    `_tests_dir_closure`.  The set is read from the source on each run.  The walk
+    stays in the directory: `engram_core.py` or `forum/server.py` that a conftest
+    or helper imports does not count.  A file that is gone but still
+    imported does.  The reason reads `tests/_h.py (imported by tests/conftest.py)`.
     Only modules directly in the two directories count, not sub-directories, and
     not the root conftest.py.  A file that cannot be read or parsed is named on
     stderr and the walk goes on.
@@ -91,7 +92,7 @@ Three-layer union, deterministic, stateless (#4358):
     the whole tests/ universe (this is not a subset: run the suite).
 
   Full-suite triggers:
-    Changes to conftest.py, a module a conftest.py imports (above), pytest.ini,
+    Changes to conftest.py, a tests/ module its conftest.py imports (above), pytest.ini,
     requirements*, test-map.json itself, or this script → full suite. A convention-map entry marked
     full_suite_fallback → full suite.
 
