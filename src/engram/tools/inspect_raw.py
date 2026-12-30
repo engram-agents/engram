@@ -34,15 +34,19 @@ Does NOT honor the #348 hardcoded-path bug — uses the env-var correctly.
 The dead-evidence audit (#2474). It changes nothing: no node, no access refresh, no file, in the store or in
 a searched tree. "Dead" means the cited path is not a regular file now. Looked at, and nothing else: the cited
 path rewritten by each --map prefix; for the git pin, the repository holding the nearest directory of the
-cited path that still exists; the repositories and files under each --search-root (symlinks there are not
-followed or read). Each dead observation gets one class, ranked over all those places:
-  verifies_at_pin  the quote is in the blob at the stored git_sha, or in a file whose sha256 is the stored
-                   content_hash
+cited path that still exists; the repositories and files under each --search-root, and the repository holding
+that root. Symlinked files and directories under a root are not followed, but a repository under a root may
+keep its objects elsewhere. Each dead observation gets one class, ranked over all those places:
+  verifies_at_pin  the quote is in the blob at the stored git_sha (and, when a content_hash is stored, the
+                   blob's sha256 is that hash), or in a file whose sha256 is the stored content_hash
   candidate_only   the quote is in a file found through --map or --search-root, with no pin that verified.
                    For a person to look at; never a basis for a repair
   unrecoverable    the rest, with a reason
-Output is one JSON object: population counts, the roots and maps used, one row per dead observation.
-Exit 0 when the audit ran, whatever it found; 2 usage; 3 the store could not be read (stdout empty).
+Output is one JSON object: population counts, the roots and maps used (each map with the number of dead paths
+its OLD matched), the number of paths that could not be read and of git calls that could not complete, one row
+per dead observation. Exit 0 when the audit ran, whatever it found; 2 usage; 3 the store could not be read or
+git could not be run (stdout empty). The owner read is not paged: with the flag ON a store whose rows pass the
+owner's 8 MiB response cap exits 3.
 
 Reading the store (#2652, tools-7): apart from the audit, the tool reads ONE row, through the shared owner-read helper
 (tools/_owner_read.py). Behind engramd.inspect_raw_reads_via_owner (default OFF) the read goes to the
@@ -64,6 +68,7 @@ Examples:
 import argparse
 import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -131,6 +136,9 @@ _AUDIT_SQL = (
     "WHERE substr(o.type, 1, 12) = 'observation_' ORDER BY o.id"
 )
 
+_NEVER_EMPTY_ROW = "Not answering 'node not found': that would read as the node not existing in the store."
+_NEVER_EMPTY_AUDIT = "Not answering with a report: an empty one would read as a graph with no dead evidence."
+
 OWNER_FLAG_KEY = "inspect_raw_reads_via_owner"
 OWNER_READ_FAILED_EXIT = 3  # 1 means "node not found" and stays that; argparse uses 2
 BAD_HOME_EXIT = 2  # a relative ENGRAM_HOME: a misconfigured call, refused before any read (argparse's code too)
@@ -142,12 +150,12 @@ class InspectRawOwnerReadError(RuntimeError):
     returning None: None reads downstream as "the node is not in the store", an answer the store never gave."""
 
 
-def _owner_spec() -> "owner_read.OwnerReadSpec":
+def _owner_spec(never_empty: str = _NEVER_EMPTY_ROW) -> "owner_read.OwnerReadSpec":
     return owner_read.OwnerReadSpec(
         flag_key=OWNER_FLAG_KEY,
         error_cls=InspectRawOwnerReadError,
         home=owner_read.engram_home(),
-        never_empty="Not answering 'node not found': that would read as the node not existing in the store.",
+        never_empty=never_empty,
     )
 
 
@@ -218,17 +226,17 @@ def read_row(db_path, node_id: str, use_owner: "bool | None" = None) -> "dict | 
 def read_audit_rows(db_path, use_owner: "bool | None" = None) -> list:
     """Every observation as a dict keyed by _AUDIT_COLUMNS, read the way read_row reads (same flag, same
     errors). The url, quote and metadata are NULL unless the evidence row's url is file://."""
-    with _reader(db_path, use_owner) as (conn, via_owner):
+    with _reader(db_path, use_owner, _NEVER_EMPTY_AUDIT) as (conn, via_owner):
         rows = conn.execute(_AUDIT_SQL).fetchall()
-    return _checked(_checked_audit_rows, rows, via_owner)
+    return _checked(_checked_audit_rows, rows, via_owner, _NEVER_EMPTY_AUDIT)
 
 
-def _checked(check, rows, use_owner: bool):
+def _checked(check, rows, use_owner: bool, never_empty: str = _NEVER_EMPTY_ROW):
     """`check(rows)`, its ValueError turned into the typed error (both statements)."""
     try:
         return check(rows)
     except ValueError as exc:
-        spec = _owner_spec()
+        spec = _owner_spec(never_empty)
         via = "the engramd owner answered" if use_owner else "the store answered"
         remedy = (f"retry once the owner is healthy, or set engramd.{spec.flag_key} to false to read "
                   "the store directly" if use_owner else "check the store")
@@ -238,11 +246,11 @@ def _checked(check, rows, use_owner: bool):
 
 
 @contextlib.contextmanager
-def _reader(db_path, use_owner: "bool | None"):
+def _reader(db_path, use_owner: "bool | None", never_empty: str = _NEVER_EMPTY_ROW):
     """Yields (read connection, use_owner). Each caller sends its own statement by name, so the read-template
     scanner sees which one it is."""
     db_path = Path(db_path)
-    spec = _owner_spec()
+    spec = _owner_spec(never_empty)
     if use_owner is None:
         use_owner = owner_read.flag_applies(spec, db_path)
     if not use_owner:
@@ -407,38 +415,74 @@ _R_NOREV = "pinned revision not found in the repositories searched"
 _R_NOQUOTE = "no quote stored"
 _R_RELATIVE = "relative path"
 
-_HEX_SHA = re.compile(r"[0-9a-fA-F]{4,64}")
+_HEX_SHA = re.compile(r"[0-9a-fA-F]{7,64}")
 
 
-def _is_regular_file(path: str) -> bool:
+class GitUnavailable(RuntimeError):
+    """git cannot be run at all: every pin would read as not found, so the audit does not answer."""
+
+
+def _is_regular_file(path: str, unreadable: set) -> bool:
+    """A path that cannot even be checked (not merely absent) is added to `unreadable`."""
     try:
         return stat.S_ISREG(os.stat(path).st_mode)
-    except (OSError, ValueError):
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False
+    except OSError:
+        unreadable.add(path)
         return False
 
 
-def _git(directory: str, *args: str) -> "bytes | None":
-    """stdout of one read-only git command (rev-parse, cat-file) run in `directory`, or None if it failed.
-    No lazy fetch and no transport (a partial clone must not write into a searched repository), no replace
-    refs (they would swap the content at the pin), and no inherited GIT_DIR and friends."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_OPTIONAL_LOCKS="0",
-               GIT_ALLOW_PROTOCOL="none", GIT_TERMINAL_PROMPT="0")
-    try:
-        done = subprocess.run(["git", "-C", directory, *args], capture_output=True, env=env, timeout=60)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-    return done.stdout if done.returncode == 0 else None
+class _Git:
+    """The read-only git calls (rev-parse, cat-file), with the write path's executable. `errors` counts the
+    calls that gave no answer at all (timeout, cannot spawn, killed); "no such object or repository" is an
+    answer. No lazy fetch and no transport (a partial clone must not write into a searched repository), no
+    replace refs (they would swap the content at the pin), and no inherited GIT_DIR and friends. A git that
+    does not know GIT_NO_LAZY_FETCH still runs no transport, but may write the filter into a partial clone's
+    config."""
 
+    def __init__(self, exe: str):
+        self.exe = exe
+        self.errors = 0
 
-def _repo_of(directory: str) -> "tuple[str, str] | None":
-    """(git dir, directory to run git in) for the repository holding `directory`, or None."""
-    git_dir = _git(directory, "rev-parse", "--absolute-git-dir")
-    if git_dir is None:
-        return None
-    top = _git(directory, "rev-parse", "--show-toplevel")  # fails in a bare repository
-    git_dir_s = os.fsdecode(git_dir).rstrip("\n")
-    return git_dir_s, (os.fsdecode(top).rstrip("\n") if top else git_dir_s)
+    def _spawn(self, args: tuple) -> "subprocess.CompletedProcess":
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_OPTIONAL_LOCKS="0",
+                   GIT_ALLOW_PROTOCOL="none", GIT_TERMINAL_PROMPT="0")
+        return subprocess.run([self.exe, *args], capture_output=True, env=env, timeout=60)
+
+    def require(self) -> None:
+        try:
+            code = self._spawn(("--version",)).returncode
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise GitUnavailable(f"git ({self.exe}) cannot be run: {exc}") from exc
+        if code != 0:
+            raise GitUnavailable(f"git ({self.exe}) cannot be run: --version exited {code}")
+
+    def run(self, *args: str) -> "bytes | None":
+        """stdout of one git command, or None if it failed."""
+        try:
+            done = self._spawn(args)
+        except ValueError:  # an argument no process can carry (a NUL byte): the path, not git
+            return None
+        except (OSError, subprocess.SubprocessError):
+            self.errors += 1
+            return None
+        if done.returncode < 0:
+            self.errors += 1
+        return done.stdout if done.returncode == 0 else None
+
+    def repo_of(self, directory: str) -> "tuple[str, str] | None":
+        """(git dir, the repository's directory) for the repository holding `directory`, or None. Later calls
+        name the git dir itself, so a core.worktree setting that points elsewhere cannot lose a pin."""
+        out = self.run("-C", directory, "rev-parse", "--absolute-git-dir")
+        if out is None:
+            return None
+        git_dir = os.fsdecode(out).rstrip("\n")
+        if os.path.basename(git_dir) == ".git":
+            return git_dir, os.path.dirname(git_dir)
+        top = self.run("-C", directory, "rev-parse", "--show-toplevel")  # fails in a bare repository
+        return git_dir, (os.fsdecode(top).rstrip("\n") if top else git_dir)
 
 
 def _nearest_existing_dir(path: str) -> str:
@@ -465,28 +509,32 @@ def _common_tail(a: list, b: list) -> int:
 
 
 class _Root:
-    """One --search-root: the repositories at or below it and its regular files, listed once. Symlinks are
-    neither followed nor read, so nothing outside the root is reached through one."""
+    """One --search-root: the repository holding it, the repositories below it and its regular files, listed
+    once. Symlinked files and directories are neither followed nor read."""
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, git: _Git, unreadable: set):
         self.path = path
         self.repos: list = []
         self.files: list = []  # (scope directory, path): the scope is the nearest repository, else the root
-        self.unreadable = 0
         self._hashes: "dict | None" = None
         scopes = {path: path}
 
-        def _count(_exc):
-            self.unreadable += 1
+        def _count(exc):
+            unreadable.add(exc.filename or path)
 
+        holding = git.repo_of(path)
+        if holding:
+            self.repos.append(holding)
         for directory, dirs, names in os.walk(path, onerror=_count):
             scope = scopes.get(directory) or scopes.get(os.path.dirname(directory), path)
-            bare = "HEAD" in names and "objects" in dirs and "refs" in dirs
-            if ".git" in dirs or ".git" in names or bare:
-                found = _repo_of(directory)
-                if found:
-                    self.repos.append(found)
-                    scope = directory
+            looks_bare = "HEAD" in names and "objects" in dirs and "refs" in dirs
+            dot_git = ".git" in dirs or ".git" in names
+            found = git.repo_of(directory) if dot_git or looks_bare else None
+            # Bare only if git says THIS directory is the repository, not merely that it looks like one.
+            bare = bool(looks_bare and found and os.path.realpath(found[0]) == os.path.realpath(directory))
+            if found and (dot_git or bare):
+                self.repos.append(found)
+                scope = directory
             scopes[directory] = scope
             dirs[:] = [] if bare else sorted(d for d in dirs if d != ".git")
             if bare:
@@ -497,7 +545,7 @@ class _Root:
                     if name != ".git" and stat.S_ISREG(os.lstat(full).st_mode):
                         self.files.append((scope, full))
                 except OSError:
-                    self.unreadable += 1
+                    unreadable.add(full)
 
     def like(self, old_parts: list) -> list:
         """The files that look like the cited one: in each scope, those sharing the longest tail of the cited
@@ -522,21 +570,24 @@ class _Root:
 
 
 class _Audit:
-    def __init__(self, maps: list, search_roots: list, match, normalise):
+    def __init__(self, maps: list, search_roots: list, match, normalise, git: _Git):
         self.maps = maps
-        self.roots = [_Root(r) for r in search_roots]
+        self.git = git
+        self.unreadable: set = set()
+        self.roots = [_Root(r, git, self.unreadable) for r in search_roots]
         self._match, self._normalise = match, normalise
         self._repo_at: dict = {}
         self._commits: dict = {}
         self._hashes: dict = {}
 
     def _bytes(self, path: str) -> "bytes | None":
-        if not _is_regular_file(path):
+        if not _is_regular_file(path, self.unreadable):
             return None
         try:
             with open(path, "rb") as fh:
                 return fh.read()
         except OSError:
+            self.unreadable.add(path)
             return None
 
     def _hash_of(self, path: str) -> "str | None":
@@ -555,13 +606,13 @@ class _Audit:
     def _repo_near(self, path: str) -> "tuple[str, str] | None":
         directory = _nearest_existing_dir(path)
         if directory not in self._repo_at:
-            self._repo_at[directory] = _repo_of(directory)
+            self._repo_at[directory] = self.git.repo_of(directory)
         return self._repo_at[directory]
 
     def _commit(self, repo: str, sha: str) -> "str | None":
-        """The full id of the commit `sha` names in `repo`. A ref that merely spells like it is not the pin."""
+        """The full id of the commit `sha` names in the git dir `repo`. A ref spelled like it is not the pin."""
         if (repo, sha) not in self._commits:
-            out = _git(repo, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}")
+            out = self.git.run(f"--git-dir={repo}", "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}")
             oid = out.decode("ascii", "replace").strip() if out else ""
             self._commits[(repo, sha)] = oid if oid.startswith(sha.lower()) else None
         return self._commits[(repo, sha)]
@@ -575,7 +626,7 @@ class _Audit:
                 if len(parts) < length or ".." in parts[-length:]:
                     continue
                 rel = "/".join(parts[-length:])
-                kind = _git(repo, "cat-file", "-t", f"{oid}:{rel}")
+                kind = self.git.run(f"--git-dir={repo}", "cat-file", "-t", f"{oid}:{rel}")
                 if rel not in found and kind is not None and kind.strip() == b"blob":
                     found.append(rel)
             if found:
@@ -599,9 +650,9 @@ class _Audit:
         digest = content_hash.lower()
         mapped = []
         for src, dst in self.maps:
-            prefix = src.rstrip("/")
-            if old == src or old.startswith(prefix + "/"):
-                mapped.append(os.path.abspath(dst.rstrip("/") + old[len(prefix):]))
+            target = _mapped(old, src, dst)
+            if target is not None:
+                mapped.append(target)
         old_parts = _parts(old)
         seen_repos: set = set()
         state = {"commit": False, "read": False}
@@ -610,17 +661,19 @@ class _Audit:
             if not sha or found is None or found[0] in seen_repos:
                 return False
             seen_repos.add(found[0])
-            repo = found[1]
+            repo, where = found
             oid = self._commit(repo, sha)
             if oid is None:
                 return False
             state["commit"] = True
             for rel in self._longest_at(repo, oid, [old, *mapped]):
-                data = _git(repo, "cat-file", "blob", f"{oid}:{rel}")
+                data = self.git.run(f"--git-dir={repo}", "cat-file", "blob", f"{oid}:{rel}")
                 state["read"] = state["read"] or data is not None
                 how = self._quote_in(data, quote, rel)
-                if how:
-                    done(_VERIFIES, _R_BLOB, found_repo=repo, found_path=rel, git_sha=git_sha, match=how)
+                # A stored content_hash names the pinned file: another blob reached by a suffix of the path
+                # is not the pin, whatever it says.
+                if how and (not digest or hashlib.sha256(data).hexdigest() == digest):
+                    done(_VERIFIES, _R_BLOB, found_repo=where, found_path=rel, git_sha=git_sha, match=how)
                     return True
             return False
 
@@ -662,11 +715,28 @@ class _Audit:
         return done(_UNRECOVERABLE, _R_ABSENT if state["read"] else _R_NOFILE)
 
 
+def _mapped(old: str, src: str, dst: str) -> "str | None":
+    """`old` rewritten by the --map src=dst, or None if src is not a whole-component prefix of it."""
+    prefix = src.rstrip("/")
+    if old != src and not old.startswith(prefix + "/"):
+        return None
+    return os.path.abspath(dst.rstrip("/") + old[len(prefix):])
+
+
 def audit_evidence(rows: list, maps: list, search_roots: list) -> dict:
-    """The audit's report over `rows` (read_audit_rows). Reads files and git objects; writes nothing."""
-    observation = owner_read.import_runtime("engram_observation")
-    metadata_dict = owner_read.import_runtime("engram_core")._metadata_dict
-    audit = _Audit(maps, search_roots, observation._match_quote_in_content, observation._normalize_for_equivalence)
+    """The audit's report over `rows` (read_audit_rows). Reads files and git objects; writes nothing. Raises
+    GitUnavailable when git cannot be run."""
+    # Import notices are held back so that "git cannot be run" stays one stderr line.
+    notices = io.StringIO()
+    with contextlib.redirect_stderr(notices):
+        observation = owner_read.import_runtime("engram_observation")
+        core = owner_read.import_runtime("engram_core")
+    git = _Git(core.GIT_EXE)
+    git.require()
+    sys.stderr.write(notices.getvalue())
+    audit = _Audit(maps, search_roots, observation._match_quote_in_content,
+                   observation._normalize_for_equivalence, git)
+    matched = [0] * len(maps)
     counts = {_VERIFIES: 0, _CANDIDATE: 0, _UNRECOVERABLE: 0}
     with_file, dead = 0, []
     for node in rows:
@@ -675,9 +745,11 @@ def audit_evidence(rows: list, maps: list, search_roots: list) -> dict:
             continue
         with_file += 1
         old = url[len("file://"):]
-        if os.path.isabs(old) and _is_regular_file(old):
+        if os.path.isabs(old) and _is_regular_file(old, audit.unreadable):
             continue
-        meta = metadata_dict(node["metadata"])
+        for i, (src, dst) in enumerate(maps):
+            matched[i] += _mapped(old, src, dst) is not None
+        meta = core._metadata_dict(node["metadata"])
         git_sha, content_hash = (v if isinstance(v, str) else "" for v in (meta.get("git_sha"),
                                                                            meta.get("content_hash")))
         result = audit.classify(old, node["quoted_text"], git_sha, content_hash)
@@ -691,9 +763,10 @@ def audit_evidence(rows: list, maps: list, search_roots: list) -> dict:
     return {
         "population": {"observations": len(rows), "with_file_evidence": with_file, "dead": len(dead), **counts},
         "search_roots": list(search_roots),
-        "maps": [{"old": o, "new": n} for o, n in maps],
+        "maps": [{"old": o, "new": n, "matched": m} for (o, n), m in zip(maps, matched)],
         "note": note,
-        "unreadable_paths": sum(r.unreadable for r in audit.roots),
+        "unreadable_paths": len(audit.unreadable),
+        "git_errors": git.errors,
         "rows": dead,
     }
 
@@ -704,7 +777,11 @@ def _run_audit(maps: list, search_roots: list) -> None:
         rows = read_audit_rows(DB_PATH)
     except (FileNotFoundError, InspectRawOwnerReadError) as exc:
         _exit_read_failed(exc)  # a missing store is "could not be read" here: the audit has no "not found"
-    print(json.dumps(audit_evidence(rows, maps, search_roots), indent=2))
+    try:
+        report = audit_evidence(rows, maps, search_roots)
+    except GitUnavailable as exc:
+        _exit_read_failed(exc)
+    print(json.dumps(report, indent=2))
 
 
 def _map_arg(value: str) -> tuple:
