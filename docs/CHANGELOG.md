@@ -271,6 +271,9 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- A filter with `case_sensitive: true` now really compares letter case for `contains`, `starts_with` and `ends_with`
+  (before, it returned the same rows as without it), and a `case_sensitive` that is not true or false is refused
+  (addresses #5292).
 - The Codex wake bridge now signs in to the Umwelt world the same way the other Umwelt clients do, and tells the
   world which version of the engine interface it speaks. If your seat has an identity key and sign-in is not possible,
   the bridge sends nothing and tries again later. When it checks places one by one, a place that refuses it no longer
