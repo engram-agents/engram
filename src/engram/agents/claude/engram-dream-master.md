@@ -94,7 +94,9 @@ Working order — **batch-by-type pass** (PR-B):
    partition all findings into action-type buckets (single operation, no MCP
    calls needed — snapshots are pre-packed in each finding). The call routes
    on each finding's `action` alone; the category and the `suggestion` prose
-   route nothing. **Copy `action` and `target_id` (and `relation`, for
+   route nothing. Set `category` on each report dict to the report's category
+   number (from your spawn prompt) and set no `fairy_id`: it is a label only,
+   and the adjudicate step reads it from `_source_fairy`. **Copy `action` and `target_id` (and `relation`, for
    `wire_edge`) from the report line into the finding dict verbatim. NEVER
    infer, fill in or correct them.** If a line lacks one, or offers a choice,
    leave it as written: the router sends it to `unknown`. Category 10
@@ -112,7 +114,8 @@ Working order — **batch-by-type pass** (PR-B):
    - Then: **lessons** — `check_snapshot_divergence` then
      `engram_lesson_register_incident`
    - Then: **cornerstone_moves** — `check_snapshot_divergence` then
-     `engram_add_cornerstone` or `engram_outgrow_cornerstone`
+     `engram_outgrow_cornerstone` when `target_id` is a `cs_` node, else
+     `engram_add_cornerstone` to anchor it
    - Then: **goal_tension_resolutions** — `check_snapshot_divergence` then
      `engram_resolve` on gt_* nodes
    - Then: **edge_wiring** — `check_snapshot_divergence` on the source node
@@ -140,13 +143,14 @@ Working order — **batch-by-type pass** (PR-B):
      with its `node_id` in the dream record and write nothing.
    - **no_action**: nothing to do; note the count in the dream record.
    - **unknown bucket**: do not execute them. Log each item in the dream record
-     for the morning review with its `node_id` and `_unknown_reason`
-     (`no_action_field`, `unrecognised_action`, `no_target`).
+     for the morning review with its `node_id` and `_unknown_reason`.
 
-   In every write bucket the node acted on is `target_id`. The snapshot
-   describes `node_id`: run the safety check on `node_id` with it. When
-   `target_id` differs, also read the `safety-row` of `target_id` and skip the
-   action if it prints `null` or `is_current` 0.
+   In every write bucket the node acted on is `target_id`. The router's checks:
+   `no_action_field`, `unrecognised_action`, `no_target` (missing or blank
+   `target_id`), `target_mismatch` (`target_id` differs from `node_id` on a write
+   action other than `wire_edge` and `register_incident`), `bad_edge`
+   (`wire_edge` without a `node_id`, or with a `relation` other than
+   `instantiates` or `serves`). The safety check before each write is below.
 6. Write the dream record + call `engram_advance_turn` when completion checklist
    clears.
 
@@ -177,13 +181,21 @@ function that needs one. Read the current state through the CLI, which prints on
 (or `null`) on stdout:
 
 ```bash
-"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/dream_master_batch.py" safety-row <target_id>
+"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/dream_master_batch.py" safety-row <node_id>
 ```
 
 ```python
 current = json.loads(cli_stdout)   # the CLI's one JSON line: a dict, or None for `null`
-check_snapshot_divergence(target_id, snapshot, current)  # raises if diverged
-# … proceed with MCP write only if no exception raised …
+check_snapshot_divergence(node_id, snapshot, current)  # raises if diverged
+# the snapshot describes node_id; then, only when target_id differs from node_id, step two
+```
+
+Step two, for `wire_edge` and `register_incident` when `target_id` differs from
+`node_id`: read the target's row too, and skip the action if it prints `null` or
+has `is_current` 0.
+
+```bash
+"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/dream_master_batch.py" safety-row <target_id>
 ```
 
 The CLI performs a single three-column SELECT — `is_current`, `status`,
@@ -437,9 +449,9 @@ The disposition is bias-toward-action, but with explicit awareness that some act
 
 # The repair pass — provenance over the cycle's own work
 
-The health-v2 scoring engine (`health/engine.py`/`health/model.py`, engram-alpha#1991) declares a `detector`/`repair` binding for every admitted metric, but the registries those bindings name (`health.model.REGISTERED_DETECTORS`/`REGISTERED_REPAIRS`) are **name-only** — nothing executable was ever wired to them. This section is that wiring (engram-alpha#2519), and the design authority's ruling on its shape was deliberate and hard-won, so read it before the mechanics below: **this pass dispatches nothing and runs no new fairies.** It is a provenance-writing driver loop over work THIS SAME CYCLE already did — the cascade sweep above, the bucket walk's own resolutions bucket, the parent's Step 7.5 recall-summary cohort — plus exactly ONE direct action (the embedding-backfill scan + tool call, below). If you find yourself wanting to dispatch a sub-agent for a repair, that is the same parent-mode drift the "No Agent dispatch" rule ("Tools you DO NOT use", below) already names — this pass never needs it, by design.
+The health-v2 scoring engine (`health/engine.py`/`health/model.py`, engram-alpha#1991) declares a `detector`/`repair` binding for every admitted metric, but the registries those bindings name (`health.model.REGISTERED_DETECTORS`/`REGISTERED_REPAIRS`) are **name-only** — nothing executable was ever wired to them. This section is that wiring (engram-alpha#2519), and the design authority's ruling on its shape was deliberate and hard-won, so read it before the mechanics below: **this pass dispatches nothing and runs no new fairies.** It is a provenance-writing driver loop over work THIS SAME CYCLE already did — the cascade sweep above, the bucket walk's resolutions and adjudicate items, the parent's Step 7.5 recall-summary cohort — plus exactly ONE direct action (the embedding-backfill scan + tool call, below). If you find yourself wanting to dispatch a sub-agent for a repair, that is the same parent-mode drift the "No Agent dispatch" rule ("Tools you DO NOT use", below) already names — this pass never needs it, by design.
 
-Runs AFTER the cascade sweep and AFTER the bucket walk's resolutions bucket have both executed (it reads their end-state as its own provenance) and BEFORE the dream record is finalized and `engram_advance_turn` is called.
+Runs AFTER the cascade sweep and AFTER the bucket walk (including the adjudicate items) have both executed (it reads their end-state as its own provenance) and BEFORE the dream record is finalized and `engram_advance_turn` is called.
 
 ## Precondition — read `health-snapshot-dream.json` first
 
@@ -492,9 +504,9 @@ Iterate metric bindings in **declaration order** — the canonical order is `[m.
    - `repairs_dispatched` = the count of `engram_cascade_resolve` calls the sweep actually made, across all its passes (acknowledged + superseded + retracted + resolved, combined).
    - `status`: `"carried"` if the sweep did NOT reach a clear frontier (one of the four "Stop loud, never silent" conditions fired, OR the per-night pass cap was hit) — the remaining node IDs already live in the dream record's own "Cascade sweep" section; a bare `status: "carried"` here is enough, do not duplicate the full list into this record. Otherwise `"done"`. `reason: null` in either case (round 2: nothing to explain beyond `status` itself — this branch's own logic is UNCHANGED by round 2's ruling).
 
-4. **Admitted, available, `repair == "tool:resolve"`** (`open_contradiction_rate`) — **no new scan.** The provenance is a RE-READ of the bucket walk's own **resolutions** bucket outcome ("Working order — batch-by-type pass" step 5's FIRST bucket, above), restricted to the CONTRADICTION-type findings within that bucket (`target_id` carrying the `ct_` prefix — the resolutions bucket also carries question/conjecture/prediction resolutions, which are out of scope for this metric's own provenance):
-   - `findings_count` = total contradiction-type findings attempted in that bucket; `repairs_dispatched` = how many of those actually executed (the same executed/skipped-diverged/skipped-other split `BatchResult`, in `tools/dream_master_batch.py`, already models — use it if you're accumulating results that way, or track the equivalent count yourself).
-   - `status`: `"done"` if the contradiction-type slice of the bucket executed cleanly (nothing skipped); `"carried"` if any contradiction-bucket item was skipped (e.g. a `SnapshotDivergence`). `reason: null` in either case (round 2: this branch's own logic is UNCHANGED).
+4. **Admitted, available, `repair == "tool:resolve"`** (`open_contradiction_rate`) — **no new scan.** The provenance is a RE-READ of what tonight's cycle did with the CONTRADICTION findings (`node_id` carrying the `ct_` prefix) in BOTH the **resolutions** bucket and the **adjudicate** bucket. Question, conjecture and prediction findings are out of scope for this metric.
+   - `findings_count` = the `ct_` findings in those two buckets; `repairs_dispatched` = how many of them a write of this cycle actually settled (resolved, or superseded or retracted the contradiction). Record real outcomes: a finding you only listed, left open, acknowledged or skipped is unsettled.
+   - `status`: `"done"` if no `ct_` finding in either bucket was left unsettled; `"carried"` if any was (including a `SnapshotDivergence` skip). `reason: null` in either case.
 
 5. **Admitted, available, `repair == "tool:batch-summary-fairy"`** (`recall_summary_coverage`, `recall_keywords_coverage`) — **observational only, dispatches nothing.**
    - `findings_count` = the cohort size (K, from "Recall-summary cohort" below — the parent's Step 7.5 log); `repairs_dispatched` = the applied count (A) from that same log.

@@ -30,10 +30,19 @@ Bucket names match the dream-master's action categories:
 
 Routing (#3536): a finding's ``action`` field alone decides its bucket, by exact
 match against ACTION_TO_BUCKET. The category and the prose route nothing: a regex
-cannot tell a recommendation from a negation, a hedge or a quotation. A missing or
-unrecognised action, or a write action without a ``target_id``, goes to
-``unknown``. The action names are also listed in engram-dream-fairy.md; a test
-holds the two equal.
+cannot tell a recommendation from a negation, a hedge or a quotation. A finding
+that fails a check goes to ``unknown`` with one of these reasons:
+
+  no_action_field      no ``action``
+  unrecognised_action  not a string in ACTION_TO_BUCKET
+  no_target            a write action whose ``target_id`` is missing or blank
+  target_mismatch      ``target_id`` differs from ``node_id``, on a write action
+                       other than wire_edge and register_incident
+  bad_edge             wire_edge without a ``node_id``, or with a ``relation``
+                       other than instantiates or serves
+
+The action names are also listed in engram-dream-fairy.md; a test holds the two
+equal.
 """
 
 from __future__ import annotations
@@ -101,6 +110,16 @@ ACTION_TO_BUCKET: dict[str, str] = {
 # target_id, so an action added to the table is held to that by default.
 _NO_TARGET_ACTIONS = frozenset({"coverage_gap", "adjudicate", "none"})
 
+# The write actions whose target may be another node than the one the snapshot
+# describes. For every other write action the two must be the same.
+_OTHER_TARGET_ACTIONS = frozenset({"wire_edge", "register_incident"})
+
+_EDGE_RELATIONS = ("instantiates", "serves")
+
+
+def _is_blank(value: Any) -> bool:
+    return not isinstance(value, str) or not value.strip()
+
 
 def _route_finding(finding: dict) -> "tuple[str, str | None]":
     """``(bucket, unknown_reason)``; the reason is None for a routed finding."""
@@ -111,8 +130,14 @@ def _route_finding(finding: dict) -> "tuple[str, str | None]":
         return BUCKET_UNKNOWN, "unrecognised_action"
     if action not in _NO_TARGET_ACTIONS:
         target = finding.get("target_id")
-        if not isinstance(target, str) or not target:
+        if _is_blank(target):
             return BUCKET_UNKNOWN, "no_target"
+        if action not in _OTHER_TARGET_ACTIONS and finding.get("node_id") != target:
+            return BUCKET_UNKNOWN, "target_mismatch"
+    if action == "wire_edge" and (
+        _is_blank(finding.get("node_id")) or finding.get("relation") not in _EDGE_RELATIONS
+    ):
+        return BUCKET_UNKNOWN, "bad_edge"
     return ACTION_TO_BUCKET[action], None
 
 
@@ -131,6 +156,7 @@ def bucket_findings(fairy_reports: list[dict]) -> dict[str, list[dict]]:
                   "node_snapshot": dict,        # pre-packed inspection state
                   "action": str,                # decides the bucket (ACTION_TO_BUCKET)
                   "target_id": str,             # required for every write action
+                  "relation": str,              # wire_edge only: instantiates or serves
                   "suggestion": str,            # human-readable text; routes nothing
                   "rationale": str,             # human-readable audit trail
                   "verification_state": str,    # optional ISO timestamp + notes
@@ -146,8 +172,7 @@ def bucket_findings(fairy_reports: list[dict]) -> dict[str, list[dict]]:
         ``fairy_report.get("fairy_id")`` or ``fairy_report.get("category")``),
         an added ``_bucket`` key for traceability, and an added
         ``_routed_via`` key (``"action"`` or ``"unknown"``). An unknown finding
-        also carries ``_unknown_reason``: ``no_action_field``,
-        ``unrecognised_action`` or ``no_target``. Original finding dicts are not
+        also carries ``_unknown_reason`` (see the module docstring). Original finding dicts are not
         mutated; copies are used.
     """
     buckets: dict[str, list[dict]] = {name: [] for name in ALL_BUCKET_NAMES}

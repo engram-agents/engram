@@ -103,6 +103,8 @@ def _make_finding(
     if action is not None:
         finding["action"] = action
         finding["target_id"] = node_id if target_id is None else target_id
+    if action == "wire_edge":
+        finding["relation"] = "serves"
     return finding
 
 
@@ -218,7 +220,9 @@ def test_unrecognised_or_non_string_action_is_unknown(action):
 
 
 @pytest.mark.parametrize("action", WRITE_ACTIONS)
-@pytest.mark.parametrize("target", ["absent", "", None, 12, ["ob_0001"]], ids=["absent", "empty", "null", "int", "list"])
+@pytest.mark.parametrize(
+    "target", ["absent", "", " \t\n", None, 12, ["ob_0001"]], ids=["absent", "empty", "blank", "null", "int", "list"]
+)
 def test_write_action_without_target_is_unknown(action, target):
     finding = _make_finding("ob_0001", "x")
     finding["action"] = action
@@ -234,6 +238,48 @@ def test_action_without_writes_needs_no_target(action):
     finding = _make_finding("ob_0001", "x")
     finding["action"] = action
     assert _route_one(finding)[0] == ACTION_TABLE[action]
+
+
+SAME_NODE_ACTIONS = tuple(a for a in WRITE_ACTIONS if a not in ("wire_edge", "register_incident"))
+
+
+@pytest.mark.parametrize("action", SAME_NODE_ACTIONS)
+@pytest.mark.parametrize("node_id", ["ob_0002", "absent"])
+def test_write_action_on_another_node_is_a_target_mismatch(action, node_id):
+    finding = _make_finding("ob_0002", "x", action=action, target_id="ob_0001")
+    if node_id == "absent":
+        del finding["node_id"]
+    bucket, item = _route_one(finding)
+    assert bucket == BUCKET_UNKNOWN
+    assert item["_unknown_reason"] == "target_mismatch"
+
+
+def test_register_incident_may_target_another_node():
+    finding = _make_finding("ob_0002", "x", action="register_incident", target_id="ls_0001")
+    assert _route_one(finding)[0] == BUCKET_LESSONS
+
+
+@pytest.mark.parametrize("relation", ["instantiates", "serves"])
+def test_wire_edge_with_a_listed_relation_is_routed(relation):
+    finding = _make_finding("ob_0002", "x", action="wire_edge", target_id="gl_0001")
+    finding["relation"] = relation
+    assert _route_one(finding)[0] == BUCKET_EDGE_WIRING
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [("relation", v) for v in ("absent", None, "", "Serves", " serves", "exemplifies", "serves|instantiates", ["serves"])]
+    + [("node_id", v) for v in ("absent", None, "", "  ", 7)],
+)
+def test_wire_edge_without_source_or_relation_is_a_bad_edge(key, value):
+    finding = _make_finding("ob_0002", "x", action="wire_edge", target_id="gl_0001")
+    if value == "absent":
+        del finding[key]
+    else:
+        finding[key] = value
+    bucket, item = _route_one(finding)
+    assert bucket == BUCKET_UNKNOWN
+    assert item["_unknown_reason"] == "bad_edge"
 
 
 def test_every_bucket_but_unknown_is_reached_by_exactly_the_table():
@@ -1047,6 +1093,36 @@ def test_master_spec_no_longer_routes_on_category_or_prose():
         assert gone not in _MASTER, gone
     for needed in ("`action`", "`target_id`", "**no_action**", "**adjudicate**", "`_unknown_reason`"):
         assert needed in _MASTER, needed
+
+
+@pytest.mark.parametrize("spec", [_FAIRY, _MASTER], ids=["fairy", "master"])
+def test_both_specs_state_the_router_checks(spec):
+    for needed in ("`target_mismatch`", "`bad_edge`", "`no_target`", "`instantiates`", "`serves`"):
+        assert needed in spec, needed
+
+
+def test_master_safety_check_reads_the_snapshot_node_then_the_target():
+    block = _MASTER.split("**Before each MCP write**", 1)[1].split("**A failed read is not a missing node.**", 1)[0]
+    assert "safety-row <node_id>" in block and "safety-row <target_id>" in block
+    assert "check_snapshot_divergence(node_id, snapshot, current)" in block
+    assert "check_snapshot_divergence(target_id" not in block
+
+
+def test_master_contradiction_record_counts_both_buckets():
+    step = _MASTER.split('`repair == "tool:resolve"`', 1)[1].split("\n5. ", 1)[0]
+    assert "**resolutions**" in step and "**adjudicate**" in step and "unsettled" in step
+
+
+def test_master_sets_category_as_a_label():
+    step = _MASTER.split("3. Call `bucket_findings(fairy_reports)`", 1)[1].split("\n4. ", 1)[0]
+    assert "Set `category` on each report dict" in step and "label only" in step
+
+
+def test_fairy_states_the_one_call_and_cornerstone_rules():
+    vocab = _section(_FAIRY, "# The action vocabulary")
+    for needed in ("one call settles it", "already exists", "`cs_`", "the usual ones"):
+        assert needed in vocab, needed
+    assert "target_id: target_id" not in _FAIRY
 
 
 def test_sleep_skill_bucket_order_is_the_codes_order():

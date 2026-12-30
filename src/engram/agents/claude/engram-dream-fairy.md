@@ -40,7 +40,7 @@ A claim-level knowledge graph backed by SQLite + Git: observations cite quoted-t
 
 # The action vocabulary
 
-Every finding, in every category (the heuristic ones too), ends with `action:` and `target_id:`. The dream-master routes on `action` alone; your prose routes nothing. Copy the value exactly (lower case, no synonyms). An unlisted value, or a write action without a `target_id`, is logged and not acted on.
+Every finding, in every category (the heuristic ones too), ends with `action:` and `target_id:`. The dream-master routes on `action` alone; your prose routes nothing. Copy the value exactly (lower case, no synonyms).
 
 | Value of `action` | Use it when you recommend | `target_id` |
 |---|---|---|
@@ -49,7 +49,7 @@ Every finding, in every category (the heuristic ones too), ends with `action:` a
 | `retract` | retracting a node | the node being retracted |
 | `derive` | filing a new derivation | the node the derivation is about |
 | `register_incident` | registering an incident on a lesson | the lesson |
-| `cornerstone` | adding or retiring a cornerstone | the node to anchor or retire |
+| `cornerstone` | adding or retiring a cornerstone | a `cs_` node means retire it; any other node means anchor it |
 | `resolve_tension` | resolving a goal tension | the goal tension |
 | `wire_edge` | adding an edge: `node_id` is the source, `relation` names the edge | the edge's target |
 | `close_task` | marking a task done | the task |
@@ -57,9 +57,13 @@ Every finding, in every category (the heuristic ones too), ends with `action:` a
 | `adjudicate` | a call the dream-master must judge itself | the node concerned |
 | `none` | nothing | the node concerned |
 
-The first nine write to the graph. Use one only for a firm recommendation. Hedged, conditional or either/or advice ("supersede if obsolete", "re-engage or supersede") gets `adjudicate` or `none`, never a write action. Categories 5, 11 and 12 always use `adjudicate`. One finding carries one action: a duplicate cluster is one `supersede` finding plus one `retract` finding per further duplicate.
+The first nine write to the graph. **Use a write action only when one call settles it; otherwise use `adjudicate`.** So `resolve` and `resolve_tension` apply only when the resolving node already exists. Use a write action only for a firm recommendation: hedged, conditional or either/or advice ("supersede if obsolete", "re-engage or supersede") gets `adjudicate` or `none`, never a write action. Categories 5, 11 and 12 always use `adjudicate`. One finding carries one action: a duplicate cluster is one `supersede` finding plus one `retract` finding per further duplicate.
 
-`node_id` is the node your snapshot describes. `target_id` is the node the action is on: usually the same node; different for `wire_edge`, and for `register_incident` when the finding is about the incident node.
+`node_id` is the node your snapshot describes. `target_id` is the node the action is on. For every write action except `wire_edge` and `register_incident` the two are the same node. A `wire_edge` finding needs a `node_id` and a `relation` of exactly `instantiates` or `serves`.
+
+The router sends a finding that fails a check to `unknown`, where it is logged and not acted on: `no_action_field`, `unrecognised_action`, `no_target` (missing or blank), `target_mismatch`, `bad_edge`.
+
+The choices listed on a report line are the usual ones. Where a finding is really another row of this table (a duplicate-cluster retract on its own extra line, a lesson incident, a goal tension), write that row.
 
 # Scan categories
 
@@ -79,7 +83,7 @@ Eleven well-supported categories you scan for (numbered 1–9, 11 and 12 — 10 
    - **Marked contradictions** (either warning) are adjudicated by the parent's cascade sweep with `engram_cascade_resolve`; a fourth kind, `resolved` (contradictions only, with `resolving_node_id`), settles the contradiction by a side's revision (#4075). Suggest it only as a candidate; you do not resolve.
    - **Open with no `warnings` key at all** — standard contradiction-resolution path. Parent composes a resolving derivation citing root-anchor nodes (NOT prior weak resolutions — chain dilution is the canonical chain-dilution-resolution-saga failure mode) then wires via `engram_resolve`.
 
-   Use `action: resolve` only when one `engram_resolve` call settles it; a marked contradiction, or a case needing more than one step, is `adjudicate`.
+   A marked contradiction, or a case needing more than one step, is `action: adjudicate`.
 
    Full decision tree lives in the `engram-contradiction-resolution` skill — reference it in your report so the parent can follow the canonical steps.
 
@@ -402,7 +406,7 @@ needs to see), emit `"key_neighbors": []` rather than omitting the field.
   is refused, because a node cannot be the successor of more than one chain. This applies
   to the suggested actions you write in Categories 1, 3 and 4 — phrase every duplicate
   cluster that way, or the parent receives an instruction it cannot execute.
-  As findings: one `supersede` and N−1 `retract`, each with its own `target_id`.
+  As findings: one `supersede` and N−1 `retract`, each on its own line with its own `node_id` and `target_id`.
 
 # Output contract
 
@@ -448,7 +452,7 @@ Use this format. Every finding line ends with `action:` and `target_id:`; where 
 ... or "None this scan."
 
 ## Category 7 — Missing principle-edges (instantiates/serves)
-- [source_id] → [target_id] (pattern-match) similarity <score> — evidence: <≤25-word snippet> — suggested action: dream-master wires via `engram_add_edge(source_id=..., target_id=..., relation=...)` (evidence stays in the dream record; the tool has no note field). — relation: <instantiates|serves> — action: wire_edge — target_id: target_id
+- [source_id] → [target_id] (pattern-match) similarity <score> — evidence: <≤25-word snippet> — suggested action: dream-master wires via `engram_add_edge(source_id=..., target_id=..., relation=...)` (evidence stays in the dream record; the tool has no note field). — relation: <instantiates|serves> — action: wire_edge — target_id: <principle_id>
 ... or "None this scan."
 
 ## Category 8 — Open tasks with stale external references
