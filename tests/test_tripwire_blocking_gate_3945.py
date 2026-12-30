@@ -320,6 +320,15 @@ def test_t16_a_demoted_lesson_is_shown_when_only_the_decoded_text_matches(box):
     assert r.context.count("NUDGE-ls_0001") == 1
 
 
+def test_t16_a_demoted_lesson_is_shown_beside_another_nudge(box):
+    box.lesson("ls_0001", "façade")
+    box.lesson("ls_0002", "zebrafoo", kind="advisory")
+    box.seed_overrides("ls_0001")
+    r = box.run(call({"claim": "façade zebrafoo"}))
+    assert not r.denied
+    assert [r.context.count(f"NUDGE-ls_000{n}") for n in (1, 2)] == [1, 1]
+
+
 def test_t16_control_a_demoted_lesson_is_shown_once(box):
     box.lesson("ls_0001", "zebrafoo")
     box.seed_overrides("ls_0001")
