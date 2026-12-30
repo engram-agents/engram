@@ -1167,7 +1167,8 @@ def _named_sibling(node: ast.AST, tests_dir: str) -> list[str]:
     ``"_h.py"``, ``"/_h.py"`` or ``"tests/_h.py"``, as in ``Path(__file__).with_name("_h.py")``; ``[]``
     for any other node.  The WHOLE string must be the name, so prose that mentions a
     file does not count.  A ``test_*.py`` name does not count either: a conftest may
-    list test files without loading them."""
+    list test files without loading them.  Any other use of the exact name counts, also an
+    ignore list: too many tests is the safe side."""
     if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
         return []
     match = re.fullmatch(r"(?:(?:" + re.escape(tests_dir) + r")?/)?(?!test_)(\w+)\.py", node.value)

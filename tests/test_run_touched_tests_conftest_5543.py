@@ -403,6 +403,16 @@ def test_k4_helper_loaded_by_its_file_name(tmp_path, tests_dir, form, inside_fun
         assert reasons == [_why(rel, tests_dir)]
 
 
+# Names with digits are common in tests/; `testlib` begins like a test file but is a helper.
+@pytest.mark.parametrize("name", ["_a6_isolated", "_s41", "testlib", "Helper_2"])
+def test_k4_every_kind_of_module_name_counts_as_a_file_name(tmp_path, name):
+    repo = _repo(tmp_path, {
+        "tests/conftest.py": f'P = Path(__file__).with_name("{name}.py")\n',
+        f"tests/{name}.py": "x = 1\n",
+    })
+    assert _sel([f"tests/{name}.py"], repo)[1:] == (True, [_why(f"tests/{name}.py")])
+
+
 def test_k4_one_line_that_imports_one_helper_and_names_another(tmp_path):
     repo = _repo(tmp_path, {
         "tests/conftest.py": 'import _a; P = "_b.py"\n',
