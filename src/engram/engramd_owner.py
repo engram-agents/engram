@@ -399,6 +399,18 @@ TOOL_READ_METHODS = {
 }
 # The tools of TOOL_READ_METHODS whose body embeds text: their wire params also carry `vectors` (#5438).
 EMBEDDING_READ_METHODS = frozenset({"engram_surface", "engram_query", "engram_query_pattern"})
+# #5473 (piece 3a): the owner's own reads, which are not tools: not a key of TOOL_READ_METHODS or of
+# `engram_tool_reads.TOOL_READS`, and so not in the tool list. They run through the tool reads' own code
+# (`_handle_tool_read`, `_run_tool_read_body`), on the heavy lane, with the same lock, deadline, write refusal, size limit,
+# loop refusal and shutdown; they embed nothing and take the lent `vectors` block. Never on the light lane: no row of
+# MEASURED_LIGHT, and no index required. `engram_add_observation_read` answers the three facts an observation write needs
+# (the author check, the evidence row, the similar observations) in one request.
+INTERNAL_READ_METHODS = frozenset({"engram_add_observation_read"})
+# The similar-observation search of that read gets a deadline of its own, shorter than the request's, so a slow
+# advisory search is never what stops the facts: the search stops at the earlier of this long after it starts and this
+# long before the request's own execution deadline. Both numbers are chosen, not measured.
+SIMILAR_SEARCH_DEADLINE_S = 1.0
+SIMILAR_SEARCH_MARGIN_S = 0.25
 LENT_VECTOR_DIM = 384
 _VECTOR_BLOCK_KEYS = frozenset({"model", "available", "texts", "data"})
 # How long stop() waits for tool bodies still running on the tool-read connections before it parks a connection
@@ -2049,6 +2061,34 @@ def _tool_read_param_refusal(name: str, takes_payload: bool, params) -> "dict | 
         return _df_rejection(
             "invalid_params", f"{name} takes no parameters; got: " + ", ".join(keys), "send an empty params object")
     return None
+
+
+def _add_observation_read_param_refusal(name: str, params) -> "dict | None":
+    """Validate the wire params of `engram_add_observation_read`; None = valid. Exactly claim, author_id, evidence and
+    vectors. `claim` a non-empty string; `author_id` a non-empty string or null; `evidence` an object with exactly one
+    of `id` and `url`, a non-empty string. The refusal names the keys at fault, never a value. The `vectors` block is
+    checked by `_decode_lent_vectors` and the claim rule that follows it."""
+    keys = ("claim", "author_id", "evidence", "vectors")
+    params = params if isinstance(params, dict) else {}
+    evidence = params.get("evidence")
+    faulty = [
+        key for key, ok in (
+            ("claim", isinstance(params.get("claim"), str) and params["claim"] != ""),
+            ("author_id", params.get("author_id") is None or (isinstance(params["author_id"], str) and params["author_id"] != "")),
+            ("evidence", isinstance(evidence, dict) and len(evidence) == 1 and next(iter(evidence)) in ("id", "url")
+             and isinstance(next(iter(evidence.values())), str) and next(iter(evidence.values())) != ""),
+        ) if key in params and not ok
+    ]
+    unknown = sorted(str(key) for key in params if key not in keys)
+    missing = [key for key in keys if key not in params]
+    if not (faulty or unknown or missing):
+        return None
+    parts = ([f"unknown: {', '.join(unknown)}"] if unknown else []) + ([f"missing: {', '.join(missing)}"] if missing else []) \
+        + ([f"wrong type or value: {', '.join(faulty)}"] if faulty else [])
+    return _df_rejection(
+        "invalid_params", f"{name} takes exactly claim, author_id, evidence and vectors ({'; '.join(parts)})",
+        'send {"claim": <non-empty string>, "author_id": <non-empty string or null>, '
+        '"evidence": {"id": <non-empty string>} or {"url": <non-empty string>}, "vectors": {...}}')
 
 
 def _embedding_read_param_refusal(name: str, params) -> "dict | None":
@@ -4520,6 +4560,12 @@ class EngramdOwner:
         # #5297 (S-3a), #5438 (S-3b): the tool-read methods. Each is a `read`, and none is in NO_STORE_METHODS, so the
         # displacement guard in `_dispatch` covers them. Late-bound through `self`, like every entry above.
         for _tool_name in TOOL_READ_METHODS:
+            self._methods[_tool_name] = (
+                lambda params, deadline, _name=_tool_name: self._handle_tool_read(_name, params, deadline))
+            self._method_kinds[_tool_name] = "read"
+        # #5473: the owner's own reads (not tools). Each is a `read`, in no write set and no ledger set, guarded by the
+        # displacement self-check like the tool reads.
+        for _tool_name in sorted(INTERNAL_READ_METHODS):
             self._methods[_tool_name] = (
                 lambda params, deadline, _name=_tool_name: self._handle_tool_read(_name, params, deadline))
             self._method_kinds[_tool_name] = "read"
@@ -8510,6 +8556,16 @@ class EngramdOwner:
     def _tool_read_body_failed(self, name: str, exc: BaseException) -> dict:
         """A tool body raised. The wire carries the exception TYPE and a FIXED message; the detail (which can name
         paths or row data) goes to the owner's log only, the same no-detail-on-the-wire rule as the pack routes."""
+        if name in INTERNAL_READ_METHODS:
+            # The exception's text and traceback are not logged: its message could quote a parameter, and a read of
+            # this kind is given the caller's own text. No flag governs it, so the remedy names none.
+            logging.getLogger("engramd_owner").warning("tool read %s: the body raised %s", name, type(exc).__name__)
+            return {
+                "status": "rejected",
+                "reason": "tool_read_body_failed",
+                "detail": f"{type(exc).__name__}: the read body raised; the detail is in the owner log",
+                "remedy": "see the owner log",
+            }
         logging.getLogger("engramd_owner").warning(
             "tool read %s: the body raised %s: %s", name, type(exc).__name__, exc, exc_info=exc)
         return {
@@ -8582,6 +8638,14 @@ class EngramdOwner:
         }
 
     def _vector_index_unavailable(self, name: str) -> dict:
+        if name in INTERNAL_READ_METHODS:  # no flag governs it
+            return {
+                "status": "rejected",
+                "reason": "vector_index_unavailable",
+                "detail": f"the vector index could not be used for this call, and {name} does not search by embedding "
+                          "without it in the owner",
+                "remedy": "see the owner log",
+            }
         return {
             "status": "rejected",
             "reason": "vector_index_unavailable",
@@ -8667,7 +8731,12 @@ class EngramdOwner:
                         (contextlib.nullcontext() if lending is None else core.lend_vectors(*lending)), \
                         (contextlib.nullcontext() if held is None else tool_reads.hold_pattern_telemetry(held)):
                     try:
-                        if name in EMBEDDING_READ_METHODS:
+                        if name in INTERNAL_READ_METHODS:
+                            result = tool_reads.run_internal_body(
+                                name, *args,
+                                lambda: self._similar_search_window(conn, execution_deadline, stopped),
+                                MAX_READ_RESPONSE_BYTES)
+                        elif name in EMBEDDING_READ_METHODS:
                             result = tool_reads.run_embedding_body(name, *args)
                         else:
                             result = tool_reads.run_body(name, *args)
@@ -8707,6 +8776,24 @@ class EngramdOwner:
             result = _with_index_unavailable(result)
         return "ok", result
 
+    @contextlib.contextmanager
+    def _similar_search_window(self, conn, execution_deadline: float, outer_stopped: list):
+        """The deadline of the similar-observation search inside `engram_add_observation_read`. The runner turns ANY
+        entry of its `stopped` list into a refusal of the whole read, and a connection has one progress handler, so the
+        search gets a handler of its own with a list of its own, and the request's handler and list are put back on
+        the way out, also after an exception. Yields that list, or None when the moment is already past (nothing is
+        searched then)."""
+        until = min(time.monotonic() + SIMILAR_SEARCH_DEADLINE_S, execution_deadline - SIMILAR_SEARCH_MARGIN_S)
+        if until <= time.monotonic():
+            yield None
+            return
+        own: list = []
+        _arm_read_deadline(conn, until, stopped=own)
+        try:
+            yield own
+        finally:
+            _arm_read_deadline(conn, execution_deadline, stopped=outer_stopped)
+
     def _handle_tool_read(self, name: str, params: dict, deadline: float) -> dict:
         """One of the tool-read methods (#5297, S-3a of #2652; #5438, S-3b): the tool's BARE body, moved byte for byte to
         `engram_tool_reads`, run on this owner's dedicated read connection through the connection seam
@@ -8731,12 +8818,18 @@ class EngramdOwner:
         the log); a write attempt, swallowed or not, is `tool_read_write_refused`. Not in NO_STORE_METHODS, so the
         displacement self-check in `_dispatch` guards it.
 
+        The methods of INTERNAL_READ_METHODS (#5473) come through here too and are not tools: their own params are
+        validated first (`_add_observation_read_param_refusal`, then the `vectors` block and its one-text rule), they
+        always run on `heavy`, with no index required, and their body gets a window for the deadline of its own search.
+
         `tool_timing` stays server-side: the wrapper in `server` times the whole call, this hop included.
         The owner has no
         embedding model: the four pure-read bodies never reach the embedder (a cell traps it), and the embedding bodies
         reach only the vectors lent to them."""
-        embeds = name in EMBEDDING_READ_METHODS
-        refusal = (_embedding_read_param_refusal(name, params) if embeds
+        internal = name in INTERNAL_READ_METHODS  # #5473: an owner read that is not a tool; params are its own
+        embeds = internal or name in EMBEDDING_READ_METHODS
+        refusal = (_add_observation_read_param_refusal(name, params) if internal
+                   else _embedding_read_param_refusal(name, params) if embeds
                    else _tool_read_param_refusal(name, TOOL_READ_METHODS[name], params))
         if refusal is not None:
             return refusal
@@ -8751,18 +8844,23 @@ class EngramdOwner:
             tool_reads = _engram_tool_reads(self.engram_home)
         except ImportError as exc:
             return self._tool_read_runtime_unavailable(exc)
-        args = (params["payload_json"],) if TOOL_READ_METHODS[name] else ()
+        args = ((params["claim"], params["author_id"], params["evidence"]) if internal
+                else (params["payload_json"],) if TOOL_READ_METHODS[name] else ())
         lending = None
         if embeds:
             core = sys.modules["engram_core"]
             model = core._get_embedding_config().get("model", core.DEFAULT_EMBEDDING_MODEL)
             refusal, vectors, available = _decode_lent_vectors(params.get("vectors"), model)
+            if refusal is None and internal and list(vectors) != ([params["claim"]] if available else []):
+                # One text only, and it is the claim: nobody can search one text by keyword and another by vector.
+                refusal = _invalid_vectors("the vectors block must hold the claim as its one text, and no text when "
+                                           "available is false")
             if refusal is not None:
                 return refusal
             lending = (vectors, model, available)
 
         held = [] if name == "engram_query_pattern" else None
-        payload_json = args[0] if args else None
+        payload_json = args[0] if args and not internal else None
         covered = _covered_states(tool_reads, name, payload_json)
         # Recall is refused without the index only if its search would reach it: semantic search asked, an embedder
         # that is there (`available`), and no `missing` row to answer by keywords. Such a recall asks `light` first,
