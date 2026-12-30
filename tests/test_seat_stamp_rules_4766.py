@@ -215,7 +215,7 @@ def test_a_wait_with_no_description_is_no_wait_as_for_the_loop(what):
 
 
 def test_a_wait_without_a_zone_is_utc_as_for_the_loop(monkeypatch, request):
-    request.addfinalizer(time.tzset)
+    request.addfinalizer(lambda: (monkeypatch.undo(), time.tzset()))  # in this order, or the zone stays
     monkeypatch.setenv("TZ", "XYZ-5")  # not UTC, whatever the host has
     time.tzset()
     waiting = {"description": "a run", "return_by": iso(T + 3600).rstrip("Z")}

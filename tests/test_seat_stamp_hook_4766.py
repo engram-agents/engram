@@ -37,7 +37,7 @@ class Seat:
         data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
         done = subprocess.run([sys.executable, str(HOOK), *args], input=data, capture_output=True, timeout=60,
                               env={"PATH": os.environ["PATH"], "HOME": str(self.home), "ENGRAM_HOME": str(self.home),
-                                   "TMPDIR": str(self.tmp), "PYTHONDONTWRITEBYTECODE": "1", **env})
+                                   "TMPDIR": str(self.tmp), "TZ": "UTC", "PYTHONDONTWRITEBYTECODE": "1", **env})
         assert done.returncode == 0, done.stderr
         assert SECRET.encode() not in done.stdout + done.stderr
         if not done.stdout:
@@ -243,7 +243,7 @@ UNREADABLE = ("ENGRAM seat stamp: `cadence.morning_wake` in config.json cannot b
 
 def in_two_hours():
     """A schedule for about two hours from now, and the end of the quiet it gives: that minute and 60 more."""
-    wake = datetime.fromtimestamp(int(time.time() + 7200) // 60 * 60)
+    wake = datetime.fromtimestamp(int(time.time() + 7200) // 60 * 60, timezone.utc)
     return f"{wake.minute} {wake.hour} * * *", wake.timestamp() + 3600
 
 
