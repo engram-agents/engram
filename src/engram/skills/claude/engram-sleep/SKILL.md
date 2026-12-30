@@ -895,7 +895,7 @@ COHORT_DIR="$(pwd)/.claude/agent-scratch/dream-cohort-$(date +%Y-%m-%d)"  # ABSO
 The store is `${ENGRAM_HOME:-$HOME/.engram}/knowledge.db` (the tool resolves the home itself, one definition shared with the other owner-aware tools); pass `--db` only to read a different file.
 
 The script prints a JSON manifest to stdout listing chunk directories. Each chunk-N/ contains:
-- `payload.json` — the node content the fairy will see (no recall_summary/recall_keywords)
+- `payload.json` — the node content the fairy will see: never `recall_keywords`; `recall_summary` only on a node that already has one; `status` and `resolved_by` only on a node whose stored status is an outcome (refuted, supported, resolved, ...)
 
 No per-chunk `prompt.md` is written. The dispatcher constructs a short prompt inline at dispatch time using the paths in the manifest (see Step 6). The default chunk size is 15 (empirically validated 2026-05-27: N=15 worst-case produces quality within in-sample variance of ground truth at ~37K tokens / 1 sub-agent turn).
 
