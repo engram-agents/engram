@@ -2949,6 +2949,12 @@ def _tool_write_allows(tool: str):
 TOOL_POST_COMMIT_WAIT_SECONDS = 2.0
 #: What that wait leaves of the request deadline for building and sending the reply.
 TOOL_POST_COMMIT_REPLY_RESERVE = 0.5
+#: The longest `engram_derive`'s structure walk runs after its commit (#5551); then the reply says the warnings were
+#: not computed. The walk also stops TOOL_POST_COMMIT_REPLY_RESERVE before the request deadline, which is shorter
+#: than the client's 8 s wait: past it the owner drops the reply. That min() with the request deadline is what
+#: protects the reply; this number alone does not. A judgement: about twice the worst walk measured (935 ms: PR
+#: #5531's body, 420-935 ms for 20 deep premises on a store of 33,001 nodes and 51,996 edges).
+TOOL_STRUCTURE_WALK_SECONDS = 2.0
 
 #: The rejection whose `detail` is the reply of a tool body that rolled itself back (#5437).
 TOOL_BODY_ROLLED_BACK = "tool_body_rolled_back"
@@ -7462,7 +7468,10 @@ class EngramdOwner:
             def build(conn, run: bool):
                 post_results = (tw.run_post_commit(result["post"], lock_deadline=until) if run
                                 else [tw.skipped_step(call) for call in result["post"]])
-                stored = lg.agent_payload(tw.store_values(conn, tool, form, params))
+                walk_until = time.monotonic() + TOOL_STRUCTURE_WALK_SECONDS
+                if deadline is not None:
+                    walk_until = min(walk_until, deadline - TOOL_POST_COMMIT_REPLY_RESERVE)
+                stored = lg.agent_payload(tw.store_values(conn, tool, form, params, walk_until))
                 return tw.render(tool, form, params, post_results, stored, block, facts)
 
             if result["post"]:
