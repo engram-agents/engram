@@ -238,7 +238,7 @@ def _last_assistant_structure(jsonl_path: str | None = None, session_id: str | N
                 if entry is None or entry[0] != "assistant":
                     continue
                 content = entry[1]
-                if content is not None:
+                if isinstance(content, (str, list)):  # any other kind is damage: keep the last good one
                     last_msg_content = content
     except OSError:
         return None

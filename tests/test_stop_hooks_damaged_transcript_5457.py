@@ -50,6 +50,8 @@ LOST = {
     "message is a list": b'{"type": "assistant", "message": [1]}',
     "user message is a number": b'{"type": "user", "message": 5}',
     "content is a number": b'{"type": "assistant", "message": {"content": 5}}',
+    "content is an object": b'{"type": "assistant", "message": {"content": {"text": "ob_0003"}}}',
+    "content is true": b'{"type": "assistant", "message": {"content": true}}',
     "nested too deeply": b'{"type": "assistant", "message": {"content": ' + b"[" * 200_000 + b"]" * 200_000 + b"}}",
     "only bad bytes": b"\xff\xfe\x80",
 }
@@ -122,15 +124,9 @@ def _deference_hits(home, lines):
 @pytest.mark.parametrize("name", LOST)
 @pytest.mark.parametrize("place", ["before", "after"])
 def test_deference_hook_skips_the_line_and_reads_the_last_good_message(home, name, place):
-    if name == "content is a number" and place == "after":
-        pytest.skip("that line is the last message; the next test holds it")
     ask = _line("assistant", [_text(ASK)])
     lines = [LOST[name], ask] if place == "before" else [ask, LOST[name]]
     assert _deference_hits(home, lines) > 0
-
-
-def test_deference_hook_finds_nothing_in_a_last_message_whose_content_is_a_number(home):
-    assert _deference_hits(home, [_line("assistant", [_text(ASK)]), LOST["content is a number"]]) == 0
 
 
 @pytest.mark.parametrize("name", _partly(""))
