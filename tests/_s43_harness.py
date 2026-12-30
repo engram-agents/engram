@@ -1461,3 +1461,194 @@ S2_MARKED[PERSON] = lambda i: {
     "location_contact": "SENTINEL-contact", "birthday": "SENTINEL-birthday", "lineage": "SENTINEL-lineage",
     "architecture": "SENTINEL-architecture", "first_session_date": "SENTINEL-date",
     "context_ids": f"{i['o0']},SENTINEL-context"}
+
+
+# --- step 3: `engram_add_cornerstone` -----------------------------------------------------------------------------
+# Additions only: nothing above this line changes meaning. Written by hand: the payloads, today's refusals, today's
+# reply, row, edges and rewards. The cells are in `test_s43_cornerstone_owner_5473` and `..._server_5473`.
+
+CORNERSTONE = "engram_add_cornerstone"  # owner method name = tool name
+CS_ID = "cornerstone_id"
+_CS_TAG, _CS_TITLE, _CS_FRAME = f"{PLANT}-tag", f"{PLANT}-title measure first", f"{PLANT}-new-frame"
+_CS_LISTS = ("supporting_nodes", "missing_supporting_ids", "non_current_supporting_ids")
+
+
+def cs_plain(i) -> dict:
+    return {"tag": _CS_TAG, "title": _CS_TITLE, "new_frame": _CS_FRAME}
+
+
+def cs_mixed_ids(i) -> str:
+    """Linked (o0, o1), missing (two ids) and not current (o4), each given twice (one missing id once), mixed."""
+    return (f" {i['o0']} , {PLANT}-gone ,{i['o4']}, {i['o0']},, {i['o1']}, {PLANT}-gone, {i['o4']},"
+            f"{PLANT}-other, {i['o1']}")
+
+
+def cs_full(i) -> dict:
+    """Every field, padded: the body strips no text. One parent is given twice, with a blank entry between."""
+    return {"tag": f"  {_CS_TAG} ", "title": f"  {_CS_TITLE}  ", "new_frame": f" {_CS_FRAME}\n ",
+            "prior_frame": f" {PLANT}-prior ", "triggering_experience": f"{PLANT}-trigger ",
+            "supporting_ids": cs_mixed_ids(i),
+            "generalized_by": f" {i['goal']} , ,{i['cornerstone']},{i['goal']} "}
+
+
+def cs_other(i) -> dict:
+    return {**cs_full(i), "title": f"{PLANT}-another title"}
+
+
+CS_PAYLOADS = [
+    ("plain", cs_plain),
+    ("full", cs_full),
+    ("empty_optionals", lambda i: {**cs_plain(i), "prior_frame": "", "triggering_experience": "",
+                                   "supporting_ids": "", "generalized_by": ""}),
+    ("null_optionals", lambda i: {**cs_plain(i), "prior_frame": None, "triggering_experience": None,
+                                  "supporting_ids": None, "generalized_by": None}),
+    ("odd_prior_and_trigger", lambda i: {**cs_plain(i), "prior_frame": 5, "triggering_experience": {"a": [1]}}),
+    ("list_ids", lambda i: {**cs_plain(i), "supporting_ids": [i["o1"], f"{PLANT}-gone", i["o1"]],
+                            "generalized_by": [i["goal_paused"], i["goal_paused"]]}),
+    ("csv_inside_a_list", lambda i: {**cs_plain(i), "supporting_ids": [f"{i['o0']},{i['o1']}", 7]}),
+    ("only_missing", lambda i: {**cs_plain(i), "supporting_ids": f"{PLANT}-gone,{PLANT}-gone"}),
+    ("only_not_current", lambda i: {**cs_plain(i), "supporting_ids": f"{i['o4']},{i['o4']}"}),
+    ("parents_only", lambda i: {**cs_plain(i), "generalized_by": f"{i['cornerstone']},{i['goal']}"}),
+    # C9: one id in both fields.
+    ("same_id_both", lambda i: {**cs_plain(i), "supporting_ids": i["goal"], "generalized_by": i["goal"]}),
+]
+
+
+def cs_ids(value) -> list:
+    """An id field as today's body splits it."""
+    if isinstance(value, list):
+        value = ",".join(str(x) for x in value)
+    return [s.strip() for s in (value or "").split(",") if s.strip()]
+
+
+def cs_lists(payload: dict, i: dict) -> tuple:
+    """(linked, missing, not current) as today's body gives them: a linked id given again is in no list, a missing or
+    not-current one is in its list again. `o4` is the one id that is not current."""
+    linked, missing, non_current = [], [], []
+    for sid in cs_ids(payload.get("supporting_ids")):
+        if sid == i["o4"]:
+            non_current.append(sid)
+        elif sid not in set(i.values()):
+            missing.append(sid)
+        elif sid not in linked:
+            linked.append(sid)
+    return linked, missing, non_current
+
+
+def cs_parents(payload: dict) -> list:
+    return list(dict.fromkeys(cs_ids(payload.get("generalized_by"))))
+
+
+def cs_reply(payload: dict, node_id: str, i: dict) -> dict:
+    """Today's success reply, key for key in its order."""
+    linked, missing, non_current = cs_lists(payload, i)
+    reply = {"status": "created", CS_ID: node_id, "tag": payload["tag"], "title": payload["title"],
+             "supporting_nodes": linked, "missing_supporting_ids": missing}
+    if non_current:
+        reply["non_current_supporting_ids"] = non_current
+    if cs_parents(payload):
+        reply["generalized_by"] = cs_parents(payload)
+    return reply
+
+
+CS_ROW_SQL = ("SELECT type, claim, status, confidence, metadata, importance_base FROM nodes WHERE id = ?")
+
+
+def cs_row(payload: dict) -> tuple:
+    meta = {"tag": payload["tag"], "title": payload["title"], "prior_frame": payload.get("prior_frame", ""),
+            "new_frame": payload["new_frame"], "triggering_experience": payload.get("triggering_experience", "")}
+    return ("cornerstone", payload["title"], "active", None, json.dumps(meta), 2.0)
+
+
+def cs_edges(payload: dict, i: dict) -> tuple:
+    """(edges leaving the new node as `edges_from` gives them, (source, relation) of those reaching it)."""
+    return (sorted((s, "supported_by") for s in cs_lists(payload, i)[0]),
+            sorted((p, "generalizes") for p in cs_parents(payload)))
+
+
+def edges_into(home, node_id) -> list:
+    return sorted(query(home, "SELECT source_id, relation FROM edges WHERE target_id = ?", (node_id,)))
+
+
+def cs_parent_missing(parent: str) -> str:
+    return f"generalized_by parent '{parent}' not found."
+
+
+def cs_parent_not_current(parent: str) -> str:
+    return (f"generalized_by parent '{parent}' is not current (retracted or superseded). Use "
+            f"engram_inspect('{parent}') to find the current successor.")
+
+
+def cs_parent_wrong_type(parent: str, node_type: str) -> str:
+    return (f"'generalizes' does not accept a {node_type} -> cornerstone pair (parent '{parent}'). Allowed source "
+            "types for a cornerstone target: ['axiom', 'cornerstone', 'goal'].")
+
+
+def _cs_refusals() -> list:
+    rows = []
+    for field in ("tag", "title", "new_frame"):
+        error = _required(field)
+        rows += [(f"{field}_absent", _payload_without(cs_full, field), _error(error), True),
+                 (f"{field}_blank", _with(cs_full, **{field: " \n "}), _error(error), True),
+                 (f"{field}_null", _with(cs_full, **{field: None}), _error(error), True),
+                 (f"{field}_zero", _with(cs_full, **{field: 0}), _error(error), True)]
+    rows += [
+        ("order_tag_before_title", _with(cs_full, tag="", title=""), _error(_required("tag")), True),
+        ("order_title_before_new_frame", _with(cs_full, title="", new_frame=""), _error(_required("title")), True),
+        ("parent_missing", _with(cs_full, generalized_by=f"{PLANT}-no-parent"),
+         _error(cs_parent_missing(f"{PLANT}-no-parent")), False),
+        ("parent_after_a_good_one", lambda i: {**cs_full(i), "generalized_by": f"{i['goal']},{PLANT}-no-parent"},
+         _error(cs_parent_missing(f"{PLANT}-no-parent")), False),
+        ("parent_not_current", lambda i: {**cs_full(i), "generalized_by": i["o4"]},
+         _error(lambda i: cs_parent_not_current(i["o4"])), False),
+        ("parent_wrong_type", lambda i: {**cs_full(i), "generalized_by": i["person"]},
+         _error(lambda i: cs_parent_wrong_type(i["person"], "person")), False),
+    ]
+    return rows
+
+
+#: (name, payload, today's exact reply as a function of the ids, embeds_nothing)
+CS_REFUSALS = _cs_refusals()
+
+CS_WRONG_TEXTS = [
+    ("title_stripped", lambda p: p["title"].strip()),
+    ("tag_joined", lambda p: f"{p['tag']}: {p['title']}"),
+    ("frame_joined", lambda p: f"{p['title']}\n{p['new_frame']}"),
+]
+
+CS_REPLY_CLASSES = {"status": "scalar", CS_ID: "scalar", "tag": "echo", "title": "echo", "supporting_nodes": "echo",
+                    "missing_supporting_ids": "echo", "non_current_supporting_ids": "echo", "generalized_by": "echo"}
+
+
+def cs_marked(i) -> dict:
+    """A marker word in every text field the caller can type. (A parent that does not exist refuses the call, so
+    `generalized_by` holds real ids only.)"""
+    return {"tag": "SENTINEL-tag", "title": "SENTINEL-title", "new_frame": "SENTINEL-frame",
+            "prior_frame": "SENTINEL-prior", "triggering_experience": "SENTINEL-trigger",
+            "supporting_ids": f"{i['o0']},SENTINEL-missing,SENTINEL-missing,{i['o4']},{i['o0']}",
+            "generalized_by": i["goal"]}
+
+
+def cs_block(env, payload: dict, **changes) -> dict:
+    """The params block of a good vector for `payload`, as the server computes it."""
+    text = payload.get("title")
+    text = text if isinstance(text, str) else ""
+    return {BLOCK_VECTOR: fake_vector(text), BLOCK_SHA: sha(text), BLOCK_EPOCH: env.epoch(), **changes}
+
+
+def cs_send(env, owner, payload: dict, rid: str, block: "dict | None" = None) -> dict:
+    """One `engram_add_cornerstone` request on the owner's socket, as the server would send it."""
+    block = cs_block(env, payload) if block is None else block
+    return wire(owner, CORNERSTONE, params(json.dumps(payload), block, rid), rid)
+
+
+def cs_nodes(env) -> list:
+    """(id, claim, embedding) of the cornerstones the call added: the template's own is left out."""
+    rows = query(env.home, "SELECT id, claim, embedding FROM nodes WHERE type = 'cornerstone' ORDER BY id")
+    known = template_ids(env)
+    return [r for r in rows if r[0] not in known]
+
+
+def all_utility(env) -> dict:
+    """The utility of every node of the template."""
+    return {node_id: utility(env.home, node_id) for node_id in template_ids(env)}

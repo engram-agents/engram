@@ -43,7 +43,7 @@ CREATORS = {
     "engram_add_task": ("task", "task_id", "implements_ids", False, lambda i: {"description": "do the thing"}),
 }
 OWNER_TOOLS = ["engram_derive", "engram_ask", "engram_add_axiom", "engram_add_definition", "engram_add_conjecture",
-               "engram_add_goal"]
+               "engram_add_goal", "engram_add_person"]
 
 
 def _next_id(env, node_type: str) -> str:

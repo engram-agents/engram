@@ -2774,6 +2774,7 @@ TOOL_WRITE_ALLOWS = {
     "engram_add_goal": _NEW_NODE,
     "engram_derive": _NEW_NODE,
     "engram_add_person": _NEW_NODE,
+    "engram_add_cornerstone": _NEW_NODE,
     "engram_goal_tension": _NEW_NODE_NO_REWARD,
     "engram_add_trust_signal": _NEW_NODE_NO_REWARD,
     "engram_focus": _FOCUS + _RESTAMP,
@@ -7270,7 +7271,7 @@ class EngramdOwner:
                 response = {"status": "ok", "result": {
                     "tool": tool, "reply": reply, "post": post,
                     # what the stored form needs and only the transaction can give
-                    "trace_index": (tw.id_codes(tool, json.loads(text), reply) if focus
+                    "trace_index": (tw.id_codes(tool, json.loads(text), reply) if focus or tool in tw.CODED_CREATES
                                     else tw.trace_indexes(lent, reply))}}
                 ids = tw.mentioned_ids(json.loads(text), reply)
                 if tool in tw.CREATE_WRITES:
