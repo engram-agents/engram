@@ -20,6 +20,9 @@ Cells:
        message names user:<uid>:r--, mask::r--, setfacl -b and the lock path,
        and carries no delete/remove remedy word.
   D2b  plain 0o755, no ACL -> refused, "has mode 0o755, not 0o700".
+  D2c  owning group::r-- under mask::r-- -> refused naming group::r--
+       (effective r--); the mask is never applied to user:: or other:: in
+       the printed effective permission.
   D3a  plain 0o700 -> acquires.
   D3b  symlink at the lock path -> refused.
   D3c  foreign-owned directory -> refused.
@@ -267,6 +270,7 @@ def test_d2a_effective_named_user_read_is_refused_with_grantor_and_remedy(tmp_pa
     msg = str(excinfo.value)
     assert f"user:{uid}" in msg, msg
     assert "r--" in msg, msg
+    assert "(effective r--)" in msg, msg
     assert "mask::r--" in msg, msg
     assert "setfacl -b" in msg, msg
     assert str(d) in msg, msg
@@ -281,6 +285,30 @@ def test_d2b_plain_0755_directory_is_refused_with_plain_mode_message(tmp_path):
     with pytest.raises(ec.DaemonLockUnusable) as excinfo:
         ec.acquire_daemon_lock(str(d))
     assert "has mode 0o755, not 0o700" in str(excinfo.value)
+
+
+def test_d2c_effective_owning_group_read_is_refused_with_grantor_and_remedy(tmp_path):
+    d = tmp_path / "lockdir"
+    d.mkdir()
+    _set_acl(
+        d,
+        [
+            (USER_OBJ, 0o7, _NONE),
+            (GROUP_OBJ, 0o4, _NONE),
+            (MASK, 0o4, _NONE),
+            (OTHER, 0o0, _NONE),
+        ],
+    )
+    assert stat.S_IMODE(d.stat().st_mode) == 0o740
+
+    with pytest.raises(ec.DaemonLockUnusable) as excinfo:
+        ec.acquire_daemon_lock(str(d))
+    msg = str(excinfo.value)
+    assert "group::r-- (effective r--)" in msg, msg
+    assert "mask::r--" in msg, msg
+    assert "setfacl -b" in msg, msg
+    assert str(d) in msg, msg
+    assert not _REMEDY_RE.search(msg), msg
 
 
 # ---------------------------------------------------------------------------
@@ -348,6 +376,36 @@ _MALFORMED_BLOBS = [
         "missing_other",
         _blob([(USER_OBJ, 0o7, _NONE), (GROUP_OBJ, 0o0, _NONE)]),
     ),
+    (
+        "duplicate_user_obj",
+        _blob(
+            [
+                (USER_OBJ, 0o7, _NONE),
+                (USER_OBJ, 0o7, _NONE),
+                (GROUP_OBJ, 0o0, _NONE),
+                (OTHER, 0o0, _NONE),
+            ]
+        ),
+    ),
+    (
+        "perm_bits_outside_0o7",
+        _blob(
+            [
+                (USER_OBJ, 0o7, _NONE),
+                (GROUP_OBJ, 0o10, _NONE),
+                (MASK, 0o0, _NONE),
+                (OTHER, 0o0, _NONE),
+            ]
+        ),
+    ),
+    (
+        "missing_user_obj",
+        _blob([(GROUP_OBJ, 0o0, _NONE), (OTHER, 0o0, _NONE)]),
+    ),
+    (
+        "missing_group_obj",
+        _blob([(USER_OBJ, 0o7, _NONE), (OTHER, 0o0, _NONE)]),
+    ),
 ]
 
 
@@ -388,6 +446,8 @@ def test_d3d_owner_entry_without_rwx_is_refused_naming_user(tmp_path):
         ec.acquire_daemon_lock(str(d))
     msg = str(excinfo.value)
     assert "user::r-x" in msg, msg
+    assert "(effective r-x)" in msg, msg
+    assert "(effective ---)" not in msg, msg
     assert "setfacl -b" in msg, msg
 
 
@@ -409,6 +469,8 @@ def test_d3d_other_read_is_refused_naming_other(tmp_path):
         ec.acquire_daemon_lock(str(d))
     msg = str(excinfo.value)
     assert "other::r--" in msg, msg
+    assert "(effective r--)" in msg, msg
+    assert "(effective ---)" not in msg, msg
     assert "setfacl -b" in msg, msg
 
 

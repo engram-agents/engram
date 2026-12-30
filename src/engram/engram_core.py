@@ -1474,12 +1474,12 @@ def _check_daemon_lock_acl(lock_path: str, fd: int) -> None:
     fixed = {tag: perm for tag, perm, _ in entries if tag not in (0x02, 0x08)}
     mask = fixed.get(0x10)
 
-    def _effective(perm: int) -> int:
-        return perm & mask if mask is not None else perm
+    def _effective(perm: int, tag: int) -> int:
+        return perm & mask if mask is not None and tag in (0x02, 0x04, 0x08) else perm
 
     def _label(tag: int, perm: int, ident) -> str:
         text = _daemon_lock_perm_text(perm)
-        eff = _daemon_lock_perm_text(_effective(perm))
+        eff = _daemon_lock_perm_text(_effective(perm, tag))
         if tag == 0x01:
             return f"user::{text} (effective {eff})"
         if tag == 0x20:
@@ -1495,11 +1495,11 @@ def _check_daemon_lock_acl(lock_path: str, fd: int) -> None:
         offending = (0x01, fixed[0x01], None)
     elif fixed[0x20] != 0:
         offending = (0x20, fixed[0x20], None)
-    elif _effective(fixed[0x04]) != 0:
+    elif _effective(fixed[0x04], 0x04) != 0:
         offending = (0x04, fixed[0x04], None)
     else:
         for tag, perm, ident in entries:
-            if tag in (0x02, 0x08) and _effective(perm) != 0:
+            if tag in (0x02, 0x08) and _effective(perm, tag) != 0:
                 offending = (tag, perm, ident)
                 break
     if offending is None:
