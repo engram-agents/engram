@@ -9307,7 +9307,14 @@ def _take_feeling_nudge() -> "tuple[Optional[str], Optional[bytes]]":
     string, a turn or lifetime that is no int, bytes that are not UTF-8) is removed and counts as no marker.
 
     The bytes are for `_put_back_feeling_nudge`: a marker that was expired, of an unknown source or damaged gives
-    none, so it is never put back."""
+    none, so it is never put back.
+
+    The turn is read before the marker is touched: a turn that cannot be read raises, and the marker stays."""
+    if not FEELING_NUDGE_MARKER.exists():
+        return None, None
+    current_turn = _get_current_turn()
+    if not isinstance(current_turn, (int, float)):
+        raise TypeError("config.json holds a current_turn that is no number")
     taken = FEELING_NUDGE_MARKER.with_name(f"{FEELING_NUDGE_MARKER.name}.taken-{os.getpid()}-{_uuid.uuid4().hex[:8]}")
     try:
         os.rename(FEELING_NUDGE_MARKER, taken)
@@ -9331,7 +9338,7 @@ def _take_feeling_nudge() -> "tuple[Optional[str], Optional[bytes]]":
     ttl_turns = marker.get("ttl_turns", FEELING_NUDGE_TTL_TURNS)
     if not isinstance(source, str) or type(fired_at_turn) is not int or type(ttl_turns) is not int:
         return None, None
-    if source not in FEELING_NUDGE_SOURCES or (_get_current_turn() - fired_at_turn) > ttl_turns:
+    if source not in FEELING_NUDGE_SOURCES or (current_turn - fired_at_turn) > ttl_turns:
         return None, None
     return source, raw
 

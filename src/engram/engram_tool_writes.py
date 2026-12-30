@@ -131,6 +131,7 @@ _REPORT_FEELING_FIELDS = frozenset({
 _SERVER_FACT_KEYS = frozenset({"nudge_source", *_tasks_mod._FINGERPRINT_KEYS})
 _GIT_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _SESSION_ID_MAX_CHARS = 256
+_TURN_MAX = 2 ** 63 - 1  # the largest integer a column holds
 
 
 def server_facts_ok(facts) -> bool:
@@ -146,9 +147,9 @@ def server_facts_ok(facts) -> bool:
         if not (sha is None or (isinstance(sha, str) and (sha == "dirty" or _GIT_SHA.fullmatch(sha)))):
             return False
     turn, session, prior = facts["ctx_turn"], facts["ctx_session_id"], facts["ctx_had_prior_summary"]
-    return ((turn is None or (type(turn) is int and turn >= 0))
+    return ((turn is None or (type(turn) is int and 0 <= turn <= _TURN_MAX))
             and (session is None or (isinstance(session, str) and len(session) <= _SESSION_ID_MAX_CHARS
-                                     and not any(unicodedata.category(char) == "Cc" for char in session)))
+                                     and not any(unicodedata.category(char) in ("Cc", "Cs") for char in session)))
             and (prior is None or type(prior) is bool))
 
 
@@ -1332,12 +1333,17 @@ def trace_indexes(conn, reply: dict) -> dict:
 
 
 _FAILURE_KEY = "embedding_failure"
+#: The values of a failure block's `revive_result`; see `core.EmbeddingOutcome`.
+_REVIVE_RESULTS = (None, "recovered", "still-failing", "cooldown")
 
 
 def _failure_block(form: dict, block: "dict | None") -> dict:
     """The `embedding_failure` of a create's reply, built by the one function from the stored fields. The outcome is
     what happened when the node was written; an embedder's exception text comes from the call's own block, and is
-    left out when this call's block holds none."""
+    left out when this call's block holds none. A stored status or revive result that the body never gives raises
+    ValueError, whose text holds no value of the form."""
+    if form.get("status") != "failed" or form.get("revive_result") not in _REVIVE_RESULTS:
+        raise ValueError("embedding_failure: the stored form holds a value this block never has")
     stored_code = form.get("detail") == core.EMBED_STORE_FAILED_CODE
     sent = None if stored_code else (block or {}).get("failure")
     reply = core._embedding_response_block(core.EmbeddingOutcome(

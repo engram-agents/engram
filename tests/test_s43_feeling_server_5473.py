@@ -247,6 +247,20 @@ def test_a_fact_the_block_cannot_hold_is_sent_as_null_and_the_report_is_created(
     assert key in said and "SENTINEL" not in said, said
 
 
+@pytest.mark.parametrize("key,value", [("ctx_session_id", "SENTINEL\udcff"), ("ctx_turn", 2 ** 63)],
+                         ids=["session_half_a_character", "turn_over_the_column"])
+def test_a_fact_the_store_cannot_hold_is_sent_as_null_and_the_report_is_created(env, monkeypatch, key, value):
+    """The direct path fails on these two. Wrong build: a value that passes the block's check and then fails the
+    insert, so the whole report is lost."""
+    module = sys.modules["engram_tasks"]
+    good = {**module._capture_feeling_context(), "ctx_session_id": "cell-session"}
+    monkeypatch.setattr(module, "_capture_feeling_context", lambda: {**good, key: value})
+    with env.on() as o:
+        env.embedder(monkeypatch)
+        on = json.loads(on_call(env, o, env.text(fl_plain)))
+    assert on["status"] == "created" and on["context_fingerprint"] == {**good, key: None}, on
+
+
 @pytest.mark.parametrize("name,payload,error", FL_REFUSALS, ids=REFUSAL_IDS)
 def test_a_refusal_is_the_same_on_and_off_and_takes_no_marker(env, monkeypatch, name, payload, error):
     """Wrong builds: the server answering a refusal in other words; embedding a call it can tell the body refuses;
@@ -476,11 +490,18 @@ def _unknown_resend_refused(env, o, mp):
              lambda rid: env.ec.Rejected("busy", "cell", "cell", request_id=rid))
 
 
+def _unknown_resend_refused_by_body(env, o, mp):
+    _answers(env, mp, _lost(env, o),
+             lambda rid: env.ec.Ok(result={"reply": '{"error": "cell"}', "verdict": None, "banner": False},
+                                   request_id=rid))
+
+
 NOT_PUT_BACK = [("internal_error", _unknown_internal), ("readback_mismatch", _written_unverified_reason),
                 ("reply_unbuildable", _written_unbuildable), ("committed_internal", _written_internal),
                 ("verdict_indeterminate", _written_indeterminate), ("ok_without_a_reply", _unknown_protocol_shape),
                 ("unknown_answer_type", _unknown_type), ("client_raised", _unknown_raised),
-                ("both_answers_lost", _unknown_both_lost), ("resend_refused", _unknown_resend_refused)]
+                ("both_answers_lost", _unknown_both_lost), ("resend_refused", _unknown_resend_refused),
+                ("resend_refused_by_body", _unknown_resend_refused_by_body)]
 
 
 @pytest.mark.parametrize("make", [m for _, m in NOT_PUT_BACK], ids=[n for n, _ in NOT_PUT_BACK])

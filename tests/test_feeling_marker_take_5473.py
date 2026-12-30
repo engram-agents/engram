@@ -87,6 +87,31 @@ def test_a_good_marker_gives_its_source_and_its_bytes_and_is_gone(marker):
     assert core._take_feeling_nudge() == (None, None)
 
 
+def test_a_marker_exactly_at_its_lifetime_is_still_taken(marker):
+    """Wrong build: `>=` in the expiry rule."""
+    raw = _good(turn=TURN - 5)
+    marker.write_bytes(raw)
+    assert core._take_feeling_nudge() == ("post_compact", raw)
+
+
+@pytest.mark.parametrize("config", ["{torn", '{"memory": {"current_turn": null}}', '{"memory": {"current_turn": "3"}}'],
+                         ids=["torn", "null_turn", "text_turn"])
+def test_a_turn_that_cannot_be_read_leaves_the_marker(marker, config):
+    """Wrong build: the turn read, or first used, after the file is gone: nothing is left to put back."""
+    raw = _good()
+    marker.write_bytes(raw)
+    (marker.parent / "config.json").write_text(config, encoding="utf-8")
+    with pytest.raises((ValueError, TypeError)):
+        core._take_feeling_nudge()
+    assert marker.read_bytes() == raw and _left(marker) == [marker.name]
+
+
+def test_without_a_marker_the_turn_is_not_read(marker, monkeypatch):
+    """Wrong build: a call with no marker that fails because of the turn."""
+    monkeypatch.setattr(core, "_get_current_turn", lambda: pytest.fail("the turn was read"))
+    assert core._take_feeling_nudge() == (None, None)
+
+
 def test_the_old_name_gives_the_source_alone(marker):
     marker.write_bytes(_good("dream_review"))
     assert core._read_and_clear_feeling_nudge() == "dream_review"
