@@ -662,10 +662,14 @@ BAD_FORMS = [
     ("status_unknown", lambda f: f.update(status="SENTINEL")),
     ("base_text", lambda f: f.update(importance_base="2.0")),
     ("base_bool", lambda f: f.update(importance_base=True)),
+    ("base_another_number", lambda f: f.update(importance_base=2.5)),
+    ("base_int", lambda f: f.update(importance_base=int(f["importance_base"]))),
     ("id_number", lambda f: f.update(task_id=5)),
+    ("id_empty", lambda f: f.update(task_id="")),
     ("id_absent", lambda f: f.pop("task_id")),
     ("both_goal_keys", lambda f: f.update(non_current_goal_id=None)),
     ("both_parent_keys", lambda f: f.update(non_current_parent_task_id=None)),
+    ("undeclared_key", lambda f: f.update(SENTINEL="SENTINEL")),
 ]
 
 

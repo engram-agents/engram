@@ -1202,20 +1202,23 @@ _TASK_EITHER_KEYS = (("serves_goal", "non_current_goal_id"), ("parent_task", "no
 
 
 def _checked_task_form(form: dict) -> dict:
-    """`form` of an `engram_add_task` reply if its stored values are ones the body gives; ValueError otherwise. The
-    text holds no value of the form. Used when the row is written and when it is read."""
+    """`form` of an `engram_add_task` reply if its stored values are ones the body gives and each of its keys is a
+    declared one; ValueError otherwise. The text holds no value and no key of the form. Used when the row is written
+    and when it is read."""
     node_id, base = form.get("task_id"), form.get("importance_base")
     if not (form.get("status") == "created" and isinstance(node_id, str) and node_id
             and form.get("scope") in ("milestone", "routine") and form.get("task_status") == "planned"
             and type(base) is float and base == _tasks_mod.TASK_IMPORTANCE["planned"]
-            and not any(first in form and second in form for first, second in _TASK_EITHER_KEYS)):
+            and not any(first in form and second in form for first, second in _TASK_EITHER_KEYS)
+            and all(key in REPLY_FIELDS["engram_add_task"] or key == _STORED_REBUILD_KEY for key in form)):
         raise ValueError("engram_add_task: the stored form of the reply holds a value this tool never gives")
     return form
 
 
 def _checked_task_keys(form: dict, params: dict) -> None:
     """ValueError unless `form` has the keys and the scope that the body gives for this call: a key that the row has
-    lost is refused, never left out of the reply."""
+    lost is refused, never left out of the reply. One lost key cannot be told from the call and is not refused:
+    `embedding_failure`, which only the first run knew."""
     goal, parent = (any(key in form for key in pair) for pair in _TASK_EITHER_KEYS)
     if not ("description" in form and form["scope"] == params.get("scope", "routine")
             and goal == bool(params.get("goal_id")) and parent == bool(params.get("parent_task_id"))
