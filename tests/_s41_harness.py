@@ -298,30 +298,37 @@ class Env:
         finally:
             conn.close()
 
-    #: Total seconds `arm()` waits for a running snapshot worker; None is the teardown's own bound.
+    #: Total seconds `arm()` and `close()` wait for a running snapshot worker; None is the teardown's own bound.
     worker_stop_bound_s = None
+    #: Workers that did not stop in time, as (thread, home it belongs to). One list for every Env of the process,
+    #: and the only record: the worker module's own `_worker_thread` is reset and reused by other code.
+    _stuck_workers: list = []
 
     def _stop_worker(self) -> None:
-        """Stop the async snapshot worker before the home changes. It reads its paths live, so a job still running
-        would write into the next home's queue. Does nothing when no worker is running; raises when one will not
-        stop in time."""
-        worker = sys.modules.get("engram_snapshot_worker")
-        thread = getattr(worker, "_worker_thread", None)
-        if thread is None or not thread.is_alive():
-            return
-        # Imported here: conftest rewrites ENGRAM_HOME on import, and child processes import this module too.
-        from conftest import _stop_and_reset_snapshot_worker
+        """Stop the async snapshot worker before the home is left. It reads its paths live, so a job still running
+        would write into the next home's queue. Does nothing when no worker is running or refused; raises when one
+        will not stop in time, and on every later call while that thread is alive."""
+        stuck = Env._stuck_workers
+        stuck[:] = [(thread, home) for thread, home in stuck if thread.is_alive()]
+        if not stuck:
+            worker = sys.modules.get("engram_snapshot_worker")
+            thread = getattr(worker, "_worker_thread", None)
+            if thread is None or not thread.is_alive():
+                return
+            # Imported here: conftest rewrites ENGRAM_HOME on import, and child processes import this module too.
+            from conftest import _stop_and_reset_snapshot_worker
 
-        bound = self.worker_stop_bound_s
-        limits = {} if bound is None else {"first_join_s": min(2.0, bound), "bound_s": bound}
-        _stop_and_reset_snapshot_worker(f"arm() leaving {self.home}", **limits)
-        if thread.is_alive():
-            worker._worker_thread = thread  # the reset forgot it; a later arm() and the teardown must still see it
-            raise RuntimeError(f"arm(): the snapshot worker of the old home {self.home} is still running; "
-                               "the home was not changed")
+            bound = self.worker_stop_bound_s
+            limits = {} if bound is None else {"first_join_s": min(2.0, bound), "bound_s": bound}
+            _stop_and_reset_snapshot_worker(f"Env leaving {self.home}", **limits)
+            if not thread.is_alive():
+                return
+            stuck.append((thread, self.home))
+        raise RuntimeError(f"the snapshot worker of the old home {stuck[0][1]} is still running")
 
     def arm(self) -> Path:
-        """A new copy of the template, made the current home. The old home's snapshot worker is stopped first."""
+        """A new copy of the template, made the current home. The old home's snapshot worker is stopped first.
+        No other thread may take a checkpoint while this runs."""
         self._stop_worker()
         self._n += 1
         home = self.base / f"a{self._n}"
@@ -339,11 +346,15 @@ class Env:
         return home
 
     def close(self):
-        self.mp.undo()
-        for k in [k for k in sys.modules if self._mine(k)]:
-            del sys.modules[k]
-        sys.modules.update(self._saved)
-        shutil.rmtree(self.base, ignore_errors=True)
+        """Stop the snapshot worker, then undo this Env. The undo runs also when the stop raises."""
+        try:
+            self._stop_worker()
+        finally:
+            self.mp.undo()
+            for k in [k for k in sys.modules if self._mine(k)]:
+                del sys.modules[k]
+            sys.modules.update(self._saved)
+            shutil.rmtree(self.base, ignore_errors=True)
 
     # -- flag, calls, owner -------------------------------------------------------------------------------
     def set_flag(self, value):
