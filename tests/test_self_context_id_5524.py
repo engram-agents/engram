@@ -4,8 +4,8 @@ The creator inserts its node first and only then checks whether each context id 
 (the next one of its prefix) passed the check and an `about` edge from the node to itself was written. The contract:
 the id is silently dropped (no edge, not listed in the reply's used context, no reward), and the rest of the call is
 unchanged, an ordinary unknown id included. One cell per creator that writes context edges, on the direct path, and
-on the owner's path for the tools the owner serves. Each cell guesses the next id and passes it between a real one and
-an unknown one.
+on the owner's path for the tools the owner serves. Each cell guesses the next id and passes it twice, among a real
+one, an earlier node with the same prefix and an unknown one, so only the self id (every copy of it) may go.
 """
 from __future__ import annotations
 
@@ -68,21 +68,27 @@ def _utility(env, node_id: str) -> float:
 def _check(env, tool: str) -> None:
     node_type, key, _field, lists_passed, _payload = CREATORS[tool]
     real = env.ids["o0"]
+    # An earlier node of the same type, so it shares the self id's prefix and must stay. Context edges take a target
+    # of any node type (`_insert_context_edge`), `implements_ids` included, so this holds for every creator.
+    made = _create(env, tool, [])
+    assert key in made, made
+    seed = made[key]
     # The same call with no self id, to say what "unchanged" is.
-    control = _create(env, tool, [real, UNKNOWN])
+    control = _create(env, tool, [real, seed, UNKNOWN])
     assert key in control, control
     guess = _next_id(env, node_type)
-    reply = _create(env, tool, [real, guess, UNKNOWN])
+    reply = _create(env, tool, [real, guess, seed, UNKNOWN, guess])
     assert reply.get(key) == guess, reply  # or the cell guessed wrong and shows nothing
 
     edges = _out_edges(env, guess)
     assert (real, "about") in edges, edges
+    assert (seed, "about") in edges, edges
     assert guess not in [target for target, _ in edges], edges
     assert edges == _out_edges(env, control[key])
     assert _utility(env, guess) == _utility(env, control[key])
     assert reply.get("context_nodes") == control.get("context_nodes")
     if "context_nodes" in reply:
-        assert reply["context_nodes"] == ([real, UNKNOWN] if lists_passed else [real])
+        assert reply["context_nodes"] == ([real, seed, UNKNOWN] if lists_passed else [real, seed])
 
 
 @pytest.mark.parametrize("tool", CREATORS)
@@ -99,7 +105,7 @@ def test_a_self_context_id_is_an_unknown_one_under_the_owner(env, tool):
     env.set_flag(True, FLAG_KEY)  # off by default
     with env.owner() as owner:
         _check(env, tool)
-        assert [m for m, _ in owner.seen].count(tool) == 2, [m for m, _ in owner.seen]  # the owner served both
+        assert [m for m, _ in owner.seen].count(tool) == 3, [m for m, _ in owner.seen]  # the owner served all three
 
 
 def test_control_a_self_id_in_bears_on_is_refused_as_not_found(env):
