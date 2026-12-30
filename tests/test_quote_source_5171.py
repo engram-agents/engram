@@ -1130,9 +1130,90 @@ def test_decision4_requote_echo_rule_needs_the_call_from_an_earlier_row():
     assert fresh.feed(tr("c1", stored)) is not None                # its call was not fed
 
 
+def test_decision4_requote_does_not_take_an_echo_for_the_row_of_the_old_quote(srv, monkeypatch):
+    """The call holds the old quote, its result repeats it, and a user text holds it two rows later. The bound is the
+    user text's row, so a new quote in that row is found. Green because ONE scan walks all rows: a scan per row forgets
+    the call and stops at the echo."""
+    monkeypatch.setattr(srv._observation_mod, "_quote_claim_similarity", lambda q, c: (0.5, None))
+    n = _n()
+    old, new = f"the old marker zephyr{n} stays only here", f"the new marker zephyr{n} lives in a later row"
+    path = write_rows(BASE + [tu("c1", {"command": old}), tr("c1", old), u(f"{old} and {new}"), a("last row")])
+    first = json.loads(srv.engram_add_observation(payload_json=json.dumps(
+        _obs_payload(old, n, url="file://" + path, title=f"t d4 echo {n}"))))
+    assert _created(first), first
+    r = json.loads(srv.engram_requote(payload_json=json.dumps(
+        {"node_id": first["observation_id"], "new_quoted_text": new, "reason": "wider quote"})))
+    assert "error" not in r, r
+
+
 # ===========================================================================
 # Own cells: things the table does not name
 # ===========================================================================
+
+def test_own_a_transcript_that_cannot_be_read_is_refused(monkeypatch):
+    """The read fails after the file was recognised: refused with the reason, never taken as verified."""
+    path = write_rows(BASE)
+    def broken(*args):
+        raise OSError("read failed")
+    monkeypatch.setattr(eo._quote_source, "find_quote", broken)
+    err = eo._verify_quote_in_source("file://" + path, SEED_QUOTE)
+    assert err is not None and "Could not read evidence file" in err
+
+
+@pytest.mark.parametrize("flag", ["isSidechain", "isMeta"])
+def test_own_a_flagged_message_row_is_read_like_any_other(flag):
+    """Only isCompactSummary takes a message row out."""
+    stored, quote, _ = phrase_for("plain", "exact")
+    assert check(BASE + [u(stored, **{flag: True})], quote) is None
+
+
+def test_own_the_text_of_a_failed_tool_call_is_read():
+    stored, quote, _ = phrase_for("plain", "exact")
+    row = ub([{"type": "tool_result", "tool_use_id": "c1", "is_error": True, "content": stored}])
+    assert check(BASE + [tu("c1", {"command": "false"}), row], quote) is None
+
+
+@pytest.mark.parametrize("holds_first", [True, False])
+def test_own_a_call_written_twice_counts_as_holding_the_quote_when_either_copy_does(holds_first):
+    """A streamed message can stand in the file more than once under one id, the first copy still empty."""
+    stored, quote, _ = phrase_for("plain", "exact")
+    inputs = [{"command": stored}, {}]
+    if not holds_first:
+        inputs.reverse()
+    assert check(BASE + [tu("c1", i) for i in inputs] + [tr("c1", stored)], quote) is not None
+
+
+def test_own_bytes_that_are_not_utf8_do_not_end_the_read():
+    """A row with a broken byte and the quote is read, and so is a row after it."""
+    n = _n()
+    path = write_rows(BASE + [u(f"BROKEN and the marker zephyr{n} here"), u(f"a later marker zephyr{n} there")])
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    with open(path, "wb") as fh:
+        fh.write(raw.replace(b"BROKEN", b"\xff\xfe"))
+    for quote in (f"the marker zephyr{n} here", f"a later marker zephyr{n} there"):
+        assert eo._verify_quote_in_source("file://" + path, quote) is None
+
+
+def test_own_a_complete_last_row_without_a_newline_is_read():
+    stored, quote, _ = phrase_for("plain", "exact")
+    assert check(BASE, quote, tail=json.dumps(u(stored))) is None
+
+
+def test_own_verify_quote_names_the_row_of_the_match():
+    stored, quote, _ = phrase_for("plain", "exact")
+    path = write_rows(BASE + [u(stored)])
+    assert f"(row {len(BASE) + 1})" in _run_vq(path, quote).stdout
+
+
+def test_own_verify_quote_shows_no_window_when_it_knows_no_position():
+    """A match by normalization only: accepted, and the start of a long text is not printed as its place."""
+    stored, quote, _ = phrase_for("em_dash", "normalized")
+    path = write_rows(BASE + [u("opening words " + "filler " * 200 + stored)])
+    res = _run_vq(path, quote)
+    assert res.returncode == 0 and "accepted as you typed it" in res.stdout
+    assert "opening words" not in res.stdout
+
 
 def test_own_compaction_summary_is_skipped_by_message_texts():
     stored = f"zephyr{_n()} summary text here for the units"

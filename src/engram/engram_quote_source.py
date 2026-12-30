@@ -508,19 +508,19 @@ def find_quote(path: str, quote: str) -> Verdict:
             return Verdict(FOUND, hit._replace(row=idx), [])
     if scan.outside:
         return Verdict(OUTSIDE, None, [])
-    return Verdict(NOT_FOUND, None, near_matches(path, quote, scan.echo_ids))
+    return Verdict(NOT_FOUND, None, near_matches(path, quote))
 
 
-def near_matches(path: str, quote: str, echo_ids=frozenset(),
+def near_matches(path: str, quote: str,
                  max_matches: int = 3, context_chars: int = 150) -> List[dict]:
     """Word runs of the quote found in the read texts, with some context.
 
     Like the plain check's near matches (the longest run of consecutive words
     that stands in the source, at least 15 characters; up to `max_matches` of that
-    length) but over the texts that count: one text at a time, never the raw
-    file, and never a tool result that answers a call whose input holds the
-    quote (`echo_ids`). A near match therefore cannot show the agent's own call
-    or a compaction summary back to it.
+    length) but over the texts that are read: one text at a time, never the raw
+    file. A near match therefore cannot show a tool input or a compaction summary
+    back to the agent. The echo rule plays no part: this runs only when no string
+    of the file holds the quote, so no call holds it either.
     """
     words = quote.split()
     if not words:
@@ -532,8 +532,6 @@ def near_matches(path: str, quote: str, echo_ids=frozenset(),
         if obj is None:
             continue
         for src in row_texts(obj):
-            if src.kind == "tool_result" and src.call_id in echo_ids:
-                continue
             text = src.text
             if not any(w in text for w in words):
                 continue

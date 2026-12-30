@@ -91,10 +91,11 @@ def _transcript_main(qs, file_path, search):
             print("---")
             print(_window(hit.text, hit.at, len(search)))
         else:
+            # No position is known for this kind of match, so no window is shown: the
+            # start of a long text would look like the place of the phrase.
             print(f"FOUND in a {hit.kind} text (row {hit.row + 1}), after normalizing "
-                  f"quotes, dashes and whitespace:")
-            print("---")
-            print(hit.text[:400] + ("..." if len(hit.text) > 400 else ""))
+                  f"quotes, dashes and whitespace. The phrase is accepted as you typed it.")
+            sys.exit(0)
         print("---")
         print("\nTip: Copy the exact text between the quotes for quoted_text.")
         sys.exit(0)
