@@ -404,6 +404,12 @@ with an `-alpha` suffix during the alpha phase.
   the nudges of a call that is let through. A refused call is now written to the prevention ledger, marked `denied`, and does not count towards
   auto-demotion. When a blocking lesson's pattern does not compile, or the check itself fails, a call that is let
   through now shows a notice instead of passing in silence (part of #3945).
+- The snapshot worker's push to the off-disk remote has its own time limit, 300 s in place of 15 s, so a slow answer
+  from the host (a size refusal, for example) is recorded as what it is. A push that still runs out of time is
+  recorded in `backup-push-status.json` with the new `result` `timeout`, no longer as `error`; the session-start line,
+  `engram_checkpoint` and `engram_diagnose` then name the next step (`next_step` in the last two). A snapshot commit
+  made without the worker keeps the 15 s limit and says `timeout` in `remote_push`. Jobs left over from an earlier
+  server, which are replayed before the new one goes on, keep 15 s too (part of #5017).
 
 ## [v0.5.8] - 2026-12-12
 

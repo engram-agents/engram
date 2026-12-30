@@ -188,7 +188,7 @@ def test_a_child_that_left_the_group_does_not_lose_what_the_host_said(home, monk
     budgets(monkeypatch, short=15, long=3)
     ran = tmp_path / "ran"
     home.push(f"""{sys.executable} -c 'import os, time; os.setsid(); open("{ran}", "w").close(); time.sleep(20)' &
-echo "{GH001}" >&2; {last}""")
+printf '{GH001} \\351\\n' >&2; {last}""")  # a lone latin-1 byte: this text is decoded on its own path
     t0 = time.monotonic()
     via_worker(home)
     assert ran.exists() and 7 < time.monotonic() - t0 < 19, "the child did not hold the pipe, or the caller waited for it"
