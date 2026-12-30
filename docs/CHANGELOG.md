@@ -77,9 +77,11 @@ with an `-alpha` suffix during the alpha phase.
   [addresses #5449].
 - `engramd.creates_via_owner` in `config.json` (default off): with it on, `engram_ask` creates its question,
   `engram_goal_tension` its tension, `engram_add_conjecture` its conjecture, `engram_contradict` its contradiction,
-  `engram_add_axiom` its axiom, `engram_add_definition` its definition and `engram_add_goal` its goal inside the
-  engramd owner, each in one transaction, recorded in the owner's write ledger (the first seven tools of unit S-4.3
-  of #2652; the other node-creating tools are not moved yet). The server computes the vector before the call and the owner
+  `engram_add_axiom` its axiom, `engram_add_definition` its definition, `engram_add_goal` its goal and
+  `engram_derive` its derivation inside the engramd owner, each in one transaction, recorded in the owner's write
+  ledger (eight tools of unit S-4.3 of #2652; the other node-creating tools are not moved yet). A refused
+  `engram_derive` starts its unblock run from the server, as before. The server computes the vector before the call
+  and the owner
   refuses one that is not of the node's text or not of the store's current embedding model; both refuse a vector
   with no cosine distance (all zero, or a norm beyond float32); only an embedding model
   with 384-value vectors works with the flag on, and the owner needs Python 3.12 or newer for it. If the write committed but the reply could not give the new id, it

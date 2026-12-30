@@ -2274,6 +2274,58 @@ def _emit_contradict_event_for_owner_write(payload_json: str, result, resent: bo
     _derive_mod._emit_contradict_event(node_id_a, node_id_b, node_id)
 
 
+def _remaining_pending_via_owner(run: dict) -> "int | None":
+    """The pending count of an active unblock run, asked of the owner; None when it cannot be had."""
+    try:
+        import engramd_client as ec
+        answer = ec.read("cascade_unblock_pending_count", {"targets": list(run["targets"])},
+                         timeout=TOOL_READ_OWNER_TIMEOUT_S,
+                         socket_path=ec.socket_path_for_home(Path(core.DATA_DIR)))
+        if isinstance(answer, ec.Ok):
+            count = answer.result.get("remaining_pending")
+            return count if type(count) is int else None
+    except Exception as exc:  # the line says the count is unavailable; the refusal stands
+        logging.getLogger(__name__).warning("the pending count could not be asked (%s)", type(exc).__name__)
+    return None
+
+
+def _guide_refused_derive(reply: str, targets: list) -> str:
+    """The unblock step of a derive the owner refused, run here: the session is this process's."""
+    block = _derive_mod._with_unblock_guidance(
+        json.loads(reply),
+        lambda refusal: _revision_mod._derive_refusal_guidance(refusal, targets, _remaining_pending_via_owner))
+    return json.dumps(block)
+
+
+def _emit_derive_event_for_owner_write(payload_json: str, result, resent: bool) -> None:
+    """The tool event of a derive the owner answered, created or blocked: the owner's body emits none. Once per agent
+    call; not for a write that did not read back, and not when the owner answers `duplicate` to a call sent only once
+    (see `_emit_contradict_event_for_owner_write`). Never raises."""
+    if not isinstance(result, dict) or result.get("verdict") not in (None, "durable"):
+        return
+    if result.get("duplicate") and not resent:
+        return
+    try:
+        reply = json.loads(result["reply"])
+        status = reply.get("status")
+        params, _ = _parse_payload(payload_json)
+        fields = {
+            "supporting_ids_count": len(_derive_mod._derive_ids(params.get("supporting_ids", ""))),
+            "reasoning_type": _derive_mod._derive_reasoning_type(
+                params.get("reasoning_type", ""), params.get("derivation_mode", "chain")),
+        }
+        if status == "created":
+            event = ("created", {**fields, "warnings": reply.get("structure_warnings") or [],
+                                 "node_id": reply["derivation_id"]})
+        elif str(status).startswith("blocked_"):
+            event = ("blocked", {**fields, "result_status": status})
+        else:
+            return  # another refusal
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return  # an answer with no usable reply: `_tool_write_reply` reports it
+    _derive_mod._emit_derive_events([event])
+
+
 def _tool_write_reply(tool: str, payload_json: str, result) -> str:
     """The agent's reply from the owner's ack `{reply, banner, duplicate, verdict}`. A write that committed but did
     not read back as durable answers with the failure shape, never a success reply."""
@@ -2282,6 +2334,8 @@ def _tool_write_reply(tool: str, payload_json: str, result) -> str:
             tool, "owner_answer_malformed", f"the engramd owner answered ok to {tool} with no reply string",
             "the owner's ack carries no reply string", remedy_prefix="report this. ")
     reply = result["reply"]
+    if tool == "engram_derive" and result.get("unblock_targets"):
+        reply = _guide_refused_derive(reply, result["unblock_targets"])
     if result.get("verdict") not in (None, "durable"):
         params, _ = _parse_payload(payload_json)
         reply = json.dumps(_tool_writes.failure_reply(tool, params or {}, json.loads(reply), result["verdict"]))
@@ -7136,11 +7190,7 @@ def engram_report_feeling(payload_json: str) -> str:
 
 
 # Set of legitimate field names for the engram_derive payload.
-_DERIVE_FIELDS = frozenset({
-    "claim", "supporting_ids", "logical_chain", "reasoning_type",
-    "derivation_mode", "context_ids", "use_stale", "use_contested", "warrant",
-    "recall_summary", "recall_keywords",
-})
+_DERIVE_FIELDS = _tool_writes._DERIVE_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_derive
@@ -7282,7 +7332,7 @@ def engram_derive(payload_json: str) -> str:
     """
     # alpha #2574 WS5: `reached` -- see engram_add_observation above for the
     # full rationale. This target is reached from BOTH of engram_derive.py's
-    # _derive_impl sites (:283 blocked-path, :365 success-path -- see
+    # emit sites (`_emit_derive_blocked`, `_emit_derive_created` -- see
     # docs/internal/2574-telemetry-design.md §1's OUTCOME/dispatch-target paragraph);
     # this single `reached` write covers both.
     write_telemetry_record(manifest_id="server.py:engram_derive", event_type="engram.telemetry.reached", fields={})
@@ -7297,7 +7347,18 @@ def engram_derive(payload_json: str) -> str:
                      f"Allowed: {sorted(_DERIVE_FIELDS)}"
         })
 
-    return _attach_walguard_banner(_derive_impl(**params))
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        acks = []
+        reply = _tool_write_via_owner("engram_derive", payload_json, acks)
+        for result, resent in acks:  # called here, not in the shared helper: only this tool has these events
+            _emit_derive_event_for_owner_write(payload_json, result, resent)
+        return reply
+    events: list = []
+    try:
+        reply = _derive_impl(**params, events=events)
+    finally:  # an entry is there only once the outcome is settled
+        _derive_mod._emit_derive_events(events)
+    return _attach_walguard_banner(reply)
 
 
 
