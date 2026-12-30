@@ -128,8 +128,7 @@ def test_a_refusal_is_the_same_on_and_off_and_leaves_no_row(env, monkeypatch, na
         assert fake.embeds == [], fake.embeds
 
 
-@pytest.mark.parametrize("blob", ['["SENTINEL-secret"]', "not json SENTINEL-secret", '"SENTINEL-secret"'],
-                         ids=["list", "invalid", "text"])
+@pytest.mark.parametrize("blob", ['["SENTINEL-secret"]', '"SENTINEL-secret"', "5"], ids=["list", "text", "number"])
 def test_k4_a_parent_blob_that_is_no_object_is_replaced_on_as_off(env, monkeypatch, capsys, blob):
     """The log line names the node and the type, no text of the blob."""
     outcomes = []

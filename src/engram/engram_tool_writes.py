@@ -2,8 +2,8 @@
 the six focus tools that write (#5449, unit S-4.2; flag `engramd.focus_via_owner`), and of the node-creating tools
 (unit S-4.3 of #2652; flag `engramd.creates_via_owner`; `engram_ask`, `engram_goal_tension`,
 `engram_add_conjecture`, `engram_contradict`, `engram_add_axiom`, `engram_add_definition`,
-`engram_add_goal`, `engram_derive`, `engram_add_trust_signal`, `engram_add_person` and
-`engram_add_cornerstone` so far).
+`engram_add_goal`, `engram_derive`, `engram_add_trust_signal`, `engram_add_person`,
+`engram_add_cornerstone` and `engram_add_task` so far).
 
 The decorated wrappers stay in `server.py` with the same name, signature and docstring. Each calls `run_body` here
 (flag `engramd.updates_via_owner` OFF, the default) or asks the engramd owner to run it (flag ON). The owner calls
@@ -54,7 +54,7 @@ CREATED_ID_KEYS = {"engram_ask": "question_id", "engram_goal_tension": "tension_
                    "engram_add_definition": "definition_id", "engram_add_goal": "goal_id",
                    "engram_derive": "derivation_id",
                    "engram_add_trust_signal": "trust_signal_id", "engram_add_person": "person_id",
-                   "engram_add_cornerstone": "cornerstone_id"}
+                   "engram_add_cornerstone": "cornerstone_id", "engram_add_task": "task_id"}
 #: The key of a blocked derive's unblock targets in the body's reply; the owner moves it out of the reply.
 REFUSAL_TARGETS_KEY = _derive_mod._REFUSAL_TARGETS_KEY
 
@@ -118,6 +118,7 @@ _ADD_CORNERSTONE_FIELDS = frozenset({
     "tag", "title", "new_frame",
     "prior_frame", "triggering_experience", "supporting_ids", "generalized_by",
 })
+_ADD_TASK_FIELDS = frozenset({"description", "goal_id", "implements_ids", "parent_task_id", "scope"})
 
 
 # --- the bodies -------------------------------------------------------------------------------------------
@@ -509,6 +510,13 @@ def engram_add_cornerstone(payload_json, finish):
     return finish(_cornerstone_mod._add_cornerstone_impl(**params))
 
 
+def engram_add_task(payload_json, finish):
+    params, err = _checked(payload_json, _ADD_TASK_FIELDS)
+    if err:
+        return err
+    return finish(_tasks_mod._add_task_impl(**params))
+
+
 def _filled(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -585,6 +593,11 @@ def new_node_fields(tool: str, params: dict) -> "dict | None":
         # The body's own condition. Its other refusals are a look in the store: such a call is embedded, then refused.
         if all(_filled(params.get(key)) for key in ("tag", "title", "new_frame")):
             return {"node_type": "cornerstone", "claim": params["title"]}
+    if tool == "engram_add_task":
+        # The body's own two tests. The goal and the parent are a look in the store: such a call is embedded, then
+        # refused.
+        if _filled(params.get("description")) and params.get("scope", "routine") in ("milestone", "routine"):
+            return {"node_type": "task", "claim": params["description"]}
     return None
 
 
@@ -680,6 +693,8 @@ def run_body(tool: str, payload_json: str, finish=None) -> str:
         return engram_set_recall_summaries(payload_json, finish)
     if tool == "engram_add_cornerstone":
         return engram_add_cornerstone(payload_json, finish)
+    if tool == "engram_add_task":
+        return engram_add_task(payload_json, finish)
     raise KeyError(tool)
 
 
@@ -721,6 +736,7 @@ RETRY_CLASSES = {
     "engram_add_person": "appends",  # a second run creates a second person
     SUMMARIES_WRITE_OP: "converges",  # a second run leaves the same summary, keywords and vector
     "engram_add_cornerstone": "appends",  # a second run creates a second cornerstone
+    "engram_add_task": "appends",  # a second run creates a second task
 }
 
 _LIST_FOCUSED, _FOCUS_SETS = "engram_list_focused", "engram_focus_sets"
@@ -771,7 +787,7 @@ _CREATED_TEXT_FIELDS = {"engram_ask": "question", "engram_goal_tension": "descri
                         "engram_add_definition": "term", "engram_add_goal": "claim",
                         "engram_derive": "claim",
                         "engram_add_trust_signal": "claim", "engram_add_person": "name",
-                        "engram_add_cornerstone": "title"}
+                        "engram_add_cornerstone": "title", "engram_add_task": "description"}
 
 
 def search_step(tool: str) -> str:
@@ -977,6 +993,11 @@ REPLY_FIELDS = {
         "status cornerstone_id embedding_failure",
         "tag title supporting_nodes missing_supporting_ids non_current_supporting_ids generalized_by "
         "embedding_failure.detail embedding_failure.message"),
+    # Which of the goal and parent keys a reply holds is a fact of the first run: the stored form's keys say it.
+    "engram_add_task": _fields(
+        "status task_id scope task_status importance_base embedding_failure",
+        "description serves_goal non_current_goal_id implements parent_task non_current_parent_task_id "
+        "embedding_failure.detail embedding_failure.message"),
 }
 
 # --- the focus replies ------------------------------------------------------------------------------------
@@ -1176,6 +1197,22 @@ def _skip_code(reason) -> "str | None":
     return None
 
 
+#: Two keys of a task reply that say two things of one target: at most one of each pair is there.
+_TASK_EITHER_KEYS = (("serves_goal", "non_current_goal_id"), ("parent_task", "non_current_parent_task_id"))
+
+
+def _checked_task_form(form: dict) -> dict:
+    """`form` of an `engram_add_task` reply if its stored values are ones the body gives; ValueError otherwise. The
+    text holds no value of the form. Used when the row is written and when it is read."""
+    node_id, base = form.get("task_id"), form.get("importance_base")
+    if not (form.get("status") == "created" and isinstance(node_id, str) and node_id
+            and form.get("scope") in ("milestone", "routine") and form.get("task_status") == "planned"
+            and type(base) is float and base == _tasks_mod.TASK_IMPORTANCE["planned"]
+            and not any(first in form and second in form for first, second in _TASK_EITHER_KEYS)):
+        raise ValueError("engram_add_task: the stored form of the reply holds a value this tool never gives")
+    return form
+
+
 _REBUILD_KEY = "cache_rebuild"
 _STORED_REBUILD_KEY = "$rebuild"
 
@@ -1266,6 +1303,8 @@ def minimal_form(tool: str, reply: dict, indexes: "dict | None" = None) -> dict:
             form[key] = value
     if tool in CODED_CREATES:
         form[_STORED_CODES_KEY] = _checked_letters(indexes)  # inside the write's transaction: nothing is stored
+    if tool == "engram_add_task":
+        _checked_task_form(form)  # inside the write's transaction, like the letters
     return form
 
 
@@ -1326,6 +1365,12 @@ def echo_values(tool: str, params: dict) -> dict:
                 "generalized_by": list(dict.fromkeys(_csv_ids(params.get("generalized_by"))))}
     if tool in ("engram_register_exemplar", "engram_lesson_register_incident"):
         return {"edge.note": params.get("note") or None}
+    if tool == "engram_add_task":
+        goal_id, parent_id = params.get("goal_id"), params.get("parent_task_id")
+        return {"description": params.get("description"),
+                "implements": _tasks_mod._task_implements_ids(params.get("implements_ids", "")),
+                "serves_goal": goal_id, "non_current_goal_id": goal_id,
+                "parent_task": parent_id, "non_current_parent_task_id": parent_id}
     return {}
 
 
@@ -1440,6 +1485,8 @@ def render(tool: str, form: dict, params: dict, post_results: list, stored: dict
         return _focus_render(tool, form, params, stored)
     declared = REPLY_FIELDS[tool]
     echoed = echo_values(tool, params)
+    if tool == "engram_add_task":
+        _checked_task_form(form)
     if "context_nodes" in echoed:  # #5524: these come from the params, so the new node's own id is taken out again
         echoed["context_nodes"] = core._without_self_id(echoed["context_nodes"], form.get(CREATED_ID_KEYS[tool]))
     if tool in CODED_CREATES:
@@ -1495,7 +1542,7 @@ def render(tool: str, form: dict, params: dict, post_results: list, stored: dict
 #: The tools whose body reaches a cache rebuild or the enactment reset. A cell measures this against the bodies.
 POST_COMMIT_TOOLS = frozenset({
     "engram_add_edge", "engram_remove_edge", "engram_retype_edge", "engram_update_lesson",
-    "engram_lesson_register_incident", "engram_register_exemplar", "engram_goal_tension",
+    "engram_lesson_register_incident", "engram_register_exemplar", "engram_goal_tension", "engram_add_task",
 })
 
 #: Run when a committed write's own list of post-commit calls cannot be recovered (its reply was too large to

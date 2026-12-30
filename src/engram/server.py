@@ -7176,9 +7176,7 @@ def engram_register_exemplar(payload_json: str) -> str:
 
 
 
-_ADD_TASK_FIELDS = frozenset({
-    "description", "goal_id", "implements_ids", "parent_task_id", "scope",
-})
+_ADD_TASK_FIELDS = _tool_writes._ADD_TASK_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_task
@@ -7256,6 +7254,8 @@ def engram_add_task(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_TASK_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_task", payload_json)
     return _attach_walguard_banner(_add_task_impl(**params))
 
 
