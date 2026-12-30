@@ -412,11 +412,12 @@ def test_f11_real_tree_every_direct_importer_is_selected_and_the_graph_is_not_em
             direct[p].add(str(t.relative_to(REPO_ROOT)))
     assert sum(len(v) for v in direct.values()) > 100  # the check itself finds importers
     missed = {}
-    for p in sources:
-        got = set(_forum([p], str(REPO_ROOT)))
-        lost = direct[p] - got
-        if lost:
-            missed[p] = sorted(lost)
+    with _runner._scan_memo():  # one read of the tree for all sources
+        for p in sources:
+            got = set(_forum([p], str(REPO_ROOT)))
+            lost = direct[p] - got
+            if lost:
+                missed[p] = sorted(lost)
     assert missed == {}
 
 
