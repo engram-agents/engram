@@ -39,9 +39,12 @@ that root. Symlinked files and directories under a root are not followed, but a 
 keep its objects elsewhere. Each dead observation gets one class, ranked over all those places:
   verifies_at_pin  the quote is in the blob at the stored git_sha (and, when a content_hash is stored, the
                    blob's sha256 is that hash), or in a file whose sha256 is the stored content_hash
-  candidate_only   the quote is in a file found through --map or --search-root, with no pin that verified.
-                   For a person to look at; never a basis for a repair
+  candidate_only   no pin verified, but the quote is in the blob at the stored git_sha whose sha256 is not the
+                   stored content_hash (the reason says so), or else in a file found through --map or
+                   --search-root. For a person to look at; never a basis for a repair
   unrecoverable    the rest, with a reason
+Limits: an unreadable or corrupt git object, or an unreadable .git, is not counted. Without a stored
+content_hash, a suffix match can name another file with the same line.
 Output is one JSON object: population counts, the roots and maps used (each map with the number of dead paths
 its OLD matched), the number of paths that could not be read and of git calls that could not complete, one row
 per dead observation. Exit 0 when the audit ran, whatever it found; 2 usage; 3 the store could not be read or
@@ -414,8 +417,10 @@ _R_ABSENT = "quote absent"
 _R_NOREV = "pinned revision not found in the repositories searched"
 _R_NOQUOTE = "no quote stored"
 _R_RELATIVE = "relative path"
+_R_OFFHASH = "quote found in the blob at the stored git_sha, but its hash is not the stored content_hash"
 
-_HEX_SHA = re.compile(r"[0-9a-fA-F]{7,64}")
+_HEX_SHA = re.compile(r"[0-9a-fA-F]{4,64}")
+_MIN_SHA_ALONE = 7  # with a stored content_hash the hash confirms the blob, so git's own minimum (4) is enough
 
 
 class GitUnavailable(RuntimeError):
@@ -479,10 +484,20 @@ class _Git:
         if out is None:
             return None
         git_dir = os.fsdecode(out).rstrip("\n")
-        if os.path.basename(git_dir) == ".git":
+        out = self.run("-C", directory, "rev-parse", "--show-toplevel")  # fails in a bare repository
+        top = os.fsdecode(out).rstrip("\n") if out else ""
+        # A `.git` FILE in the work tree points at a separate git dir, whatever that directory is called.
+        if os.path.basename(git_dir) == ".git" and not os.path.isfile(os.path.join(top, ".git") if top else ""):
             return git_dir, os.path.dirname(git_dir)
-        top = self.run("-C", directory, "rev-parse", "--show-toplevel")  # fails in a bare repository
-        return git_dir, (os.fsdecode(top).rstrip("\n") if top else git_dir)
+        return git_dir, top or git_dir
+
+
+def _same_file(a: str, b: str) -> bool:
+    """Whether two spellings name one file (a case-insensitive filesystem keeps the letter case typed)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def _nearest_existing_dir(path: str) -> str:
@@ -531,7 +546,7 @@ class _Root:
             dot_git = ".git" in dirs or ".git" in names
             found = git.repo_of(directory) if dot_git or looks_bare else None
             # Bare only if git says THIS directory is the repository, not merely that it looks like one.
-            bare = bool(looks_bare and found and os.path.realpath(found[0]) == os.path.realpath(directory))
+            bare = bool(looks_bare and found and _same_file(found[0], directory))
             if found and (dot_git or bare):
                 self.repos.append(found)
                 scope = directory
@@ -646,8 +661,9 @@ class _Audit:
         if quote is None or not self._normalise(quote):
             return done(_UNRECOVERABLE, _R_NOQUOTE)
 
-        sha = git_sha if _HEX_SHA.fullmatch(git_sha) else ""
         digest = content_hash.lower()
+        long_enough = len(git_sha) >= (4 if digest else _MIN_SHA_ALONE)
+        sha = git_sha if long_enough and _HEX_SHA.fullmatch(git_sha) else ""
         mapped = []
         for src, dst in self.maps:
             target = _mapped(old, src, dst)
@@ -655,7 +671,7 @@ class _Audit:
                 mapped.append(target)
         old_parts = _parts(old)
         seen_repos: set = set()
-        state = {"commit": False, "read": False}
+        state = {"commit": False, "read": False, "off_hash": None}
 
         def blob_hit(found) -> bool:
             if not sha or found is None or found[0] in seen_repos:
@@ -672,9 +688,13 @@ class _Audit:
                 how = self._quote_in(data, quote, rel)
                 # A stored content_hash names the pinned file: another blob reached by a suffix of the path
                 # is not the pin, whatever it says.
-                if how and (not digest or hashlib.sha256(data).hexdigest() == digest):
-                    done(_VERIFIES, _R_BLOB, found_repo=where, found_path=rel, git_sha=git_sha, match=how)
+                if not how:
+                    continue
+                hit = {"found_repo": where, "found_path": rel, "git_sha": git_sha, "match": how}
+                if not digest or hashlib.sha256(data).hexdigest() == digest:
+                    done(_VERIFIES, _R_BLOB, **hit)
                     return True
+                state["off_hash"] = state["off_hash"] or hit  # not the pin; reported if no real pin is found
             return False
 
         def hash_hit(path: str) -> bool:
@@ -697,6 +717,9 @@ class _Audit:
                 return row
             if digest and any(hash_hit(path) for path in root.with_hash(digest, self._hash_of)):
                 return row
+
+        if state["off_hash"]:
+            return done(_CANDIDATE, _R_OFFHASH, **state["off_hash"])
 
         candidates = list(mapped)
         for root in self.roots:
@@ -728,9 +751,13 @@ def audit_evidence(rows: list, maps: list, search_roots: list) -> dict:
     GitUnavailable when git cannot be run."""
     # Import notices are held back so that "git cannot be run" stays one stderr line.
     notices = io.StringIO()
-    with contextlib.redirect_stderr(notices):
-        observation = owner_read.import_runtime("engram_observation")
-        core = owner_read.import_runtime("engram_core")
+    try:
+        with contextlib.redirect_stderr(notices):
+            observation = owner_read.import_runtime("engram_observation")
+            core = owner_read.import_runtime("engram_core")
+    except BaseException:
+        sys.stderr.write(notices.getvalue())  # they may say why the import failed
+        raise
     git = _Git(core.GIT_EXE)
     git.require()
     sys.stderr.write(notices.getvalue())

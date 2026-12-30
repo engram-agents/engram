@@ -5,7 +5,8 @@ The contract is the audit contract on the issue (draft 1 as amended by draft 2).
 
   verifies_at_pin   the quote is in the blob at the stored git_sha, or in a file whose sha256 is the stored
                     content_hash
-  candidate_only    the quote is in a file found through --map / --search-root, without a pin that verified
+  candidate_only    the quote is in a file found through --map / --search-root, without a pin that verified,
+                    or in the blob at the stored git_sha when that blob is not the stored content_hash
   unrecoverable     the rest, with a reason
 
 Hermetic: every run has a temporary ENGRAM_HOME and HOME.
@@ -55,6 +56,7 @@ R_ABSENT = "quote absent"
 R_NOREV = "pinned revision not found in the repositories searched"
 R_NOQUOTE = "no quote stored"
 R_REL = "relative path"
+R_OFFHASH = "quote found in the blob at the stored git_sha, but its hash is not the stored content_hash"
 
 QUOTE = "the frobnicator returns seven on an empty input"
 BODY = f"# notes\n\n{QUOTE}\n"
@@ -592,7 +594,7 @@ def test_a_cross_repository_pin_never_verifies_a_root_file_of_the_same_name(worl
     for f in ("copy/README.md", "README.md"):
         (world.trees / "new" / "canonical" / f).unlink()
     nid = world.add(world.trees / "old" / "cited" / "README.md", git_sha=sha, content_hash=sha256(CHANGED))
-    assert classed(world.row(nid, "--search-root", str(world.trees / "new"))) == (U, R_ABSENT)
+    assert classed(world.row(nid, "--search-root", str(world.trees / "new"))) == (C, R_OFFHASH)
 
 
 def test_a_citation_through_a_directory_symlink_never_verifies_a_root_file(world):
@@ -604,7 +606,7 @@ def test_a_citation_through_a_directory_symlink_never_verifies_a_root_file(world
     (repo / "pkg" / "README.md").unlink()
     (repo / "README.md").unlink()
     nid = world.add(repo / "current" / "README.md", git_sha=sha, content_hash=sha256(pinned))
-    assert classed(world.row(nid)) == (U, R_ABSENT)
+    assert classed(world.row(nid)) == (C, R_OFFHASH)
 
 
 # ---- review round: nothing under-reported silently ------------------------------------------
@@ -836,3 +838,142 @@ def test_no_shorter_tail_fallback_among_root_files_in_either_walk_order(world, s
     write(world.trees / "new" / shallow)
     nid = world.add(world.trees / "old" / "docs" / "README.md")
     assert classed(world.row(nid, "--search-root", str(world.trees / "new"))) == (U, R_ABSENT)
+
+
+# ---- round 2: the quote at the pin under another hash ---------------------------------------
+
+@pytest.mark.parametrize("case", ["older_sha", "end_of_line"])
+def test_a_blob_at_the_pin_with_another_hash_says_so(world, case):
+    repo = world.trees / "proj"
+    sha = make_repo(repo, {"docs/x.md": BODY})
+    if case == "older_sha":
+        later = BODY + "more\n"
+        write(repo / "docs" / "x.md", later)
+        git(repo, "commit", "-q", "-am", "two")
+    else:
+        later = BODY.replace("\n", "\r\n")
+    (repo / "docs" / "x.md").unlink()
+    row = world.row(world.add(repo / "docs" / "x.md", git_sha=sha, content_hash=sha256(later)))
+    assert classed(row) == (C, R_OFFHASH)
+    assert (row["found_repo"], row["found_path"], row["git_sha"], row["match"], row["content_hash"]) == (
+        str(repo), "docs/x.md", sha, "exact", None)
+
+
+def _off_hash_pin(world) -> tuple:
+    """A repository whose blob at the pin holds the quote under another hash than the stored one."""
+    repo = world.trees / "proj"
+    sha = make_repo(repo, {"x.md": BODY})
+    (repo / "x.md").unlink()
+    later = BODY + "more\n"
+    return world.add(repo / "x.md", git_sha=sha, content_hash=sha256(later)), later
+
+
+def test_a_real_pin_hit_elsewhere_outranks_the_off_hash_blob(world):
+    nid, later = _off_hash_pin(world)
+    pinned = write(world.trees / "root" / "x.md", later)
+    row = world.row(nid, "--search-root", str(world.trees / "root"))
+    assert classed(row) == (V, R_HASH) and row["found_path"] == str(pinned)
+    assert row["found_repo"] is None and row["git_sha"] is None
+
+
+def test_the_off_hash_blob_outranks_a_plain_new_path_candidate(world):
+    nid, _later = _off_hash_pin(world)
+    write(world.trees / "new" / "x.md")
+    row = world.row(nid, "--map", f"{world.trees / 'proj'}={world.trees / 'new'}")
+    assert classed(row) == (C, R_OFFHASH) and row["found_path"] == "x.md"
+
+
+# ---- round 2: bare-repository identity ------------------------------------------------------
+
+def test_a_search_root_typed_in_another_case_keeps_a_bare_pin(world):
+    sha = make_repo(world.trees / "src", {"x.md": BODY})
+    bare = world.trees / "Root" / "proj.git"
+    bare.parent.mkdir()
+    git(world.trees, "clone", "-q", "--bare", str(world.trees / "src"), str(bare))
+    typed = world.trees / "root"
+    if not typed.is_dir():
+        pytest.skip("case-sensitive filesystem")
+    nid = world.add(world.trees / "old" / "x.md", git_sha=sha)
+    row = world.row(nid, "--search-root", str(typed))
+    assert classed(row) == (V, R_BLOB) and os.path.samefile(row["found_repo"], bare)
+
+
+def test_a_look_alike_inside_a_repository_is_searched(world):
+    make_repo(world.trees / "root", {"keep.md": "k\n"})
+    top = world.trees / "root" / "data"
+    for d in ("objects", "refs"):
+        (top / d).mkdir(parents=True)
+    write(top / "HEAD", "not a ref\n")
+    inside = write(top / "objects" / "x.md")
+    row = world.row(world.add(world.trees / "old" / "x.md"), "--search-root", str(world.trees / "root"))
+    assert classed(row) == (C, R_NOPIN) and row["found_path"] == str(inside)
+
+
+# ---- round 2: short stored sha --------------------------------------------------------------
+
+def test_a_stored_content_hash_admits_a_sha_of_four_characters(world):
+    repo = world.trees / "proj"
+    sha = make_repo(repo, {"x.md": BODY})
+    (repo / "x.md").unlink()
+    four = world.add(repo / "x.md", git_sha=sha[:4], content_hash=sha256(BODY))
+    three = world.add(repo / "x.md", git_sha=sha[:3], content_hash=sha256(BODY))
+    assert classed(world.row(four)) == (V, R_BLOB)
+    assert classed(world.row(three)) == (U, R_NOFILE)
+
+
+# ---- round 2: counters and wording that had no discriminating cell --------------------------
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell wrapper")
+def test_a_git_call_killed_by_a_signal_is_counted(world):
+    world.add(world.trees / "gone.md", git_sha="ab" * 20)
+    exe = git_wrapper(world, 'if [ "$1" != --version ]; then kill -9 $$; fi')
+    r = cli_with(world, {"ENGRAM_GIT_EXE": str(exe)})
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["git_errors"] >= 1
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a non-root POSIX user")
+def test_a_cited_path_that_cannot_be_checked_is_counted(world):
+    closed = world.trees / "closed"
+    write(closed / "x.md")
+    world.add(closed / "x.md")
+    closed.chmod(0)
+    try:
+        out = world.audit()
+    finally:
+        closed.chmod(0o755)
+    assert out["unreadable_paths"] == 1
+
+
+def test_a_malformed_owner_row_is_refused_in_the_audits_words(world):
+    set_flag(world, True)
+    with AnsweringOwner(world.home, ANSWERS["short_row"]):
+        r = world.cli("--audit-evidence")
+    _assert_exit_3(r)
+    assert "a graph with no dead evidence" in r.stderr and "node not found" not in r.stderr, r.stderr
+
+
+# ---- round 2: nits --------------------------------------------------------------------------
+
+def test_a_separate_git_dir_named_dot_git_reports_the_work_tree(world):
+    work, store = world.trees / "work", world.trees / "store" / ".git"
+    work.mkdir()
+    store.parent.mkdir()
+    git(work, "init", "-q", f"--separate-git-dir={store}")
+    sha = make_repo(work, {"x.md": BODY})
+    (work / "x.md").unlink()
+    row = world.row(world.add(work / "x.md", git_sha=sha))
+    assert classed(row) == (V, R_BLOB) and row["found_repo"] == str(work)
+
+
+def test_import_notices_are_flushed_when_a_runtime_import_raises(world, monkeypatch, capsys):
+    mod = load_tool(world, monkeypatch, "inspect_raw_2474_notices")
+
+    def broken(name):
+        print("a held-back notice", file=sys.stderr)
+        raise ImportError(name)
+
+    monkeypatch.setattr(mod.owner_read, "import_runtime", broken)
+    with pytest.raises(ImportError):
+        mod.audit_evidence([], [], [])
+    assert "a held-back notice" in capsys.readouterr().err
