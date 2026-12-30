@@ -49,7 +49,8 @@ Three-layer union, deterministic, stateless (#4358):
     files those import, transitively.  A changed source file selects every test
     that reaches it, in the forum universe and in tests/ (`_forum_graph_hits`).
     Not followed: a forum module loaded by file path, by `importlib`, by
-    `__import__` or by `pytest.importorskip`, one named only in a string (a patch
+    `__import__` or by `pytest.importorskip`, a sub-module that only
+    `from forum import *` brings in, what a conftest imports (#5543), one named only in a string (a patch
     target such as `"forum.db.x"`), and a module used only as an attribute
     (`import forum`, then `forum.db`, with nothing else importing `db`).
 

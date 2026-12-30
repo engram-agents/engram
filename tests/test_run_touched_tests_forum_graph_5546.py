@@ -392,7 +392,8 @@ def test_f10_one_memo_scope_keeps_two_checkouts_apart(tmp_path):
 
 
 def test_f10_a_later_selection_sees_a_file_that_changed_after_the_first(tmp_path):
-    # The kept graph ends with its scope, also when the scope ends in an error.
+    # The kept graph ends with its scope, also when the scope ends in an error.  Every selection opens a
+    # scope of its own, so the last line calls the graph directly: only that can read a graph left behind.
     repo = _repo(tmp_path, {f"{FT}/test_f.py": "from forum.extra import E\n",
                             "src/forum/extra.py": "E = 1\n"})
     with pytest.raises(RuntimeError):
@@ -402,6 +403,7 @@ def test_f10_a_later_selection_sees_a_file_that_changed_after_the_first(tmp_path
     assert _runner._FORUM_MEMO is None and _runner._SCAN_MEMO is None
     (Path(repo) / "src/forum/extra.py").write_text("from forum.db import D\n", encoding="utf-8")
     assert _forum(["src/forum/db.py"], repo) == [f"{FT}/test_f.py"]
+    assert _runner._forum_graph_hits(repo, FT)["src/forum/db.py"] == {f"{FT}/test_f.py"}
 
 
 # ---------------------------------------------------------------------------

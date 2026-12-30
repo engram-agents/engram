@@ -917,7 +917,7 @@ seat's run is:
 
 **The scope is the union, and what each half covers (ruled 2026-11-18).** A seat's per-PR run is
 item 1's selection, **plus** item 2's guard set, **plus** two halves the selection does not reach —
-a directory run of `src/forum/tests/` for a changed file under `src/forum/` (**until #4891, #5546 and #5543 are all fixed on dev**;
+a directory run of `src/forum/tests/` for a changed file under `src/forum/` (**at least until #4891, #5546 and #5543 are all fixed on dev**;
 see the removal condition below), and the `tools/test_*.py` files that cover a changed file under
 `tools/`. That is the union for the shapes we have observed. `tests/` is **flat at the top level**
 (945 `test_*.py` files — the tool's universe, which is
@@ -967,7 +967,7 @@ different places.
   selection did not close transitively over test-to-test imports (#4891), it did not follow
   `forum.X` imports of the package's source files (#5546), and it does not follow what the forum's
   `conftest.py` imports, though a fixture there imports `forum.server` for every forum test
-  (#5543). The forum directory run is the cover until all three are fixed on dev.
+  (#5543). The forum directory run is the cover until the removal condition below is met.
 - **Glob over a shipped directory (hooks).** `tests/test_hook_injection_bounds.py` globs
   `src/engram/hooks/claude/*.py`, and it names `engram-model-gate-pretool.py` **zero** times — that
   hook is what reddened `dev` after #4613. The seat that pressed that PR ran a hand-picked set
