@@ -446,6 +446,20 @@ def test_cell_4_two_old_edges_without_metadata_read_their_outcome_from_their_own
     assert _edge(core, a, cj)["metadata"] is None  # read, never written
 
 
+def test_cell_4_a_resolver_with_two_resolved_rows_gives_the_outcome_of_the_latest_one():
+    """Two `resolved` rows name the same (target, resolver) pair: the LATER row is that edge's outcome."""
+    rev, obs, derive, epi, core = _env()
+    cj = _conjecture(epi)
+    a, _ = _two_derivations(derive, core, obs, 0.9, 0.5)
+    _old_edge(core, cj, a, "supported", created_at=T1, history_at=T1)
+    later = {"resolved_by": a, "resolution_status": "refuted"}
+    _sql(core, "INSERT INTO edit_history (timestamp, turn, action, node_id, node_type, details) "
+               "VALUES (?, 0, 'resolved', ?, 'conjecture', ?)", (T3, cj, json.dumps(later)))
+    _set_state(core, cj, "open", None)
+    _recompute(core, cj)
+    assert _state(core, cj) == ("refuted", a)
+
+
 def test_cell_5_an_old_edge_with_no_known_outcome_keeps_the_status_and_leaves_the_pointer_empty():
     rev, obs, derive, epi, core = _env()
     cj = _conjecture(epi)
@@ -873,6 +887,40 @@ def test_cell_25_needs_tightening_is_set_only_when_the_status_really_changes():
     assert _state(core, q)[0] == "partially_resolved" and _node(core, q)["needs_tightening"] == 0
     _resolve(rev, q, d, coverage="full")  # partially_resolved -> resolved: a real change again
     assert _node(core, q)["needs_tightening"] == 1
+
+
+def test_cell_25_a_pointer_that_moves_while_the_status_stays_does_not_flag_the_summary():
+    rev, obs, derive, epi, core = _env()
+    q = _question(derive)
+    d, e = _two_derivations(derive, core, obs, 0.8, 0.95)
+    _sql(core, "UPDATE nodes SET recall_summary = 'Open: is it so?', needs_tightening = 0 WHERE id = ?", (q,))
+    _resolve(rev, q, d, coverage="full")
+    assert _state(core, q) == ("resolved", d)
+    _sql(core, "UPDATE nodes SET needs_tightening = 0 WHERE id = ?", (q,))
+    _resolve(rev, q, e, coverage="full")  # the stronger full resolver takes the pointer; the status is the same
+    assert _state(core, q) == ("resolved", e) and _node(core, q)["needs_tightening"] == 0
+
+
+def test_cell_26_two_full_resolvers_at_the_same_confidence_keep_the_pointer_on_the_one_wired_first():
+    """Decision taken where the brief is silent: a tie goes to the lowest edge id, in either order of calls."""
+    rev, obs, derive, epi, core = _env()
+    q1, q2 = _question(derive, "First?"), _question(derive, "Second?")
+    d, e = _two_derivations(derive, core, obs, 0.9, 0.9)
+    _resolve(rev, q1, d, coverage="full")
+    _resolve(rev, q1, e, coverage="full")
+    assert _state(core, q1) == ("resolved", d)
+    _resolve(rev, q2, e, coverage="full")
+    _resolve(rev, q2, d, coverage="full")
+    assert _state(core, q2) == ("resolved", e)
+
+
+def test_cell_13_a_relative_engram_home_ends_as_a_short_refusal_not_a_traceback(capsys, monkeypatch, tmp_path):
+    copy = tmp_path / "copy.db"
+    sqlite3.connect(str(copy)).close()
+    monkeypatch.setenv("ENGRAM_HOME", "relative/home")
+    assert _load_report().main(["--db", str(copy), "--json"]) == 2
+    err = capsys.readouterr().err
+    assert "ENGRAM_HOME" in err and "Traceback" not in err and len(err.splitlines()) == 1
 
 
 # ------------------------------------------------------------------ 11, 12: the restore drill
