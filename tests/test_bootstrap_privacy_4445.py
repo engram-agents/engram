@@ -445,6 +445,7 @@ def test_c3_new_loose_dir_fixed_by_next_call(tmp_path):
     old = os.umask(0)
     try:
         (home / "sessions" / "newdir").mkdir()
+        os.chmod(home / "sessions" / "newdir", 0o755)
         (home / "sessions" / "newdir" / "s.json").write_text("{}")
         os.chmod(home / "sessions" / "newdir" / "s.json", 0o666)
     finally:
@@ -1145,9 +1146,22 @@ def test_c3_directory_is_never_widened(tmp_path):
     ro = home / "diary" / "ro"
     ro.mkdir()
     os.chmod(ro, 0o500)
+    mod = _perms()
+    had_access_acl = mod._read_acl(str(ro), ACCESS_XATTR) is not None
     try:
-        res = _perms().tighten_data_home(home)
-        assert "diary/ro" not in res.changed
+        res = mod.tighten_data_home(home)
+        if had_access_acl:
+            # An inherited ACL may legitimately be rewritten (owning group, named groups and
+            # mask zeroed) and reported in res.changed; the directory is still never widened.
+            assert stat.S_IMODE(os.stat(ro).st_mode) == 0o500
+            entries = _entries(os.getxattr(ro, ACCESS_XATTR))
+            perms = dict(((t, i), p) for t, p, i in entries)
+            assert perms[(G_OBJ, 0xFFFFFFFF)] == 0
+            assert perms[(OTHER, 0xFFFFFFFF)] == 0
+            assert perms[(MASK, 0xFFFFFFFF)] == 0
+            assert all(p == 0 for t, p, _i in entries if t == G), entries
+        else:
+            assert "diary/ro" not in res.changed
         assert stat.S_IMODE(os.stat(ro).st_mode) == 0o500
         # and a group/other-open directory still loses exactly those bits
         assert stat.S_IMODE(os.stat(home / "diary").st_mode) == 0o700
