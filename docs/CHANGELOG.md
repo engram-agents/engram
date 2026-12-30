@@ -410,7 +410,8 @@ with an `-alpha` suffix during the alpha phase.
   `engram_checkpoint` and `engram_diagnose` then name the next step (`next_step` in the last two). A snapshot commit
   made without the worker keeps the 15 s limit and says `timeout` in `remote_push`. Jobs left over from an earlier
   server are committed before the new one goes on, but no longer pushed there: the worker makes one push for all of
-  them afterwards, so the start waits for no push (part of #5017).
+  them right after, so the start waits for no push. If the server ends before that push, the next commit's push
+  carries them (part of #5017).
 
 ## [v0.5.8] - 2026-12-12
 

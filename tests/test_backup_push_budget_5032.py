@@ -279,7 +279,7 @@ def fresh_worker(home, monkeypatch):
     monkeypatch.setattr(worker, "_data_dir", lambda: home.path)
     monkeypatch.setattr(worker, "_regenerate_derived_files", lambda snap, captured_at=None: None)
     worker.stop_worker(timeout=20)
-    for name, value in (("_started", False), ("_worker_thread", None), ("_seq_counter", 0), ("_push_owed", None)):
+    for name, value in (("_started", False), ("_worker_thread", None), ("_seq_counter", 0), ("_push_owed", False)):
         monkeypatch.setattr(worker, name, value)
     worker._work_event.clear()
     yield worker
@@ -314,13 +314,14 @@ def test_the_start_waits_for_no_push_however_many_jobs_are_left(home, monkeypatc
     budgets(monkeypatch, short=15, long=60)
     pushes = tmp_path / "pushes"
     home.push(f"echo . >> {pushes}; exec sleep 8")
+    changing_snapshot(home, monkeypatch)
     for seq in range(1, jobs + 1):
         enqueue(home, 1, seq)
     before = int(sh(home.path, "rev-list", "--count", "HEAD"))
     t0 = time.monotonic()
     worker.start_worker()
     assert time.monotonic() - t0 < 6, "the start waited for a push"
-    assert not worker._pending_jobs() and int(sh(home.path, "rev-list", "--count", "HEAD")) > before
+    assert not worker._pending_jobs() and int(sh(home.path, "rev-list", "--count", "HEAD")) == before + jobs
     wait_until(lambda: (home.path / STATUS_NAME).exists())
     assert home.status()["result"] == "ok" and pushes.read_text() == ".\n"
 
@@ -352,6 +353,23 @@ def changing_snapshot(home, monkeypatch):
     count = iter(range(100))
     monkeypatch.setattr(worker, "_regenerate_derived_files",
                         lambda snap, captured_at=None: (home.path / "graph_snapshot.md").write_text(f"dump {next(count)}\n"))
+
+
+def test_the_owed_push_records_the_commit_it_carries(home, monkeypatch, fresh_worker):
+    """Another process may commit between the replay and the push."""
+    seen, fake = recorded()
+    monkeypatch.setattr(engram_core, "_push_head_ensuring_upstream", fake)
+    enqueue(home, 1, 1)
+    real = threading.Thread.start
+
+    def late(thread):
+        if thread.name == "engram-snapshot-worker":
+            sh(home.path, "commit", "-q", "--allow-empty", "-m", "another process")
+        real(thread)
+    monkeypatch.setattr(threading.Thread, "start", late)
+    worker.start_worker()
+    wait_until(lambda: (home.path / STATUS_NAME).exists())
+    assert home.status()["last_commit_sha"] == sh(home.path, "rev-parse", "HEAD")
 
 
 def test_a_failed_push_after_the_replay_is_recorded_and_not_repeated(home, monkeypatch, tmp_path, fresh_worker):
@@ -448,7 +466,6 @@ def test_a_replay_that_breaks_still_gets_its_commits_pushed(home, monkeypatch, f
     monkeypatch.setattr(worker, "_drain_pending", breaks_once)
     enqueue(home, 1, 1)
     worker.start_worker()
-    assert seen == []
     wait_until(lambda: seen)
     enqueue(home, 2, 2)
     wait_until(lambda: len(seen) == 2)

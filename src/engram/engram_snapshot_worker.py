@@ -165,8 +165,8 @@ _outcome = threading.local()
 # ``_replay.active`` is True on a thread inside start_worker's replay (#5032): the server (at start, before it
 # answers its client) or a checkpoint waits for that drain, so its jobs commit and do not push.
 _replay = threading.local()
-# The newest commit whose push the replay left to the worker thread, or None. One push carries them all.
-_push_owed: Optional[str] = None
+# True while the replay has left commits for the worker thread to push. One push carries them all.
+_push_owed = False
 
 
 def _now() -> float:
@@ -779,9 +779,9 @@ def _push_commit(engram_core, commit_sha) -> str:
     caller waits for, nothing is pushed: the worker thread makes one push for all its commits (#5032)."""
     global _push_owed
     if getattr(_replay, "active", False):
-        _push_owed = commit_sha
+        _push_owed = True
         return "left to the worker thread"
-    _push_owed = None  # HEAD carries every earlier commit too; an attempt that fails is recorded, not repeated
+    _push_owed = False  # HEAD carries every earlier commit too; an attempt that fails is recorded, not repeated
     # Wires up the upstream tracking ref on the first successful push if it's
     # missing, so `git status -sb` can report backlog instead of staying silent (#2046).
     push = engram_core._push_head_ensuring_upstream(timeout=engram_core.GIT_PUSH_TIMEOUT)
@@ -1640,9 +1640,11 @@ def _loop_iteration(stop: threading.Event) -> None:
             _drainer_skip_logged = False
             _process_discard_requests()
             _drain_pending(stop)
-            if _push_owed is not None and not stop.is_set():
+            if _push_owed and not stop.is_set():
                 import engram_core  # lazy
-                _push_commit(engram_core, _push_owed)
+                # HEAD, not the replay's last commit: another process may have committed since
+                head = engram_core._git("rev-parse", "HEAD")
+                _push_commit(engram_core, head.stdout.strip() if head.returncode == 0 else "unknown")
             with _queue_locked():
                 if len(_read_queue_lines()) > _QUEUE_COMPACT_THRESHOLD:
                     _compact_queue_locked()
@@ -1707,7 +1709,7 @@ def start_worker() -> None:
     _worker_thread = threading.Thread(
         target=_worker_loop, args=(token,), name="engram-snapshot-worker", daemon=True
     )
-    if _push_owed is not None:
+    if _push_owed:
         _work_event.set()  # the thread makes that push at once, not at its first timed wake
     _worker_thread.start()
 
