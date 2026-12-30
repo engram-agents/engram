@@ -116,7 +116,8 @@ COPY_TIMEOUT_S = 5.0
 COUNTS: "dict[str, dict[str, int]]" = {}
 
 _templates: dict = {}
-_lock = threading.Lock()
+#: Re-entrant: a replacement wrapped around another one must not stop on its own lock.
+_lock = threading.RLock()
 
 
 class CopyFailed(Exception):
