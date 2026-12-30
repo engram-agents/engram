@@ -83,7 +83,8 @@ with an `-alpha` suffix during the alpha phase.
   `engram_report_feeling` its feeling report inside the engramd owner, each in one transaction, recorded in the
   owner's write ledger (thirteen tools of unit S-4.3 of #2652; the other node-creating tools are not moved yet). For
   a feeling report the server reads the session, the operating-file commits and the nudge marker, and the owner
-  checks the form of those values, not their truth. The marker is taken only once the owner is reached, and put back
+  checks the form of those values, not their truth; the server sends null for a session, turn or commit value of a
+  form the owner refuses. The marker is taken only once the owner is reached, and put back
   when the report was definitely not written. A refused `engram_derive` starts its unblock run from the server,
   as before. The server computes the vector before the call and the owner
   refuses one that is not of the node's text or not of the store's current embedding model; both refuse a vector

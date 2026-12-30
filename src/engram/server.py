@@ -2116,11 +2116,18 @@ def _feeling_server_facts(payload_json: str, taken: dict) -> tuple:
     `taken` the marker's bytes and the block, so a resend sends the same one and a definite refusal can put the
     marker back."""
     params, _ = _parse_payload(payload_json)
+    empty = {"nudge_source": "voluntary", **dict.fromkeys(_tasks_mod._FINGERPRINT_KEYS)}
     if _tool_writes.new_node_fields("engram_report_feeling", params or {}) is None:
         # the body refuses this call: no marker is taken and no git is read
-        return {"server_facts": {"nudge_source": "voluntary",
-                                 **dict.fromkeys(_tasks_mod._FINGERPRINT_KEYS)}}, None
+        return {"server_facts": empty}, None
     fingerprint = _tasks_mod._capture_feeling_context()
+    for key, value in fingerprint.items():
+        if not _tool_writes.server_facts_ok({**empty, key: value}):
+            # Every field is best-effort, and the owner would refuse the whole report for this one. The direct path
+            # stores such a value as it is; here it is sent as unknown.
+            fingerprint[key] = None
+            logging.getLogger(__name__).warning("the feeling report's %s has a form the owner refuses; sent as null",
+                                                key)
 
     def take() -> dict:
         source, taken["raw"] = core._take_feeling_nudge()

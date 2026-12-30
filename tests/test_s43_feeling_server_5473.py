@@ -215,6 +215,38 @@ def test_f15_no_session_id_and_no_git_folder_give_nulls_on_and_off(env, monkeypa
                                 "ctx_had_prior_summary")] == [None] * 4, print_
 
 
+ODD_FACTS = [("session_long", "ctx_session_id", "SENTINEL" * 40), ("session_newline", "ctx_session_id", "SENTINEL\n"),
+             ("session_number", "ctx_session_id", 5), ("turn_text", "ctx_turn", "SENTINEL"),
+             ("turn_negative", "ctx_turn", -1), ("turn_float", "ctx_turn", 3.5), ("turn_bool", "ctx_turn", True),
+             ("sha_word", "ctx_claude_md_sha", "SENTINEL"), ("prior_number", "ctx_had_prior_summary", 1)]
+
+
+@pytest.mark.parametrize("key,value", [o[1:] for o in ODD_FACTS], ids=[o[0] for o in ODD_FACTS])
+def test_a_fact_the_block_cannot_hold_is_sent_as_null_and_the_report_is_created(env, monkeypatch, caplog, key, value):
+    """The direct path stores such a value, so the owner path must not refuse the report for it: every report of that
+    server would fail. Named difference: that one field is null. Wrong builds: the value sent as it is; the whole
+    fingerprint dropped for one odd field; the value written to the log."""
+    module = sys.modules["engram_tasks"]
+    real = module._capture_feeling_context
+    good = {"ctx_claude_md_sha": "a" * 40, "ctx_skill_md_sha": "dirty", "ctx_turn": real()["ctx_turn"],
+            "ctx_session_id": "cell-session", "ctx_had_prior_summary": True}
+    monkeypatch.setattr(module, "_capture_feeling_context", lambda: {**good, key: value})
+    with monkeypatch.context() as m:
+        off = json.loads(off_arm(env, m, env.text(fl_plain), marker=True)[0])
+    assert off["status"] == "created" and off["context_fingerprint"] == {**good, key: value}, off
+    with env.on() as o:
+        env.embedder(monkeypatch)
+        fl_arm_marker(env)
+        with caplog.at_level("WARNING"):
+            on = json.loads(on_call(env, o, env.text(fl_plain)))
+        assert on["status"] == "created" and on["nudge_source"] == "post_compact", on
+        assert on["context_fingerprint"] == {**good, key: None}, on
+        assert query(env.home, f"SELECT {key} FROM nodes WHERE type = 'feeling_report'") == [(None,)]
+        assert not fl_marker(env).exists()
+    said = " ".join(r.getMessage() for r in caplog.records)
+    assert key in said and "SENTINEL" not in said, said
+
+
 @pytest.mark.parametrize("name,payload,error", FL_REFUSALS, ids=REFUSAL_IDS)
 def test_a_refusal_is_the_same_on_and_off_and_takes_no_marker(env, monkeypatch, name, payload, error):
     """Wrong builds: the server answering a refusal in other words; embedding a call it can tell the body refuses;
