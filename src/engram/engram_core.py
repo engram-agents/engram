@@ -3239,8 +3239,10 @@ def _kill_process_group(proc: subprocess.Popen) -> tuple:
     try:
         out, err = proc.communicate(timeout=5)
         return out or "", err or ""
-    except subprocess.TimeoutExpired:
-        return "", ""  # best-effort cleanup — don't hang the caller on a stuck reap
+    except subprocess.TimeoutExpired as e:
+        # A child that left the group still holds the pipe: best effort, don't hang the caller on it. What was read
+        # until now is on the exception, as bytes even for a text pipe.
+        return tuple(t.decode("utf-8", "replace") if isinstance(t, bytes) else t or "" for t in (e.output, e.stderr))
 
 
 def _run_git_in_own_group(args: tuple, timeout: float, env: dict) -> subprocess.CompletedProcess:
@@ -3251,8 +3253,9 @@ def _run_git_in_own_group(args: tuple, timeout: float, env: dict) -> subprocess.
     result, not a timeout."""
     group: dict = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
                    else {"start_new_session": True})
+    # errors="replace": the time can run out in the middle of a character the host was writing.
     proc = subprocess.Popen([GIT_EXE, *args], cwd=DATA_DIR, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, env=env, **group)
+                            text=True, errors="replace", env=env, **group)
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as e:
@@ -3327,8 +3330,8 @@ def _push_head_ensuring_upstream(timeout: Optional[float] = None) -> subprocess.
     install/enrollment step — which matters because a `~/.engram` ($ENGRAM_HOME) repo's remote may
     predate this fix and simply never have had `-u` used against it.
 
-    ``timeout``: the snapshot worker's thread passes GIT_PUSH_TIMEOUT (#5032). Without it the push has GIT_TIMEOUT,
-    for a caller that somebody waits for. A push that ran out of time says so in ``stderr``, with the next step,
+    ``timeout``: the snapshot worker passes GIT_PUSH_TIMEOUT, or GIT_TIMEOUT in a replay that somebody waits for
+    (#5032). Without it (the direct commit path) the push has GIT_TIMEOUT too. A push that ran out of time says so in ``stderr``, with the next step,
     after the end of what the host had said (known only when ``timeout`` was given).
     """
     args = ("push", "origin", "HEAD") if _has_upstream() else ("push", "-u", "origin", "HEAD")

@@ -772,11 +772,11 @@ def make_layout_commit(git, data_dir) -> dict:
 
 
 # ── Git commit of one snapshot's derived files (moved async from _commit_snapshot) ──
-def _push_timeout() -> Optional[float]:
-    """The time limit of this thread's push: GIT_PUSH_TIMEOUT, or None (the short GIT_TIMEOUT) inside
-    start_worker's replay, which its caller waits for (#5032)."""
+def _push_timeout() -> float:
+    """The time limit of this thread's push: GIT_PUSH_TIMEOUT, or the short GIT_TIMEOUT inside start_worker's
+    replay, which its caller waits for (#5032)."""
     import engram_core  # lazy
-    return None if getattr(_replay, "active", False) else engram_core.GIT_PUSH_TIMEOUT
+    return engram_core.GIT_TIMEOUT if getattr(_replay, "active", False) else engram_core.GIT_PUSH_TIMEOUT
 
 
 def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] = None) -> dict:

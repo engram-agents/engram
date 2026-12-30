@@ -172,6 +172,30 @@ def test_what_the_host_said_before_a_stall_is_kept_and_the_step_too(home, monkey
         assert GH001 in said and "within 3 s" in said and said.endswith(engram_core.BACKUP_PUSH_TIMEOUT_STEP)
 
 
+@pytest.mark.parametrize("cut", [r"\342\200", r"\351"])
+def test_a_stall_in_the_middle_of_a_character_is_a_timeout(home, monkeypatch, cut):
+    """The host's text can stop inside a UTF-8 character; that must not turn the timeout into an exception."""
+    budgets(monkeypatch, short=15, long=3)
+    home.push(f"printf '{GH001} {cut}' >&2; exec sleep 60")
+    assert via_worker(home)["remote_push"].startswith("timeout: ")
+    st = home.status()
+    assert st["result"] == "timeout" and GH001 in st["stderr_tail"] and STEP in st["stderr_tail"]
+
+
+@pytest.mark.parametrize("last, result", [("exit 1", "rejected-size"), ("exec sleep 60", "timeout")])
+def test_a_child_that_left_the_group_does_not_lose_what_the_host_said(home, monkeypatch, tmp_path, last, result):
+    """It cannot be stopped with the group and keeps the pipe open past the kill."""
+    budgets(monkeypatch, short=15, long=3)
+    ran = tmp_path / "ran"
+    home.push(f"""{sys.executable} -c 'import os, time; os.setsid(); open("{ran}", "w").close(); time.sleep(20)' &
+echo "{GH001}" >&2; {last}""")
+    t0 = time.monotonic()
+    via_worker(home)
+    assert ran.exists() and 7 < time.monotonic() - t0 < 19, "the child did not hold the pipe, or the caller waited for it"
+    st = home.status()
+    assert st["result"] == result and GH001 in st["stderr_tail"]
+
+
 def test_the_last_success_survives_a_timeout(home, monkeypatch):
     budgets(monkeypatch, short=15, long=20)
     via_worker(home, "1")
@@ -274,17 +298,28 @@ def test_the_replay_at_start_keeps_the_short_limit_and_the_thread_has_the_long_o
     monkeypatch.setattr(engram_core, "_push_head_ensuring_upstream", fake)
     enqueue(home, 1, 1)
     worker.start_worker()
-    assert seen == [None]
+    assert seen == [engram_core.GIT_TIMEOUT]
     enqueue(home, 2, 2)
     end = time.monotonic() + 30
     while worker._pending_jobs() and time.monotonic() < end:
         time.sleep(0.05)
-    assert seen == [None, engram_core.GIT_PUSH_TIMEOUT]
+    assert seen == [engram_core.GIT_TIMEOUT, engram_core.GIT_PUSH_TIMEOUT]
+
+
+def test_a_replayed_push_that_stalls_keeps_what_the_host_said(home, monkeypatch, fresh_worker):
+    budgets(monkeypatch, short=4, long=60)
+    home.push(f'echo "{GH001}" >&2; exec sleep 60')
+    enqueue(home, 1, 1)
+    t0 = time.monotonic()
+    worker.start_worker()
+    assert time.monotonic() - t0 < 30
+    st = home.status()
+    assert st["result"] == "timeout" and GH001 in st["stderr_tail"] and "within 4 s" in st["stderr_tail"]
 
 
 def test_a_replay_that_breaks_does_not_leave_the_short_limit_on(home, monkeypatch, fresh_worker):
     def broken(stop=None):
-        assert worker._push_timeout() is None
+        assert worker._push_timeout() == engram_core.GIT_TIMEOUT
         raise RuntimeError("boom")
     monkeypatch.setattr(worker, "_drain_pending", broken)
     worker.start_worker()
