@@ -21,7 +21,7 @@ import os
 import stat
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 STATE_NAME = "seat-stamp"
 FOLDERS = ("state", "seat")  # below the data directory; engram_state writes the file there
@@ -32,6 +32,7 @@ STATES = ("awake", "waiting", "asleep", "no_loop")  # what the seat declared; no
 DEFAULT_CADENCE = 900  # when nothing usable is declared
 MAX_CADENCE = 6 * 3600  # a larger cadence would switch the alarm off
 MAX_QUIET = 36 * 3600  # the longest quiet a seat can declare; with 2 * MAX_CADENCE the alarm is off for 48 h at most
+WAKE_MARGIN = 3600  # a scheduled wake can come late by this much
 SKEW = 120  # a stamp from the future by more than this is not believed
 MAX_SESSION_ID = 128
 
@@ -104,6 +105,62 @@ def declared(marker, now, quiet_until=None):
     cadence = min(cadence, MAX_CADENCE) if _num(cadence) and cadence > 0 else DEFAULT_CADENCE
     until = _quiet_until(_wait_until(marker.get("waiting_on")), now)
     return {"state": "waiting" if until else "awake", "cadence_s": cadence, "return_by": until}
+
+
+CRON_FIELDS = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))  # minute, hour, day, month, day of the week
+MAX_CRON = 200
+
+
+def _cron_field(text, low, high):
+    """The values of one field of a schedule: `*`, a number or a range, each with an optional step, in a list."""
+    values = set()
+    for part in text.split(","):
+        what, slash, step = part.partition("/")
+        first, dash, last = what.partition("-")
+        numbers = [n for n, there in ((first, what != "*"), (last, dash), (step, slash)) if there]
+        if not all(n.isascii() and n.isdigit() for n in numbers):
+            raise ValueError
+        start = low if what == "*" else int(first)
+        end = int(last) if dash else high if what == "*" or slash else start
+        if not low <= start <= end <= high:
+            raise ValueError
+        values.update(range(start, end + 1, int(step) if slash else 1))
+    return values
+
+
+def next_wake(cron, now):
+    """The next moment of a five-field schedule in the seat's own clock; `now + MAX_QUIET` when it is later than
+    that; None when the schedule cannot be read. Two restricted day fields mean either of them, as cron has it."""
+    if not isinstance(cron, str) or len(cron) > MAX_CRON:
+        return None
+    fields = cron.split()
+    if len(fields) != len(CRON_FIELDS):
+        return None
+    try:
+        minutes, hours, days, months, weekdays = (_cron_field(f, *ends) for f, ends in zip(fields, CRON_FIELDS))
+    except ValueError:
+        return None
+    either = not fields[2].startswith("*") and not fields[4].startswith("*")
+    today = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+    for day in (today + timedelta(days=n) for n in range(3)):  # MAX_QUIET ends on the third day at the latest
+        in_month, in_week = day.day in days, bool({day.isoweekday(), day.isoweekday() % 7} & weekdays)
+        if day.month not in months or not (in_month or in_week if either else in_month and in_week):
+            continue
+        moments = (day.replace(hour=h, minute=m).timestamp() for h in hours for m in minutes)
+        ahead = min((t for t in moments if t > now), default=None)
+        if ahead is not None:
+            return min(ahead, now + MAX_QUIET)
+    return now + MAX_QUIET
+
+
+def declared_wake(entry, now):
+    """What `cadence.morning_wake` in config.json declares. -> (quiet until or None, whether it cannot be read)"""
+    if entry is None:
+        return None, False
+    if not isinstance(entry, dict) or "woken_by" in entry:
+        return None, True
+    wake = next_wake(entry.get("cron"), now)
+    return (None, True) if wake is None else (wake + WAKE_MARGIN, False)
 
 
 def _wait_until(waiting):
