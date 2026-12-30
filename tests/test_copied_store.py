@@ -17,6 +17,7 @@ The cells, by the number in each test's name:
 from __future__ import annotations
 
 import ast
+import functools
 import gc
 import json
 import os
@@ -312,15 +313,50 @@ def test_4_a_patched_schema_version_never_shares(monkeypatch, stores):
 
 
 def test_4_a_patched_real_function_never_shares(monkeypatch, stores):
+    spies = [Spy(returns="first"), Spy(returns="second")]
+    for n, spy in enumerate(spies):
+        with monkeypatch.context() as patch:
+            patch.setattr(engram_core, "_run_db_one_time_setup", spy)
+            cs.install(patch, engram_core, "cell")
+            assert _setup(stores(f"s{n}a")) == spy.returns, "served another real function's template"
+            assert _setup(stores(f"s{n}b")) == spy.returns, "the copy loses the return value"
+        assert len(spy.calls) == 1
+    assert _counts() == {"copies": 2, "built": 2, "passed": 0}
+
+
+# The key holds EVERY callable in `engram_core`: public or private, a plain function or not.
+_REPLACEMENTS = [
+    pytest.param("dag_edge_set", lambda real: (lambda *a, **k: real(*a, **k)), id="public-function"),
+    pytest.param("dag_edge_set", functools.partial, id="public-partial"),
+    pytest.param("_sanitize_fts_query", functools.partial, id="private-partial"),
+]
+
+
+@pytest.mark.parametrize("name, replace", _REPLACEMENTS)
+def test_4_any_patched_callable_never_shares(monkeypatch, stores, name, replace):
     cs.install(monkeypatch, engram_core, "cell")
-    _setup(stores("one"))
-    monkeypatch.undo()
-    monkeypatch.setattr(cs, "_templates", cs._templates)
-    spy = _spy(monkeypatch)
-    assert _setup(stores("two")) == "SENTINEL"
-    assert len(spy.calls) == 1
-    assert _setup(stores("three")) == "SENTINEL", "the copy loses the return value"
-    assert len(spy.calls) == 1
+    real = getattr(engram_core, name)
+    replacement, another = replace(real), replace(real)
+
+    _setup(stores("unpatched"))
+    with monkeypatch.context() as patch:
+        patch.setattr(engram_core, name, replacement)
+        _setup(stores("patched"))
+    assert _counts() == {"copies": 0, "built": 2, "passed": 0}, "a patched caller got a copy"
+    # A key that drops what is not a plain function still tells it from the function it replaced,
+    # but not from a second replacement of the same name.
+    with monkeypatch.context() as patch:
+        patch.setattr(engram_core, name, another)
+        _setup(stores("patched-again"))
+    assert _counts() == {"copies": 0, "built": 3, "passed": 0}, "two replacements shared a template"
+
+    cs._templates.clear()
+    cs.COUNTS.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(engram_core, name, replacement)
+        _setup(stores("patched-first"))
+    _setup(stores("unpatched-after"))
+    assert _counts() == {"copies": 0, "built": 2, "passed": 0}, "a patched build was left as a template"
 
 
 @pytest.mark.parametrize("wal_first", [False, True], ids=["rollback-first", "wal-first"])
