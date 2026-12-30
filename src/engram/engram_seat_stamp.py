@@ -32,7 +32,7 @@ STATES = ("awake", "waiting", "asleep", "no_loop")  # what the seat declared; no
 DEFAULT_CADENCE = 900  # when nothing usable is declared
 MAX_CADENCE = 6 * 3600  # a larger cadence would switch the alarm off
 MAX_QUIET = 36 * 3600  # the longest quiet a seat can declare; with 2 * MAX_CADENCE the alarm is off for 48 h at most
-WAKE_MARGIN = 3600  # a scheduled wake can come late by this much
+WAKE_MARGIN = 3600  # the client starts a recurring job up to 30 minutes late, and the first turn needs time
 SKEW = 120  # a stamp from the future by more than this is not believed
 MAX_SESSION_ID = 128
 
@@ -112,7 +112,7 @@ MAX_CRON = 200
 
 
 def _cron_field(text, low, high):
-    """The values of one field of a schedule: `*`, a number or a range, each with an optional step, in a list."""
+    """The values of one field of a schedule: `*`, a number or a range, in a list; `*` and a range can have a step."""
     values = set()
     for part in text.split(","):
         what, slash, step = part.partition("/")
@@ -121,8 +121,8 @@ def _cron_field(text, low, high):
         if not all(n.isascii() and n.isdigit() for n in numbers):
             raise ValueError
         start = low if what == "*" else int(first)
-        end = int(last) if dash else high if what == "*" or slash else start
-        if not low <= start <= end <= high:
+        end = int(last) if dash else high if what == "*" else start
+        if slash and what != "*" and not dash or not low <= start <= end <= high:
             raise ValueError
         values.update(range(start, end + 1, int(step) if slash else 1))
     return values
@@ -130,7 +130,8 @@ def _cron_field(text, low, high):
 
 def next_wake(cron, now):
     """The next moment of a five-field schedule in the seat's own clock; `now + MAX_QUIET` when it is later than
-    that; None when the schedule cannot be read. Two restricted day fields mean either of them, as cron has it."""
+    that; None when the schedule cannot be read. Two restricted day fields mean either of them. Read as the scheduler of
+    client 2.1.358 reads it, by the next runs it prints: a step restricts a day field, and `7/20` is refused."""
     if not isinstance(cron, str) or len(cron) > MAX_CRON:
         return None
     fields = cron.split()
@@ -140,7 +141,7 @@ def next_wake(cron, now):
         minutes, hours, days, months, weekdays = (_cron_field(f, *ends) for f, ends in zip(fields, CRON_FIELDS))
     except ValueError:
         return None
-    either = not fields[2].startswith("*") and not fields[4].startswith("*")
+    either = fields[2] != "*" and fields[4] != "*"
     today = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
     for day in (today + timedelta(days=n) for n in range(3)):  # MAX_QUIET ends on the third day at the latest
         in_month, in_week = day.day in days, bool({day.isoweekday(), day.isoweekday() % 7} & weekdays)
