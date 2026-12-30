@@ -49,7 +49,7 @@ Every finding, in every category (the heuristic ones too), ends with `action:` a
 | `retract` | retracting a node | the node being retracted |
 | `derive` | filing a new derivation | the node the derivation is about |
 | `register_incident` | registering an incident on a lesson | the lesson |
-| `cornerstone` | adding or retiring a cornerstone | a `cs_` node means retire it; any other node means anchor it |
+| `cornerstone` | anchoring a node as a new cornerstone (anchor only) | the node to anchor, never a `cs_` node |
 | `resolve_tension` | resolving a goal tension | the goal tension |
 | `wire_edge` | adding an edge: `node_id` is the source, `relation` names the edge | the edge's target |
 | `close_task` | marking a task done | the task |
@@ -59,9 +59,11 @@ Every finding, in every category (the heuristic ones too), ends with `action:` a
 
 The first nine write to the graph. **Use a write action only when one call settles it; otherwise use `adjudicate`.** So `resolve` and `resolve_tension` apply only when the resolving node already exists. Use a write action only for a firm recommendation: hedged, conditional or either/or advice ("supersede if obsolete", "re-engage or supersede") gets `adjudicate` or `none`, never a write action. Categories 5, 11 and 12 always use `adjudicate`. One finding carries one action: a duplicate cluster is one `supersede` finding plus one `retract` finding per further duplicate.
 
-`node_id` is the node your snapshot describes. `target_id` is the node the action is on. For every write action except `wire_edge` and `register_incident` the two are the same node. A `wire_edge` finding needs a `node_id` and a `relation` of exactly `instantiates` or `serves`.
+`node_id` is the node your snapshot describes. `target_id` is the node the action is on. For every write action except `wire_edge` and `register_incident` the two are the same node. A `register_incident` finding needs a `node_id`: the incident node. A `wire_edge` finding needs a `node_id` and a `relation` of exactly `instantiates` or `serves`.
 
-The router sends a finding that fails a check to `unknown`, where it is logged and not acted on: `no_action_field`, `unrecognised_action`, `no_target` (missing or blank), `target_mismatch`, `bad_edge`.
+Retiring or replacing a cornerstone is `adjudicate`; use `retract` only when it should be retracted outright.
+
+The router sends a finding that fails a check to `unknown`, where it is logged and not acted on: `no_action_field`, `unrecognised_action`, `no_target` (missing or blank), `target_mismatch`, `already_cornerstone` (`cornerstone` on a `cs_` node), `no_node_id` (`register_incident` without a `node_id`), `bad_edge`.
 
 The choices listed on a report line are the usual ones. Where a finding is really another row of this table (a duplicate-cluster retract on its own extra line, a lesson incident, a goal tension), write that row.
 

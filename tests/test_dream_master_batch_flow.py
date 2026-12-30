@@ -259,6 +259,30 @@ def test_register_incident_may_target_another_node():
     assert _route_one(finding)[0] == BUCKET_LESSONS
 
 
+@pytest.mark.parametrize("node_id", ["cs_0001", "ob_0002"])
+def test_cornerstone_on_a_cornerstone_is_unknown(node_id):
+    finding = _make_finding(node_id, "retire it", action="cornerstone", target_id="cs_0001")
+    bucket, item = _route_one(finding)
+    assert bucket == BUCKET_UNKNOWN
+    assert item["_unknown_reason"] == "already_cornerstone"
+
+
+def test_another_action_may_target_a_cornerstone():
+    assert _route_one(_make_finding("cs_0001", "x", action="retract"))[0] == BUCKET_RETRACTIONS
+
+
+@pytest.mark.parametrize("node_id", ["absent", None, "", " \t", 7], ids=["absent", "null", "empty", "blank", "int"])
+def test_register_incident_without_an_incident_node_is_unknown(node_id):
+    finding = _make_finding("ob_0002", "x", action="register_incident", target_id="ls_0001")
+    if node_id == "absent":
+        del finding["node_id"]
+    else:
+        finding["node_id"] = node_id
+    bucket, item = _route_one(finding)
+    assert bucket == BUCKET_UNKNOWN
+    assert item["_unknown_reason"] == "no_node_id"
+
+
 @pytest.mark.parametrize("relation", ["instantiates", "serves"])
 def test_wire_edge_with_a_listed_relation_is_routed(relation):
     finding = _make_finding("ob_0002", "x", action="wire_edge", target_id="gl_0001")
@@ -1097,7 +1121,7 @@ def test_master_spec_no_longer_routes_on_category_or_prose():
 
 @pytest.mark.parametrize("spec", [_FAIRY, _MASTER], ids=["fairy", "master"])
 def test_both_specs_state_the_router_checks(spec):
-    for needed in ("`target_mismatch`", "`bad_edge`", "`no_target`", "`instantiates`", "`serves`"):
+    for needed in ("`already_cornerstone`", "`no_node_id`", "`target_mismatch`", "`bad_edge`", "`no_target`", "`instantiates`", "`serves`"):
         assert needed in spec, needed
 
 
@@ -1131,9 +1155,16 @@ def test_master_sets_category_as_a_label():
 
 def test_fairy_states_the_one_call_and_cornerstone_rules():
     vocab = _section(_FAIRY, "# The action vocabulary")
-    for needed in ("one call settles it", "already exists", "`cs_`", "the usual ones"):
+    for needed in ("one call settles it", "already exists", "Retiring or replacing a cornerstone", "the usual ones"):
         assert needed in vocab, needed
     assert "target_id: target_id" not in _FAIRY
+
+
+def test_no_spec_says_the_cornerstone_action_retires():
+    for spec in (_FAIRY, _MASTER):
+        assert "retiring a cornerstone |" not in spec and "means retire" not in spec
+    step = _MASTER.split("**cornerstone_moves**", 1)[1].split("- Then:", 1)[0]
+    assert "engram_add_cornerstone" in step and "outgrow" not in step
 
 
 def test_sleep_skill_bucket_order_is_the_codes_order():

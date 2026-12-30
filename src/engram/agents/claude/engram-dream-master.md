@@ -114,8 +114,7 @@ Working order — **batch-by-type pass** (PR-B):
    - Then: **lessons** — `check_snapshot_divergence` then
      `engram_lesson_register_incident`
    - Then: **cornerstone_moves** — `check_snapshot_divergence` then
-     `engram_outgrow_cornerstone` when `target_id` is a `cs_` node, else
-     `engram_add_cornerstone` to anchor it
+     `engram_add_cornerstone` (this bucket only anchors)
    - Then: **goal_tension_resolutions** — `check_snapshot_divergence` then
      `engram_resolve` on gt_* nodes
    - Then: **edge_wiring** — `check_snapshot_divergence` on the source node
@@ -148,7 +147,9 @@ Working order — **batch-by-type pass** (PR-B):
    In every write bucket the node acted on is `target_id`. The router's checks:
    `no_action_field`, `unrecognised_action`, `no_target` (missing or blank
    `target_id`), `target_mismatch` (`target_id` differs from `node_id` on a write
-   action other than `wire_edge` and `register_incident`), `bad_edge`
+   action other than `wire_edge` and `register_incident`), `already_cornerstone`
+   (`cornerstone` with a `cs_` `target_id`), `no_node_id` (`register_incident`
+   without a `node_id`), `bad_edge`
    (`wire_edge` without a `node_id`, or with a `relation` other than
    `instantiates` or `serves`). The safety check before each write is below.
 6. Write the dream record + call `engram_advance_turn` when completion checklist

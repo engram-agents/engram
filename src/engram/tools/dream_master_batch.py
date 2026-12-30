@@ -19,7 +19,7 @@ Bucket names match the dream-master's action categories:
   retractions         — engram_retract calls
   new_derivations     — engram_derive calls
   lessons             — engram_lesson_register_incident calls
-  cornerstone_moves   — engram_add_cornerstone / engram_outgrow_cornerstone
+  cornerstone_moves   — engram_add_cornerstone calls (anchor only)
   goal_tension_resolutions — engram_resolve on gt_* nodes
   edge_wiring         — engram_add_edge calls (Category 7 missing-edge suggestions)
   task_closures       — engram_update_task calls (Category 8 stale-task-ref closures)
@@ -38,6 +38,8 @@ that fails a check goes to ``unknown`` with one of these reasons:
   no_target            a write action whose ``target_id`` is missing or blank
   target_mismatch      ``target_id`` differs from ``node_id``, on a write action
                        other than wire_edge and register_incident
+  already_cornerstone  ``cornerstone`` with a ``cs_`` target: the action only anchors
+  no_node_id           register_incident without a ``node_id``, the incident checked
   bad_edge             wire_edge without a ``node_id``, or with a ``relation``
                        other than instantiates or serves
 
@@ -132,8 +134,12 @@ def _route_finding(finding: dict) -> "tuple[str, str | None]":
         target = finding.get("target_id")
         if _is_blank(target):
             return BUCKET_UNKNOWN, "no_target"
+        if action == "cornerstone" and target.startswith("cs_"):
+            return BUCKET_UNKNOWN, "already_cornerstone"
         if action not in _OTHER_TARGET_ACTIONS and finding.get("node_id") != target:
             return BUCKET_UNKNOWN, "target_mismatch"
+    if action == "register_incident" and _is_blank(finding.get("node_id")):
+        return BUCKET_UNKNOWN, "no_node_id"
     if action == "wire_edge" and (
         _is_blank(finding.get("node_id")) or finding.get("relation") not in _EDGE_RELATIONS
     ):
