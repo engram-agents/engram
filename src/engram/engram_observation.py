@@ -1230,14 +1230,21 @@ def _evidence_fields_error(url: str, title: str) -> Optional[str]:
     return None
 
 
+def evidence_row_for_url(conn, url: str):
+    """The evidence row (`id`, `source_url`, `source_type`) already registered for this raw url, else None. The one
+    look-up by url (#5473): the newest by `created_at`, a tie going to the later row. The filter is the type and
+    nothing else: a row that is not current is still found, and the url is compared as it is."""
+    return conn.execute(
+        "SELECT id, source_url, source_type FROM nodes WHERE source_url = ? AND type = 'evidence'"
+        " ORDER BY created_at DESC, rowid DESC LIMIT 1", (url,)).fetchone()
+
+
 def _evidence_row_id_for_url(url: str) -> Optional[str]:
     """Id of the evidence row already registered for this raw url, else None.
     The same lookup _add_evidence_impl's reuse short-circuit makes."""
     conn = core._get_db()
     try:
-        row = conn.execute(
-            "SELECT id FROM nodes WHERE source_url = ? AND type = 'evidence'"
-            " ORDER BY created_at DESC LIMIT 1", (url,)).fetchone()
+        row = evidence_row_for_url(conn, url)
         return row["id"] if row else None
     finally:
         conn.close()
@@ -1394,11 +1401,7 @@ def _evidence_plan(
         # Check for existing URL — same URL → same evidence node, always.
         # Per-observation versioning (the evidence-block refactor derivation) means content changes don't fork
         # evidence; the new revision is recorded on the observation citing it.
-        existing = conn.execute(
-            "SELECT id FROM nodes WHERE source_url = ? AND type = 'evidence'"
-            " ORDER BY created_at DESC LIMIT 1",
-            (url,)
-        ).fetchone()
+        existing = evidence_row_for_url(conn, url)
     finally:
         conn.close()
     if existing:
@@ -1454,11 +1457,7 @@ def _insert_evidence_row(conn: sqlite3.Connection, plan: dict) -> tuple:
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     url = plan["url"]
-    existing = conn.execute(
-        "SELECT id FROM nodes WHERE source_url = ? AND type = 'evidence'"
-        " ORDER BY created_at DESC LIMIT 1",
-        (url,)
-    ).fetchone()
+    existing = evidence_row_for_url(conn, url)
     if existing:
         return existing["id"], False, None
 
@@ -1482,7 +1481,7 @@ def _insert_evidence_row(conn: sqlite3.Connection, plan: dict) -> tuple:
 
     block = plan.get("embedding_block")
     with (core.prepared_embedding(block) if block is not None else contextlib.nullcontext()):
-        outcome = core._stamp_new_node(conn, node_id, confidence=0.5, surprise=0.0)
+        outcome = core._stamp_new_node(conn, node_id, confidence=0.5, surprise=0.0, role="evidence")
     return node_id, True, outcome
 
 
@@ -2343,6 +2342,8 @@ def _add_observation_impl(
             try:
                 evidence_id, _evidence_created, _ev_emb_outcome = _insert_evidence_row(conn, _ev_plan)
             except core.PreparedVectorRefused as refused:
+                if isinstance(conn, core.LentConnection):
+                    raise  # on a lent connection the owner answers the named reason, and rolls back
                 _roll_back_own(conn)
                 return json.dumps({"error": f"nothing was written: {refused.detail}"})
             # The row that is really there (this call's, or one another writer
@@ -2458,8 +2459,11 @@ def _add_observation_impl(
         # makes its own.
         try:
             with core.prepared_embedding(_obs_block):
-                _emb_outcome = core._stamp_new_node(conn, node_id, confidence=confidence, surprise=0.0)
+                _emb_outcome = core._stamp_new_node(
+                    conn, node_id, confidence=confidence, surprise=0.0, role="observation")
         except core.PreparedVectorRefused as refused:
+            if isinstance(conn, core.LentConnection):
+                raise  # on a lent connection the owner answers the named reason, and rolls back
             _roll_back_own(conn)
             return json.dumps({"error": f"nothing was written: {refused.detail}"})
 
@@ -2547,7 +2551,7 @@ def _add_observation_impl(
                 # detail is preserved under a separate, non-"created" action
                 # instead of being silently dropped.
                 _pred_emb_outcome = core._stamp_new_node(
-                    conn, prediction_id, confidence=0.5, surprise=0.5,
+                    conn, prediction_id, confidence=0.5, surprise=0.5, role="prediction",
                 )
                 core._log_edit(conn, "prediction_decomposed", prediction_id,
                           "prediction", {"predicted_event": predicted_event[:200]})
@@ -2753,7 +2757,7 @@ def _add_observation_impl(
             )
             if _ev_guarded.rowcount != 1:
                 return core.changed_concurrently_refusal(
-                    conn, "Evidence node", evidence_id)
+                    conn, "Evidence node", evidence_id, raise_on_lent=True)
         if _evidence_type_conflict:
             result["evidence_type_conflict"] = _evidence_type_conflict
         if _original_url_conflict:

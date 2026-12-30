@@ -31,6 +31,7 @@ import engram_cornerstone as _cornerstone_mod
 import engram_derive as _derive_mod
 import engram_epistemic as _epistemic_mod
 import engram_focus as _focus_mod
+import engram_ids as _ids
 import engram_recall_summaries as _summaries_mod
 import engram_tasks as _tasks_mod
 import engram_trust as _trust_mod
@@ -58,6 +59,10 @@ CREATED_ID_KEYS = {"engram_ask": "question_id", "engram_goal_tension": "tension_
                    "engram_add_trust_signal": "trust_signal_id", "engram_add_person": "person_id",
                    "engram_add_cornerstone": "cornerstone_id", "engram_add_task": "task_id",
                    "engram_report_feeling": "feeling_id"}
+#: Per tool, the reply keys that name ids the call MENTIONS beside the one it creates, which the create's read-back
+#: follows too (an evidence row, a prediction row). Mentioned, not new: an `evidence_id` can be an old row. No tool
+#: declares any yet.
+MENTIONED_ID_KEYS: dict = {}
 #: The key of a blocked derive's unblock targets in the body's reply; the owner moves it out of the reply.
 REFUSAL_TARGETS_KEY = _derive_mod._REFUSAL_TARGETS_KEY
 
@@ -1741,10 +1746,47 @@ def mentioned_ids(*values) -> list:
     return sorted(found)
 
 
-def create_snapshot(conn, ids, node_id: str) -> list:
-    """The read-back of a create: `write_snapshot` over `ids` and the new node, and the new node's claim."""
-    claim = [tuple(row) for row in conn.execute("SELECT type, claim FROM nodes WHERE id = ?", (node_id,)).fetchall()]
-    return claim + write_snapshot(conn, sorted(set(ids) | {node_id}))
+class CreatedIdRefused(ValueError):
+    """A reply key a tool declared in `MENTIONED_ID_KEYS` holds no node id, or an id that no row has. The message
+    names the key and never repeats the value."""
+
+
+def created_ids(conn, tool: str, reply: dict) -> list:
+    """The ids the read-back of a create follows: the id the tool creates (`CREATED_ID_KEYS`, KeyError when the
+    reply lacks it, as before) and then the ids it declares in `MENTIONED_ID_KEYS`. A declared key the reply lacks is
+    skipped. A declared value that is not a node id, or an id that no row has, raises `CreatedIdRefused`."""
+    found = [reply[CREATED_ID_KEYS[tool]]]
+    for key in MENTIONED_ID_KEYS.get(tool, ()):
+        if key not in reply:
+            continue
+        value = reply[key]
+        if not isinstance(value, str) or _ids.NODE_ID_RE.fullmatch(value) is None:
+            raise CreatedIdRefused(f"the reply holds no node id under {key}")
+        if conn.execute("SELECT 1 FROM nodes WHERE id = ?", (value,)).fetchone() is None:
+            raise CreatedIdRefused(f"no row has the id the reply names under {key}")
+        if value not in found:
+            found.append(value)
+    return found
+
+
+def create_snapshot(conn, ids, new_ids) -> list:
+    """The read-back of a create: `write_snapshot` over `ids` and the new ids, and what each of them holds as text:
+    the claim, or for an evidence row the sha256 of its url and its title, and for a prediction the sha256 of its
+    event (neither has a claim). `new_ids` is a list; one id gives what it always gave. An id that no row has adds
+    nothing, so a row lost after the commit changes the snapshot."""
+    if isinstance(new_ids, str):
+        new_ids = [new_ids]
+    texts: list = []
+    for node_id in new_ids:
+        for row in conn.execute("SELECT type, claim, source_url, source_title, predicted_event FROM nodes "
+                                "WHERE id = ?", (node_id,)).fetchall():
+            if row[0] == "evidence":
+                texts.append((row[0], _digest(row[2]), _digest(row[3])))
+            elif row[0] == "prediction":
+                texts.append((row[0], _digest(row[4])))
+            else:
+                texts.append((row[0], row[1]))
+    return texts + write_snapshot(conn, sorted(set(ids) | set(new_ids)))
 
 
 def _digest(text) -> "str | None":

@@ -263,10 +263,7 @@ def _evidence_block(conn, evidence):
             "SELECT id, source_url, source_type FROM nodes WHERE id = ? AND type = 'evidence'", (evidence["id"],)
         ).fetchone()
     else:
-        row = conn.execute(
-            "SELECT id, source_url, source_type FROM nodes WHERE source_url = ? AND type = 'evidence'"
-            " ORDER BY created_at DESC, rowid DESC LIMIT 1", (evidence["url"],)
-        ).fetchone()
+        row = _observation_mod.evidence_row_for_url(conn, evidence["url"])
     if row is None:
         return None
     return {"id": row["id"], "source_url": row["source_url"], "source_type": row["source_type"]}

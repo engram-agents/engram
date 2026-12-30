@@ -113,6 +113,7 @@ class ReadEnv(EmbedEnv):
                     source_type="file")  # tied date, HIGHER rowid
         self._clone(self.ev, id="ev-gone", source_url="https://example.com/gone", is_current=0,
                     source_type="document")  # superseded
+        self._clone(self.ev, id="ev-bare", source_url=None, source_type=None)  # neither column filled
         self.embed_all()
 
     def sql(self, sql, args=()):
@@ -466,6 +467,34 @@ def test_10_an_id_with_no_evidence_row_gives_null(fx, which):
     with fx.owner() as o:
         body = result(ask(fx, o, params(fx, evidence={"id": target})))
     assert body["evidence"] is None
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("before, after", [(" ", ""), ("", " "), ("", "\n")])
+def test_10_an_evidence_id_is_taken_raw(fx, before, after):
+    """No clean-up of the id, as for the url: a blank beside a stored id is a different id. Wrong build: strip it."""
+    with fx.owner() as o:
+        body = result(ask(fx, o, params(fx, evidence={"id": f"{before}{fx.ev}{after}"})))
+    assert body["evidence"] is None
+
+
+@requires_linux_owner
+def test_10_an_empty_column_of_the_evidence_row_stays_null(fx):
+    """A row with no url and no source type. Wrong builds: a default source type; an empty text for the url."""
+    with fx.owner() as o:
+        body = result(ask(fx, o, params(fx, evidence={"id": "ev-bare"})))
+    assert body["evidence"] == {"id": "ev-bare", "source_url": None, "source_type": None}
+
+
+@requires_linux_owner
+def test_a_blank_claim_and_a_blank_author_are_not_refused_as_empty(fx):
+    """Only the empty text is refused as a param. A blank author is a bad shape, with the gate's sentence. Wrong
+    builds: strip before the test for empty."""
+    with fx.owner() as o:
+        blank_claim = result(ask(fx, o, params(fx, claim=" ")))
+        blank_author = result(ask(fx, o, params(fx, author_id=" ")))
+    assert blank_claim["evidence"] == row_of(fx, fx.ev)
+    assert blank_author["author"] == {"shape_ok": False, "current": None, "hint": fx.hint(" ")}
 
 
 @requires_linux_owner

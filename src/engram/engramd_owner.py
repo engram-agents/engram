@@ -7258,14 +7258,31 @@ class EngramdOwner:
         return self._tool_write_finish(tw, entry, text, answer, deadline, block, facts)
 
     def _tool_write_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", tw, entry, text: str,
-                            block: "dict | None" = None, facts: "dict | None" = None) -> dict:
+                            block: "dict | None" = None, facts: "dict | None" = None,
+                            blocks: "dict | None" = None) -> dict:
         """The transaction of one tool write; runs with the tool's allowlist installed and `_owner_lock` held.
-        `block`: the vector block of a tool in `lg.VECTOR_WRITE_OPS`. `facts`: that of `lg.FACT_WRITE_OPS`."""
+        `block`: the vector block of a tool in `lg.VECTOR_WRITE_OPS`. `facts`: that of `lg.FACT_WRITE_OPS`.
+        `blocks`: a SET of vector blocks keyed by role, for a call that makes more than one vector (#5473); no tool
+        sends one yet, and no wire field carries it."""
         tool = entry.method
         core = tw.core
         finished = []
-        if block is not None and "vector" in block:
-            reason = core.prepared_vector_refusal(block["vector"])
+        vectors = [] if block is None or "vector" not in block else [block["vector"]]
+        if blocks is not None:
+            try:
+                core.check_prepared_blocks(blocks)
+            except core.PreparedVectorRefused as exc:
+                return _df_rejection(exc.reason, exc.detail, exc.remedy)
+            for role in core.PREPARED_ROLES:  # a fixed order: the same call gets the same refusal
+                if blocks.get(role) is not None:
+                    if not _create_block_ok(blocks[role]):
+                        return _df_rejection(
+                            "invalid_blocks", "a vector block of the call is not one the owner can use; nothing "
+                            "was written", "put the MCP server and the owner on the same build and repeat the call")
+                    if "vector" in blocks[role]:
+                        vectors.append(blocks[role]["vector"])
+        for vector in vectors:
+            reason = core.prepared_vector_refusal(vector)
             if reason is not None:
                 return _df_rejection(
                     reason, "the vector sent with the call is not one the store can hold; nothing was written",
@@ -7311,7 +7328,8 @@ class EngramdOwner:
                 # the bodies read columns by name, as on the direct path
                 savepoints = (SUMMARIES_SAVEPOINT,) if tool == lg.SUMMARIES_WRITE_OP else (USE_REWARD_SAVEPOINT,)
                 lent = core.LentConnection.for_write(conn, savepoints=savepoints, row_factory=sqlite3.Row)
-                with core.lend_connection(lambda: lent), core.owner_write() as post, core.prepared_embedding(block):
+                with (core.lend_connection(lambda: lent), core.owner_write() as post, core.prepared_embedding(block),
+                      core.prepared_embeddings(blocks)):
                     raw = tw.run_body(tool, text, finish,
                                       **({"server_facts": facts} if facts is not None else {}))
                 if guard.denials:
@@ -7341,11 +7359,11 @@ class EngramdOwner:
                                     else tw.trace_indexes(lent, reply))}}
                 ids = tw.mentioned_ids(json.loads(text), reply)
                 if tool in tw.CREATE_WRITES:
-                    new_id = reply[tw.CREATED_ID_KEYS[tool]]
+                    new_ids = tw.created_ids(conn, tool, reply)
                     tw.check_reply(tool, json.loads(text), reply)
 
                     def snapshot(connection, ids):
-                        return tw.create_snapshot(connection, ids, new_id)
+                        return tw.create_snapshot(connection, ids, new_ids)
                 elif tool == lg.SUMMARIES_WRITE_OP:
                     snapshot = tw.summaries_snapshot
                 else:
@@ -8584,7 +8602,7 @@ class EngramdOwner:
             return {
                 "status": "rejected",
                 "reason": "tool_read_body_failed",
-                "detail": f"{type(exc).__name__}: the read body raised; the detail is in the owner log",
+                "detail": f"{type(exc).__name__}: the read body raised; the owner log holds the exception type only",
                 "remedy": "see the owner log",
             }
         logging.getLogger("engramd_owner").warning(

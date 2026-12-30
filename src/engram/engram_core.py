@@ -8929,7 +8929,7 @@ def _metadata_dict(raw) -> dict:
 
 
 def changed_concurrently_refusal(conn, kind: str, node_id: str, *,
-                                 message: "Optional[str]" = None) -> str:
+                                 message: "Optional[str]" = None, raise_on_lent: bool = False) -> str:
     """Roll back and build the `changed_concurrently` refusal (#4166/#4178).
 
     The one place this refusal is constructed. Used when a guarded write
@@ -8942,15 +8942,22 @@ def changed_concurrently_refusal(conn, kind: str, node_id: str, *,
     "Task", "Goal", "Lesson", "Evidence node"); a caller whose message differs
     in more than the kind (requote names its own racing writers) passes the
     full text as `message`, used verbatim.
+
+    `raise_on_lent` (#5473): on a connection the owner lent, raise `ChangedConcurrentlyRefused` with the same text
+    instead of returning it, so that the owner answers the reason. The default leaves every other caller as it was.
     """
+    error = message if message is not None else (
+        f"{kind} '{node_id}' changed while this call was running "
+        f"(another write got there first). Nothing was changed. "
+        f"Re-read the node and retry.")
+    if raise_on_lent and isinstance(conn, LentConnection):
+        raise ChangedConcurrentlyRefused(
+            "changed_concurrently", error, "read the node back, then repeat the call: nothing was written")
     # A lent connection raises here and records the attempt; its lender rolls the whole call back.
     with contextlib.suppress(LentConnectionRollback):
         conn.rollback()
     return json.dumps({
-        "error": message if message is not None else (
-            f"{kind} '{node_id}' changed while this call was running "
-            f"(another write got there first). Nothing was changed. "
-            f"Re-read the node and retry."),
+        "error": error,
         "refusal": "changed_concurrently",
     })
 
@@ -9539,8 +9546,11 @@ def _add_history_row(conn: sqlite3.Connection, timestamp: str, turn: int,
 
 def _stamp_new_node(conn: sqlite3.Connection, node_id: str,
                      confidence: float = 0.5, surprise: float = 0.0,
-                     importance_base: float = None) -> "EmbeddingOutcome":
+                     importance_base: float = None, role: "Optional[str]" = None) -> "EmbeddingOutcome":
     """Set importance and compute embedding on a freshly created node.
+
+    `role` (#5473): which block of a lent SET of vector blocks this stamp takes (`PREPARED_ROLES`). It matters only
+    while a set is lent (`prepared_embeddings`); with no set lent it is ignored.
 
     By default, importance_base is derived from confidence/surprise via
     _importance_base_for_node. Pass importance_base explicitly to anchor a
@@ -9566,8 +9576,12 @@ def _stamp_new_node(conn: sqlite3.Connection, node_id: str,
         "UPDATE nodes SET importance_base = ?, importance_score = ?, recall_turn = ? WHERE id = ?",
         (base, score, turn, node_id),
     )
-    # Compute and store embedding (#345 PR3: with in-write revive)
-    outcome = _compute_and_store_embedding_with_revive(conn, node_id)
+    # Compute and store embedding (#345 PR3: with in-write revive). While a set of blocks is lent, the set alone
+    # decides, and a stamp it has no block for is refused: it never embeds.
+    if _PREPARED_BLOCKS.get() is not None:
+        outcome = _store_prepared_embedding(conn, node_id, _prepared_block_for_role(role))
+    else:
+        outcome = _compute_and_store_embedding_with_revive(conn, node_id)
     # Log creation event to edit_history
     row = conn.execute(
         "SELECT type, confidence FROM nodes WHERE id = ?", (node_id,)
@@ -10532,11 +10546,82 @@ _PREPARED_EMBEDDING: "contextvars.ContextVar[Optional[dict]]" = contextvars.Cont
 class PreparedVectorRefused(RuntimeError):
     """A named refusal of the whole write: the vector sent with the call does not belong to the row or to the store,
     or the call itself is one the owner will not run. `reason` / `detail` / `remedy` are fixed strings and carry
-    nothing the caller sent."""
+    nothing the caller sent; the one exception is the `detail` of `ChangedConcurrentlyRefused`."""
 
     def __init__(self, reason: str, detail: str, remedy: str) -> None:
         super().__init__(detail)
         self.reason, self.detail, self.remedy = reason, detail, remedy
+
+
+class ChangedConcurrentlyRefused(PreparedVectorRefused):
+    """The refusal `changed_concurrently`, raised (not returned as JSON) on a connection the owner lent: the owner
+    answers its reason, and rolls the whole call back itself. Its `detail` is the text of that refusal, which names
+    the id of the changed row; no text of the row and no field of the call."""
+
+
+# A SET of blocks, keyed by role, for a call that makes more than one vector (#5473). Lent for the duration of a
+# `with`, in this context only. While a set is lent the set alone decides: a stamp names its role and takes only that
+# role's block, never another role's and never a single block. A stamp with no block for its role, or with no role,
+# is refused by name; it never embeds. An empty set is a set.
+PREPARED_ROLES = ("observation", "evidence", "prediction")
+
+_PREPARED_BLOCKS: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar(
+    "engram_prepared_blocks", default=None
+)
+
+
+def check_prepared_blocks(blocks) -> None:
+    """Raise `PreparedVectorRefused` unless `blocks` is a set that can be lent: a dict whose keys are all in
+    `PREPARED_ROLES` and whose values are each a dict or None. The refusals are fixed strings: nothing the caller
+    sent is repeated. The vectors are not looked at here (`prepared_vector_refusal` does that, before the BEGIN)."""
+    if not isinstance(blocks, dict):
+        raise PreparedVectorRefused(
+            "invalid_blocks", "the vector blocks of the call are not a set keyed by role",
+            "nothing was written: send the blocks as one object with a key per role")
+    for role in blocks:
+        if role not in PREPARED_ROLES:
+            raise PreparedVectorRefused(
+                "unknown_role", "the vector blocks of the call name a role this build does not know",
+                "nothing was written: put the MCP server and the owner on the same build and repeat the call")
+    for block in blocks.values():
+        if block is not None and not isinstance(block, dict):
+            raise PreparedVectorRefused(
+                "invalid_blocks", "a vector block of the call is not an object",
+                "nothing was written: send each block as an object, or leave its role out")
+
+
+@contextlib.contextmanager
+def prepared_embeddings(blocks: "Optional[dict]"):
+    """Lend the SET `blocks` (role -> block) to the stamps of this `with`, in this context only. A set that cannot
+    be lent is refused before anything is lent (`check_prepared_blocks`). None lends nothing, and hides a set lent
+    outside this `with` until it ends."""
+    if blocks is not None:
+        check_prepared_blocks(blocks)
+    token = _PREPARED_BLOCKS.set(blocks)
+    try:
+        yield
+    finally:
+        _PREPARED_BLOCKS.reset(token)
+
+
+def _prepared_block_for_role(role: "Optional[str]") -> dict:
+    """The block the lent set holds for `role`, or a named refusal. Called only while a set is lent."""
+    blocks = _PREPARED_BLOCKS.get()
+    if role is None:
+        raise PreparedVectorRefused(
+            "stamp_names_no_role", "a write inside a set of vector blocks made a vector for a row with no role",
+            "nothing was written: this call has no block for that row; put the MCP server and the owner on the same "
+            "build and repeat the call")
+    if role not in PREPARED_ROLES:
+        raise PreparedVectorRefused(
+            "unknown_role", "a write inside a set of vector blocks named a role this build does not know",
+            "nothing was written: put the MCP server and the owner on the same build and repeat the call")
+    block = blocks.get(role)
+    if block is None:
+        raise PreparedVectorRefused(
+            "no_block_for_role", f"the call has no vector block for its {role} row",
+            "nothing was written: put the MCP server and the owner on the same build and repeat the call")
+    return block
 
 
 @contextlib.contextmanager
