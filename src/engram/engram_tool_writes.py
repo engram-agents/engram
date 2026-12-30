@@ -1213,6 +1213,16 @@ def _checked_task_form(form: dict) -> dict:
     return form
 
 
+def _checked_task_keys(form: dict, params: dict) -> None:
+    """ValueError unless `form` has the keys and the scope that the body gives for this call: a key that the row has
+    lost is refused, never left out of the reply."""
+    goal, parent = (any(key in form for key in pair) for pair in _TASK_EITHER_KEYS)
+    if not ("description" in form and form["scope"] == params.get("scope", "routine")
+            and goal == bool(params.get("goal_id")) and parent == bool(params.get("parent_task_id"))
+            and ("implements" in form) == bool(_tasks_mod._task_implements_ids(params.get("implements_ids", "")))):
+        raise ValueError("engram_add_task: the stored form of the reply is not one of this call")
+
+
 _REBUILD_KEY = "cache_rebuild"
 _STORED_REBUILD_KEY = "$rebuild"
 
@@ -1486,7 +1496,7 @@ def render(tool: str, form: dict, params: dict, post_results: list, stored: dict
     declared = REPLY_FIELDS[tool]
     echoed = echo_values(tool, params)
     if tool == "engram_add_task":
-        _checked_task_form(form)
+        _checked_task_keys(_checked_task_form(form), params)
     if "context_nodes" in echoed:  # #5524: these come from the params, so the new node's own id is taken out again
         echoed["context_nodes"] = core._without_self_id(echoed["context_nodes"], form.get(CREATED_ID_KEYS[tool]))
     if tool in CODED_CREATES:

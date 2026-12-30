@@ -694,11 +694,42 @@ def test_a_replay_of_a_damaged_row_is_refused_in_words(env, change):
     assert len(tk_nodes(env)) == 1 and store_rows(env.home) == after
 
 
+#: (name, payload, what is changed): the row says less, more or other than the call it is replayed for.
+OTHER_KEYS = [
+    ("description_lost", tk_full, lambda f: f.pop("description")),
+    ("goal_lost", tk_full, lambda f: f.pop("serves_goal")),
+    ("implements_lost", tk_full, lambda f: f.pop("implements")),
+    ("parent_lost", tk_full, lambda f: f.pop("parent_task")),
+    ("scope_of_another_call", tk_full, lambda f: f.update(scope="routine")),
+    ("goal_added", tk_plain, lambda f: f.update(serves_goal=None)),
+    ("stale_goal_added", tk_plain, lambda f: f.update(non_current_goal_id=None)),
+    ("implements_added", tk_plain, lambda f: f.update(implements=None)),
+    ("parent_added", tk_plain, lambda f: f.update(parent_task=None)),
+    ("stale_parent_added", tk_plain, lambda f: f.update(non_current_parent_task_id=None)),
+]
+
+
 @requires_linux_owner
-def test_control_a_replay_of_the_row_rewritten_unchanged_gives_the_first_answer(env):
-    """CONTROL for the cell above."""
+@pytest.mark.parametrize("payload,change", [r[1:] for r in OTHER_KEYS], ids=[r[0] for r in OTHER_KEYS])
+def test_a_replay_of_a_row_whose_keys_are_not_those_of_the_call_is_refused(env, payload, change):
+    """Wrong build: a key the row has lost is left out of the reply without a word."""
     env.arm()
-    payload = {**tk_goal(env.ids), **tk_parent(env.ids)}
+    with env.owner() as o:
+        assert reply_of(tk_send(env, o, payload(env.ids), "cell-keys"))["status"] == "created"
+        _rewrite_form(env, change)
+        after = store_rows(env.home)
+        replay = tk_send(env, o, payload(env.ids), "cell-keys")
+    assert replay["status"] == "rejected" and replay["reason"] == "committed_reply_unbuildable", replay
+    assert replay["commit"] == "committed", replay
+    assert len(tk_nodes(env)) == 1 and store_rows(env.home) == after
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("base", [tk_plain, tk_full], ids=["plain", "full"])
+def test_control_a_replay_of_the_row_rewritten_unchanged_gives_the_first_answer(env, base):
+    """CONTROL for the two cells above."""
+    env.arm()
+    payload = base(env.ids)
     with env.owner() as o:
         fresh = tk_send(env, o, payload, "cell-damaged")
         _rewrite_form(env, lambda form: None)
