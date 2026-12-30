@@ -1,13 +1,14 @@
 """Contract tests for #5032: the off-disk backup push has its own time budget and a ``timeout`` result.
 
 Written before the implementation. A program named ``git`` stands in front of the real one: it answers ``push``
-as the cell says and hands everything else on. The budgets are patched to fractions of a second. Only tmp-dir
-repos are touched.
+as the cell says and hands everything else on. The budgets are patched to seconds: GIT_TIMEOUT also covers the
+real ``git add`` and ``git commit`` of a cell, so it stays at 4 s or more. Only tmp-dir repos are touched.
 """
 
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -92,6 +93,18 @@ def via_sync(home):
         return engram_core._commit_snapshot_sync(conn, "t", "nap", skip_checkpoint=True)
 
 
+def beating(path):
+    """A child that writes on for a minute: it holds git's output open, as a transport helper does."""
+    return f'( i=0; while [ $i -lt 300 ]; do echo . >> {path}; sleep 0.2; i=$((i+1)); done )'
+
+
+def assert_stopped(beat):
+    size = beat.stat().st_size
+    assert size, "the child never ran, so this shows nothing"
+    time.sleep(1.5)
+    assert beat.stat().st_size == size, "a child of the stopped push was still running"
+
+
 # -- the worker's push has its own budget ---------------------------------------
 def test_the_push_budget_is_its_own_and_longer():
     assert engram_core.GIT_PUSH_TIMEOUT == 300
@@ -99,15 +112,15 @@ def test_the_push_budget_is_its_own_and_longer():
 
 
 def test_a_size_refusal_that_comes_after_the_old_limit_is_rejected_size(home, monkeypatch):
-    budgets(monkeypatch, short=1, long=20)
-    home.push(f'sleep 1.6; echo "{GH001}" >&2; exit 1')
+    budgets(monkeypatch, short=4, long=60)
+    home.push(f'sleep 5; echo "{GH001}" >&2; exit 1')
     assert via_worker(home)["git_committed"] is True
     assert home.status()["result"] == "rejected-size"
 
 
 def test_a_push_that_succeeds_after_the_old_limit_is_ok(home, monkeypatch):
-    budgets(monkeypatch, short=1, long=20)
-    home.push("sleep 1.6")
+    budgets(monkeypatch, short=4, long=60)
+    home.push("sleep 5")
     assert via_worker(home)["remote_push"] == "success"
     assert home.status()["result"] == "ok"
 
@@ -127,16 +140,36 @@ def test_out_of_time_is_timeout_and_the_commit_stays(home, monkeypatch):
 
 def test_out_of_time_leaves_no_child_and_does_not_wait_for_one(home, monkeypatch, tmp_path):
     """git's transport helper is a child that holds the output open and can go on sending."""
-    budgets(monkeypatch, short=15, long=0.7)
-    pidfile, late = tmp_path / "pid", tmp_path / "late"
-    home.push(f'(sleep 3; touch {late}) & echo $! > {pidfile}; wait')
+    budgets(monkeypatch, short=15, long=3)
+    beat = tmp_path / "beat"
+    home.push(f'{beating(beat)} & wait')
     t0 = time.monotonic()
     via_worker(home)
-    assert time.monotonic() - t0 < 2.9
+    assert time.monotonic() - t0 < 30
     assert home.status()["result"] == "timeout"
-    assert pidfile.read_text().strip()
-    time.sleep(3.2)
-    assert not late.exists(), "a child of the stopped push was still running"
+    assert_stopped(beat)
+
+
+@pytest.mark.parametrize("code, words, result, text", [
+    (0, "", "ok", "success"), (1, GH001, "rejected-size", f"failed: {GH001}")])
+def test_a_git_that_has_ended_gives_its_own_answer_though_a_child_holds_the_output(
+        home, monkeypatch, tmp_path, code, words, result, text):
+    budgets(monkeypatch, short=15, long=3)
+    beat = tmp_path / "beat"
+    home.push(f'{beating(beat)} &\n[ -z "{words}" ] || echo "{words}" >&2\nexit {code}')
+    assert via_worker(home)["remote_push"] == text
+    assert home.status()["result"] == result
+    assert_stopped(beat)
+
+
+def test_what_the_host_said_before_a_stall_is_kept_and_the_step_too(home, monkeypatch):
+    budgets(monkeypatch, short=15, long=3)
+    home.push(f'echo "{"x" * 400}" >&2; echo "{GH001}" >&2; sleep 60')
+    r = via_worker(home)
+    st = home.status()
+    assert st["result"] == "timeout"
+    for said in (st["stderr_tail"], r["remote_push"]):
+        assert GH001 in said and "within 3 s" in said and said.endswith(engram_core.BACKUP_PUSH_TIMEOUT_STEP)
 
 
 def test_the_last_success_survives_a_timeout(home, monkeypatch):
@@ -205,24 +238,66 @@ def test_the_worker_uses_the_long_budget(home, monkeypatch, layout):
 
 
 def test_the_direct_path_keeps_the_short_limit_and_says_timeout(home, monkeypatch):
-    budgets(monkeypatch, short=1, long=60)
-    home.push("exec sleep 30")
+    budgets(monkeypatch, short=4, long=60)
+    home.push("exec sleep 60")
     t0 = time.monotonic()
     r = via_sync(home)
-    assert time.monotonic() - t0 < 10
+    assert time.monotonic() - t0 < 30
     assert r["git_committed"] is True, r
-    assert r["remote_push"].startswith("timeout: ") and "within 1 s" in r["remote_push"]
+    assert r["remote_push"].startswith("timeout: ") and "within 4 s" in r["remote_push"]
     assert STEP in r["remote_push"]
 
 
+@pytest.fixture
+def fresh_worker(home, monkeypatch):
+    """The worker module as a new process has it, on the tmp home; its thread is stopped at the end."""
+    monkeypatch.setattr(worker, "_data_dir", lambda: home.path)
+    monkeypatch.setattr(worker, "_regenerate_derived_files", lambda snap, captured_at=None: None)
+    worker.stop_worker(timeout=20)
+    for name, value in (("_started", False), ("_worker_thread", None), ("_seq_counter", 0)):
+        monkeypatch.setattr(worker, name, value)
+    worker._work_event.clear()
+    yield worker
+    worker.stop_worker(timeout=20)
+
+
+def enqueue(home, turn, seq):
+    worker._pending_dir().mkdir(parents=True, exist_ok=True)
+    (worker._pending_dir() / worker._snapshot_name(turn, seq)).write_bytes(b"x")
+    (home.path / "graph_snapshot.md").write_text(f"{turn}.{seq}\n")
+    worker.enqueue_job(turn, seq, f"job {seq}", "nap")
+
+
+def test_the_replay_at_start_keeps_the_short_limit_and_the_thread_has_the_long_one(home, monkeypatch, fresh_worker):
+    """start_worker drains what an earlier process left BEFORE the server answers its client."""
+    seen, fake = recorded()
+    monkeypatch.setattr(engram_core, "_push_head_ensuring_upstream", fake)
+    enqueue(home, 1, 1)
+    worker.start_worker()
+    assert seen == [None]
+    enqueue(home, 2, 2)
+    end = time.monotonic() + 30
+    while worker._pending_jobs() and time.monotonic() < end:
+        time.sleep(0.05)
+    assert seen == [None, engram_core.GIT_PUSH_TIMEOUT]
+
+
+def test_a_replay_that_breaks_does_not_leave_the_short_limit_on(home, monkeypatch, fresh_worker):
+    def broken(stop=None):
+        assert worker._push_timeout() is None
+        raise RuntimeError("boom")
+    monkeypatch.setattr(worker, "_drain_pending", broken)
+    worker.start_worker()
+    assert worker._push_timeout() == engram_core.GIT_PUSH_TIMEOUT
+
+
 def test_every_push_call_site_is_listed_here():
-    """A new caller must choose a budget on purpose: two in the direct path, two in the worker."""
-    core = (REPO_ROOT / "src/engram/engram_core.py").read_text()
-    wk = (REPO_ROOT / "src/engram/engram_snapshot_worker.py").read_text()
-    assert core.count("= _push_head_ensuring_upstream()") == 2
-    assert core.count("_push_head_ensuring_upstream(") == 3
-    assert wk.count("_push_head_ensuring_upstream(timeout=engram_core.GIT_PUSH_TIMEOUT)") == 2
-    assert wk.count("_push_head_ensuring_upstream(") == 2
+    """A new caller, in any module, must choose a budget on purpose."""
+    root, calls = REPO_ROOT / "src" / "engram", []
+    for path in sorted(root.rglob("*.py")):
+        for args in re.findall(r"(?<!def )\b_push_head_ensuring_upstream\(([^\n]*)\n", path.read_text(encoding="utf-8")):
+            calls.append((path.relative_to(root).as_posix(), args))
+    assert calls == [("engram_core.py", ")")] * 2 + [("engram_snapshot_worker.py", "timeout=_push_timeout())")] * 2
 
 
 # -- readers ---------------------------------------------------------------------

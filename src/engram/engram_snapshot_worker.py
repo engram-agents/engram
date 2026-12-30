@@ -162,6 +162,9 @@ _next_try_at: Optional[float] = None      # epoch seconds; None unless backing o
 # or None, "committed": bool, "retired": bool}. Thread-local so a concurrent caller (a test, an
 # orphaned worker) never reads another call's outcome.
 _outcome = threading.local()
+# ``_replay.active`` is True on a thread inside start_worker's replay (#5032): the server (at start, before it
+# answers its client) or a checkpoint waits for that drain, so its pushes keep the short limit.
+_replay = threading.local()
 
 
 def _now() -> float:
@@ -769,6 +772,13 @@ def make_layout_commit(git, data_dir) -> dict:
 
 
 # ── Git commit of one snapshot's derived files (moved async from _commit_snapshot) ──
+def _push_timeout() -> Optional[float]:
+    """The time limit of this thread's push: GIT_PUSH_TIMEOUT, or None (the short GIT_TIMEOUT) inside
+    start_worker's replay, which its caller waits for (#5032)."""
+    import engram_core  # lazy
+    return None if getattr(_replay, "active", False) else engram_core.GIT_PUSH_TIMEOUT
+
+
 def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] = None) -> dict:
     """Stage the explicit file set, commit, and push (best-effort). Mirrors the
     steps previously inline in engram_core._commit_snapshot; reuses engram_core._git.
@@ -835,7 +845,7 @@ def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] 
                 "layout_commit_sha": layout_sha,
                 "files_committed": ["knowledge.sql.d"],
             }
-            push = engram_core._push_head_ensuring_upstream(timeout=engram_core.GIT_PUSH_TIMEOUT)
+            push = engram_core._push_head_ensuring_upstream(timeout=_push_timeout())
             result["remote_push"] = engram_core._remote_push_text(push)
             _record_push_status(engram_core, push, result["commit_sha"])
             return result
@@ -867,7 +877,7 @@ def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] 
         result["layout_commit_sha"] = layout_sha
     # Wires up the upstream tracking ref on the first successful push if it's
     # missing, so `git status -sb` can report backlog instead of staying silent (#2046).
-    push = engram_core._push_head_ensuring_upstream(timeout=engram_core.GIT_PUSH_TIMEOUT)
+    push = engram_core._push_head_ensuring_upstream(timeout=_push_timeout())
     result["remote_push"] = engram_core._remote_push_text(push)
     _record_push_status(engram_core, push, result["commit_sha"])
     return result
@@ -1678,10 +1688,13 @@ def start_worker() -> None:
             _compact_queue_locked()
         if held:
             try:
+                _replay.active = True  # the caller waits: see _push_timeout
                 replayed = _drain_pending(token)
             except Exception as e:  # noqa: BLE001 - a recovery that cannot finish holds the jobs; it must not stop the worker starting
                 replayed = 0
                 _log(f"CRITICAL: startup replay stopped: {e}; the worker retries on every wake")
+            finally:
+                _replay.active = False
     if replayed:
         _log(f"replayed {replayed} pending snapshot job(s) on startup")
     _worker_thread = threading.Thread(
