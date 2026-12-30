@@ -978,8 +978,9 @@ def _sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def test_cell_13_the_report_finds_a_planted_old_edge_lists_none_with_coverage_and_says_what_it_read(capsys):
+def test_cell_13_the_report_finds_a_planted_old_edge_lists_none_with_coverage_and_says_what_it_read(capsys, monkeypatch):
     rev, obs, derive, epi, core = _env()
+    monkeypatch.setenv("ENGRAM_HOME", str(Path(core.DB_PATH).parent))
     ob = _ob(obs)
     planted_q, plain_q, covered_q, low_q = (_question(derive, t) for t in (
         "Planted?", "Plain?", "Covered?", "Low?"))

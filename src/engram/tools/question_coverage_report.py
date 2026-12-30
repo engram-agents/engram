@@ -35,6 +35,12 @@ import sqlite3
 import sys
 from pathlib import Path
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from tools import _owner_read as owner_read  # noqa: E402
+
 DEFAULT_THRESHOLD = 0.7
 _PART_WORDS = re.compile(r"\b(partial|partly|residual|remains open|still open|not yet)\b", re.IGNORECASE)
 CAVEAT = ("A word search can miss a part-answer that uses other words, and can flag a whole answer that "
@@ -53,14 +59,9 @@ _EDGES_SQL = (
 )
 
 
-def _home() -> Path:
-    raw = os.environ.get("ENGRAM_HOME")
-    return Path(raw).expanduser() if raw else Path.home() / ".engram"
-
-
 def _is_live_store(path: Path) -> bool:
     """True when `path` is this home's live knowledge.db or an alias of it (same file, resolved or by inode)."""
-    live = _home() / "knowledge.db"
+    live = owner_read.default_db_path()
     try:
         if path.resolve() == live.resolve():
             return True
@@ -156,7 +157,12 @@ def main(argv=None) -> int:
     if not db.is_file():
         print(f"ERROR: store copy not found: {db.name}", file=sys.stderr)
         return 1
-    if _is_live_store(db):
+    try:
+        is_live = _is_live_store(db)
+    except ValueError as exc:  # a RELATIVE ENGRAM_HOME is refused by the one resolution
+        print(f"ERROR: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 2
+    if is_live:
         print("ERROR: --db names this home's live store; give a copy of it (a backup), not the store itself.",
               file=sys.stderr)
         return 2
