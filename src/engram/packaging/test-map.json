@@ -243,6 +243,13 @@
       "note": "engram#5368: test_loop_marker_readers_5368.py runs the readers of the loop marker as processes, so the layer-1 AST import graph does not see that it covers this file."
     },
     {
+      "path_prefix_or_glob": "hooks/claude/engram-seat-stamp-hook.py",
+      "test_globs": [
+        "tests/test_seat_stamp_hook_4766.py"
+      ],
+      "note": "engram#4766: refreshes the seat's local stamp; registered nowhere yet. Its tests run it as a process (hyphenated filename), so it is invisible to the layer-1 AST import graph."
+    },
+    {
       "path_prefix_or_glob": "hooks/claude/engram-state-start-hook.py",
       "test_globs": [
         "tests/test_state_start_hook_5368.py",

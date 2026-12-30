@@ -148,6 +148,7 @@ UNSEEN = {
     # under state/: only the state module builds the path, from the entry's name
     "transcript-path",
     "cleanup-seen",
+    "seat-stamp",
     "in-turn-recall",
     "shown",
     "deference-detected",
