@@ -2768,6 +2768,7 @@ TOOL_WRITE_ALLOWS = {
     "engram_add_axiom": _NEW_NODE,
     "engram_add_definition": _NEW_NODE,
     "engram_add_goal": _NEW_NODE,
+    "engram_derive": _NEW_NODE,
     "engram_add_person": _NEW_NODE,
     "engram_goal_tension": _NEW_NODE_NO_REWARD,
     "engram_add_trust_signal": _NEW_NODE_NO_REWARD,
@@ -2796,19 +2797,21 @@ TOOL_WRITE_ALLOWS = {
 
 
 #: What a create's own statements write in the text index and the vector mirror, as (verb, table, column, trigger).
-#: MEASURED on the owner path, never a table family by name (`nodes_fts_config` and `nodes_fts_vocab` are read only):
-#: a new node's rows; the `DELETE` pair on the text index is FTS5 merging its segments (from the sixteenth small one
-#: of a level); the chunk pair opens a vec0 chunk (the first vector, then every 1024th; no new table). No delete on
-#: a vector shadow table is here, so a mirror row already stored under the new id (which a new node should never
-#: have) refuses the create. The authorizer cannot tell FTS5's or vec0's own statement from the same statement
-#: written by a body, so these tables also need `_set_shadow_table_guard`. tests/test_s43_ask_owner_5473.py
-#: reddens if a SQLite or sqlite-vec build writes another set; re-measure there before widening this.
+#: MEASURED on the owner path, never a table family by name (`nodes_fts_config` and `nodes_fts_vocab` are read only): a
+#: new node's rows; the `DELETE` pair on the text index is FTS5 merging its segments (from the sixteenth small one of a
+#: level); the chunk pair opens a vec0 chunk (the first vector, then every 1024th; no new table). A create only ever
+#: inserts into the mirror: a new id has no row there, so it never prepares an UPDATE, and neither an UPDATE nor a
+#: delete on a vector table is here. A mirror row already stored under the new id (a new node should never have one; a
+#: store edited from outside can) makes the mirror step prepare the UPDATE, which is denied, and the create is refused.
+#: Admitting the UPDATE would let a create overwrite any node's vector. The authorizer cannot tell FTS5's or vec0's own
+#: statement from the same statement written by a body, so these tables also need `_set_shadow_table_guard`.
+#: tests/test_s43_ask_owner_5473.py reddens if a SQLite or sqlite-vec build writes another set; re-measure there before
+#: widening this.
 CREATE_INDEX_WRITES = frozenset(
     {("insert", "nodes_fts", None, "nodes_fts_insert"),
      ("insert", "nodes_fts_data", None, None), ("insert", "nodes_fts_idx", None, None),
      ("insert", "nodes_fts_docsize", None, None),
      ("delete", "nodes_fts_data", None, None), ("delete", "nodes_fts_idx", None, None),
-     ("delete", "vec_nodes", None, None),
      ("insert", "vec_nodes", None, None), ("insert", "vec_nodes_rowids", None, None),
      ("insert", "vec_nodes_chunks", None, None), ("insert", "vec_nodes_vector_chunks00", None, None),
      ("update", "vec_nodes_rowids", "chunk_id", None), ("update", "vec_nodes_rowids", "chunk_offset", None)})
@@ -3168,9 +3171,10 @@ def _unblock_params_refusal(method: str, params, keys: frozenset) -> "dict | Non
         return _df_rejection(
             "unblock_params_shape", f"{method} params must be a dict with exactly the keys {sorted(keys)}",
             "send exactly those keys; the session key comes from the MCP server's environment, never from the agent")
-    refusal = _unblock_str_refusal(params["session_key"], "session_key")
-    if refusal is not None:
-        return refusal
+    if "session_key" in keys:
+        refusal = _unblock_str_refusal(params["session_key"], "session_key")
+        if refusal is not None:
+            return refusal
     if "touch" in keys and not isinstance(params["touch"], bool):
         return _df_rejection("unblock_params_shape", "'touch' must be a JSON boolean", "send true or false")
     if "targets" in keys:
@@ -3183,7 +3187,7 @@ def _unblock_params_refusal(method: str, params, keys: frozenset) -> "dict | Non
             refusal = _unblock_str_refusal(t, f"targets[{i}]")
             if refusal is not None:
                 return refusal
-        if params["started_by"] not in UNBLOCK_RUN_STARTED_BY:
+        if "started_by" in keys and params["started_by"] not in UNBLOCK_RUN_STARTED_BY:
             return _df_rejection(
                 "unblock_params_shape", f"'started_by' must be one of {sorted(UNBLOCK_RUN_STARTED_BY)}",
                 "send 'explicit' or 'derive_refusal'")
@@ -3361,8 +3365,9 @@ def _fill_embeddings_allows(action_code, arg1, arg2, db_name, trigger_or_view) -
 def _fill_vec_phase_allows(action_code, arg1, arg2, db_name, trigger_or_view) -> bool:
     """The admissions that hold ONLY while the vec mirror runs (the guard's `vec_phase`; the guard consults this after
     `_fill_embeddings_allows` has said no). MEASURED by Borges on Linux (PR #3900, SQLite 3.53.0, sqlite_vec 0.1.9) as
-    the complete set of authorizer calls outside the `vec_nodes` name family made by the mirror's exact sequence
-    (SAVEPOINT, DELETE, INSERT, ROLLBACK TO, RELEASE) on `vec0(node_id TEXT PRIMARY KEY, embedding float[384])`:
+    the complete set of authorizer calls outside the `vec_nodes` name family made by the mirror's sequence at that time
+    (SAVEPOINT, DELETE, INSERT, ROLLBACK TO, RELEASE; since #5530 the DELETE is a SELECT, and a present row takes an
+    UPDATE in place of the INSERT) on `vec0(node_id TEXT PRIMARY KEY, embedding float[384])`:
       - SQLITE_READ on table `x`, column `node_id`: vec0's constructor declares its schema under the name `x`.
       - SQLITE_FUNCTION `max`.
     Nothing else: not column `embedding` of `x` (not requested in the census; this Mac cannot load vec0, so it was
@@ -3439,9 +3444,10 @@ PUBLISH_PREPARED_MAX_ITEMS = 50
 #   updates: `nodes.embedding` and `nodes.metadata` only;
 #   `sqlite_master`: the vec-store existence check, columns type and name only;
 #   the vec0 family EXACTLY as measured, not by name (see the PUBLISH_PREPARED_VEC_* tables below: the recorded
-#   reads, the two recorded updates and the recorded inserts and deletes; the other shadow tables, `vec_nodes_info`,
-#   `_auxiliary`, `_vector_chunks00`, `_metadatachunks00` and `_metadatatext00`, are denied), vec0's own constructor read
-#   of `x.node_id` (no other column of `x`), and the SQL function `max`;
+#   reads, the update of `vec_nodes.embedding` (a replaced vector stays in its chunk), the two recorded updates of
+#   `vec_nodes_rowids` and the recorded inserts, among them the two chunk tables a new row can open; no delete and no
+#   update on a chunk table; `vec_nodes_info`, `_auxiliary`, `_metadatachunks00` and `_metadatatext00` are denied),
+#   vec0's own constructor read of `x.node_id` (no other column of `x`), and the SQL function `max`;
 #   savepoint: the primitive's own name, BEGIN / RELEASE / ROLLBACK.
 # EXACTLY ONE trigger fires on `UPDATE OF metadata ON nodes`: `nodes_metadata_json_guard_update` (BEFORE UPDATE OF
 # metadata, `WHEN NEW.metadata IS NOT NULL AND NOT json_valid(NEW.metadata)`, body `SELECT RAISE(ABORT, ...)`). Its
@@ -3458,15 +3464,23 @@ PUBLISH_PREPARED_SQLITE_MASTER_READ_COLUMNS = frozenset({"type", "name"})
 PUBLISH_PREPARED_FUNCTIONS = frozenset({"max"})
 # The vec0 family, EXACTLY the recorded tuples (db `main`, outside any trigger). `_is_vec_table` is NOT used here: it
 # admits the whole shadow family by name, and this op never touches most of it. The empty-string column is the
-# `count(*)`-style read of a table. A SQLite or sqlite-vec build whose measured set differs reddens
-# tests/test_4651_a2_owner_op.py (`test_a2`) by design; re-record there before widening any of this.
+# `count(*)`-style read of a table. A replaced vector is an UPDATE of `vec_nodes.embedding`, so its row stays in its
+# chunk; only a row with no mirror row yet is inserted, and that can open a chunk, hence the two chunk inserts. No
+# delete is admitted on any of these tables. A SQLite or sqlite-vec build whose measured set differs reddens
+# tests/test_4651_a2_owner_op.py (`test_a2`) and tests/test_vector_in_place_5530.py by design; re-record there before
+# widening any of this.
 PUBLISH_PREPARED_VEC_READ_COLUMNS = {
     "vec_nodes": frozenset({"embedding", "node_id"}),
     "vec_nodes_chunks": frozenset({"", "chunk_id"}),
     "vec_nodes_rowids": frozenset({"chunk_id", "chunk_offset", "id", "rowid"}),
 }
-PUBLISH_PREPARED_VEC_UPDATE_COLUMNS = {"vec_nodes_rowids": frozenset({"chunk_id", "chunk_offset"})}
-PUBLISH_PREPARED_VEC_WRITE_TABLES = frozenset({"vec_nodes", "vec_nodes_rowids"})  # INSERT and DELETE, column None
+PUBLISH_PREPARED_VEC_UPDATE_COLUMNS = {
+    "vec_nodes": frozenset({"embedding"}),
+    "vec_nodes_rowids": frozenset({"chunk_id", "chunk_offset"}),
+}
+PUBLISH_PREPARED_VEC_INSERT_TABLES = frozenset({
+    "vec_nodes", "vec_nodes_rowids", "vec_nodes_chunks", "vec_nodes_vector_chunks00",
+})  # INSERT, column None; there is no DELETE list
 PUBLISH_PREPARED_SAVEPOINT = "recall_summary_vector_refresh"  # the primitive's own SAVEPOINT name
 
 
@@ -3477,8 +3491,8 @@ def _publish_prepared_vec_allows(action_code, arg1, arg2) -> bool:
         return arg2 in PUBLISH_PREPARED_VEC_READ_COLUMNS.get(arg1, ())
     if action_code == sqlite3.SQLITE_UPDATE:
         return arg2 in PUBLISH_PREPARED_VEC_UPDATE_COLUMNS.get(arg1, ())
-    if action_code in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_DELETE):
-        return arg2 is None and arg1 in PUBLISH_PREPARED_VEC_WRITE_TABLES
+    if action_code == sqlite3.SQLITE_INSERT:
+        return arg2 is None and arg1 in PUBLISH_PREPARED_VEC_INSERT_TABLES
     return False
 
 
@@ -3914,9 +3928,10 @@ LOCKWAIT_FLUSH_INTERVAL_S = 60.0
 # #5100 slice 3: the snapshot publish thread. The thread wakes every PUBLISH_TICK_S; a publish caused by a new
 # checkpoint header (or the retry of a failed first publish) waits until PUBLISH_MIN_GAP_S after the last build of
 # any kind (a fixed gap, no config field; the start publish and the interval publish are never delayed by it); the
-# build waits at most PUBLISH_LOCK_BUDGET_S for `_owner_lock` and its extraction is cut off after
-# PUBLISH_BUILD_DEADLINE_S; `stop()` waits at most PUBLISH_JOIN_TIMEOUT_S for the thread, and then, only when the
-# thread did not end, at most PUBLISH_STUCK_LOCK_WAIT_S for the lock. All are read at call time
+# build holds `_owner_lock` only while it reads the store and waits at most PUBLISH_LOCK_BUDGET_S for it;
+# PUBLISH_BUILD_DEADLINE_S runs from the start of the build (lock wait included) and cuts off the stats read and the
+# store read, not the file steps; `stop()` waits at most PUBLISH_JOIN_TIMEOUT_S for the thread, and then, only when
+# the thread did not end, at most PUBLISH_STUCK_LOCK_WAIT_S for the lock. All are read at call time
 # through instance attributes, so a test can shrink them.
 PUBLISH_TICK_S = 60.0
 PUBLISH_MIN_GAP_S = 300.0
@@ -4380,6 +4395,9 @@ class EngramdOwner:
         self._publish_thread: "threading.Thread | None" = None
         self._publish_stop = threading.Event()
         self._publish_stuck = False
+        self._publish_stuck_conns_closed = False  # after a join timeout the lock was free: main() says so
+        self._publish_build_mutex = threading.Lock()  # one build at a time; never taken under `_owner_lock`
+        self._pub_lock_held_ms = 0  # how long the last build held `_owner_lock` (for the attempt's log line)
         self._publish_clock = time.monotonic
         self._publish_lock_budget_s = PUBLISH_LOCK_BUDGET_S
         self._publish_build_deadline_s = PUBLISH_BUILD_DEADLINE_S
@@ -4448,6 +4466,8 @@ class EngramdOwner:
             "cascade_unblock_start": lambda params, deadline, request_id=None: self._handle_cascade_unblock_start(params, deadline, request_id),
             "cascade_unblock_end": lambda params, deadline, request_id=None: self._handle_cascade_unblock_end(params, deadline, request_id),
             "cascade_unblock_get": lambda params, deadline: self._handle_cascade_unblock_get(params, deadline),
+            # #5473: the pending count of an active run, for a refused derive the server ran under its own session.
+            "cascade_unblock_pending_count": lambda params, deadline: self._handle_cascade_unblock_pending_count(params, deadline),
             # S-2 PR2 (#2652): the server's ask when `engramd.setup_via_owner` is ON. Guarded like every method not in NO_STORE_METHODS.
             "ensure_setup": lambda params, deadline: _ensure_setup_wire(self._handle_ensure_setup(params, deadline)),
         }
@@ -4459,6 +4479,7 @@ class EngramdOwner:
             "confidence_by_type": "read", "user_version": "read", "store_class": "read", "use_reward": "write", "advance_moment_cursor": "write",
             "fill_embeddings": "write", "finish_embedding_regen": "write", PUBLISH_PREPARED_EMBEDDINGS: "write",
             "cascade_unblock_start": "write", "cascade_unblock_end": "write", "cascade_unblock_get": "read",
+            "cascade_unblock_pending_count": "read",
             "ensure_setup": "write",
         }
         # #5297 (S-3a), #5438 (S-3b): the tool-read methods. Each is a `read`, and none is in NO_STORE_METHODS, so the
@@ -5147,10 +5168,11 @@ class EngramdOwner:
         the views that failed (own, and the shared narrow or full one, are separate views): a view that succeeded is
         next built at its own start, interval or header, not at its neighbour's retry.
 
-        Every attempt that reaches the lock logs `snapshot publish: outcome <reason>, duration_ms <n>`, so the
-        95th-percentile build duration can be read from the log after the first day of real publishes. The gap is
-        only a real bound on the lock's hold while builds stay well under it: read that percentile, expect it under
-        about a tenth of the gap (30 s), and raise the gap, not rush the build, if it is not."""
+        Every attempt that calls `_publish_build` logs `snapshot publish: outcome <reason>, duration_ms <n>,
+        lock_held_ms <n>`, so the 95th-percentile build duration and the time `_owner_lock` was held can be read
+        from the log after the first day of real publishes. The gap is only a real bound on the lock's hold while
+        `lock_held_ms` stays well under it: read its percentile, expect it under about a tenth of the gap (30 s),
+        and raise the gap, not rush the build, if it is not."""
         if self._publish_stop.is_set():
             return "stopping"
         cfg = self._publish_cfg
@@ -5180,10 +5202,12 @@ class EngramdOwner:
         only = None if (start_due or interval_due or trigger_due or not retry_only or retry_only >= planned) \
             else retry_only
         started = time.monotonic()
+        self._pub_lock_held_ms = 0
         outcome, ran, ok = self._publish_build(cfg, only)
         took_ms = int((time.monotonic() - started) * 1000)
         self._publish_log(("attempt", outcome), logging.INFO if ok else logging.WARNING,
-                          "snapshot publish: outcome %s, duration_ms %d", outcome, took_ms)
+                          "snapshot publish: outcome %s, duration_ms %d, lock_held_ms %d",
+                          outcome, took_ms, self._pub_lock_held_ms)
         if ran:
             ended = self._publish_clock()  # the gap and the interval run from the END of the build
             self._pub_last_attempt = ended
@@ -5208,16 +5232,69 @@ class EngramdOwner:
         return names
 
     def _publish_build(self, cfg, only=None) -> "tuple[str, bool, bool]":
-        """Build and publish under `_owner_lock`, on `_owner_conn`: (outcome, ran, ok). `only`, when given, is the set
-        of view names to build (a retry of the views that failed); the names of the views that failed are left in
-        `_pub_build_failed`. It mirrors `_owner_write`:
-        the lock is taken with a budget (the publish never waits for it unboundedly, and a wait ends as soon as the
-        stop flag is set); UNDER the lock the stop flag, the connection (read from `self`, never captured earlier),
-        displacement and an open transaction are checked before anything touches the connection; the finally, still
-        under the lock, rolls back a leaked transaction and puts `_owner_internal_authorizer` back in its OWN try
-        (a failure to restore is logged and never falls back to `set_authorizer(None)`: the build authorizer that
-        stays is fail-closed)."""
-        self._pub_build_failed = set()  # reset per build: an early return can never leave the last build's set to be read
+        """Build and publish, one build at a time: (outcome, ran, ok). `only`, when given, is the set of view names
+        to build (a retry of the views that failed); the names of the views that failed are left in
+        `_pub_build_failed`. A build that finds another one running returns `busy` at once: `_publish_build_mutex`
+        is taken without waiting, before anything else, and never while `_owner_lock` is held.
+
+        Three stages (engram#5514), and `_owner_lock` is held for the middle one alone. A stopping owner, a displaced
+        one or one without a connection does none of them. PREPARE, without the lock: destination checks, the own
+        directory's ignore file, the stats read. READ, under the lock: the stop flag, the connection (read from
+        `self`, never captured earlier), displacement and an open transaction are checked before anything touches the
+        connection; then the one store read for both views; the finally, still under the lock, rolls back a leaked
+        transaction and puts `_owner_internal_authorizer` back in its OWN try (a failure to restore is logged and
+        never falls back to `set_authorizer(None)`: the build authorizer that stays is fail-closed). WRITE, without
+        the lock and without the connection: the view files. It mirrors `_owner_write` in the lock's budget: the
+        publish never waits for it unboundedly, and a wait ends as soon as the stop flag is set.
+
+        Before EACH view's file step the stop flag (outcome `stopping`) and then displacement (outcome `displaced`)
+        are looked at again: either one leaves that view and all later ones unwritten and failed, and the build
+        counts as not run. A view already published stays published. A window stays between that check and the
+        rename inside the file step; it is accepted.
+
+        `_publish_build_deadline_s` runs from the start of the build, the lock wait included, and covers the stats
+        read and the store read. The file steps have no cut-off, so it is not a limit on the whole build."""
+        deadline = time.monotonic() + self._publish_build_deadline_s
+        mutex = self._publish_build_mutex
+        if not mutex.acquire(blocking=False):
+            return "busy", False, False
+        try:
+            return self._publish_build_alone(only, deadline)
+        finally:
+            mutex.release()
+
+    def _publish_build_alone(self, only, deadline: float) -> "tuple[str, bool, bool]":
+        """The body of `_publish_build`, run with `_publish_build_mutex` held."""
+        self._pub_build_failed = set()  # reset once the mutex is held; the tick reads it only if `ran`
+        if self._publish_stop.is_set():
+            return "stopping", False, False
+        # the cheap early exit, as for the stop flag: a build that cannot read prepares nothing (a displaced owner's
+        # builds never count as run, so it would do so at every tick). The check that counts is the one under the lock.
+        if self._displaced or self._owner_conn is None:
+            return "no_conn", False, False
+        import dataclasses
+        import engram_snapshot_views as views
+
+        def build_error(exc):
+            self._publish_log(("build_error", type(exc).__name__), logging.ERROR,
+                              "snapshot publish raised %s: %s", type(exc).__name__, exc)
+            return "build_error", True, False
+
+        attempted: "set[str]" = set()
+        try:
+            plan = self._publish_plan
+            attempted = self._planned_publish_views()
+            if only is not None:
+                attempted = attempted & set(only)
+                if plan.shared is not None and plan.shared.view not in attempted:
+                    plan = dataclasses.replace(plan, shared=None)
+                if "own" not in attempted:
+                    plan = dataclasses.replace(plan, own=False)
+            prep = views.prepare_publish(plan, deadline=deadline)
+        except Exception as exc:
+            self._pub_build_failed = set(attempted)
+            return build_error(exc)
+
         waited_until = time.monotonic() + self._publish_lock_budget_s
         # the lock object is captured ONCE: what is acquired is what is released, even if a caller swaps the
         # attribute meanwhile (#5100 slice 5: the publish thread now runs on every seat by default, so a test that
@@ -5231,6 +5308,8 @@ class EngramdOwner:
                 return "busy", False, False
             if lock.acquire(timeout=min(0.25, left)):
                 break
+        acquired = time.monotonic()
+        read_error = None
         try:
             if self._publish_stop.is_set():
                 return "stopping", False, False
@@ -5240,55 +5319,18 @@ class EngramdOwner:
             try:
                 engram_walguard.assert_not_displaced(str(self.store_path))
             except engram_walguard.SubstrateDisplaced as exc:
-                self._displaced = True
-                self._publish_log(("displaced",), logging.WARNING,
-                                  "snapshot publish skipped: substrate displaced: %s", exc)
-                return "displaced", False, False
+                return self._publish_displaced(exc), False, False
             if conn.in_transaction:
                 self._publish_log(("txn_open",), logging.ERROR,
                                   "snapshot publish skipped: the owner connection has a transaction open "
                                   "(owner defect: a previous user left it open)")
                 return "txn_open", False, False
-            import dataclasses
-            import engram_snapshot_views as views
+            self._pub_build_failed = set(attempted)  # until the build says otherwise (a raise fails them all)
             try:
-                # both views (the shared one and the seat's own) are built from ONE read snapshot of `conn`;
-                # each has its own staged write, and a failure in one is that view's result, not the other's
-                plan = self._publish_plan
-                attempted = self._planned_publish_views()
-                if only is not None:
-                    attempted = attempted & set(only)
-                    if plan.shared is not None and plan.shared.view not in attempted:
-                        plan = dataclasses.replace(plan, shared=None)
-                    if "own" not in attempted:
-                        plan = dataclasses.replace(plan, own=False)
-                self._pub_build_failed = set(attempted)  # until the build says otherwise (a raise fails them all)
-                results = views.publish_plan(plan, conn,
-                                             deadline=time.monotonic() + self._publish_build_deadline_s,
-                                             restore_authorizer=_owner_internal_authorizer)
-                bad = [r for r in results if not r.ok]
-                for r in bad:
-                    # named, and logged at EVERY publish it stops (not rate-limited away): a stopped publish
-                    # must never read as a quiet seat
-                    logging.getLogger("engramd_owner").warning(
-                        "snapshot publish refused (%s) in the %s view: %s", r.reason, r.view, r.detail)
-                # the stats read (#5100 slice 5b) never stops a graph view; its failure is logged BY NAME (the
-                # exception class, never its text) at every publish it affects, not rate-limited away
-                for name in sorted({r.stats_error for r in results if r.stats_error}):
-                    logging.getLogger("engramd_owner").warning(
-                        "snapshot publish: stats_error %s: the event-log index could not be read, so the views "
-                        "published without stats (stats_state error)", name)
-                for r in results:
-                    if r.ok and r.first:
-                        line = views.first_publish_message(r.view, r.path, self.engram_home)
-                        if line:
-                            logging.getLogger("engramd_owner").info("%s", line)
-                self._pub_build_failed = {r.view for r in bad}
-                outcome, ok = (bad[0].reason if bad else "published"), not bad
+                # both views (the shared one and the seat's own) are read from ONE read snapshot of `conn`
+                views.read_publish(prep, conn, _owner_internal_authorizer)
             except Exception as exc:
-                outcome, ok = "build_error", False
-                self._publish_log(("build_error", type(exc).__name__), logging.ERROR,
-                                  "snapshot publish raised %s: %s", type(exc).__name__, exc)
+                read_error = exc
             finally:
                 try:
                     if conn.in_transaction:
@@ -5301,21 +5343,71 @@ class EngramdOwner:
                 except Exception:
                     self._publish_log(("restore",), logging.ERROR,
                                       "snapshot publish authorizer restore failed; the build authorizer stays")
-            return outcome, True, ok
         finally:
+            self._pub_lock_held_ms = int((time.monotonic() - acquired) * 1000)
             lock.release()
+        # From here on NOTHING touches the owner connection: another thread may be writing on it, or it may be closed.
+        if read_error is not None:
+            return build_error(read_error)
+
+        abandoned = []  # the outcome word, once a check before a file step has refused
+
+        def before_view(view):
+            if self._publish_stop.is_set():
+                abandoned.append("stopping")
+                return "stopping", "the owner is stopping"
+            try:
+                engram_walguard.assert_not_displaced(str(self.store_path))
+            except engram_walguard.SubstrateDisplaced as exc:
+                abandoned.append(self._publish_displaced(exc))
+                return "displaced", str(exc)
+            return None
+
+        try:
+            # each view has its own staged write, and a failure in one is that view's result, not the other's
+            results = views.write_publish(prep, before_view=before_view)
+            bad = [r for r in results if not r.ok]
+            for r in bad:
+                # named, and logged at EVERY publish it stops (not rate-limited away): a stopped publish
+                # must never read as a quiet seat
+                logging.getLogger("engramd_owner").warning(
+                    "snapshot publish refused (%s) in the %s view: %s", r.reason, r.view, r.detail)
+            # the stats read (#5100 slice 5b) never stops a graph view; its failure is logged BY NAME (the
+            # exception class, never its text) at every publish it affects, not rate-limited away
+            for name in sorted({r.stats_error for r in results if r.stats_error}):
+                logging.getLogger("engramd_owner").warning(
+                    "snapshot publish: stats_error %s: the event-log index could not be read, so the views "
+                    "published without stats (stats_state error)", name)
+            for r in results:
+                if r.ok and r.first:
+                    line = views.first_publish_message(r.view, r.path, self.engram_home)
+                    if line:
+                        logging.getLogger("engramd_owner").info("%s", line)
+            self._pub_build_failed = {r.view for r in bad}
+        except Exception as exc:
+            return build_error(exc)
+        if abandoned:
+            return abandoned[0], False, False
+        return (bad[0].reason if bad else "published"), True, not bad
+
+    def _publish_displaced(self, exc) -> str:
+        """A publish found the substrate displaced: remember it, log it, and name the outcome."""
+        self._displaced = True
+        self._publish_log(("displaced",), logging.WARNING,
+                          "snapshot publish stopped: substrate displaced: %s", exc)
+        return "displaced"
 
     def _stop_publish_thread(self) -> bool:
         """Set the stop flag and join the publish thread, waiting at most `_publish_join_timeout_s`. True when it
-        has ended (or never ran). False (and `_publish_stuck`) when it is still alive: the caller then does NOT
-        close the connections under a live build.
+        has ended (or never ran). False (and `_publish_stuck`) when it is still alive: the caller then closes the
+        connections only if it gets `_owner_lock` (no build is reading), and parks them otherwise.
 
         Why the join cannot deadlock, on the signal path included: it runs BEFORE `_cleanup` takes `_owner_lock`,
         so the stopping thread never waits for that lock while a joined thread waits for it back. The publish
-        thread never blocks without a bound: its lock wait is sliced (it ends within a slice of the flag being set)
-        and a build is cut off by its deadline. And the join itself has a timeout. If the join times out, `_cleanup`
-        waits at most `_publish_stuck_lock_wait_s` more for the lock, so the whole stop is bounded by the join
-        timeout plus that lock wait, then parks the connections."""
+        thread's own lock waits are bounded and sliced (they end within a slice of the flag being set) and its reads
+        are cut off by the build's deadline; a file step has no cut-off. So the join itself has a timeout. If the
+        join times out, `_cleanup` waits at most `_publish_stuck_lock_wait_s` more for the lock, so the whole stop
+        is bounded by the join timeout plus that lock wait."""
         th = self._publish_thread
         self._publish_stop.set()
         if th is None or th is threading.current_thread():
@@ -5324,7 +5416,8 @@ class EngramdOwner:
         if th.is_alive():
             self._publish_stuck = True
             logging.getLogger("engramd_owner").error(
-                "snapshot publish thread still running after %.1f s; the store connections are parked, not closed",
+                "snapshot publish thread still running after %.1f s; the store connections are closed only if the "
+                "owner lock is free, else parked",
                 self._publish_join_timeout_s)
             return False
         return True
@@ -5891,7 +5984,8 @@ class EngramdOwner:
         path gets Unavailable, not a hang. The publish thread's stop flag (#5100) is set first of all; the
         join of that thread is in `_cleanup`, before the lock is taken. Shutdown bound when a publish build does
         not end: `_publish_join_timeout_s` (30 s) PLUS `_publish_stuck_lock_wait_s` (5 s) for `_owner_lock`, after
-        which the connections are parked, not closed, and the rest of the cleanup runs. When the publish thread
+        which the connections are parked, not closed, and the rest of the cleanup runs; if the lock is got within
+        that wait (the build is not reading the store) they are closed. When the publish thread
         ended, the lock wait is unbounded as it always was (an in-flight request holding `_owner_lock`)."""
         self._publish_stop.set()
         self._shutdown.set()
@@ -5942,7 +6036,8 @@ class EngramdOwner:
                 pass
         # #5100 slice 3: the publish thread ends (or the join times out) BEFORE the lock below is taken, so this
         # thread never holds the lock while waiting for a thread that waits for it. A thread that did not end
-        # may be mid-build on `_owner_conn`: then the connections are parked, never closed (see below).
+        # may be mid-read on `_owner_conn`, which it does only under `_owner_lock` (#5514): see below. This method
+        # never takes `_publish_build_mutex`.
         self._stop_publish_thread()
         # #3152 item 1, folded into this build for BOTH connections:
         # close under the SAME lock _handle_snapshot() holds during
@@ -5952,8 +6047,10 @@ class EngramdOwner:
         # under a running backup(); it waits for it, then closes. No
         # in-flight _handle_snapshot() call can race this close.
         # Normal case (the publish thread ended): the lock is waited for without a bound, exactly as before. If the
-        # join timed out, a build may still hold the lock: wait at most `_publish_stuck_lock_wait_s`, and if it is not
-        # free, park both connections WITHOUT the lock (a stuck build keeps its own reference) and carry on. The real
+        # join timed out, a build may still hold the lock: wait at most `_publish_stuck_lock_wait_s`. Got: no build is
+        # reading, and none will touch the connection again (the stop flag is checked under the lock), so they are
+        # closed (parked only when displaced). Not got: park both connections WITHOUT the lock (a read that is still
+        # running keeps its own reference) and carry on. The real
         # shutdown bound is then the join timeout plus that lock wait; with a thread that ended, it is, as before,
         # however long an in-flight request holds `_owner_lock`.
         if not self._publish_stuck:
@@ -5961,13 +6058,16 @@ class EngramdOwner:
                 self._close_store_connections_locked()
         elif self._owner_lock.acquire(timeout=self._publish_stuck_lock_wait_s):
             try:
+                had_conn = self._owner_conn is not None
                 self._close_store_connections_locked()
+                if had_conn and not self._displaced:
+                    self._publish_stuck_conns_closed = True
             finally:
                 self._owner_lock.release()
         else:
             logging.getLogger("engramd_owner").error(
-                "snapshot publish build still holds the owner lock after %.1f s; parking the store connections "
-                "instead of closing them", self._publish_stuck_lock_wait_s)
+                "the snapshot publish thread did not end and the owner lock is still held after %.1f s; parking the "
+                "store connections instead of closing them", self._publish_stuck_lock_wait_s)
             # The displacement check reads /proc and stats paths: it needs neither a connection nor the lock, so it
             # still runs here, and a store displaced AND stuck makes main() exit EXIT_DISPLACED, not 0.
             if not self._displaced:
@@ -5985,7 +6085,8 @@ class EngramdOwner:
         self._client_read_gate = None
         # #3882: the maintenance lock goes LAST -- after both connections are closed, so a repair tool that
         # takes it next never meets an open owner connection. NOT on a displaced substrate or after a stuck publish build: there the two
-        # connections are parked still OPEN, so the lock stays held with them and the kernel drops the flock
+        # connections are parked still OPEN, or an old publish thread is still writing files (which must not run beside
+        # a next owner), so the lock stays held and the kernel drops the flock
         # when main() ends the process with os._exit (EXIT_DISPLACED if displaced, 0 for a stuck publish build). (_cleanup() is also called before
         # raising, by the pidfile refusal in _write_pidfile and by start()'s failure handler once connections
         # are open; in both, start()'s handler releases the lock only when the owner is NOT displaced.) An embedder or test that calls stop() on a displaced owner and keeps
@@ -5995,7 +6096,8 @@ class EngramdOwner:
 
     def _close_store_connections_locked(self) -> None:
         """The connection shutdown of `_cleanup`, called with `_owner_lock` HELD: close both connections, or park
-        them (displaced substrate, or a publish thread that did not end) so they are never closed."""
+        them (displaced substrate) so they are never closed. A publish thread that did not end does not change
+        this: it touches the connection only under this lock, and after the stop flag not at all (#5514)."""
         if not self._displaced and self._owner_conn is not None:
             # #3240 item 3: an owner displaced but never asked for a
             # store operation must not take the clean-close path just
@@ -6005,15 +6107,13 @@ class EngramdOwner:
             except engram_walguard.SubstrateDisplaced as exc:
                 self._displaced = True
                 _stderr_line(f"[engramd] substrate displaced detected at shutdown: {exc}")
-        if self._displaced or self._publish_stuck:
-            # #5100 slice 3: a publish thread still alive after the join timeout may hold a build on the
-            # connection: park, do not close (the same mechanism, for the same reason as a displaced
-            # substrate). #3240 item 2: displaced substrate -- NEVER close. Park the
+        if self._displaced:
+            # #3240 item 2: displaced substrate -- NEVER close. Park the
             # connections in the module-level keepalive list: dropping
             # the references would let GC (or interpreter finalization)
             # close them, and the last close checkpoints an orphan WAL
             # over newer data. main() then ends the process with os._exit so finalization cannot run:
-            # EXIT_DISPLACED when displaced, 0 for a stuck publish build alone (main() reads both flags).
+            # EXIT_DISPLACED (main() reads the flag).
             for conn in (self._owner_conn, self._client_read_conn):
                 if conn is not None:
                     _DISPLACED_CONNECTIONS_KEEPALIVE.append(conn)
@@ -6031,8 +6131,8 @@ class EngramdOwner:
             except sqlite3.Error:
                 pass
             self._client_read_conn = None
-        # #5297: the two tool-read connections are closed (or parked, when displaced / stuck) with the other two.
-        self._retire_tool_read_conn(park=self._displaced or self._publish_stuck)
+        # #5297: the two tool-read connections are closed (or parked, when displaced) with the other two.
+        self._retire_tool_read_conn(park=self._displaced)
 
     def wait_forever(self) -> None:
         """Block the calling thread until shutdown (a signal, or .stop()
@@ -7122,7 +7222,12 @@ class EngramdOwner:
                         # The body caught a failure and asked for a rollback: a failed write, not an answer. Its
                         # own error text travels as the detail, and the server gives it to the agent unchanged.
                         return _df_rejection(TOOL_BODY_ROLLED_BACK, raw, "read the current state back before repeating")
-                    return {"status": "ok", "result": {"raw": raw, "finished": bool(finished)}}
+                    refused = {"raw": raw, "finished": bool(finished)}
+                    if tool in tw.CREATE_WRITES and isinstance(reply, dict) and tw.REFUSAL_TARGETS_KEY in reply:
+                        # A blocked derive: the targets travel beside the refusal, never inside the agent's reply.
+                        refused["unblock_targets"] = reply.pop(tw.REFUSAL_TARGETS_KEY)
+                        refused["raw"] = json.dumps(reply)
+                    return {"status": "ok", "result": refused}
                 focus = tool in tw.FOCUS_WRITES
                 response = {"status": "ok", "result": {
                     "tool": tool, "reply": reply, "post": post,
@@ -7237,8 +7342,10 @@ class EngramdOwner:
         result, verdict = answer["result"], answer.get("verdict")
         duplicate = bool(result.get("duplicate"))
         if "raw" in result:
-            return {"status": "ok", "result": {"reply": result["raw"], "banner": result["finished"],
-                                               "duplicate": False, "verdict": None}}
+            out = {"reply": result["raw"], "banner": result["finished"], "duplicate": False, "verdict": None}
+            if "unblock_targets" in result:
+                out["unblock_targets"] = result["unblock_targets"]
+            return {"status": "ok", "result": out}
         try:
             params = json.loads(text)
             form = (result["form"] if "form" in result
@@ -7247,7 +7354,7 @@ class EngramdOwner:
             def build(conn, run: bool):
                 post_results = (tw.run_post_commit(result["post"], lock_deadline=until) if run
                                 else [tw.skipped_step(call) for call in result["post"]])
-                stored = lg.agent_payload(tw.store_values(conn, tool, form))
+                stored = lg.agent_payload(tw.store_values(conn, tool, form, params))
                 return tw.render(tool, form, params, post_results, stored, block)
 
             if result["post"]:
@@ -7606,6 +7713,58 @@ class EngramdOwner:
                                      "retry; if it persists check the disk and permissions of ENGRAM_HOME")
         return {"status": "ok", "result": result}
 
+    def _handle_cascade_unblock_pending_count(self, params: dict, deadline: float) -> dict:
+        """`cascade_unblock_pending_count` (kind `read`): params exactly {targets}; result {remaining_pending}, the
+        count `engram_revision._cascade_pending_union` gives for them, and nothing else. It walks the store on the
+        heavy tool-read lane's read-only connection; nothing is recorded."""
+        refusal = _unblock_params_refusal("cascade_unblock_pending_count", params, frozenset({"targets"}))
+        if refusal is not None:
+            return refusal
+        lane = self._heavy
+        if self._client_read_gate is None or lane.closed:
+            return _df_rejection("owner_stopping", "the owner is shutting down; its read path is closed",
+                                 "retry once the owner has restarted")
+        try:
+            core = _engram_core(self.engram_home)
+            import engram_revision
+        except ImportError as exc:
+            return _df_rejection(
+                "cascade_runtime_unavailable", f"the owner could not import the cascade walk: {type(exc).__name__}",
+                "the owner's runtime is incomplete (engram_revision.py and engram_core.py must sit beside "
+                "engramd_owner.py); reinstall the plugin and restart the owner")
+        targets = list(params["targets"])
+
+        def run(execution_deadline: float):
+            try:
+                conn, lent = self._tool_read_connection(core, lane)
+            except Exception as exc:  # noqa: BLE001 -- refused by name
+                return self._read_lane_unavailable(lane, exc)
+            refused_before = len(lent.refused_writes)
+            stopped: list = []
+            count = None
+            _arm_read_deadline(conn, execution_deadline, stopped=stopped)
+            try:
+                with core.lend_connection(lambda: lent):
+                    count = len(engram_revision._cascade_pending_union(
+                        lent, targets, engram_revision._cascade_pending_ids(lent)))
+            except sqlite3.OperationalError:
+                raise  # `_run_client_read` maps an interrupt to the deadline rejection
+            except Exception as exc:  # noqa: BLE001 -- a typed rejection, never a dropped connection
+                logging.getLogger("engramd_owner").warning(
+                    "cascade_unblock_pending_count: the walk raised %s", type(exc).__name__, exc_info=True)
+            finally:
+                conn.set_progress_handler(None, 0)
+            if stopped:
+                return self._read_deadline_rejection("the read was aborted at the request deadline")
+            if count is None or len(lent.refused_writes) > refused_before:
+                return _df_rejection("cascade_unblock_pending_count_failed", "the pending count could not be read",
+                                     "see the owner log")
+            return {"status": "ok", "result": {"remaining_pending": count}}
+
+        failure, outcome = self._run_client_read(
+            deadline, run, family="tool_read", lock=lane.lock, record_lockwait=False)
+        return failure if failure is not None else outcome
+
     # -- the owner's third and fourth writes (#3879) ---------------------------------------------
 
     def _handle_fill_embeddings(self, params: dict, deadline: float, request_id=None) -> dict:
@@ -7693,7 +7852,7 @@ class EngramdOwner:
         return out
 
     def _fill_vec_mirror(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", changed, serialize) -> bool:
-        """Mirror the CHANGED rows into `vec_nodes` (DELETE + INSERT per row, as the direct path does) inside the op's
+        """Mirror the CHANGED rows into `vec_nodes` (each row replaced in place, as the direct path does) inside the op's
         own SAVEPOINT. True iff every row was mirrored. ANY failure (the vec0 module or table missing, a locked
         table, a serializer error, or an authorizer denial of a vec statement) rolls back to the savepoint, drops the
         denials recorded since it opened (a vec denial degrades the mirror, it does not fail the fill) and returns
@@ -7703,9 +7862,10 @@ class EngramdOwner:
         conn.execute(f"SAVEPOINT {sp}")
         guard.vec_phase = True  # opens AFTER the savepoint statement and closes in the finally: only the mirror's own statements
         try:
+            from engram_core import _put_vec_row  # the owner has imported the core by now (`_engram_core`)
+
             for nid, _text, vector in changed:
-                conn.execute("DELETE FROM vec_nodes WHERE node_id = ?", (nid,))
-                conn.execute("INSERT INTO vec_nodes(node_id, embedding) VALUES (?, ?)", (nid, serialize(vector)))
+                _put_vec_row(conn, nid, serialize(vector))
             conn.execute(f"RELEASE {sp}")
             return True
         except Exception as exc:
@@ -8630,10 +8790,10 @@ class EngramdOwner:
     def _retire_lane(self, lane: _ToolReadLane, park: bool, wait_s: float) -> None:
         """The one place a lane's connection is closed or parked. Takes `lane.lock` (waiting at most `wait_s`) so a
         body is never closed under; sets `lane.closed` first, under it, so no later request opens a connection
-        nothing would close. `park`: the displaced-substrate and stuck-publish cases, where a connection must NOT be
-        closed (a clean close of a stale holder checkpoints an orphan WAL over newer data): it goes into
-        `_DISPLACED_CONNECTIONS_KEEPALIVE`, as the other two do. A body still running after the wait parks it
-        too."""
+        nothing would close. `park`: the displaced-substrate case, and a stuck publish build when `_cleanup` could not
+        get `_owner_lock` in time (whoever held it), where a connection must NOT be closed (a clean close of a stale holder checkpoints an orphan
+        WAL over newer data): it goes into `_DISPLACED_CONNECTIONS_KEEPALIVE`, as the other two do. A body still
+        running after the wait parks it too."""
         got = lane.lock.acquire(timeout=wait_s)
         try:
             lane.closed = True
@@ -9603,13 +9763,15 @@ def _main(argv: list[str] | None = None) -> int:
     if owner._displaced or owner._publish_stuck:
         # #3240 item 2: skip interpreter finalization. The connections are
         # parked in _DISPLACED_CONNECTIONS_KEEPALIVE (displaced substrate, or
-        # a snapshot-publish build that did not end, #5100 slice 3), but
-        # finalization would still close them (and the last close
-        # checkpoints an orphan WAL over newer data, or closes under a build
-        # still running on the connection). Socket and pidfile were already
-        # removed by _cleanup(). The exit status tells the supervisor which
-        # case this is: EXIT_DISPLACED means "restart against the new store",
-        # so a stuck build alone exits 0.
+        # a snapshot-publish build that did not end while `_owner_lock` could
+        # not be got, whoever held it, #5100 slice 3), but finalization would still close them (and the last
+        # close checkpoints an orphan WAL over newer data, or closes under a
+        # read still running on the connection). When the lock was
+        # got, the connections were closed (#5514); the build's thread is still
+        # writing files and must not run beside a next owner, so this exit is
+        # the same. Socket and pidfile were already removed by _cleanup(). The
+        # exit status tells the supervisor which case this is: EXIT_DISPLACED
+        # means "restart against the new store", so a stuck build alone exits 0.
         if owner._displaced:
             _stderr_line(
                 f"[engramd] exiting WITHOUT closing the store connections: the "
@@ -9617,6 +9779,12 @@ def _main(argv: list[str] | None = None) -> int:
                 f"owner against the current store"
             )
             code = EXIT_DISPLACED
+        elif getattr(owner, "_publish_stuck_conns_closed", False):
+            _stderr_line(
+                "[engramd] exiting without finalization: a snapshot publish build was still running "
+                "at shutdown; the store connections were closed (exit 0)"
+            )
+            code = 0
         else:
             _stderr_line(
                 "[engramd] exiting WITHOUT closing the store connections: a snapshot publish "

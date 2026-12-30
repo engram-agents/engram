@@ -1489,11 +1489,13 @@ def test_v11_the_build_releases_the_lock_it_acquired_even_if_the_attribute_is_sw
     owner._owner_conn = conn = track(sqlite3.connect(db, check_same_thread=False))
     original = owner._owner_lock
 
-    def swapping(plan, conn_, **kw):
-        owner._owner_lock = Tripwire()
-        return []
+    real = views.read_publish
 
-    monkeypatch.setattr(views, "publish_plan", swapping)
+    def swapping(prep, conn_, restore_authorizer=None):
+        owner._owner_lock = Tripwire()  # while the lock is held: the store read
+        return real(prep, conn_, restore_authorizer)
+
+    monkeypatch.setattr(views, "read_publish", swapping)
     assert owner._publish_configure() is True
     outcome = owner._publish_build(owner._publish_cfg)
     assert outcome[0] == "published"

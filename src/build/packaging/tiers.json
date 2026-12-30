@@ -12,36 +12,42 @@
     "dynamic_dispatch_exclusions": [
       {
         "file": "engram_state.py",
-        "line": 752,
+        "function": "StateStore._fresh",
+        "call": "self.rebuilders[rebuild](self, mind)",
         "reason": "StateStore._fresh calls the function an entry's rebuild field names, from the in-module REBUILDERS table (or one a test passes in); this file contains zero emit()/emit_if_initialized() calls and is not on any site's backward-walk path.",
         "zero_emit_file": true
       },
       {
         "file": "engramd_ledger.py",
-        "line": 163,
+        "function": "encode_reply",
+        "call": "MINIMAL_FORMS[method](response)",
         "reason": "encode_reply picks a recording op's minimal reply form from the in-module MINIMAL_FORMS table (pure functions over a reply dict); this file contains zero emit()/emit_if_initialized() calls and is not on any site's backward-walk path.",
         "zero_emit_file": true
       },
       {
         "file": "engram_client.py",
-        "line": 492,
+        "function": "EngramClient.call",
+        "call": "self._tools[tool_name](**args)",
         "reason": "Test/SDK harness (ClientHarness.call) invokes already-terminal @mcp.tool dispatch targets by name via a dict built from getattr(server, name); walk correctness is unaffected because dispatch targets are the walk's own stopping point, not an intermediate hop toward one."
       },
       {
         "file": "tools/release_gates.py",
-        "line": 854,
+        "function": "run_scorecard",
+        "call": "gate_runners[gate_filter]()",
         "reason": "Release-scorecard gate-runner dispatch table (local lambdas closing over run_G2/etc.); this file contains zero emit()/emit_if_initialized() calls and is not on any site's backward-walk path.",
         "zero_emit_file": true
       },
       {
         "file": "tools/release_gates.py",
-        "line": 856,
-        "reason": "Same dispatch table as :854 (list-comprehension form); same exclusion rationale.",
+        "function": "run_scorecard",
+        "call": "gate_runners[gid]()",
+        "reason": "Same dispatch table as the entry above (list-comprehension form); same exclusion rationale.",
         "zero_emit_file": true
       },
       {
         "file": "tools/codex-umwelt-wake.py",
-        "line": 726,
+        "function": "drain_buffered_collab_completion_notifications",
+        "call": "drain()",
         "reason": "Codex RPC notification-drain dispatch (getattr(rpc, 'drain_buffered_notifications', None)); this file contains zero emit()/emit_if_initialized() calls and is not on any site's backward-walk path.",
         "zero_emit_file": true
       }
@@ -280,7 +286,7 @@
       "path": "engram_log_emitter.py",
       "tier": "essential",
       "telemetry": [],
-      "note": "telemetry: [] is correct, not merely default: this file's own emit_if_initialized() call at :281 (line drifted from :260 by WS3's additive `site` param on emit()/_emit_inner() -- see telemetry_manifest_gate.py's TRANSPORT_EXCLUSION_LINENO) IS the transport (`return emitter.emit(...)`), excluded from the section-4a declarable population as a consumer of itself, per docs/internal/2574-telemetry-design.md section 1 DECLARED."
+      "note": "telemetry: [] is correct, not merely default: this file's own emit_if_initialized() call (named by file, function and call text in telemetry_manifest_gate.py's TRANSPORT_EXCLUSION_* constants, not by a line) IS the transport (`return emitter.emit(...)`), excluded from the section-4a declarable population as a consumer of itself, per docs/internal/2574-telemetry-design.md section 1 DECLARED."
     },
     {
       "path": "engram_restamp.py",

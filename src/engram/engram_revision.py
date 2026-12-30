@@ -1195,19 +1195,13 @@ _UNBLOCK_TAINTED_LINE = (
 )
 
 
-def _cascade_unblock_on_derive_refusal(conn, block: dict, supporting_ids: list) -> dict:
-    """#4421 C4/C6: a derive refused `blocked_tainted` or `blocked_stale` starts an unblock run (any other refusal starts
-    none). TARGETS come from the markers on EVERY cited premise, never from the refusal's own list (a tainted refusal
-    names only the tainted premises; a mixed derive would otherwise miss the stale ones): a cited premise is a target iff
-    it carries >=1 PENDING marker AND is not itself retracted AND is not itself superseded (those keep their routes: drop
-    it / cite the successor). No real target -> the refusal is returned unchanged. With a run already active the refusal
-    neither replaces it nor starts a second one: it names both sets and gives the exact call for each choice.
-
-    Adds lines to the front of `guidance` (run line first, the tainted line second) and, only when a run was started, a
-    structured `unblock_run: {targets, started_by}`."""
-    status = block.get("status")
-    if status not in ("blocked_tainted", "blocked_stale"):
-        return block
+def _derive_refusal_targets(conn, block: dict, supporting_ids: list) -> list:
+    """The unblock targets of a refused derive, sorted; [] for a refusal that starts no run. A cited premise is a
+    target iff it carries >=1 PENDING marker AND is not itself retracted AND is not itself superseded (those keep their
+    routes: drop it / cite the successor). Read from the markers on EVERY cited premise, never from the refusal's own
+    list (a tainted refusal names only the tainted premises; a mixed derive would otherwise miss the stale ones)."""
+    if block.get("status") not in ("blocked_tainted", "blocked_stale"):
+        return []
     targets = []
     for sid in dict.fromkeys(supporting_ids):
         row = conn.execute(
@@ -1218,7 +1212,26 @@ def _cascade_unblock_on_derive_refusal(conn, block: dict, supporting_ids: list) 
             continue
         if core._pending_markers_for_node(conn, sid):
             targets.append(sid)
-    targets = sorted(targets)
+    return sorted(targets)
+
+
+def _cascade_unblock_on_derive_refusal(conn, block: dict, supporting_ids: list) -> dict:
+    """#4421 C4/C6: a derive refused `blocked_tainted` or `blocked_stale` starts an unblock run (any other refusal starts
+    none). The targets are `_derive_refusal_targets`, the lines `_derive_refusal_guidance`."""
+    return _derive_refusal_guidance(
+        block, _derive_refusal_targets(conn, block, supporting_ids),
+        lambda run: _cascade_run_summary(conn, run, _cascade_pending_ids(conn))["remaining_pending"])
+
+
+def _derive_refusal_guidance(block: dict, targets: list, remaining_pending) -> dict:
+    """The unblock step of a refused derive, from its `targets` (none: the refusal is returned unchanged).
+    `remaining_pending(run)` gives the pending count of an already active run, or None when it cannot be had. With a run
+    already active the refusal neither replaces it nor starts a second one: it names both sets and gives the exact call
+    for each choice. Opens no store: the engramd owner's clients call it too.
+
+    Adds lines to the front of `guidance` (run line first, the tainted line second) and, only when a run was started, a
+    structured `unblock_run: {targets, started_by}`."""
+    status = block.get("status")
     if not targets:
         return block
 
@@ -1240,18 +1253,19 @@ def _cascade_unblock_on_derive_refusal(conn, block: dict, supporting_ids: list) 
             lines.append(f"unblock run not started: {view['unavailable']}; use engram_cascade_frontier(node_id=...)")
         elif view["run"] is not None:
             active = list(view["run"]["targets"])
-            pending = _cascade_run_summary(conn, view["run"], _cascade_pending_ids(conn))["remaining_pending"]
+            count = remaining_pending(view["run"])
+            pending = "pending count unavailable" if count is None else f"{count} pending"
             compact = lambda ids: json.dumps(ids, separators=(",", ":"))  # noqa: E731
             if set(targets) <= set(active):
                 # Nothing to choose: the agent retried before finishing the run. Say so, with no menu and no start call.
                 lines.append(
                     f"Blocked by marked premises {', '.join(targets)}; they are already in the active unblock run for "
-                    f"{', '.join(active)} ({pending} pending). Finish it: call engram_cascade_frontier() and resolve "
+                    f"{', '.join(active)} ({pending}). Finish it: call engram_cascade_frontier() and resolve "
                     "the node it gives, then retry your derivation.")
             else:
                 lines.append(
                     f"Blocked by marked premises {', '.join(targets)}. An unblock run is already active for "
-                    f"{', '.join(active)} ({pending} pending). Choose one:\n"
+                    f"{', '.join(active)} ({pending}). Choose one:\n"
                     "(a) finish that run first: call engram_cascade_frontier() and resolve the node it gives;\n"
                     f"(b) switch to the new premises: call engram_cascade_start_unblock(node_ids={compact(targets)});\n"
                     f"(c) do both together: call engram_cascade_start_unblock(node_ids={compact(sorted(set(active) | set(targets)))}).")

@@ -354,7 +354,8 @@ def test_d_a_failing_store_step_keeps_the_summary_the_old_vector_and_sets_the_ma
     conn = srv._get_db()
     try:
         conn.set_authorizer(lambda action, arg1, _a2, _db, _src: (
-            sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_INSERT and arg1 == "vec_nodes" else sqlite3.SQLITE_OK))
+            sqlite3.SQLITE_DENY if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE) and arg1 == "vec_nodes"
+            else sqlite3.SQLITE_OK))
         lent = lent_inside_transaction(conn)
         item, _warning = mod.write_summary_entry(lent, node_id, "summary that stays", GOOD_KEYWORDS)
         assert lent.refused_writes == []

@@ -1128,8 +1128,7 @@ TEXT_INDEX_WRITES = (
     # a segment merge: the sixteenth small segment of a level makes FTS5 rewrite them as one
     | {("delete", t, None, None) for t in ("nodes_fts_data", "nodes_fts_idx")})
 VECTOR_WRITES = (
-    {("delete", "vec_nodes", None, None)}
-    | {("insert", t, None, None) for t in ("vec_nodes", "vec_nodes_rowids")}
+    {("insert", t, None, None) for t in ("vec_nodes", "vec_nodes_rowids")}
     # a new chunk: the first vector of a store, and every 1024th after it
     | {("insert", t, None, None) for t in ("vec_nodes_chunks", "vec_nodes_vector_chunks00")}
     | {("update", "vec_nodes_rowids", c, None) for c in ("chunk_id", "chunk_offset")})
@@ -1262,8 +1261,7 @@ def _plant(env, monkeypatch, statement) -> tuple:
 @requires_linux_owner
 @pytest.mark.parametrize("statement", ["DELETE FROM vec_nodes", "DELETE FROM vec_nodes WHERE node_id = 'cell-kept'"])
 def test_pin10_a_planted_body_cannot_delete_a_stored_vector(env, monkeypatch, statement):
-    """The op's own `DELETE FROM vec_nodes` matches nothing. One that matches a row writes the shadow tables,
-    which is not admitted."""
+    """A delete on `vec_nodes` is not admitted, whether it matches a row or not."""
     env.arm()
     if not env.core._VEC_BACKEND_AVAILABLE:
         pytest.skip("no vector extension on this seat")
@@ -1275,9 +1273,28 @@ def test_pin10_a_planted_body_cannot_delete_a_stored_vector(env, monkeypatch, st
 
 
 @requires_linux_owner
+def test_pin10_a_planted_body_cannot_update_another_nodes_vector(env, monkeypatch):
+    """An UPDATE of a stored vector, planted in a create's body, is refused at the statement: the create never
+    prepares one, so none is admitted. The vector is unchanged."""
+    import struct
+
+    env.arm()
+    if not env.core._VEC_BACKEND_AVAILABLE:
+        pytest.skip("no vector extension on this seat")
+    _seed_vectors(env, 0, ids=["cell-kept"])
+    indexes, kept = index_rows(env), vec_rows(env, "cell-kept")
+    other = struct.pack(f"{DIMENSION}f", *fake_vector("other"))
+    raised, answer = _plant(env, monkeypatch, "UPDATE vec_nodes SET embedding = x'%s' WHERE node_id = 'cell-kept'" % other.hex())
+    assert raised and "not authorized" in raised[0] and answer["status"] != "ok", (raised, answer)
+    assert kept and kept != [other] and vec_rows(env, "cell-kept") == kept and index_rows(env) == indexes
+
+
+@requires_linux_owner
 def test_pin10_a_mirror_row_already_under_the_new_id_refuses_the_create(env):
-    """A known limit of the exact list, pinned: replacing that row would need deletes on the vector shadow
-    tables. A new node has no mirror row unless the store was edited from outside."""
+    """A known limit of the exact list, pinned: replacing that row would need an UPDATE of `vec_nodes`, which a create
+    never prepares and does not admit (it would let a create overwrite any node's vector). A new node has no mirror
+    row unless the store was edited from outside. The mirror step looks first, so it meets the stray row and
+    prepares the UPDATE; the create is refused and the stray row is untouched."""
     env.arm()
     if not env.core._VEC_BACKEND_AVAILABLE:
         pytest.skip("no vector extension on this seat")
@@ -1289,8 +1306,38 @@ def test_pin10_a_mirror_row_already_under_the_new_id_refuses_the_create(env):
     with env.owner() as o:
         answer = send(env, o, full(env.ids), "cell-stale")
     assert answer["status"] == "rejected" and answer["reason"] == "write_denied", answer
+    # the denied tuple is the UPDATE of `vec_nodes.embedding`, at the authorizer
+    assert f"(action code {sqlite3.SQLITE_UPDATE}, 'vec_nodes', 'embedding')" in answer["detail"], answer
     _nothing_written(env, before)
     assert index_rows(env) == indexes
+
+
+@requires_linux_owner
+def test_pin10_a_create_holds_the_write_lock_when_the_mirror_step_looks(env, monkeypatch):
+    """The mirror step looks at `vec_nodes` and then writes; nothing may come between. The create has written `nodes`
+    by then, so a second connection cannot begin a write when the step runs."""
+    env.arm()
+    if not env.core._VEC_BACKEND_AVAILABLE:
+        pytest.skip("no vector extension on this seat")
+    seen = []
+    real = env.core._put_vec_row
+
+    def watch(conn, node_id, serialized):
+        other = sqlite3.connect(str(env.home / "knowledge.db"), timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            seen.append("free")
+            other.rollback()
+        except sqlite3.OperationalError as exc:
+            seen.append(str(exc))
+        finally:
+            other.close()
+        return real(conn, node_id, serialized)
+
+    monkeypatch.setattr(env.core, "_put_vec_row", watch)
+    with env.owner() as o:
+        assert reply_of(send(env, o, full(env.ids), "cell-lock"))["status"] == "created"
+    assert seen and set(seen) == {"database is locked"}, seen
 
 
 @requires_linux_owner

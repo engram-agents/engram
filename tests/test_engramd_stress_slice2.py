@@ -1534,3 +1534,185 @@ def test_the_report_of_a_real_run_has_the_renamed_key_and_the_commit_slow_gap(fu
     assert any("commit_slow" in item for item in rep["not_covered"])
     assert "commit_slow" in _cell(full_run, "S6-over/use_reward")["s6"]["not_covered"]
     assert "commit_slow" in full_run["script"].format_stress_report(rep)
+
+
+# --------------------------------------------------------------------------------------------------
+# #5511: the first round of S6 is judged on its own markers, and a BLIND or NOT A PASS cell says why
+# --------------------------------------------------------------------------------------------------
+
+# The `detail` of the owner's two determinate `busy` refusals, taken by reading src/engram/engramd_owner.py:
+# `_use_reward_busy` appends "; nothing was committed" to the text its caller passes. The owner-lock text is what the
+# write path passes when `_owner_lock` was not free; the SQLite text is what `_write_sqlite_error` passes for a
+# locked store.
+OWNER_LOCK_DETAIL = "the owner's write lock was not free within the lock-wait budget; nothing was committed"
+SQLITE_LOCK_DETAIL = "the store stayed locked by another writer for the whole lock-wait budget; nothing was committed"
+
+
+def _hold_store_lock(script, only_cell):
+    """An outside writer for ONE cell: it takes the store's SQLite write lock (BEGIN IMMEDIATE) once the cell's own
+    clients are READY (after S6's baseline, whose client is number 99, and before GO) and keeps it until the first
+    RETRY is sent, that is until the first round has ended and the harness has read it. -> what it did."""
+    state = {"cell": None, "db": None, "conn": None, "held": 0, "released_on_retry": 0}
+    real_fresh, real_wait, real_send = script.fresh_run, script._wait_all, script._StressClient.send
+    real_prelude, real_cell = script._cell_prelude, script.run_cell
+
+    def release():
+        conn, state["conn"] = state["conn"], None
+        if conn is not None:
+            conn.execute("ROLLBACK")
+            conn.close()
+
+    def fresh_run(sc, *a, **k):
+        state["db"] = sc.home / "knowledge.db"
+        return real_fresh(sc, *a, **k)
+
+    def prelude(sc, scenario, method, *a, **k):          # S3..S6 name their cell here
+        state["cell"] = f"{scenario}/{method}"
+        return real_prelude(sc, scenario, method, *a, **k)
+
+    def run_cell(sc, tree, python, eb, rf, rf_path, scenario, method, plan, **kw):     # S1 and S2 name theirs here
+        state["cell"] = f"{kw.get('label') or scenario}/{method}"
+        try:
+            return real_cell(sc, tree, python, eb, rf, rf_path, scenario, method, plan, **kw)
+        finally:
+            release()
+
+    def wait_all(clients, tag, timeout):
+        ok = real_wait(clients, tag, timeout)
+        if ok and tag == "READY" and state["cell"] == only_cell and all(cl.idx != 99 for cl in clients):
+            conn = sqlite3.connect(str(state["db"]), isolation_level=None, timeout=10)
+            conn.execute("BEGIN IMMEDIATE")
+            state["conn"] = conn
+            state["held"] += 1
+        return ok
+
+    def send(client, text):
+        if text == "RETRY" and state["conn"] is not None:
+            release()
+            state["released_on_retry"] += 1
+        real_send(client, text)
+
+    script.fresh_run, script._wait_all, script._cell_prelude, script.run_cell = fresh_run, wait_all, prelude, run_cell
+    script._StressClient.send = send
+    return state
+
+
+def test_s6_over_with_the_first_round_refused_by_an_outside_writer_names_the_first_round(seat_home, tmp_path,
+                                                                                         capsys):
+    """#5511 A. Every first-round call of S6-over is refused because another writer holds the store's write lock; the
+    retries then advance the cursor and write the window marker. The cell is BLIND (as before), and it says that the
+    injected function had not run by the end of the first round and why each call was not acked. On
+    advance_moment_cursor: its injected function runs only on an applied advance. Red under markers read after the
+    retries and under a reason that leaves the refusals out."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_5511a")
+    lock = _hold_store_lock(script, "S6-over/advance_moment_cursor")
+    rc, rep, _, _ = _real_run(script, seat_home, tmp_path, tag="a5511", extra=[
+        "--stress-scenarios", "S6", "--stress-ops", "advance_moment_cursor"])
+    assert lock["held"] == 1 and lock["released_on_retry"] == 1, lock
+    c = _one(rep, "S6-over/advance_moment_cursor")
+    text = _reasons(c)
+    assert c["verdict"] == "BLIND" and rc == script.EXIT_STRESS_BLIND, (c["verdict"], c["reasons"])
+    assert "the injected function had not run by the end of the first round" in text, text
+    for needle in ("attempt 1:", "rejected", "busy", SQLITE_LOCK_DETAIL):
+        assert needle in text, (needle, text)
+    s6 = c["s6"]
+    assert s6["first_round_markers"] == 0 and s6["all_markers"] >= 1 and c["marker"]["seen"] is False, s6
+    refused = s6["first_attempt_not_acked"]
+    assert len(refused) == 4 and {r["class"] for r in refused} == {"rejected"}, refused
+    assert all(r["reason"] == "busy" and r["detail"] and r["duration_s"] > 0 and r["call_id"] for r in refused)
+    assert any(SQLITE_LOCK_DETAIL in r["detail"] for r in refused), refused
+    assert SQLITE_LOCK_DETAIL in capsys.readouterr().out, "the printed summary carries the refusal"
+    pub = s6["owner_publish"]
+    assert set(pub) >= {"own_db_left_by_earlier_owner", "own_db_at_go", "own_db_at_phase1_done",
+                        "own_db_written_by_this_owner_at_go", "own_db_mtime_minus_go_s", "warnings"}, pub
+    # the under level measures the baseline on the same home, so ITS injected owner finds the baseline owner's file
+    under = _one(rep, "S6-under/advance_moment_cursor")["s6"]["owner_publish"]
+    assert under["own_db_left_by_earlier_owner"] is True and pub["own_db_left_by_earlier_owner"] is False
+
+
+def test_a_marker_that_only_a_retry_wrote_does_not_show_the_delay_applied(script):
+    """#5511 B. No marker at the end of the first round and one later: not applied, and the reason says the marker
+    came after the first round. No marker at all keeps the old reason. Red under a check that reads the later
+    markers."""
+    kw = dict(latencies=[0.01, 2.0], baseline_s=0.01, delay_s=2.5, margin_frac=0.5, deadline_s=2.0)
+    ok, why = script.delay_applied(markers=[], all_markers=[{"n": 1}, {"n": 2}], **kw)
+    assert not ok and "had not run by the end of the first round" in why and "2 marker(s)" in why, why
+    ok, why = script.delay_applied(markers=[], all_markers=[], **kw)
+    assert not ok and "never ran in the owner" in why, why
+    assert script.delay_applied(markers=[{"n": 1}], all_markers=[{"n": 1}], **kw) == (True, "")
+
+
+@pytest.mark.parametrize("verdict", ["BLIND", "NOT A PASS"])
+def test_the_reason_and_the_summary_carry_both_busy_refusals(script, verdict):
+    """#5511 D. The two locks behind `busy` are told apart by the refusal's detail only, so both texts must reach the
+    reason and the printed summary; so must a call that left no ack line. Red under a reason that keeps the class and
+    drops the detail, and under a list that leaves out a call once a later retry is acked."""
+    ec = _load(SRC_TREE / "engramd_client.py", "engramd_client_5511")
+    rows = []
+    for i, (attempt, detail) in enumerate([(1, OWNER_LOCK_DETAIL), (2, SQLITE_LOCK_DETAIL)]):
+        cls, fields = script.classify_reply("use_reward", ec.Rejected("busy", detail, "retry"))
+        assert cls == "rejected" and fields["detail"] == detail
+        rows.append({"call_id": f"c{i}", "attempt": attempt, "class": cls, "fields": fields, "t_send": 1.0,
+                     "t_reply": 2.0})
+    rows.append({"call_id": "c2", "attempt": 1, "class": "ok", "fields": {}, "t_send": 1.0, "t_reply": 2.0})
+    # c0's retry was acked: its refused first attempt is still listed
+    rows.append({"call_id": "c0", "attempt": 2, "class": "ok", "fields": {}, "t_send": 3.0, "t_reply": 4.0})
+    items = script.not_acked_attempts(rows, ["c0", "c1", "c2", "c3"])
+    assert [(x["call_id"], x["class"]) for x in items] == [("c0", "rejected"), ("c1", "rejected"), ("c3", "lost")]
+    why = script.explain_not_acked(verdict, "the base reason", items)
+    assert why.startswith("the base reason")
+    needles = (f"attempt 1: 1 x rejected (busy: {OWNER_LOCK_DETAIL})",
+               f"attempt 2: 1 x rejected (busy: {SQLITE_LOCK_DETAIL})", "1 x lost")
+    for needle in needles:
+        assert needle in why, (needle, why)
+    cell = {"id": "S6-over/use_reward", "verdict": verdict, "control": False, "reasons": [why], "lost": 1,
+            "liveness": {"acked_fraction": 0.25, "floor": 0.75}, "o6": {"equal": 0, "comparisons": 0},
+            "recovery_findings": []}
+    rep = {"seat": "s", "builds": {"harness": "1", "client": "1", "owner": "1"}, "deployed_tag": "t", "tree": "x",
+           "run_file": {"store_source": "src", "n": 4, "seed": 1, "mix": {}, "floors": {}}, "run_file_path": "r",
+           "cells": [cell], "campaign": {"verdict": verdict, "control_fired": False, "exit": 7}}
+    printed = script.format_stress_report(rep)
+    for needle in needles:
+        assert needle in printed, (needle, printed)
+
+
+@pytest.mark.parametrize("verdict", ["PASS", "red"])
+def test_a_pass_or_red_reason_is_left_as_it_was(script, verdict):
+    """#5511. Only BLIND and NOT A PASS gain the refusals. Red under a helper that appends them to every cell."""
+    items = [{"call_id": "c0", "attempt": 1, "class": "timeout", "reason": "timeout", "detail": None,
+              "duration_s": 2.0}]
+    assert script.explain_not_acked(verdict, "w", items) == "w"
+    assert script.explain_not_acked("BLIND", "w", []) == "w"
+
+
+def test_s2_m1_with_every_call_refused_busy_is_blind_and_names_busy(seat_home, tmp_path, capsys):
+    """#5511 E. An outside writer holds the store's write lock for the whole S2-m1 control, so no call of it is ever
+    acked. The cell is BLIND (as before) and names the refusal in its reason and in the printed summary. Red under a
+    slice-1 cell that says only that the window never opened."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_5511e")
+    lock = _hold_store_lock(script, "S2-m1/use_reward")
+    rc, rep, _, _ = _run_cells(script, seat_home, tmp_path, "e5511", "S2")
+    assert lock["held"] == 1, lock
+    c = _one(rep, "S2-m1/use_reward")
+    text = _reasons(c)
+    assert c["verdict"] == "BLIND" and rc == script.EXIT_STRESS_BLIND, (c["verdict"], c["reasons"])
+    assert c["liveness"]["acked_fraction"] == 0.0, c["liveness"]
+    for needle in ("attempt 1:", "rejected (busy: ", "nothing was committed"):
+        assert needle in text, (needle, text)
+    assert "rejected (busy: " in capsys.readouterr().out
+
+
+def test_the_publish_record_tells_a_file_left_by_the_baseline_from_one_this_owner_wrote(script):
+    """#5511. own.db present is not enough: the baseline owner of the same cell leaves one. Red under a record that
+    reads presence as "this owner's publish is over"."""
+    old, new = (7, 1_000_000_000), (8, 3_000_000_000)
+    left = script.publish_record(old, old, new, 2_000_000_000, ["snapshot publish: outcome busy"])
+    assert left["own_db_at_go"] and not left["own_db_written_by_this_owner_at_go"]
+    assert left["own_db_written_by_this_owner_at_phase1_done"] and left["own_db_mtime_minus_go_s"] == 1.0
+    assert left["warnings"] == ["snapshot publish: outcome busy"]
+    fresh = script.publish_record(None, new, new, 4_000_000_000, [])
+    assert fresh["own_db_written_by_this_owner_at_go"] and not fresh["own_db_left_by_earlier_owner"]
+    replaced = script.publish_record(old, new, new, 4_000_000_000, [])      # the under level: a file was there before
+    assert replaced["own_db_left_by_earlier_owner"] and replaced["own_db_written_by_this_owner_at_go"]
+    none = script.publish_record(None, None, None, 1, [])
+    assert not none["own_db_at_go"] and none["own_db_mtime_minus_go_s"] is None

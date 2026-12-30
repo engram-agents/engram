@@ -78,9 +78,10 @@ with an `-alpha` suffix during the alpha phase.
 - `engramd.creates_via_owner` in `config.json` (default off): with it on, `engram_ask` creates its question,
   `engram_goal_tension` its tension, `engram_add_conjecture` its conjecture, `engram_contradict` its contradiction,
   `engram_add_axiom` its axiom, `engram_add_definition` its definition, `engram_add_goal` its goal,
-  `engram_add_trust_signal` its trust signal and `engram_add_person` its person inside the engramd owner, each in one
-  transaction, recorded in the owner's write ledger (the first nine tools of unit S-4.3 of #2652; the other
-  node-creating tools are not moved yet). The server computes the vector before the call and the owner
+  `engram_derive` its derivation, `engram_add_trust_signal` its trust signal and `engram_add_person` its person
+  inside the engramd owner, each in one transaction, recorded in the owner's write ledger (ten tools of unit S-4.3
+  of #2652; the other node-creating tools are not moved yet). A refused `engram_derive` starts its unblock run from
+  the server, as before. The server computes the vector before the call and the owner
   refuses one that is not of the node's text or not of the store's current embedding model; both refuse a vector
   with no cosine distance (all zero, or a norm beyond float32); only an embedding model
   with 384-value vectors works with the flag on, and the owner needs Python 3.12 or newer for it. If the write committed but the reply could not give the new id, it
@@ -121,6 +122,12 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Changed
 
+- The engramd owner now holds its write lock only while a snapshot publish reads the store, not while it reads the
+  event log or writes and syncs the view files, so a write is no longer refused as `busy` for the length of those
+  steps. A stop or a displaced store found between two files leaves the later ones unwritten. A second publish while
+  one is running is `busy` at once. The build's 120 s deadline now counts the lock wait. After a stop whose publish
+  thread does not end, the store connections are closed if the lock can be got in time; they are left open (parked)
+  if it cannot, or if the store is displaced. The publish log line adds `lock_held_ms` (#5514, part of #5100).
 - The automatic hints, `engram_surface` and the nightly review search every current note (part of #5501). Before,
   a graph with more searchable notes than `memory.tier2_max_nodes` (default 10,000) left its least important ones
   out of the hints and out of `engram_reflect`'s scans for weakly grounded notes, single-source derivations and
@@ -231,6 +238,13 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- A replaced vector in the vector index now stays where it is, so `publish_prepared_embeddings` no longer refuses a
+  whole batch when a replacement would open or drop a sqlite-vec chunk (part of #5530). The step looks for the row
+  first: a node with no row gets an insert, a node with a row gets an `UPDATE` of its vector. A row that is not found
+  again, or an update that does not report exactly one row, is an error, never a second row. The direct path, the
+  fill op and the regenerate script use the same step. The prepared-publish list now admits that `UPDATE` and the two
+  chunk inserts and no deletes on the vector tables. The create ops admit no `UPDATE` there: a stray index row under a
+  new id still refuses the create, and the list loses its delete on `vec_nodes`.
 - `engram_supersede`, and `engram_retract` with a `replacement_id`, no longer refuse a correct replacement when the
   machine's clock was set back between the creation of the two nodes. For two nodes with the same id prefix, the number
   in the id now decides which one is older, not the time stamp. After such a step, or with equal stamps, the node with
