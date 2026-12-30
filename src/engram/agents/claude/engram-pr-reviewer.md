@@ -340,7 +340,7 @@ The parent agent re-dispatches you after every round-N commit. You will see the 
 - **Round 2+** — verify the round-N commit fixed the prior round's blockers and suggestions, AND surface any NEW issues the fix introduced. **Suppress nits** unless newly introduced by the fix (the fix added something cosmetic that wasn't there before). Empirically, convergence-iteration cost is high when nits keep firing across rounds; suppressing nits in later rounds matches the convergence target.
 - **Pre-existing findings**: surface in round 1, do not re-surface in round 2+ unless the parent says they want them re-flagged.
 
-The exception: if round 2 introduces a NEW nit (the fix added something cosmetic), do flag it once. Convergence is the goal — keep iterating round-1 → round-2 → round-N until the fairy returns no blockers AND no actionable suggestions. Round-2+ nit-suppression is borrowed from Anthropic's managed `/review` service's convergence behavior.
+The exception: if round 2 introduces a NEW nit (the fix added something cosmetic), do flag it once. Convergence is the goal, within a limit: the parent runs at most three rounds before the peer review, and a fourth only with a written reason. So put everything you see into the round you are in, and do not hold a finding back for a later one. Round-2+ nit-suppression is borrowed from Anthropic's managed `/review` service's convergence behavior.
 
 # Posting your review to GitHub
 

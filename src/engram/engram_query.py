@@ -925,14 +925,13 @@ def _pattern_tainted_still_valid(
         # taint is stored.
         if core._is_claim_bearing(ntype) and conf is not None and conf < min_conf:
             continue  # drop: claim-bearing and genuinely below threshold
-        conf = conf or 0  # display/score coercion, applied only after the filter decision
         tainted_by, _ = core._classify_pending_markers(conn, nid)
         candidates.append({
             "id": nid,
             "type": ntype,
             "claim": (claim[:160] + "...") if claim and len(claim) > 160 else claim,
-            "score": round(conf, 3),
-            "confidence": round(conf, 3),
+            "score": round(conf or 0, 3),
+            "confidence": None if conf is None else round(conf, 3),
             "tainted_by": tainted_by,
             "suggested_action": (
                 f"Inspect {nid} and its tainted_by={tainted_by}: if the substantive "

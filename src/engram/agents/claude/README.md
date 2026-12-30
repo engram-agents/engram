@@ -18,9 +18,9 @@ real file per agent.
   parallel six-category consolidation scans. The sleep skill has a
   graceful fallback if the agent definition is missing, but the fairy
   scan is the high-leverage path.
-- `engram-pr-reviewer.md` — referenced by `template.CLAUDE.md`'s PR
-  Workflow Standards section; dispatched after `gh pr create` and
-  re-dispatched after every round-N commit until convergence.
+- `engram-pr-reviewer.md` — dispatched after `gh pr create`, for at most
+  three rounds before the peer review (`engram-fairy-orchestration` skill,
+  section 5).
 
 ## What doesn't (intentional)
 

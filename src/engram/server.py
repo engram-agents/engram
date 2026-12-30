@@ -6905,7 +6905,9 @@ def engram_add_lesson(payload_json: str) -> str:
                     substring of its arguments.
                   - tool_name == "Agent" (a sub-agent dispatch):
                     "Agent {subagent_type} {description} {prompt}", with only
-                    the first 500 characters of the prompt.
+                    the first 500 characters of the prompt. Prefer a pattern
+                    on the agent type or the description. An Agent call is
+                    never denied, whatever the prevention_type.
                   - any other tool_name: "" — NEVER matched. Other
                     tool calls (Read, Edit, Write, Glob, etc.) are invisible to
                     this field; those situations rely on the separate
@@ -7148,8 +7150,8 @@ def engram_update_lesson(payload_json: str) -> str:
 
     match_scope must be one of "command", "full" (#3920, part of #3911): the
     view of the tool call the PreToolUse tripwire hook matches this lesson's
-    situation_pattern against. "command" hides heredoc bodies and MCP prose-field values, so a
-    pattern written for a command stops firing on prose that only mentions
+    situation_pattern against. "command" hides heredoc bodies, MCP prose-field values and the
+    whole prompt of an Agent call, so a pattern written for a command stops firing on prose that only mentions
     it; "full" (also what a lesson with no match_scope gets) is the raw call, and is
     right for lessons that depend on body text (a node-id leak check on a posted
     message, a heredoc-composition check). Move a lesson to "command" only after

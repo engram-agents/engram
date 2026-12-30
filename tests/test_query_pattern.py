@@ -487,6 +487,10 @@ def test_tainted_still_valid_min_confidence_is_cb_only():
     assert low_conf_obs_id not in ids, (
         "genuinely low, non-null CB confidence must still be filtered"
     )
+    # The answer shows a missing confidence as null, not as 0; only the score counts it as 0 (#5413).
+    shown = {r["id"]: r for r in json.loads(qry._query_pattern_impl(pattern_name="tainted_still_valid"))["results"]}
+    assert shown[null_conf_obs_id]["confidence"] is None and shown[cst_id]["confidence"] is None
+    assert {c["id"]: c["score"] for c in candidates}[null_conf_obs_id] == 0
 
 
 # ── cornerstone_candidate ─────────────────────────────────────────────────
@@ -1779,23 +1783,25 @@ if __name__ == "__main__":
 @pytest.mark.parametrize("pattern_name", sorted(engram_query.PATTERN_QUERY_REGISTRY))
 def test_a_result_shows_the_confidence_of_its_node(pattern_name, monkeypatch):
     """A candidate that does not carry `confidence` gets the stored one; one that carries it keeps its own; a node
-    without one stays null. The candidate is replaced, so each pattern goes through the same rendering."""
+    without one stays null. 0.0 is a value on both sides, and the position in the list plays no part. The candidates
+    are replaced, so each pattern goes through the same rendering."""
     _fresh_mods()
     qry, obs, *_ = _mods()
     core = sys.modules["engram_core"]
-    known, without, own = (_add_observation(obs, f"Confidence fixture {n} for {pattern_name}") for n in "abc")
+    stored = [0.61, 0.0, None, 0.62, 0.63, 0.64, 0.65]
+    ids = [_add_observation(obs, f"Confidence fixture {n} for {pattern_name}") for n in range(len(stored) + 2)]
     conn = core._get_db()
     try:
-        conn.execute("UPDATE nodes SET confidence=0.61 WHERE id IN (?, ?)", (known, own))
-        conn.execute("UPDATE nodes SET confidence=NULL WHERE id=?", (without,))
+        conn.executemany("UPDATE nodes SET confidence=? WHERE id=?", zip(stored + [0.5, 0.5], ids))
         conn.commit()
     finally:
         conn.close()
-    found = [{"id": known, "claim": "x"}, {"id": without, "claim": "x"}, {"id": own, "claim": "x", "confidence": 0.2}]
+    found = [{"id": i, "claim": "x"} for i in ids[:-2]]
+    found += [{"id": ids[-2], "claim": "x", "confidence": 0.2}, {"id": ids[-1], "claim": "x", "confidence": 0.0}]
     monkeypatch.setitem(qry.PATTERN_QUERY_REGISTRY, pattern_name, lambda conn, params: found)
     for summary_top_k in (0, 3):  # both tiers
         out = json.loads(qry._query_pattern_impl(pattern_name=pattern_name, summary_top_k=summary_top_k))
-        assert [(r["id"], r["confidence"]) for r in out["results"]] == [(known, 0.61), (without, None), (own, 0.2)]
+        assert [(r["id"], r["confidence"]) for r in out["results"]] == list(zip(ids, stored + [0.2, 0.0]))
     assert "confidence" not in found[0]  # the pattern's own rows, which the telemetry logs, stay as they were
 
 
