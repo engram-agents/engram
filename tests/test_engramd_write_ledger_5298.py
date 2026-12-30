@@ -43,6 +43,8 @@ from test_4651_a2_owner_op import _pin_modules  # noqa: E402,F401  (autouse: the
 from _s41_harness import EXPECTED as TOOL_WRITE_NAMES  # the fourteen tool writes (#5437), by name
 from _s42_harness import EXPECTED as FOCUS_WRITE_NAMES  # the six focus writes (#5449), by name
 
+from _copied_store import copied_store  # noqa: E402,F401
+
 pytestmark = [requires_linux_owner, pytest.mark.usefixtures("copied_store")]
 
 TABLE = "owner_write_ledger"

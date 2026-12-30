@@ -75,6 +75,8 @@ TEXT = "credit ob_0001 and ob_0002 then again ob_0002, plus ob_0099 (no row), ob
 MENTIONED = ["ob_0001", "ob_0002", "ob_0099", "ob_0004", "ob_0005"]  # first-occurrence order, deduped
 
 # #4029: in-process hook/tools loads run inside this window (sys.path / sys.modules restored).
+from _copied_store import copied_store  # noqa: E402,F401
+
 pytestmark = pytest.mark.usefixtures("isolate_hook_loads", "copied_store")
 
 

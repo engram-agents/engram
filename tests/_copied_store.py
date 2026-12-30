@@ -3,6 +3,7 @@
 Building an empty store (`engram_core._run_db_one_time_setup` on a new file) takes most of a second
 on disk; a copy takes a few milliseconds. A file opts in with
 
+    from _copied_store import copied_store  # noqa: E402,F401
     pytestmark = pytest.mark.usefixtures("copied_store")
 
 (added to an existing `pytestmark`, never replacing it) and is named in `COPY_FILES`. A file that

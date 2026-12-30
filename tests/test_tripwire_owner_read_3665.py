@@ -78,6 +78,8 @@ BLOCK_CMD = "echo tripwirepat blockpat zebrafoo"
 DAEMON_RESULT = {"match_count": 1, "top_claims": [{"id": "ob_0001", "recall_summary": "stub recall line"}]}
 
 # #4029: in-process hook/tools loads run inside this window (sys.path / sys.modules restored).
+from _copied_store import copied_store  # noqa: E402,F401
+
 pytestmark = pytest.mark.usefixtures("isolate_hook_loads", "copied_store")
 
 

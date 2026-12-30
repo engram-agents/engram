@@ -973,11 +973,3 @@ def pytest_runtest_teardown(item, nextitem):
     helper = _load_instance_helper()
     if helper is not None:
         helper.release_instance_module_attrs(item)
-
-
-# The `copied_store` fixture (tests/_copied_store.py), for the files that opt in. Some tests copy this
-# conftest alone into a throwaway repo, where the helper is not there.
-try:
-    from _copied_store import copied_store  # noqa: F401
-except ModuleNotFoundError:
-    pass
