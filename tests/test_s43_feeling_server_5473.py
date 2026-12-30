@@ -223,8 +223,9 @@ ODD_FACTS = [("session_long", "ctx_session_id", "SENTINEL" * 40), ("session_newl
 
 @pytest.mark.parametrize("key,value", [o[1:] for o in ODD_FACTS], ids=[o[0] for o in ODD_FACTS])
 def test_a_fact_the_block_cannot_hold_is_sent_as_null_and_the_report_is_created(env, monkeypatch, caplog, key, value):
-    """The direct path stores such a value, so the owner path must not refuse the report for it: every report of that
-    server would fail. Named difference: that one field is null. Wrong builds: the value sent as it is; the whole
+    """The function that captures the facts is patched here, so the cell shows the server's filter and not what a real
+    source can hold (the two cells below put the odd value there). The direct path stores such a captured value, so the
+    owner path must not refuse the report for it: every report of that server would fail. Named difference: that one field is null. Wrong builds: the value sent as it is; the whole
     fingerprint dropped for one odd field; the value written to the log."""
     module = sys.modules["engram_tasks"]
     real = module._capture_feeling_context
@@ -250,8 +251,7 @@ def test_a_fact_the_block_cannot_hold_is_sent_as_null_and_the_report_is_created(
 @pytest.mark.parametrize("key,value", [("ctx_session_id", "SENTINEL\udcff"), ("ctx_turn", 2 ** 63)],
                          ids=["session_half_a_character", "turn_over_the_column"])
 def test_a_fact_the_store_cannot_hold_is_sent_as_null_and_the_report_is_created(env, monkeypatch, key, value):
-    """Only the captured fact is odd here. A turn over the column in config.json itself fails the report on both
-    paths, because the body stamps it on the node. Wrong build: a value that passes the block's check and then fails the
+    """Only the captured fact is odd here; for a turn over the column in config.json itself see the next cell. Wrong build: a value that passes the block's check and then fails the
     insert, so the whole report is lost."""
     module = sys.modules["engram_tasks"]
     good = {**module._capture_feeling_context(), "ctx_session_id": "cell-session"}
@@ -260,6 +260,67 @@ def test_a_fact_the_store_cannot_hold_is_sent_as_null_and_the_report_is_created(
         env.embedder(monkeypatch)
         on = json.loads(on_call(env, o, env.text(fl_plain)))
     assert on["status"] == "created" and on["context_fingerprint"] == {**good, key: None}, on
+
+
+def _feeling_or_none(env, turn):
+    """The report's reply with `turn` in the real config.json, or None if the call created nothing. The body reads the
+    turn there too, so a turn it cannot use fails the direct call with an exception and the owner's with a refusal."""
+    path = env.home / "config.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config.setdefault("memory", {})["current_turn"] = turn
+    path.write_text(json.dumps(config), encoding="utf-8")
+    try:
+        reply = json.loads(env.call(FEELING, env.text(fl_plain)))
+    except (TypeError, OverflowError):
+        reply = {}
+    assert len(fl_nodes(env)) == (reply.get("status") == "created"), reply
+    return reply if reply.get("status") == "created" else None
+
+
+@pytest.mark.parametrize("turn,created", [(-1, True), (3.5, True), (True, True), ("3", False), (None, False),
+                                          (2 ** 63, False)],
+                         ids=["negative", "fraction", "bool", "text", "null", "over_the_column"])
+def test_an_odd_turn_in_config_json_creates_the_report_on_both_paths_or_on_neither(env, monkeypatch, turn, created):
+    """The odd turn is where the real one lives, so each reader of it sees it. Named difference: a report that is
+    created has a null turn under the owner. Wrong builds: a turn the direct path takes and the owner path refuses; a
+    refused report that left a node."""
+    with monkeypatch.context() as m:
+        env.arm()
+        env.set_flag(ABSENT)
+        env.embedder(m)
+        off = _feeling_or_none(env, turn)
+    with env.on() as o:
+        env.embedder(monkeypatch)
+        o.seen.clear()
+        on = _feeling_or_none(env, turn)
+        asked_owner(o, FEELING)
+    assert (off is not None, on is not None) == (created, created), (off, on)
+    if created:
+        assert off["context_fingerprint"]["ctx_turn"] == turn and on["context_fingerprint"]["ctx_turn"] is None
+
+
+@pytest.mark.parametrize("value,off_creates", [("S" * 257, True), ("first\nsecond", True), ("half\udcff", False)],
+                         ids=["long", "newline_inside", "half_a_character"])
+def test_an_odd_session_id_in_the_environment_does_not_cost_the_report_under_the_owner(env, monkeypatch, value,
+                                                                                       off_creates):
+    """The odd session id is in the environment variable the server reads. Named differences: null under the owner; and
+    the direct path fails on half a character, which the store cannot hold."""
+    monkeypatch.setenv(SESSION_NAMES[0], value)
+    with monkeypatch.context() as m:
+        env.arm()
+        env.set_flag(ABSENT)
+        env.embedder(m)
+        try:
+            off = json.loads(env.call(FEELING, env.text(fl_plain)))
+        except UnicodeEncodeError:
+            off = {}
+        assert (off.get("status") == "created") == off_creates == bool(fl_nodes(env)), off
+    if off_creates:
+        assert off["context_fingerprint"]["ctx_session_id"] == value, off
+    with env.on() as o:
+        env.embedder(monkeypatch)
+        on = json.loads(on_call(env, o, env.text(fl_plain)))
+    assert on["status"] == "created" and on["context_fingerprint"]["ctx_session_id"] is None, on
 
 
 @pytest.mark.parametrize("name,payload,error", FL_REFUSALS, ids=REFUSAL_IDS)
