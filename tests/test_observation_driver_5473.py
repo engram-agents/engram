@@ -87,8 +87,9 @@ def test_a_session_citation_fills_quote_type_and_source_class_each_on_its_own(en
 
 
 def test_every_value_the_caller_gives_reaches_its_own_column(env):
-    """Green because no value is lost or swapped between the checks and the write: each one is different, and each
-    is read back from the row it belongs to."""
+    """Green because no value is lost or swapped between the checks and the write: each value given is
+    different, and each is read back from the row it belongs to. The four values the call works out itself
+    (needs_tightening, summary_missing, git_sha, content_hash) are not told apart here; other files do that."""
     reply = json.loads(env.obs._add_observation_impl(
         url=URL, title=TITLE, domain="given.example.net", source_date="2026-03-04", quoted_text=QUOTE,
         interpretation=INTERP, claim=CLAIM, quote_type="official_statement", source_class="introspective",

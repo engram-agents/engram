@@ -8950,7 +8950,7 @@ def changed_concurrently_refusal(conn, kind: str, node_id: str, *,
                                  message: "Optional[str]" = None, raise_on_lent: bool = False) -> str:
     """Roll back and build the `changed_concurrently` refusal (#4166/#4178).
 
-    The one place this refusal is constructed. Used when a guarded write
+    Its reply is built by `changed_concurrently_json`, the one place that does. Used when a guarded write
     (`UPDATE ... AND metadata IS ?`) matched no row: the node changed between
     this call's read and its write. Rolls back `conn` (the whole call is
     all-or-nothing), then returns the JSON refusal.
