@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 MAX_INPUT = 16 * 1024 * 1024
 
 
-def _first_time(session, kind):
+def _first_time(home, session, kind):
     """True the first time this session meets this kind of failure. The note is an empty file in the temporary
     folder, because the data directory may be what fails. When it cannot be made, every failure is shown."""
     import hashlib
@@ -33,7 +33,6 @@ def _first_time(session, kind):
     if not session:
         return True
     try:
-        home = os.environ.get("ENGRAM_HOME")
         name = hashlib.sha256(f"{os.getuid()}\0{home}\0{session}\0{kind}".encode("utf-8", "replace")).hexdigest()[:32]
         path = os.path.join(tempfile.gettempdir(), "engram-seat-stamp-told-" + name)
         os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
@@ -44,8 +43,8 @@ def _first_time(session, kind):
     return True
 
 
-def _tell(session, kind):
-    if _first_time(session, kind):
+def _tell(home, session, kind):
+    if _first_time(home, session, kind):
         line = f"ENGRAM seat stamp: not written ({kind}). While this lasts, this seat reads as stale."
         # Not through sys.stdout: with a closed pipe its buffer would fail again at exit, with exit code 120.
         os.write(1, (json.dumps({"systemMessage": line}) + "\n").encode())
@@ -57,6 +56,7 @@ def _quiet_until(stamp, argv):
 
 def main(argv):
     session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    home = None  # until the shared layer has resolved it
     kind = "the hook could not start"
     try:
         from _hooklib import engram_home, resolve_runtime_dir
@@ -81,7 +81,7 @@ def main(argv):
         status = getattr(exc, "status", None)  # of engram_state.StateNotWritten: one of a closed list of words
         if status == "busy":
             return
-        _tell(session, f"{kind}: {status}" if isinstance(status, str) else kind)
+        _tell(home, session, f"{kind}: {status}" if isinstance(status, str) else kind)
 
 
 if __name__ == "__main__":
