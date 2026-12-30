@@ -833,7 +833,7 @@ def put_in_stop(fx, monkeypatch, skew, where):
 def test_4_and_r4_a_stop_in_the_search_says_deadline_and_the_facts_arrive(fx, monkeypatch, where):
     """The search stopped in one place (the keyword half only, the semantic half only, the word splitting that
     swallows the stop, the probe): `reason: deadline`, never `full`, the facts as in the untouched read, the read
-    not refused. The semantic half stopped is reported by the helper as `vector_index_unavailable` (Borges): the
+    not refused. The semantic half stopped is reported by the helper as `vector_index_unavailable`: the
     reason comes from the search's own list. Wrong builds: the reason from the helper; one deadline for all; a
     helper answer of `full` trusted."""
     with fx.owner() as o:
@@ -875,6 +875,8 @@ def test_4_a_stop_with_the_embedder_down_still_says_deadline(fx, monkeypatch, wh
         body = result(ask(fx, o, p))
     assert facts(body) == facts(untouched)
     assert similar(body)["reason"] == "deadline" and similar(body)["ran"] != "full", similar(body)
+    # a stop in the word splitting leaves the query that needs every word: fewer matches, never one of another kind
+    assert {m["id"] for m in similar(body)["matches"]} <= {m["id"] for m in similar(untouched)["matches"]}
 
 
 @requires_linux_owner
@@ -1191,6 +1193,17 @@ def test_17_the_marker_words_are_in_no_log_line_of_a_plain_read(fx, caplog):
     with fx.owner() as o:
         result(ask(fx, o, marked_params(fx)))
     assert_no_mark(caplog)
+
+
+@requires_linux_owner
+def test_17_the_near_person_of_the_hint_and_an_evidence_id_are_in_no_log_line(fx, caplog):
+    """The two forms the marker cells do not hold: a hint that names a person of the store (their id and name), and an
+    evidence given by id. Wrong builds: the hint logged where it is built; the evidence id logged where it is read."""
+    caplog.set_level(logging.DEBUG)
+    with fx.owner() as o:
+        body = result(ask(fx, o, params(fx, author_id="Quilon Marsh", evidence={"id": "zebra5473evidence"})))
+    assert fx.person in body["author"]["hint"] and "Quillon Marsh" in body["author"]["hint"]  # the control
+    assert_no_mark(caplog, fx.person, "Quillon Marsh", "Quilon Marsh", "zebra5473evidence")
 
 
 @requires_linux_owner

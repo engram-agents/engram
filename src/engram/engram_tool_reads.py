@@ -275,7 +275,9 @@ def _similar_block(conn, claim, window):
     failure of the search is a `ran` and a `reason`, except the three exceptions that are defects or write attempts
     (a vector that was not lent, a vector the lender cannot use, a write on the read connection), which go on up.
     A stop recorded by the search's own deadline always gives the reason `deadline`, whatever the helper says, and a
-    helper that still says `full` after a stop (the word splitting swallows one) is not trusted: its list is dropped."""
+    helper that still says `full` after a stop (the word splitting swallows one) is not trusted: its list is dropped.
+    A stop in the word splitting falls back to a query that needs every word of the claim, so with no semantic half a
+    `keywords` list with the reason `deadline` can be shorter than the write's own; what it holds are true matches."""
     with window() as own:
         if own is None:
             return {"ran": "none", "reason": "deadline", "matches": []}
