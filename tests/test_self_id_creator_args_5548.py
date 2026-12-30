@@ -3,7 +3,8 @@
 `add_task`, `add_cornerstone` and `outgrow_cornerstone` insert their node first and only then look the given ids up,
 so a guessed next id passed the check and an edge from the node to itself was written. Each call keeps what it does
 with an unknown id: `parent_task_id` refuses the whole call, while the two cornerstone arguments leave the id unlinked
-and report it in `missing_supporting_ids`. These tools have no owner-served path, so there is the direct path only.
+and report it in `missing_supporting_ids`. `add_cornerstone` is also run on the engramd owner's path; the other two have
+no owner-served path.
 """
 from __future__ import annotations
 
@@ -11,8 +12,9 @@ import json
 
 import pytest
 
+from _owner_platform import requires_linux_owner
 from _s41_harness import ABSENT, query
-from _s43_harness import env
+from _s43_harness import FLAG_KEY, env
 from test_self_context_id_5524 import UNKNOWN, _next_id, _out_edges, _utility
 
 __all__ = ["env"]  # the module fixture, from the harness
@@ -71,8 +73,7 @@ def _cornerstone(env, **payload) -> dict:
     return _call(env, "engram_add_cornerstone", tag="t", title="a title", new_frame="a frame", **payload)
 
 
-def test_a_cornerstone_naming_itself_as_support_reports_it_missing(direct):
-    env = direct
+def _check_cornerstone(env) -> dict:
     real = env.ids["o0"]
     seed = _cornerstone(env)["cornerstone_id"]  # an earlier node with the self id's prefix
     control = _cornerstone(env, supporting_ids=",".join([real, seed, UNKNOWN]))
@@ -88,6 +89,23 @@ def test_a_cornerstone_naming_itself_as_support_reports_it_missing(direct):
     assert _out_edges(env, guess) == sorted([(real, "supported_by"), (seed, "supported_by")])
     assert _utility(env, guess) == _utility(env, control["cornerstone_id"])
     assert _utility(env, real) > before[0] and _utility(env, seed) > before[1]
+    return reply
+
+
+def test_a_cornerstone_naming_itself_as_support_reports_it_missing(direct):
+    _check_cornerstone(direct)
+
+
+@requires_linux_owner
+def test_a_cornerstone_naming_itself_as_support_gets_the_same_reply_under_the_owner(direct):
+    env = direct
+    off = _check_cornerstone(env)
+    env.arm()  # a new store, so both paths guess the same id
+    env.set_flag(True, FLAG_KEY)
+    with env.owner() as owner:
+        on = _check_cornerstone(env)
+        assert [m for m, _ in owner.seen].count("engram_add_cornerstone") == 3, [m for m, _ in owner.seen]
+    assert on == off and list(on) == list(off)
 
 
 def test_an_outgrowth_naming_itself_as_support_reports_it_missing(direct):
