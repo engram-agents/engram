@@ -219,6 +219,12 @@ def _add_goal_impl(
         conn.close()
 
 
+def _task_implements_ids(implements_ids) -> list:
+    """The ids an `implements_ids` value names: a list or a comma string, blanks left out, repeats kept. The body and
+    the owner path's reply both use this."""
+    return [s.strip() for s in core._as_csv(implements_ids).split(",") if s.strip()]
+
+
 def _add_task_impl(
     description: str = "",
     goal_id: str = "",
@@ -299,8 +305,7 @@ def _add_task_impl(
                 )
 
         # Edges: task implements conjectures/questions
-        impl_ids = core._without_self_id(
-            [s.strip() for s in core._as_csv(implements_ids).split(",") if s.strip()], node_id)
+        impl_ids = core._without_self_id(_task_implements_ids(implements_ids), node_id)
         for iid in impl_ids:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (iid,)).fetchone()
             if exists:
@@ -363,7 +368,9 @@ def _add_task_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({

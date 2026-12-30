@@ -2815,6 +2815,7 @@ TOOL_WRITE_ALLOWS = {
     "engram_derive": _NEW_NODE,
     "engram_add_person": _NEW_NODE,
     "engram_add_cornerstone": _NEW_NODE,
+    "engram_add_task": _NEW_NODE + _NODE_METADATA,  # the parent's metadata gets its scope
     "engram_goal_tension": _NEW_NODE_NO_REWARD,
     "engram_add_trust_signal": _NEW_NODE_NO_REWARD,
     "engram_focus": _FOCUS + _RESTAMP,

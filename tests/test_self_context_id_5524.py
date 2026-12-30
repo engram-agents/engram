@@ -43,7 +43,7 @@ CREATORS = {
     "engram_add_task": ("task", "task_id", "implements_ids", False, lambda i: {"description": "do the thing"}),
 }
 OWNER_TOOLS = ["engram_derive", "engram_ask", "engram_add_axiom", "engram_add_definition", "engram_add_conjecture",
-               "engram_add_goal", "engram_add_person"]
+               "engram_add_goal", "engram_add_person", "engram_add_task"]
 
 
 def _next_id(env, node_type: str) -> str:
@@ -87,6 +87,7 @@ def _check(env, tool: str) -> None:
     assert edges == _out_edges(env, control[key])
     assert _utility(env, guess) == _utility(env, control[key])
     assert reply.get("context_nodes") == control.get("context_nodes")
+    assert reply.get("implements") == control.get("implements")
     if "context_nodes" in reply:
         assert reply["context_nodes"] == ([real, seed, UNKNOWN] if lists_passed else [real, seed])
 

@@ -3,8 +3,8 @@
 `add_task`, `add_cornerstone` and `outgrow_cornerstone` insert their node first and only then look the given ids up,
 so a guessed next id passed the check and an edge from the node to itself was written. Each call keeps what it does
 with an unknown id: `parent_task_id` refuses the whole call, while the two cornerstone arguments leave the id unlinked
-and report it in `missing_supporting_ids`. `add_cornerstone` is also run on the engramd owner's path; the other two have
-no owner-served path.
+and report it in `missing_supporting_ids`. `add_task` and `add_cornerstone` are also run on the engramd owner's path;
+`outgrow_cornerstone` has no owner-served path.
 """
 from __future__ import annotations
 
@@ -43,8 +43,7 @@ def _count(env, table: str) -> int:
     return query(env.home, f"SELECT COUNT(*) FROM {table}")[0][0]
 
 
-def test_a_task_naming_itself_as_parent_is_refused_like_an_unknown_parent(direct):
-    env = direct
+def _check_task(env) -> tuple:
     goal = _call(env, "engram_add_goal", claim="reach it", motivation="why")["goal_id"]
     parent = _call(env, "engram_add_task", description="an earlier task")["task_id"]
     rest = {"description": "do the thing", "goal_id": goal, "implements_ids": env.ids["o0"]}
@@ -67,6 +66,23 @@ def test_a_task_naming_itself_as_parent_is_refused_like_an_unknown_parent(direct
     assert (parent, "subtask_of") in _out_edges(env, guess)
     assert _metadata(env, parent)["scope"] == "milestone"
     assert _metadata(env, guess)["scope"] == "routine"
+    return reply, made
+
+
+def test_a_task_naming_itself_as_parent_is_refused_like_an_unknown_parent(direct):
+    _check_task(direct)
+
+
+@requires_linux_owner
+def test_a_task_naming_itself_as_parent_gets_the_same_replies_under_the_owner(direct):
+    env = direct
+    off = _check_task(env)
+    env.arm()  # a new store, so both paths guess the same id
+    env.set_flag(True, FLAG_KEY)
+    with env.owner() as owner:
+        on = _check_task(env)
+        assert [m for m, _ in owner.seen].count("engram_add_task") == 4, [m for m, _ in owner.seen]
+    assert on == off and [list(reply) for reply in on] == [list(reply) for reply in off]
 
 
 def _cornerstone(env, **payload) -> dict:
