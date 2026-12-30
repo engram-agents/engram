@@ -119,7 +119,9 @@ def _announce_vec_off(reason: str) -> None:
         if sys.stderr is not None:
             print(
                 f"[engram] sqlite-vec turned off: {reason}. Semantic search "
-                "continues on the slower pure-Python cosine fallback.",
+                "continues on the slower pure-Python cosine fallback, except "
+                "owner-served reads (embedding_reads_via_owner), which do not "
+                "use it.",
                 file=sys.stderr,
                 flush=True,
             )

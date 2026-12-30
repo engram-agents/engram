@@ -217,7 +217,9 @@ connection and never opens `knowledge.db`):
 
 **PASS:** `sqlite-vec probe: ok` (exit 0).
 
-**WARN (exit 1):** the backend is off. Semantic search still works, on the slower pure-Python fallback.
+**WARN (exit 1):** the backend is off. Semantic search still works, on the slower pure-Python fallback,
+except for reads the engramd owner serves (`engramd.embedding_reads_via_owner` on): the owner does not
+use that loop, so there a semantic read is answered from keywords only or refused.
 The status names the cause:
 
 - `no_loader`: this Python's `sqlite3` has no `enable_load_extension` (built without loadable SQLite

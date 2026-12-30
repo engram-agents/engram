@@ -4289,7 +4289,8 @@ def _main_impl() -> None:
         if vec_status == "off":
             _health_lines.append(f"  sqlite-vec: OFF ({str(vec_reason)[:160]})")
             _health_lines.append(
-                "  → semantic search still works, on the slower pure-Python fallback."
+                "  → semantic search still works, on the slower pure-Python fallback; "
+                "owner-served reads (embedding_reads_via_owner) do not use it."
             )
     if embed_restore_ok is None:
         # #3521: unknown is informational, NOT a ⚠️ warning (the #3202
