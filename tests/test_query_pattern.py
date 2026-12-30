@@ -1790,6 +1790,7 @@ def test_a_result_shows_the_confidence_of_its_node(pattern_name, monkeypatch):
     core = sys.modules["engram_core"]
     stored = [0.61, 0.0, None, 0.62, 0.63, 0.64, 0.65]
     ids = [_add_observation(obs, f"Confidence fixture {n} for {pattern_name}") for n in range(len(stored) + 2)]
+    ids.reverse()  # the lookup answers in id order; a pattern ranks its rows, so the two orders must differ here
     conn = core._get_db()
     try:
         conn.executemany("UPDATE nodes SET confidence=? WHERE id=?", zip(stored + [0.5, 0.5], ids))
