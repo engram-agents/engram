@@ -77,16 +77,20 @@ with an `-alpha` suffix during the alpha phase.
   [addresses #5449].
 - `engramd.creates_via_owner` in `config.json` (default off): with it on, `engram_ask` creates its question,
   `engram_goal_tension` its tension, `engram_add_conjecture` its conjecture, `engram_contradict` its contradiction,
-  `engram_add_axiom` its axiom, `engram_add_definition` its definition, `engram_add_goal` its goal and
-  `engram_derive` its derivation inside the engramd owner, each in one transaction, recorded in the owner's write
-  ledger (eight tools of unit S-4.3 of #2652; the other node-creating tools are not moved yet). A refused
-  `engram_derive` starts its unblock run from the server, as before. The server computes the vector before the call
-  and the owner
+  `engram_add_axiom` its axiom, `engram_add_definition` its definition, `engram_add_goal` its goal,
+  `engram_derive` its derivation, `engram_add_trust_signal` its trust signal and `engram_add_person` its person
+  inside the engramd owner, each in one transaction, recorded in the owner's write ledger (ten tools of unit S-4.3
+  of #2652; the other node-creating tools are not moved yet). A refused `engram_derive` starts its unblock run from
+  the server, as before. The server computes the vector before the call and the owner
   refuses one that is not of the node's text or not of the store's current embedding model; both refuse a vector
   with no cosine distance (all zero, or a norm beyond float32); only an embedding model
   with 384-value vectors works with the flag on, and the owner needs Python 3.12 or newer for it. If the write committed but the reply could not give the new id, it
-  says to search with `engram_query` before repeating the call. With the setting off these tools behave as before
-  [part of #5473].
+  says to search with `engram_query` before repeating the call. With the setting off these tools behave as before,
+  with these differences that hold either way: `engram_add_person` refuses a `trust_tier` that is not a string
+  (`false`, `0`, `[]` and `{}` used to be taken as empty), and answers a refused `trust_tier` before it looks at
+  the types of `aliases` and `pronouns`; `engram_add_trust_signal` treats a claim of white
+  space only, or a number that is not finite, as missing; and a claim that is a decimal number of more than 15
+  significant digits may be stored with another last digit than before [part of #5473].
 - The first install writes its six seed nodes itself, whatever `engramd.creates_via_owner` says, and takes the
   store-maintenance lock while it backs up, links and seeds: with that lock held (an engramd owner still running on
   the store) it refuses with exit status 6 before any memory is seeded or any file replaced [part of #5473].
