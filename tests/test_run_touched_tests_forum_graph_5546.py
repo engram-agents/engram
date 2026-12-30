@@ -354,6 +354,43 @@ def test_f10_forum_tests_never_enter_the_tests_selection(tmp_path):
     assert not any(s.startswith("src/forum") for s in selected)
 
 
+def test_f10_a_file_reached_only_through_the_graph_is_counted_and_not_unreferenced(tmp_path):
+    repo = _repo(tmp_path, {"tests/test_a.py": "from forum.db import D\n"})
+    detail: dict = {}
+    with mock.patch.object(_runner, "guard_set", return_value=([], [])):
+        _runner.select_tests(["src/forum/db.py"], repo, detail=detail)
+    assert detail["unreferenced"] == []
+    assert detail["layers"]["l1_import_graph"] == 1
+
+
+def test_f10_a_test_the_graph_reaches_is_not_called_map_only(tmp_path):
+    repo = _repo(tmp_path, {
+        "tests/test_a.py": "from forum.db import D\n",
+        "tests/test_b.py": "x = 1\n",
+    })
+    by_map = ({"tests/test_a.py", "tests/test_b.py"}, False)
+    with mock.patch.object(_runner, "guard_set", return_value=([], [])), \
+            mock.patch.object(_runner, "_resolve_convention_map", return_value=by_map):
+        _sel, _full, _reasons, map_only = _runner.select_tests(["src/forum/db.py"], repo)
+    assert map_only == {"tests/test_b.py"}
+
+
+def test_f10_the_forum_tests_are_not_source_nodes(tmp_path):
+    repo = _repo(tmp_path, {f"{FT}/_h.py": "x = 1\n", f"{FT}/test_f.py": "import _h\n"})
+    nodes = _runner._forum_source_nodes(repo)
+    assert "src/forum/db.py" in nodes.values()
+    assert not [p for p in nodes.values() if p.startswith(FT + "/")]
+
+
+def test_f10_one_memo_scope_keeps_two_checkouts_apart(tmp_path):
+    a = _repo(tmp_path / "a", {f"{FT}/test_f.py": "from forum.db import D\n"})
+    b = _repo(tmp_path / "b", {f"{FT}/test_f.py": "from forum.extra import E\n",
+                               "src/forum/extra.py": "E = 1\n"})
+    with _runner._scan_memo():
+        assert _forum(["src/forum/db.py"], a) == [f"{FT}/test_f.py"]
+        assert _forum(["src/forum/extra.py"], b) == [f"{FT}/test_f.py"]
+
+
 # ---------------------------------------------------------------------------
 # F11, F12 - the real tree
 # ---------------------------------------------------------------------------
