@@ -22,15 +22,14 @@ ones stay different), the folder of the test by `<TMP>`, a stored vector by a sh
 store they are the same every time, and an id that moves is a difference.
 
 The recordings are made on the code BEFORE the cut (`ENGRAM_WRITE_RECORDINGS=1`, refused once `_observation_write` exists) and
-committed as data in `tests/data/observation_recordings_5473.jsonl.gz`: one line per case, after a first line with
-the long strings that repeat (`pack`). Unpacked the file is about 420 KB, packed and gzipped about 20 KB. They are the expected value of
+committed as data in `tests/data/observation_recordings_5473.jsonl`: one line per case, after a first line with
+the long strings that repeat (`pack`). Plain text, about 420 KB. They are the expected value of
 every case the cut must leave alone. Where the cut changes a reply on purpose (R5, R7, R8 of the spec), the cell that
 compares says so and writes the expected value by hand.
 """
 from __future__ import annotations
 
 import contextlib
-import gzip
 import hashlib
 import io
 import json
@@ -46,7 +45,7 @@ from typing import Callable, Optional
 
 from test_observation_one_transaction_5473 import CLAIM, INTERP, QUOTE, TITLE, URL, Env, Rec, _vec  # noqa: F401
 
-DATA_FILE = Path(__file__).resolve().parent / "data" / "observation_recordings_5473.jsonl.gz"
+DATA_FILE = Path(__file__).resolve().parent / "data" / "observation_recordings_5473.jsonl"
 EVENT = "the quarry will close before the end of autumn"
 SURFACES = ("reply", "nodes", "edges", "edit_history", "sequences", "embedding_restore_state",
             "anchoring_log", "events", "calls", "stderr", "fixture")
@@ -460,12 +459,12 @@ def pack(records: dict) -> list:
 
 
 def write_recordings(path: Path, records: dict) -> None:
-    """The data file: the lines of `pack`, gzipped (without a time stamp, so the same records give the same bytes)."""
-    path.write_bytes(gzip.compress(("\n".join(pack(records)) + "\n").encode("utf-8"), mtime=0))
+    """The data file: the lines of `pack`, plain text (a file a scanner can read and a diff can show)."""
+    path.write_text("\n".join(pack(records)) + "\n", encoding="utf-8")
 
 
 def load_recordings() -> dict:
-    lines = gzip.decompress(DATA_FILE.read_bytes()).decode("utf-8").splitlines()
+    lines = DATA_FILE.read_text(encoding="utf-8").splitlines()
     table = json.loads(lines[0])["strings"]
 
     def expand(t):
