@@ -3946,6 +3946,7 @@ def engram_checkpoint(payload_json: str) -> str:
         )
     except Exception:
         result_dict["backup_push"] = None
+    _lifecycle_mod._run_git_gc(result_dict)  # last: it delays nothing (#2652)
     banner = _walguard_degraded_banner()
     if banner:
         result_dict["_walguard_warning"] = banner
@@ -4285,6 +4286,10 @@ def engram_advance_turn(payload_json: str) -> str:
     Returns:
         JSON with new turn number, changes summary, graph stats, and memory
         counts.
+        A call that another advance overtook returns turn_advanced: false
+        with the reason: this call moved no turn and wrote no log line or
+        diagnostic row (it may have taken a snapshot; the reason says so).
+        Do not call again.
         On payload-parsing failure, returns {"error": "..."}.
 
     See _advance_turn_impl for full semantics — kept callable with named kwargs
@@ -4303,6 +4308,8 @@ def engram_advance_turn(payload_json: str) -> str:
         return json.dumps({"error": "payload_json must include required field 'message'"})
     result_dict = json.loads(_advance_turn_impl(**params))
     if "error" in result_dict:  # #1989: absent config.json; no diagnostic row for a failed advance
+        return json.dumps(result_dict)
+    if result_dict.get("turn_advanced") is False:  # #2652: another call advanced; no row, no gc
         return json.dumps(result_dict)
     # Diagnostic snapshot (best-effort, never blocks checkpoint). engram_diagnose
     # lives in server.py; the lifecycle impl cannot call it directly (acyclic
@@ -4324,6 +4331,7 @@ def engram_advance_turn(payload_json: str) -> str:
             conn2.close()
     except Exception:
         result_dict["diagnostic_snapshot"] = {"stored": False, "reason": "diagnostic computation failed"}
+    _lifecycle_mod._run_git_gc(result_dict)  # last: it delays nothing (#2652)
     banner = _walguard_degraded_banner()
     if banner:
         result_dict["_walguard_warning"] = banner

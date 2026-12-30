@@ -69,10 +69,11 @@ N_BASE = 50
 
 # Every key a flag-OFF checkpoint's result carries on the pre-B-2 code (measured on origin/dev 4f4ddcb5,
 # the same fixture, flag OFF, nap): the result dicts gain ONLY `snapshot_path` (cell 10).
-SYNC_KEYS_PRE_B2 = {"commit_message", "commit_sha", "db_backup", "files_committed", "git_committed", "git_gc",
+# git_gc is in neither: the snapshot paths no longer run it, the checkpoint does (#2652).
+SYNC_KEYS_PRE_B2 = {"commit_message", "commit_sha", "db_backup", "files_committed", "git_committed",
                     "read_mark", "remote_push", "sql_dump"}
 ASYNC_KEYS_PRE_B2 = {"async", "binary_backup", "db_backup", "enqueued_seq", "enqueued_turn", "git_committed",
-                     "git_gc", "read_mark", "snapshot_lag"}
+                     "read_mark", "snapshot_lag"}
 
 
 # ---- the harness -----------------------------------------------------------------------------------

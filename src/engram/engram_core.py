@@ -12299,6 +12299,18 @@ def _write_binary_backup_from_conn(
         return {"error": str(e)}
 
 
+#: The latest checkpoint snapshot step of this process (engram_lifecycle._SnapshotStep), or None. While it is
+#: unfinished no other one starts (#2652). The tools run on a thread pool: the lock makes the look for an
+#: unfinished step and the start of a new one a single act. It is never held while a step is waited for.
+_snapshot_step = None
+_snapshot_step_lock = threading.Lock()
+
+#: One advance at a time (engram_lifecycle._AdvanceHold): held from before the capture until the counter and
+#: the log line are written. ``_advances_completed`` counts the holds that moved the counter.
+_advance_lock = threading.Lock()
+_advances_completed = 0
+
+
 def _maybe_run_daily_git_gc(data_dir: "Path") -> dict:
     """Run `git gc` at most once per calendar day to compact loose objects.
 
@@ -12510,11 +12522,22 @@ def _capture_async_snapshot(conn: sqlite3.Connection, turn: int, seq: int, sw) -
     return None, label, detail
 
 
+def _degraded_marker_present() -> bool:
+    """True when the store is marked degraded (#786). A marker that cannot be read counts as absent."""
+    try:
+        import engram_walguard as _wg
+        return _wg.read_degraded_marker(DATA_DIR) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _commit_snapshot(
     conn: sqlite3.Connection,
     message: str,
     mode: str,
     skip_checkpoint: bool = False,
+    turn: "int | None" = None,
+    commit_later: "list | None" = None,
 ) -> dict:
     """Durable snapshot dispatch (#1673).
 
@@ -12522,6 +12545,16 @@ def _commit_snapshot(
     snapshot is captured synchronously (the durability boundary) and the slow
     iterdump→knowledge.sql + git commit/push is enqueued to the serialized snapshot
     worker, moving the ~87% turn-advance cost off the hot path.
+
+    A snapshot has two phases (#2652): the CAPTURE, and the COMMIT PHASE (queue the job; on the sync path
+    stage, commit, push). With ``commit_later`` None both run here, which is what the emergency and recovery
+    dumps want. A checkpoint passes a list: the commit phase is appended to it as a callable that returns the
+    finished result, and the caller runs it after the turn counter and the session-log line. A path that
+    captured nothing appends nothing. ``turn`` is the turn the snapshot belongs to (an advance passes the
+    target turn, before the counter moves); None means the current turn. No ``git gc`` runs here.
+
+    When the per-turn copy RETURNS an error, the sync path still runs and the result names that first failure
+    as ``capture_error``. Whether the checkpoint counts as backed up is ``engram_lifecycle._backup_ok``'s call.
 
     The delicate cases stay on the proven SYNCHRONOUS path (_commit_snapshot_sync):
       - mode == "emergency": the walguard #786 dump must secure data inline before
@@ -12541,7 +12574,8 @@ def _commit_snapshot(
     owner_refusal = None
     if mode != "emergency" and not degraded:
         refusal_out: dict = {}
-        async_result = _commit_snapshot_async(conn, message, mode, skip_checkpoint, _refusal_out=refusal_out)
+        async_result = _commit_snapshot_async(conn, message, mode, skip_checkpoint, _refusal_out=refusal_out,
+                                              turn=turn, commit_later=commit_later)
         if async_result is not None:
             return async_result
         # async unavailable or capture failed → fall through; durability preserved sync.
@@ -12549,8 +12583,15 @@ def _commit_snapshot(
         # (one CRITICAL line, no dump, no ladder) without asking again: a second request to an owner that just
         # timed out would double the stall, and a refusal is not a durability gap the sync path could fill.
         owner_refusal = refusal_out.get("refusal")
+        capture_error = refusal_out.get("capture_error")
+    else:
+        capture_error = None
 
-    result = _commit_snapshot_sync(conn, message, mode, skip_checkpoint, _owner_refusal=owner_refusal)
+    result = _commit_snapshot_sync(conn, message, mode, skip_checkpoint, _owner_refusal=owner_refusal,
+                                   commit_later=commit_later)
+    # The sync fallback may well succeed; the per-turn copy still failed, and the reply says so.
+    if capture_error and isinstance(result, dict):
+        result["capture_error"] = capture_error
     # R3 on the sync path too: an emergency/degraded/fallback checkpoint should still
     # surface the async worker's backlog loudly (a git history that silently stops
     # advancing is a false-in-the-graph failure). Best-effort; never blocks the commit.
@@ -12632,6 +12673,8 @@ def _commit_snapshot_async(
     mode: str,
     skip_checkpoint: bool,
     _refusal_out: Optional[dict] = None,
+    turn: "int | None" = None,
+    commit_later: "list | None" = None,
 ) -> Optional[dict]:
     """#1673 async path. Returns the result dict on success, or None to signal the
     caller to fall back to the synchronous path (git unavailable / worker cannot
@@ -12642,7 +12685,9 @@ def _commit_snapshot_async(
       2. Per-turn fsync'd immutable binary snapshot (R1/R2), keyed (turn, seq).
       3. Release read-mark; WAL RESTART checkpoint (unchanged skip rules).
       4. Daily coarse binary ladder (_write_binary_backup), unchanged.
-      5. Durably enqueue + fsync the async commit job; return only after the fsync.
+    COMMIT PHASE (run here, or by the caller when ``commit_later`` is a list; see ``_commit_snapshot``):
+      5. Durably enqueue + fsync the async commit job; ``enqueued_turn``, ``enqueued_seq`` and
+         ``snapshot_lag`` are filled then.
     The worker then regenerates knowledge.sql + graph_snapshot.md from the captured
     immutable snapshot and commits/pushes them (R5: it never touches the live WAL).
 
@@ -12671,7 +12716,8 @@ def _commit_snapshot_async(
         print(f"[engram] snapshot worker unavailable, using sync commit: {e}", file=sys.stderr)
         return None
 
-    turn = _get_current_turn()
+    if turn is None:
+        turn = _get_current_turn()
 
     # 1. #786 read-mark on conn — a real-page read forces a genuine WAL read mark so
     #    the capture sees a consistent committed view (identical discipline to the
@@ -12728,11 +12774,16 @@ def _commit_snapshot_async(
     # If the sync capture failed, we have NOT secured this turn — fall back to sync
     # so durability is not silently dropped.
     if capture.get("error"):
+        if _refusal_out is not None:
+            _refusal_out["capture_error"] = f"per-turn snapshot failed: {capture['error']}"
         return None
 
     # 3b. WAL RESTART checkpoint (same skip rules; no sync dump ⇒ no _dump_error gate).
+    # The marker is read again here: it may have appeared during the capture (#2652).
     wal_warning = None
-    if not skip_checkpoint:
+    if not skip_checkpoint and _degraded_marker_present():
+        wal_warning = "wal_checkpoint skipped: the store is marked degraded"
+    elif not skip_checkpoint:
         try:
             conn.execute("PRAGMA wal_checkpoint(RESTART)")
         except Exception as e:
@@ -12747,35 +12798,14 @@ def _commit_snapshot_async(
     else:
         _db_backup_result = _write_binary_backup(str(DB_PATH), DATA_DIR / "db-backup")
 
-    # 4b. Daily git gc (best-effort, once per calendar day) — see
-    #     _maybe_run_daily_git_gc's docstring for why this is needed: loose
-    #     objects carry no delta compression until packed by gc.
-    #     This runs on the main thread while the snapshot worker thread may be
-    #     mid `git add`/`git commit` from a prior job — a considered decision,
-    #     not an oversight: probed empirically (#2048 review) with concurrent
-    #     add/commit interleaved against gc, zero errors, clean `git fsck`,
-    #     consistent with git relying on its own on-disk lock files (.git/index.lock
-    #     etc.) plus gc.pruneExpire's default 2-week grace window, which keeps gc
-    #     from pruning an object the worker's commit is still in the middle of
-    #     using.
-    _git_gc_result = _maybe_run_daily_git_gc(DATA_DIR)
-
-    # 5. Durably enqueue the async commit job (fsync'd inside enqueue_job) — the tool
-    #    returns only after this, honoring the "return after enqueue + fsync" guarantee.
-    _sw.enqueue_job(turn, seq, message, mode, captured_at=capture.get("captured_at"))
-
     result = {
         "async": True,
         # git_committed is intentionally None here: the commit is pending in the
         # worker. The only programmatic reader of git_committed is the walguard
         # emergency path, which always takes the sync branch.
         "git_committed": None,
-        "enqueued_turn": turn,
-        "enqueued_seq": seq,
         "binary_backup": capture,
         "db_backup": _db_backup_result,
-        "git_gc": _git_gc_result,
-        "snapshot_lag": _sw.compute_snapshot_lag(),
         "read_mark": _read_mark,
         "snapshot_path": _snapshot_path,
     }
@@ -12785,6 +12815,17 @@ def _commit_snapshot_async(
         result["read_mark_release_error"] = _read_mark_release_error
     if wal_warning:
         result["wal_warning"] = wal_warning
+
+    def _queue() -> dict:
+        # 5. Durably enqueue the async commit job (fsync'd inside enqueue_job), only after that fsync does
+        #    this return.
+        _sw.enqueue_job(turn, seq, message, mode, captured_at=capture.get("captured_at"))
+        result.update(enqueued_turn=turn, enqueued_seq=seq, snapshot_lag=_sw.compute_snapshot_lag())
+        return result
+
+    if commit_later is None:
+        return _queue()
+    commit_later.append(_queue)
     return result
 
 
@@ -12794,6 +12835,7 @@ def _commit_snapshot_sync(
     mode: str,
     skip_checkpoint: bool = False,
     _owner_refusal: "Optional[tuple]" = None,
+    commit_later: "list | None" = None,
 ) -> dict:
     """Synchronous snapshot + git commit (the pre-#1673 path, kept as the emergency
     and fallback carrier). Generate the markdown snapshot, write it, and commit ~/.engram/.git ($ENGRAM_HOME).
@@ -12848,6 +12890,9 @@ def _commit_snapshot_sync(
     "emergency"`` and a degraded marker stay on the direct path. ``_owner_refusal`` is the async path's refusal
     handed over by ``_commit_snapshot`` (reported here without a second request). Every result dict that
     reaches the dump carries ``snapshot_path``.
+
+    Capture (snapshot markdown, dump, split, daily copy, WAL checkpoint) runs here. The commit phase,
+    ``_commit_dump_files``, runs here too unless ``commit_later`` is a list (see ``_commit_snapshot``).
 
     Args:
         conn: Live database connection.
@@ -13030,12 +13075,6 @@ def _commit_snapshot_sync(
             import shutil as _shutil_c
             _shutil_c.rmtree(_owner_snap_dir, ignore_errors=True)
 
-    # 2c. Daily git gc (best-effort, once per calendar day) — see
-    #     _maybe_run_daily_git_gc's docstring: loose objects carry no delta
-    #     compression until packed by gc, and our object counts never trip
-    #     git gc --auto's own threshold.
-    _git_gc_result = _maybe_run_daily_git_gc(DATA_DIR)
-
     # 3 (was 2). Flush WAL into the main db file so the next nap starts clean.
     # Runs AFTER dump_stripped — see ordering note above (#786 Option A).
     # Skipped entirely when skip_checkpoint=True (degraded-marker override or
@@ -13044,7 +13083,10 @@ def _commit_snapshot_sync(
     # before we reach here, but _dump_error being set signals the failed backup;
     # conservative choice: skip WAL compaction on a failed nap backup).
     wal_warning = None
-    if not skip_checkpoint and _dump_error is None:
+    if not skip_checkpoint and _degraded_marker_present():
+        # Read again: the marker may have appeared during the dump (#2652).
+        wal_warning = "wal_checkpoint skipped: the store is marked degraded"
+    elif not skip_checkpoint and _dump_error is None:
         try:
             conn.execute("PRAGMA wal_checkpoint(RESTART)")
         except Exception as e:
@@ -13060,15 +13102,13 @@ def _commit_snapshot_sync(
     # but invisible to the agent reading the nap/sleep response (the class-5
     # silent-failure mode this PR eliminates).
     # Keys: sql_dump (stats from dump_stripped), sql_dump_error (if dump failed),
-    #       db_backup (result from _write_binary_backup — path/bytes/pruned or skipped/error),
-    #       git_gc (result from _maybe_run_daily_git_gc — ran/skipped/error).
+    #       db_backup (result from _write_binary_backup — path/bytes/pruned or skipped/error).
     _dump_fields: dict = {}
     if _dump_stats is not None:
         _dump_fields["sql_dump"] = _dump_stats
     if _dump_error is not None:
         _dump_fields["sql_dump_error"] = _dump_error
     _dump_fields["db_backup"] = _db_backup_result
-    _dump_fields["git_gc"] = _git_gc_result
     # B-2 (#5063): which path took the checkpoint's snapshot, on every return path after this point.
     _dump_fields["snapshot_path"] = _snapshot_path
     # #3222: read-mark outcome rides on every return path after this point.
@@ -13096,6 +13136,27 @@ def _commit_snapshot_sync(
             _dump_error = f"{type(e).__name__}: {e}"
             _dump_fields["sql_dump_error"] = _dump_error
 
+    dump_ok = _dump_stats is not None and _dump_error is None
+    if commit_later is None:
+        return _commit_dump_files(message, mode, _dump_fields, dump_ok, wal_warning)
+
+    result = {"git_committed": None, **_dump_fields}
+    if wal_warning:
+        result["wal_warning"] = wal_warning
+
+    def _commit() -> dict:
+        result.update(_commit_dump_files(message, mode, _dump_fields, dump_ok, wal_warning))
+        return result
+
+    commit_later.append(_commit)
+    return result
+
+
+def _commit_dump_files(
+    message: str, mode: str, _dump_fields: dict, dump_ok: bool, wal_warning: "str | None"
+) -> dict:
+    """The sync path's commit phase: stage the explicit file set, commit, push. ``dump_ok``: this run's dump
+    and split both succeeded. Returns the snapshot's result dict, ``_dump_fields`` included."""
     # 3. Stage explicit files only (never `git add .` — would pull in backups,
     #    daemon sockets, etc.)
     files_to_stage = []
@@ -13104,7 +13165,7 @@ def _commit_snapshot_sync(
             files_to_stage.append(fname)
     # The dump is staged as its parts (stage_split_dump, below), never as the single knowledge.sql (#5017). Only
     # when this run's dump AND split both succeeded: after a failure the old parts stay as committed.
-    _split_ready = _dump_stats is not None and _dump_error is None and (DATA_DIR / "knowledge.sql.d").is_dir()
+    _split_ready = dump_ok and (DATA_DIR / "knowledge.sql.d").is_dir()
     # Stage diary directory contents (identity-critical, added 2026-04-14)
     diary_dir = DATA_DIR / "diary"
     if diary_dir.is_dir():

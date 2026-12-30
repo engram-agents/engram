@@ -3,7 +3,8 @@ the git commit/push off the turn-advance path.
 
 Design (approved by Kepler, issue #1673):
 
-  SYNC (in _commit_snapshot, before the tool returns — the durability boundary):
+  SYNC (in _commit_snapshot, before the tool returns — the durability boundary; a checkpoint captures
+  first and enqueues after the turn counter and session-log line are written, #2652):
     a per-turn fsync'd binary snapshot of knowledge.db is captured under the #786
     WAL read-mark and its job is enqueued+fsync'd to a durable queue. That fsync'd
     binary is the durability backstop the #1684 WAL+synchronous=NORMAL window leans
@@ -116,8 +117,9 @@ _DRAINER_LOCK_NAME = "drainer.lock"
 _SPLIT_LOCK_NAME = "split.lock"
 _LAST_SEQ_NAME = "last-seq"
 # Startup reclaim skips a snapshot file younger than this: another process may have captured it
-# and not yet enqueued it (capture to enqueue takes seconds; the daily git gc between them can
-# take longer). A real orphan is deleted by a later start.
+# and not yet enqueued it (the turn counter and the session log are written in between, and a
+# capture that outlived the checkpoint's bound is enqueued when it ends). A real orphan is deleted by
+# a later start.
 _ORPHAN_GRACE_SECS = 600.0
 
 

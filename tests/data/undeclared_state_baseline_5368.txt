@@ -87,7 +87,7 @@
 *::*::tripwire-overflow/*-*.txt::not-state: record folder: one file for each cut tripwire message
 *::*::upgrade-logs::not-state: folder: the upgrade logs in it are declared
 bootstrap.py::_memory_found::?name::not-state: not a path of its own: a loop over two declared files and the history and diary folders
-engram_core.py::_commit_snapshot_sync::?fname::not-state: not a path of its own: a loop over declared files that go into the backup
+engram_core.py::_commit_dump_files::?fname::not-state: not a path of its own: a loop over declared files that go into the backup
 engram_core.py::_finish_binary_backup::db-backup/?filename::not-state: archive: a binary copy of the graph store
 engram_core.py::_install_rewrite_guard::?hooks::not-state: installed code: the hooks folder that git names
 engram_core.py::_install_rewrite_guard::?hooks/reference-transaction::not-state: installed code: a git hook
