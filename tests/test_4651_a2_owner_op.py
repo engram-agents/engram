@@ -46,6 +46,10 @@ import engramd_client as ec  # noqa: E402
 import engramd_owner as eo  # noqa: E402
 import sqlite_vec  # noqa: E402
 
+from _copied_store import copied_store  # noqa: E402,F401
+
+pytestmark = pytest.mark.usefixtures("copied_store")
+
 KEY = "repair_embeddings_via_owner"
 OTHER_KEY = "regen_embeddings_via_owner"
 OP = "publish_prepared_embeddings"

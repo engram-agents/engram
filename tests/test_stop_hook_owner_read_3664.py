@@ -65,7 +65,9 @@ THRESHOLD = 10
 NUDGE_PREFIX = "[ENGRAM Write Check:"
 
 # #4029: in-process hook/tools loads run inside this window (sys.path / sys.modules restored).
-pytestmark = pytest.mark.usefixtures("isolate_hook_loads")
+from _copied_store import copied_store  # noqa: E402,F401
+
+pytestmark = pytest.mark.usefixtures("isolate_hook_loads", "copied_store")
 
 
 # --- fixtures / helpers --------------------------------------------------------

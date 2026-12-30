@@ -65,7 +65,9 @@ _UI_PATH = _HOOKS / "engram-user-identity-hook.py"
 _SF_PATH = _HOOKS / "engram-surface-hook.py"
 _STOP_PATH = _HOOKS / "engram-stop-hook.py"
 
-pytestmark = pytest.mark.usefixtures("isolate_hook_loads")
+from _copied_store import copied_store  # noqa: E402,F401
+
+pytestmark = pytest.mark.usefixtures("isolate_hook_loads", "copied_store")
 
 SID = "s-5259"
 HEX32 = re.compile(r"^[0-9a-f]{32}$")

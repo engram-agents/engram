@@ -45,6 +45,10 @@ import engramd_owner as eo  # noqa: E402
 from _s41_harness import EXPECTED as TOOL_WRITE_NAMES  # the fourteen tool writes (#5437), by name
 from _s42_harness import EXPECTED as FOCUS_WRITE_NAMES  # the six focus writes (#5449), by name
 
+from _copied_store import copied_store  # noqa: E402,F401
+
+pytestmark = pytest.mark.usefixtures("copied_store")
+
 THREE = ("utility_score", "importance_score", "recall_turn")
 CONFIG_TURN = 7
 
