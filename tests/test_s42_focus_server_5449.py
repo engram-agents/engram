@@ -557,3 +557,30 @@ def test_a_an_unverified_write_answers_with_the_failure_shape(env, monkeypatch, 
         assert NAMED_READ[scen.tool] in reply["error"], reply["error"]
     assert "request_id" not in json.dumps(reply), reply
     assert " edge" not in error and " goal" not in error, "the remedy of an edge or goal tool"
+
+
+# --- what the agent sees when the stored letters are wrong (#5473) -------------------------------------------------
+
+
+@pytest.mark.parametrize("tool,payload,key", [
+    ("engram_focus", lambda i: {"node_ids": f"{i['o6']},{i['o4']}", "reason": "r"}, "focused"),
+    ("engram_unfocus", lambda i: {"node_ids": f"{i['o4']},{i['o0']}"}, "released"),
+], ids=["focus", "unfocus"])
+def test_a_replay_with_a_stored_letter_missing_tells_the_agent_the_write_is_committed(env, tool, payload, key):
+    """Wrong build: a shortened list in a reply that reads as a success."""
+    text = env.text(payload)
+    with env.on() as o, env.pinned_request_id("cell-letters-server"):
+        home = env.home
+        assert json.loads(on_call(env, o, tool, text))["status"] == "ok"
+        [row] = ledger_rows(home, tool)
+        [(column, held)] = [(c, v) for c, v in row.items() if isinstance(v, str) and '"$ids"' in v]
+        stored = json.loads(held)
+        stored["result"]["form"]["$ids"] = stored["result"]["form"]["$ids"][:-1]
+        execute(home, f"UPDATE owner_write_ledger SET {column} = ? WHERE method = ?", (json.dumps(stored), tool))
+        store = store_rows(home)
+        replay = on_call(env, o, tool, text)
+    said = json.loads(replay)
+    assert said["status"] == "rejected" and said["reason"] == "committed_reply_unbuildable", said
+    assert "the write is already committed" in said["error"], said
+    assert key not in replay, replay
+    assert store_rows(home) == store

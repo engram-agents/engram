@@ -737,3 +737,211 @@ def test_a_failed_recall_restamp_fails_the_whole_call(env, name):
     assert proxy.fired, "the call never restamped"
     assert answer["status"] != "ok", answer
     assert store_rows(home) == before and ledger_rows(home, scen.tool) == []
+
+
+# --- the stored id letters of focus and unfocus (#5473) -----------------------------------------------------------
+
+LETTER_LISTS = {"engram_focus": ("focused", "refreshed", "missing"),
+                "engram_unfocus": ("released", "already_unfocused", "missing")}
+#: One id for each of a tool's three lists, in the call's order, and the letters the row then holds.
+LETTER_CALLS = {
+    "engram_focus": (lambda i: {"node_ids": f"{i['o6']},{i['o4']},no-such-node", "reason": "r"}, "frm"),
+    "engram_unfocus": (lambda i: {"node_ids": f"{i['o4']},{i['o0']},no-such-node"}, "ram"),
+}
+#: A letter the other tool's table holds and this one does not.
+OTHERS_LETTER = {"engram_focus": "a", "engram_unfocus": "f"}
+#: (name, what the tool and its letters are changed into); `None`: the key is removed (a damaged row only).
+BAD_FOCUS_LETTERS = [
+    ("one_too_few", lambda tool, codes: codes[:-1]),
+    ("one_too_many", lambda tool, codes: codes + "m"),
+    ("unknown_letter", lambda tool, codes: "x" + codes[1:]),
+    ("the_other_tools_letter", lambda tool, codes: OTHERS_LETTER[tool] + codes[1:]),
+    ("a_list_of_the_letters", lambda tool, codes: list(codes)),
+    ("a_number", lambda tool, codes: 5),
+    ("null", lambda tool, codes: None),
+    ("absent", None),
+]
+
+
+def _letter_call(env, o, tool):
+    payload, _ = LETTER_CALLS[tool]
+    return wire(o, tool, {"payload_json": env.text(payload), "request_id": "cell-letters"}, "cell-letters")
+
+
+def _letter_row(env, tool):
+    """(column, stored text) of the one ledger row of `tool` that holds the letters."""
+    [row] = ledger_rows(env.home, tool)
+    [(column, text)] = [(c, v) for c, v in row.items() if isinstance(v, str) and '"$ids"' in v]
+    return column, text
+
+
+def _damaged(text, tool, change):
+    """The stored text with its letters changed, and the form it then holds."""
+    stored = json.loads(text)
+    form = stored["result"]["form"]
+    if change is None:
+        del form["$ids"]
+    else:
+        form["$ids"] = change(tool, form["$ids"])
+    return json.dumps(stored, separators=(",", ":")), form
+
+
+def _put_row(env, tool, column, text):
+    execute(env.home, f"UPDATE owner_write_ledger SET {column} = ? WHERE method = ?", (text, tool))
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("change", [c for _, c in BAD_FOCUS_LETTERS], ids=[n for n, _ in BAD_FOCUS_LETTERS])
+@pytest.mark.parametrize("tool", sorted(LETTER_CALLS))
+def test_a_replay_of_a_focus_row_with_bad_letters_is_refused(env, tool, change):
+    """Wrong build: ids paired with letters as far as both go, so ids silently leave a replayed reply."""
+    env.arm()
+    with env.owner() as o:
+        fresh = _letter_call(env, o, tool)
+        assert fresh["status"] == "ok", fresh
+        column, held = _letter_row(env, tool)
+        assert json.loads(held)["result"]["form"]["$ids"] == LETTER_CALLS[tool][1]
+        _put_row(env, tool, column, _damaged(held, tool, change)[0])
+        after = store_rows(env.home)
+        replay = _letter_call(env, o, tool)
+        assert replay["status"] == "rejected" and replay["reason"] == "committed_reply_unbuildable", replay
+        assert replay["commit"] == "committed", replay
+        said = json.dumps(replay)
+        assert not any(key in said for key in LETTER_LISTS[tool]) and "no-such-node" not in said, said
+        assert store_rows(env.home) == after
+        _put_row(env, tool, column, held)
+        restored = _letter_call(env, o, tool)
+    assert restored["status"] == "ok" and restored["result"]["reply"] == fresh["result"]["reply"], restored
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("change", [c for _, c in BAD_FOCUS_LETTERS], ids=[n for n, _ in BAD_FOCUS_LETTERS])
+@pytest.mark.parametrize("tool", sorted(LETTER_CALLS))
+def test_the_reader_refuses_bad_letters_with_a_value_error_that_names_only_the_tool(env, tool, change):
+    """Wrong build: another error than the refusal, or one whose text holds an id or the stored letters."""
+    env.arm()
+    with env.owner() as o:
+        assert _letter_call(env, o, tool)["status"] == "ok"
+    _, held = _letter_row(env, tool)
+    form = _damaged(held, tool, change)[1]
+    params = LETTER_CALLS[tool][0](env.ids)
+    with pytest.raises(ValueError) as refused:
+        tool_writes().render(tool, form, params, [], {})
+    said = str(refused.value)
+    assert said.startswith(f"{tool}: the stored letters "), said
+    rest = said.removeprefix(tool)  # "engram" itself holds the letters "ram"
+    assert not any(i in rest for i in params["node_ids"].split(",")), said
+    assert LETTER_CALLS[tool][1] not in rest and repr(form.get("$ids")) not in rest, said
+
+
+LOST_KEYS = [(tool, lost) for tool, keys in sorted(LETTER_LISTS.items()) for lost in [*((k,) for k in keys), keys]]
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("tool,lost", LOST_KEYS, ids=[f"{t}-{'-'.join(k)}" for t, k in LOST_KEYS])
+def test_a_replay_of_a_focus_row_that_lost_an_id_list_is_refused(env, tool, lost):
+    """Wrong build: the letters are whole, but a list whose key is gone from the row silently leaves the reply."""
+    env.arm()
+    with env.owner() as o:
+        assert _letter_call(env, o, tool)["status"] == "ok"
+        column, held = _letter_row(env, tool)
+        stored = json.loads(held)
+        for key in lost:
+            del stored["result"]["form"][key]
+        _put_row(env, tool, column, json.dumps(stored, separators=(",", ":")))
+        after = store_rows(env.home)
+        replay = _letter_call(env, o, tool)
+    assert replay["status"] == "rejected" and replay["reason"] == "committed_reply_unbuildable", replay
+    assert replay["commit"] == "committed", replay
+    said = json.dumps(replay)
+    assert not any(key in said for key in LETTER_LISTS[tool]) and "no-such-node" not in said, said
+    assert store_rows(env.home) == after
+
+
+EACH_LIST = [(tool, key) for tool, keys in sorted(LETTER_LISTS.items()) for key in keys]
+
+
+@pytest.mark.parametrize("tool,lost", EACH_LIST)
+def test_a_lost_list_is_refused_when_it_was_empty_too(tool, lost):
+    """Wrong build: only a list with ids in it is missed, or one of the three may be left out. These tools always answer
+    with all three lists."""
+    letters = tool_writes()._ID_LISTS[tool]
+    other = next(key for key in letters if key != lost)  # the one id stands here, so the lost list was empty
+    form = {"status": "ok", **{key: None for key in letters if key != lost}, "$ids": letters[other]}
+    with pytest.raises(ValueError) as refused:
+        tool_writes().render(tool, form, {"node_ids": "ob_0001", "reason": "r"}, [], {})
+    assert str(refused.value) == f"{tool}: the stored form lacks an id list"
+
+
+@pytest.mark.parametrize("tool,key", EACH_LIST)
+def test_lists_that_the_letters_would_not_rebuild_fail_the_write(tool, key):
+    """Wrong build: the letters stored without a look at the lists they give, or at the first list only. Here the reply's
+    order is not the call's."""
+    params = {"node_ids": "ob_0001,ob_0002"}
+    good = {**{k: [] for k in LETTER_LISTS[tool]}, key: ["ob_0001", "ob_0002"]}
+    assert len(tool_writes().id_codes(tool, params, good)) == 2
+    with pytest.raises(ValueError, match="not those of the call"):
+        tool_writes().id_codes(tool, params, {**good, key: ["ob_0002", "ob_0001"]})
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("tool", sorted(LETTER_CALLS))
+def test_an_id_given_twice_is_written_and_replayed_as_first_answered(env, tool):
+    """Wrong build: the letters counted against the distinct ids, so a valid call is refused."""
+    payload, _ = LETTER_CALLS[tool]
+    ids = payload(env.ids)["node_ids"].split(",")
+    call = {**payload(env.ids), "node_ids": ",".join([ids[0], ids[0], ids[2], ids[2]])}
+    message = {"payload_json": env.text(lambda i: call), "request_id": "cell-twice"}
+    env.arm()
+    with env.owner() as o:
+        fresh = wire(o, tool, message, "cell-twice")
+        assert fresh["status"] == "ok", fresh
+        _, held = _letter_row(env, tool)
+        after = store_rows(env.home)
+        replay = wire(o, tool, message, "cell-twice")
+    assert len(json.loads(held)["result"]["form"]["$ids"]) == 4
+    assert replay["status"] == "ok" and replay["result"]["reply"] == fresh["result"]["reply"], (fresh, replay)
+    assert store_rows(env.home) == after
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("change", [c for n, c in BAD_FOCUS_LETTERS if c], ids=[n for n, c in BAD_FOCUS_LETTERS if c])
+@pytest.mark.parametrize("tool", sorted(LETTER_CALLS))
+def test_bad_focus_letters_are_never_stored(env, monkeypatch, tool, change):
+    """Wrong build: the letters checked only on the way back. The write fails as a whole."""
+    home = env.arm()
+    before, state = store_rows(home), focus_state(home)
+    bad = change(tool, LETTER_CALLS[tool][1])
+    monkeypatch.setattr(tool_writes(), "id_codes", lambda *a, **k: bad)
+    with env.owner() as o:
+        answer = _letter_call(env, o, tool)
+    assert answer["status"] != "ok", answer
+    assert store_rows(home) == before and ledger_rows(home, tool) == []
+    assert focus_state(home) == state
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("scen", [s for s in SCENARIOS if s.tool not in LETTER_CALLS], ids=repr)
+def test_a_replay_of_a_focus_tool_without_letters_gives_the_first_answer(env, scen):
+    env.arm()
+    with env.owner() as o:
+        fresh = send(env, o, scen, "cell-no-letters")
+        replay = send(env, o, scen, "cell-no-letters")
+    assert fresh["status"] == "ok" and replay["status"] == "ok", (fresh, replay)
+    assert replay["result"]["reply"] == fresh["result"]["reply"], replay
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("tool,payload", [
+    ("engram_focus", {"node_ids": "", "reason": "r"}),
+    ("engram_focus", {"node_ids": " , ", "reason": "r"}),
+    ("engram_unfocus", {"node_ids": ""}),
+    ("engram_unfocus", {"node_ids": " , "}),
+], ids=["focus_empty", "focus_commas", "unfocus_empty", "unfocus_commas"])
+def test_a_call_with_no_ids_keeps_the_bodys_own_refusal(env, tool, payload):
+    home = env.arm()
+    before = store_rows(home)
+    with env.owner() as o:
+        reply = _outcome(env, o, tool, json.dumps(payload))
+    assert reply == {"status": "error", "error": "No node IDs provided"}, reply
+    assert store_rows(home) == before and ledger_rows(home, tool) == []

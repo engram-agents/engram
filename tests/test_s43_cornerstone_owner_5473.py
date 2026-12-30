@@ -554,6 +554,8 @@ BAD_LETTERS = [
     ("one_too_few", lambda codes: codes[:-1]),
     ("one_too_many", lambda codes: codes + "l"),
     ("unknown_letter", lambda codes: "x" + codes[1:]),
+    ("a_letter_of_focus", lambda codes: "f" + codes[1:]),
+    ("a_letter_of_unfocus", lambda codes: "a" + codes[1:]),
     ("a_list_of_the_letters", lambda codes: list(codes)),
     ("a_number", lambda codes: 5),
     ("null", lambda codes: None),
@@ -596,6 +598,40 @@ def test_a_replay_of_a_row_with_bad_letters_is_refused_and_rebuilds_no_list(env,
 
 
 @requires_linux_owner
+@pytest.mark.parametrize("lost", [*((k,) for k in LIST_KEYS), LIST_KEYS], ids="-".join)
+def test_a_replay_of_a_row_that_lost_an_id_list_is_refused(env, lost):
+    """Wrong build: the letters are whole, but a list whose key is gone from the row silently leaves the reply."""
+    env.arm()
+    payload = cs_full(env.ids)
+    with env.owner() as o:
+        assert reply_of(cs_send(env, o, payload, "cell-letters"))["status"] == "created"
+        [row] = ledger_rows(env.home, CORNERSTONE)
+        [column] = [c for c, v in row.items() if isinstance(v, str) and '"$ids"' in v]
+        stored = json.loads(row[column])
+        for key in lost:
+            del stored["result"]["form"][key]
+        execute(env.home, f"UPDATE owner_write_ledger SET {column} = ? WHERE method = ?",
+                (json.dumps(stored, separators=(",", ":")), CORNERSTONE))
+        after = store_rows(env.home)
+        replay = cs_send(env, o, payload, "cell-letters")
+    assert replay["status"] == "rejected" and replay["reason"] == "committed_reply_unbuildable", replay
+    assert replay["commit"] == "committed", replay
+    assert not any(key in json.dumps(replay) for key in LIST_KEYS), replay
+    assert store_rows(env.home) == after
+
+
+@pytest.mark.parametrize("lost", ["supporting_nodes", "missing_supporting_ids"])
+def test_a_lost_list_is_refused_when_it_was_empty_too(lost):
+    """Wrong build: only a list with ids in it is missed. The tool always answers with these two; the third is left
+    out when it is empty, so its absence says nothing then."""
+    codes = "m" if lost == "supporting_nodes" else "l"
+    form = {"status": "created", **{key: None for key in LIST_KEYS[:2] if key != lost}, "$ids": codes}
+    with pytest.raises(ValueError) as refused:
+        tool_writes().render(CORNERSTONE, form, {"supporting_ids": "ob_0001"}, [], {})
+    assert str(refused.value) == f"{CORNERSTONE}: the stored form lacks an id list"
+
+
+@requires_linux_owner
 def test_control_a_replay_of_the_row_rewritten_unchanged_gives_the_first_answer(env):
     """CONTROL for the cell above: the rewrite itself changes nothing."""
     env.arm()
@@ -608,8 +644,9 @@ def test_control_a_replay_of_the_row_rewritten_unchanged_gives_the_first_answer(
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("letters", ["lmndlmnmx", "x", 5, ["l"], None],
-                         ids=["unknown_letter", "only_unknown", "a_number", "a_list", "null"])
+@pytest.mark.parametrize("letters", ["lmndlmnmx", "lmndlmnmf", "lmndlmnma", "x", 5, ["l"], None],
+                         ids=["unknown_letter", "a_letter_of_focus", "a_letter_of_unfocus", "only_unknown",
+                              "a_number", "a_list", "null"])
 def test_a_letter_outside_the_table_is_never_stored(env, monkeypatch, letters):
     """Wrong build: the letters checked only on the way back. The write fails as a whole."""
     env.arm()
