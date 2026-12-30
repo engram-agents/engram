@@ -27,6 +27,7 @@ from _s43_harness import (BLOCK_SHA, BLOCK_VECTOR, PLANT, REASON_TEXT, REGISTRY,
 from test_s41_owner_5437 import with_fault
 from test_s43_ask_owner_5473 import BODY_WRITES, INDEX_WRITES, VERBS, _indexed, index_rows
 from test_s43_goal_tension_owner_5473 import _class_of
+from test_self_context_id_5524 import _next_id
 
 __all__ = ["env"]  # the module fixture, from the harness
 
@@ -611,6 +612,26 @@ def test_a_replay_creates_nothing_rewards_once_and_gives_the_first_answer(env, n
     assert _rewarded(before, rewarded) == tk_rewarded(p, env.ids)
     assert all_utility(env) == rewarded and store_rows(env.home) == after
     assert len(ledger_rows(env.home, TASK)) == 1
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("others", [[], ["o0"]], ids=["alone", "among_others"])
+def test_the_tasks_own_id_in_implements_ids_is_left_out_of_both_answers(env, others):
+    """#5524: the body drops the new task's own id, and `implements` is rebuilt from the call. Wrong builds: a reply
+    that lists the id; a call that names only that id refused, because the row has no `implements` key."""
+    env.arm()
+    own, good = _next_id(env, "task"), [env.ids[k] for k in others]
+    payload = {**tk_plain(env.ids), "implements_ids": ",".join([own, *good, own])}
+    with env.owner() as o:
+        fresh = tk_send(env, o, payload, "cell-own-id")
+        replay = tk_send(env, o, payload, "cell-own-id")
+    assert fresh["status"] == replay["status"] == "ok", (fresh, replay)
+    assert replay["result"]["duplicate"] is True and replay["result"]["reply"] == fresh["result"]["reply"], replay
+    reply = reply_of(fresh)
+    assert reply["task_id"] == own, reply  # or the cell guessed wrong and shows nothing
+    assert reply.get("implements") == (good or None) and ("implements" in reply) == bool(good), reply
+    assert own not in [target for target, *_ in query(
+        env.home, "SELECT target_id FROM edges WHERE source_id = ?", (own,))]
 
 
 # --- what the row holds -----------------------------------------------------------------------------------------

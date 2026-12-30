@@ -1215,6 +1215,11 @@ def _checked_task_form(form: dict) -> dict:
     return form
 
 
+def _task_implements(form: dict, params: dict) -> list:
+    """The ids the body lists under `implements`: those of the call, without the new task's own id (#5524)."""
+    return core._without_self_id(_tasks_mod._task_implements_ids(params.get("implements_ids", "")), form.get("task_id"))
+
+
 def _checked_task_keys(form: dict, params: dict) -> None:
     """ValueError unless `form` has the keys and the scope that the body gives for this call: a key that the row has
     lost is refused, never left out of the reply. One lost key cannot be told from the call and is not refused:
@@ -1222,7 +1227,7 @@ def _checked_task_keys(form: dict, params: dict) -> None:
     goal, parent = (any(key in form for key in pair) for pair in _TASK_EITHER_KEYS)
     if not ("description" in form and form["scope"] == params.get("scope", "routine")
             and goal == bool(params.get("goal_id")) and parent == bool(params.get("parent_task_id"))
-            and ("implements" in form) == bool(_tasks_mod._task_implements_ids(params.get("implements_ids", "")))):
+            and ("implements" in form) == bool(_task_implements(form, params))):
         raise ValueError("engram_add_task: the stored form of the reply is not one of this call")
 
 
@@ -1381,7 +1386,6 @@ def echo_values(tool: str, params: dict) -> dict:
     if tool == "engram_add_task":
         goal_id, parent_id = params.get("goal_id"), params.get("parent_task_id")
         return {"description": params.get("description"),
-                "implements": _tasks_mod._task_implements_ids(params.get("implements_ids", "")),
                 "serves_goal": goal_id, "non_current_goal_id": goal_id,
                 "parent_task": parent_id, "non_current_parent_task_id": parent_id}
     return {}
@@ -1500,6 +1504,7 @@ def render(tool: str, form: dict, params: dict, post_results: list, stored: dict
     echoed = echo_values(tool, params)
     if tool == "engram_add_task":
         _checked_task_keys(_checked_task_form(form), params)
+        echoed["implements"] = _task_implements(form, params)  # needs the new id, so it is not in `echo_values`
     if "context_nodes" in echoed:  # #5524: these come from the params, so the new node's own id is taken out again
         echoed["context_nodes"] = core._without_self_id(echoed["context_nodes"], form.get(CREATED_ID_KEYS[tool]))
     if tool in CODED_CREATES:
