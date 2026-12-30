@@ -193,7 +193,7 @@ def _epoch_matches(prepared_epoch, now: Optional[EmbeddingEpoch] = None) -> bool
     )
 
 
-def _metadata_is_object_or_null(raw) -> bool:
+def metadata_is_object_or_null(raw) -> bool:
     if raw is None:
         return True
     if not isinstance(raw, str):
@@ -222,7 +222,7 @@ def _prepared_deferral(conn, node_id: str, prepared: PreparedVector,
         return "epoch_changed"
     if not _valid_vector(prepared.vector):
         return "invalid_vector"
-    if not _metadata_is_object_or_null(row[1]):
+    if not metadata_is_object_or_null(row[1]):
         return "malformed_metadata"
     return None
 

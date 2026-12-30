@@ -66,7 +66,9 @@ def test_control_the_server_wrapper_keeps_name_signature_and_docstring(tool):
 
 
 def test_the_module_names_exactly_the_fourteen_tools(env):
-    assert set(tool_writes().TOOL_WRITES) == EXPECTED
+    """The fourteen, and the recall-summaries op (#5473), which the owner serves as a tool write that carries a
+    vector block (its own tests are in test_s43_summaries_owner_5473.py)."""
+    assert set(tool_writes().TOOL_WRITES) == EXPECTED | {"engram_set_recall_summaries"}
 
 
 def test_the_module_imports_neither_server_nor_fastmcp():

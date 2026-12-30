@@ -5,9 +5,9 @@ it, and now and then opens a chunk or drops one. The prepared-publish op admits 
 batch. `UPDATE vec_nodes SET embedding = ? WHERE node_id = ?` leaves the row in its chunk.
 
 Written BEFORE the change (contract-first). The contract of the one helper, `engram_core._put_vec_row(conn, node_id,
-serialized)`: it runs the UPDATE; only if that statement's OWN cursor reports `rowcount == 0` does it run the INSERT; any
-other value than 0 or 1 raises and inserts nothing; every error goes through; it opens no savepoint, commits nothing and
-logs nothing.
+serialized)`: it LOOKS first. No row for the node: one INSERT and nothing else, so a create never prepares an UPDATE. A row
+is there: one UPDATE, whose OWN cursor must report exactly 1; any other count raises a RuntimeError and inserts nothing.
+Every error goes through; it opens no savepoint, commits nothing and logs nothing.
 
 Families: P prepared-publish through a live owner, on stores over and under 1024 vectors; F the fill op; H the helper and
 its callers; L the recorded and the listed tuples of the prepared op.

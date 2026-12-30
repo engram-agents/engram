@@ -49,12 +49,15 @@ LEDGER_ROWS_WARN = 100_000  # an alarm on disk growth; nothing is ever evicted f
 LEDGER_SETTLE_WAIT_SECONDS = 0.5  # how long the verdict update waits for a competing writer
 PENDING = "pending"  # committed, no read-back verdict recorded yet
 
+#: The recall-summaries tool, which the owner runs one entry per write (#5473). It is no create: it hands out no id.
+SUMMARIES_WRITE_OP = "engram_set_recall_summaries"
+
 #: The in-place-update and edge tools the owner runs (#5437). Each op is named for its tool.
 TOOL_WRITE_OPS = frozenset({
     "engram_update_task", "engram_update_lesson", "engram_update_person", "engram_set_trust_tier",
     "engram_set_person_lineage", "engram_add_special_moment", "engram_activate_goal", "engram_deactivate_goal",
     "engram_link_about", "engram_add_edge", "engram_remove_edge", "engram_retype_edge",
-    "engram_lesson_register_incident", "engram_register_exemplar",
+    "engram_lesson_register_incident", "engram_register_exemplar", SUMMARIES_WRITE_OP,
 })
 
 #: The focus tools the owner runs (unit S-4.2 of #2652, #5449), each op named for its tool, behind their own flag.
@@ -70,8 +73,8 @@ CREATE_WRITE_OPS = frozenset({"engram_ask", "engram_goal_tension", "engram_add_c
                               "engram_add_trust_signal", "engram_add_person"})
 
 #: The tool ops whose call carries a vector block (`embedding`) and runs under the index-table guard. Every create op
-#: does; an op that is not a create may be added here.
-VECTOR_WRITE_OPS = frozenset(CREATE_WRITE_OPS)
+#: does, and the recall-summaries op, which is no create.
+VECTOR_WRITE_OPS = frozenset(CREATE_WRITE_OPS) | {SUMMARIES_WRITE_OP}
 
 #: Every op in the owner's WRITE_METHODS is in exactly one of these two.
 RECORDING_OPS = frozenset({

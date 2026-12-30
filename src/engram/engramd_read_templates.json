@@ -164,6 +164,13 @@
       ]
     },
     {
+      "key": "6501ba386be546ebe2fbe7ad82a73cc378c811db286c73b2aba166a400a947a8",
+      "sql": "SELECT id, is_current, type, claim, source_title, predicted_event FROM nodes WHERE id IN (SELECT value FROM json_each(?))",
+      "sites": [
+        "server.py:_summaries_node_rows"
+      ]
+    },
+    {
       "key": "6b8a8373e14ff561366c89e57e0e982e4d416d952e467ae44ef2e13e9eb0cd42",
       "sql": "SELECT id, type, claim, quoted_text, interpretation, recall_summary, predicted_event, resolution_timeframe FROM nodes WHERE id IN (SELECT value FROM json_each(?))",
       "sites": [

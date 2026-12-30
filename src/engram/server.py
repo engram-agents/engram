@@ -2042,6 +2042,7 @@ def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) 
 TOOL_WRITE_FLAG_KEY = "updates_via_owner"
 FOCUS_WRITE_FLAG_KEY = "focus_via_owner"
 CREATE_WRITE_FLAG_KEY = "creates_via_owner"
+SUMMARIES_WRITE_FLAG_KEY = _tool_writes.SUMMARIES_FLAG_KEY
 _TOOL_WRITE_NEVER_DIRECT_STEP = "Do NOT write knowledge.db directly to work around this; tell the human what is shown here."
 
 
@@ -2049,6 +2050,8 @@ def _tool_write_flag_key(tool: str) -> str:
     """The `engramd` key that moves `tool` into the owner."""
     if tool in _tool_writes.CREATE_WRITES:
         return CREATE_WRITE_FLAG_KEY
+    if tool == _ledger.SUMMARIES_WRITE_OP:
+        return SUMMARIES_WRITE_FLAG_KEY
     return FOCUS_WRITE_FLAG_KEY if tool in _tool_writes.FOCUS_WRITES else TOOL_WRITE_FLAG_KEY
 
 
@@ -2160,20 +2163,81 @@ def _tool_write_unknown(tool: str, reason: str, what: str, detail: str, who: str
     })
 
 
-def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None) -> str:
+#: The closed words a write through the owner ends in, for a caller that loops over writes and must know what each one
+#: was: the entry is in the store (`written`); committed and not read back (`unverified`); refused, nothing written
+#: (`refused`); nothing was sent or it surely did not arrive (`unavailable`); the owner cannot serve this tool here at
+#: all (`not_served`); sent, and nothing says what was done (`unknown`).
+WRITE_OUTCOMES = ("written", "unverified", "refused", "unavailable", "not_served", "unknown")
+#: The `Unavailable` reasons the client gives before it has sent anything: the request never reached the owner.
+_UNAVAILABLE_NOT_REACHED = frozenset({"down", "permission", "path_too_long", "local", "busy", "busy_or_stuck"})
+
+
+def _done(outcome, word, text, reason=None):
+    """The one way out of `_tool_write_via_owner`: it sets the caller's `outcome` (a dict, or None for a caller that
+    wants none) to the closed `word` and the closed `reason` that goes with it, and returns the text unchanged. `word`
+    may be the (word, reason) pair a placing function gives."""
+    if isinstance(word, tuple):
+        word, reason = word
+    if outcome is not None:
+        outcome["word"], outcome["reason"] = word, reason
+    return text
+
+
+def _place_ok(result) -> tuple:
+    """(word, reason) of an ok answer: `written` only for an ack that has a reply and says `durable`; a committed write
+    that was not read back, or whose ack has no usable reply, is `unverified`."""
+    if not isinstance(result, dict) or not isinstance(result.get("reply"), str):
+        return "unverified", None
+    return ("written" if result.get("verdict") == "durable" else "unverified"), None
+
+
+def _place_unavailable(answer, sent: bool, resent: bool) -> tuple:
+    """(word, reason) of an `Unavailable`: nothing was sent, or it surely did not arrive, is `unavailable`; a resend, or
+    a reason that may mean the first send arrived, leaves the outcome `unknown`."""
+    if resent or (sent and answer.reason not in _UNAVAILABLE_NOT_REACHED):
+        return "unknown", None
+    return "unavailable", None
+
+
+def _place_rejected(answer, sent: bool, resent: bool) -> tuple:
+    """(word, reason) of a `Rejected`. The owner's own `commit` says first whether anything was committed; then a
+    resend leaves it unknown; then the closed reasons of the summaries tool place it. A reason that cannot be placed is
+    `unknown` if something was sent and `unavailable` if not: never `written`."""
+    if answer.commit in ("committed", "committed_unverified"):
+        return "unverified", None
+    if answer.commit == "indeterminate" or resent:
+        return "unknown", None
+    reason = answer.reason
+    if reason in _recall_summaries_mod.NOT_SERVED_REASONS:
+        return "not_served", reason
+    if reason in _recall_summaries_mod.REFUSED_REASONS:
+        return "refused", reason
+    return ("unknown" if sent else "unavailable"), None
+
+
+def _place_raised(sent: bool) -> tuple:
+    """(word, reason) when the client raised: before the send nothing arrived; after it nobody knows."""
+    return ("unknown" if sent else "unavailable"), None
+
+
+def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None, outcome: dict | None = None,
+                          block: dict | None = None) -> str:
     """Flag ON: ask the owner to run `tool`. Order: (1) the ping, whose `store_path` must be this process's store;
     (2) ONE tool op with a fresh request_id, sent once more with the SAME id when its ack was lost (the owner's
     ledger replays a write that had committed). Every failure is a typed reply, never an exception, and this process
     never opens the store. A resend that is refused or unanswered leaves the first send's outcome unknown, and the
-    reply says so. A caller that passes `acks` gets `(result, resent)` appended when the owner answered ok."""
+    reply says so. A caller that passes `acks` gets `(result, resent)` appended when the owner answered ok. A caller
+    that passes `outcome` gets `word` and `reason` set on every way out of this function (the text is the same either
+    way). `block`: the vector block for a tool in `_ledger.VECTOR_WRITE_OPS`, when the caller made it from text of its
+    own; without it the block is made from the payload as a create's."""
     try:
         import engramd_client as ec
     except Exception as exc:
-        return _tool_write_unavailable(
+        return _done(outcome, "unavailable", _tool_write_unavailable(
             tool, "client_unavailable", f"engramd_client could not be loaded ({type(exc).__name__})",
             ["Do not retry in a loop: the owner client itself failed to load."],
             ["This is an install problem: reinstall the plugin and report the Detail line."],
-        )
+        ))
     sent = resent = False
     try:
         sock = ec.socket_path_for_home(Path(core.DATA_DIR))
@@ -2188,22 +2252,27 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
                                 f"cannot be tied to this process's store ({this_store})"),
                     "uncomparable": f"the owner's store path and this process's store ({this_store}) could not be compared ({why})",
                 }[verdict]
-                return _tool_write_rejected(
+                return _done(outcome, "not_served", _tool_write_rejected(
                     tool, "owner_store_mismatch", sentence,
                     "start the owner of THIS home (a second owner on the same host must not answer for this store), "
-                    f"or set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json")
+                    f"or set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json"),
+                    "owner_store_mismatch")
             request_id = str(_uuid.uuid4())
             params = {"payload_json": payload_json, "request_id": request_id}
             if tool in _ledger.VECTOR_WRITE_OPS:
-                try:
-                    params["embedding"], refusal = _create_embedding_block(tool, payload_json)
-                except Exception as exc:  # nothing has been sent yet
-                    return _tool_write_rejected(
-                        tool, "vector_not_prepared",
-                        f"preparing the vector failed in this server process ({type(exc).__name__})",
-                        "see the MCP server's stderr; reconnect it with /mcp, then repeat the call")
-                if refusal is not None:
-                    return refusal
+                if block is not None:
+                    params["embedding"] = block
+                else:
+                    try:
+                        params["embedding"], refusal = _create_embedding_block(tool, payload_json)
+                    except Exception as exc:  # nothing has been sent yet
+                        return _done(outcome, "refused", _tool_write_rejected(
+                            tool, "vector_not_prepared",
+                            f"preparing the vector failed in this server process ({type(exc).__name__})",
+                            "see the MCP server's stderr; reconnect it with /mcp, then repeat the call"),
+                            "vector_not_prepared")
+                    if refusal is not None:
+                        return _done(outcome, "refused", refusal, "invalid_vector")
             sent = True
             answer = ec.write(tool, params, request_id=request_id, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
             if isinstance(answer, ec.Unavailable) and answer.reason in ("timeout", "protocol"):
@@ -2211,47 +2280,220 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
                 answer = ec.write(tool, params, request_id=request_id, timeout=TOOL_READ_OWNER_TIMEOUT_S,
                                   socket_path=sock)
     except Exception as exc:  # the client does not raise by contract; belt
-        return _tool_write_unavailable(
+        return _done(outcome, _place_raised(sent), _tool_write_unavailable(
             tool, "client_raised", f"the owner client raised {type(exc).__name__}",
             ["Do not retry in a loop: the client raised rather than reporting the owner down."],
             ["This is a client-side bug: report the Detail line."],
-        )
+        ))
     if isinstance(answer, ec.Ok):
         if acks is not None:
             acks.append((answer.result, resent))
-        return _tool_write_reply(tool, payload_json, answer.result)
+        return _done(outcome, _place_ok(answer.result), _tool_write_reply(tool, payload_json, answer.result))
     if isinstance(answer, ec.Unavailable):
-        return _tool_write_unavailable(
+        return _done(outcome, _place_unavailable(answer, sent, resent), _tool_write_unavailable(
             tool, answer.reason or "unavailable", answer.detail or "", answer.agent_steps, answer.human_steps,
-            str(answer.socket_path or ""), resent=resent)
+            str(answer.socket_path or ""), resent=resent))
     if isinstance(answer, ec.Rejected):
         if answer.commit == "committed_unverified":
             params, _ = _parse_payload(payload_json)
-            return _attach_walguard_banner(json.dumps(
-                _tool_writes.failure_reply(tool, params or {}, None, core.DURABILITY_INDETERMINATE)))
+            return _done(outcome, _place_rejected(answer, sent, resent), _attach_walguard_banner(json.dumps(
+                _tool_writes.failure_reply(tool, params or {}, None, core.DURABILITY_INDETERMINATE))))
         if resent and answer.commit != "committed":  # before the body's own text, which says it was rolled back
-            return _tool_write_unknown(
+            return _done(outcome, _place_rejected(answer, sent, resent), _tool_write_unknown(
                 tool, answer.reason, f"the reply to {tool} was lost and the resend was refused",
-                f"the resend's answer: {answer.detail}", who="the first send")
+                f"the resend's answer: {answer.detail}", who="the first send"))
         # The owner's catch-all carries no `commit`, whether it failed before the commit or after it.
         if sent and answer.reason == "internal_error" and answer.commit != "committed":
-            return _tool_write_unknown(tool, answer.reason, f"the engramd owner failed while handling {tool}",
-                                       answer.detail)
+            return _done(outcome, _place_rejected(answer, sent, resent), _tool_write_unknown(
+                tool, answer.reason, f"the engramd owner failed while handling {tool}", answer.detail))
         if answer.reason == "tool_body_rolled_back":  # engramd_owner.TOOL_BODY_ROLLED_BACK
-            return _attach_walguard_banner(answer.detail)
+            return _done(outcome, _place_rejected(answer, sent, resent), _attach_walguard_banner(answer.detail))
         remedy = answer.remedy
         if answer.reason == "unknown_operation":
             remedy = (f"the running owner predates this tool write: restart the owner on the current build, or set "
                       f"engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json")
         elif answer.commit == "committed" and tool in _tool_writes.CREATE_WRITES:
             remedy = _tool_write_unknown_step(tool)  # committed, and no id can be given
-        return _tool_write_rejected(tool, answer.reason, answer.detail, remedy, committed=answer.commit == "committed")
+        return _done(outcome, _place_rejected(answer, sent, resent), _tool_write_rejected(
+            tool, answer.reason, answer.detail, remedy, committed=answer.commit == "committed"))
     detail = f"the owner client answered a {type(answer).__name__}"
     remedy = f"report this; set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json"
     if sent:
-        return _tool_write_unknown(tool, "owner_answer_unusable", f"the answer to {tool} could not be used", detail,
-                                   remedy_prefix=remedy + ". ")
-    return _tool_write_rejected(tool, "owner_answer_unusable", detail, remedy)
+        return _done(outcome, "unknown", _tool_write_unknown(
+            tool, "owner_answer_unusable", f"the answer to {tool} could not be used", detail,
+            remedy_prefix=remedy + ". "))
+    return _done(outcome, "unavailable", _tool_write_rejected(tool, "owner_answer_unusable", detail, remedy))
+
+
+#: The most distinct node ids one read of the recall-summaries tool asks for.
+SUMMARIES_READ_CHUNK = 50
+
+
+def _summaries_node_rows(reader, ids: list) -> dict:
+    """The one read of the recall-summaries tool's owner arm: `{id: row}` for each of `ids` that is a node, the row being
+    (id, is_current, type, claim, source_title, predicted_event). A registered template: the ids go in as ONE bound
+    JSON list, never formatted into the text. It reports what is there and refuses nothing; an id with no row is
+    absent from the answer. `reader` is a read-only connection over the owner (`OwnerReadConnection`)."""
+    rows = reader.execute(
+        "SELECT id, is_current, type, claim, source_title, predicted_event FROM nodes "
+        "WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),)).fetchall()
+    return {row[0]: row for row in rows}
+
+
+def _summaries_read_rows(ec, sock, ids: list) -> tuple:
+    """(rows, None) for `ids`, at most `SUMMARIES_READ_CHUNK` distinct ones, read through the owner; or (None, reason)
+    with the closed reason that stops the batch: `unregistered_template` or `unknown_operation` when the running owner
+    does not know the read, `unavailable` for any other way it could not answer. Nothing is written by a read, so a
+    failure here is never an unknown outcome."""
+    try:
+        reader = ec.OwnerReadConnection(TOOL_READ_OWNER_TIMEOUT_S, TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+        try:
+            rows = _summaries_node_rows(reader, ids)
+        finally:
+            reader.close()
+    except ec.OwnerReadError as exc:
+        result = exc.result
+        if exc.kind == "rejected" and getattr(result, "reason", None) in ("unregistered_template", "unknown_operation"):
+            return None, result.reason
+        return None, "unavailable"
+    except Exception:  # noqa: BLE001 -- nothing was sent that writes
+        return None, "unavailable"
+    if not all(isinstance(r, tuple) and len(r) == 6 and isinstance(r[0], str) for r in rows.values()):
+        return None, "unavailable"
+    return rows, None
+
+
+def _summaries_owner_serves_store(ec, sock) -> "str | None":
+    """None when the owner on this home's socket serves this process's store; else the closed reason that stops the
+    batch before anything is read or written."""
+    try:
+        answer = ec.read("ping", {}, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+        if isinstance(answer, ec.Ok):
+            verdict, _why = core._owner_store_identity(answer.result)
+            return None if verdict == "same" else "owner_store_mismatch"
+        if isinstance(answer, ec.Rejected):
+            word, reason = _place_rejected(answer, False, False)
+            return reason if word == "not_served" else "unavailable"
+    except Exception:  # noqa: BLE001 -- nothing was sent that writes
+        pass
+    return "unavailable"
+
+
+def _summaries_entry_block(row: tuple, entry: dict) -> tuple:
+    """(block, None) or (None, reason): the vector block of ONE entry, made here, where the embedder is, from the text
+    the row will hold: the node's fields as read, with the NEW summary and keywords. Opens no store. The keywords go in
+    as the stored JSON string, as the one text rule takes them; the text a row can hold is all of it but the
+    keywords, which the row keeps escaped."""
+    fields = {"node_type": row[2], "claim": row[3], "recall_summary": entry["recall_summary"],
+              "recall_keywords": json.dumps(entry["recall_keywords"]), "source_title": row[4],
+              "predicted_event": row[5]}
+    try:
+        block = core.prepare_write_embedding(
+            core._embedding_text_from_fields(**fields),
+            row_text=core._embedding_text_from_fields(**{**fields, "recall_keywords": None}))
+        if "vector" in block:
+            reason = core.prepared_vector_refusal(block["vector"])
+            if reason is not None:
+                return None, reason
+    except Exception:  # noqa: BLE001 -- nothing has been sent yet
+        return None, "vector_not_prepared"
+    return block, None
+
+
+def _summaries_item(node_id: str, acks: list) -> "dict | None":
+    """The `ok` item of a written entry, from the owner's own ack: `refreshed`, or `pending` with a reason of the
+    closed set. None when the ack holds no usable reply: the write is then committed without one."""
+    import engram_embedding_publish as publish
+    try:
+        body = json.loads(acks[-1][0]["reply"])
+        refresh = body["embedding_refresh"]
+        if body["status"] != "ok" or body["node_id"] != node_id:
+            return None
+        if refresh == "refreshed":
+            return {"node_id": node_id, "embedding_refresh": "refreshed"}
+        if refresh == "pending" and body.get("embedding_refresh_reason") in publish.REFRESH_PENDING_REASONS:
+            return {"node_id": node_id, "embedding_refresh": "pending",
+                    "embedding_refresh_reason": body["embedding_refresh_reason"]}
+    except (IndexError, KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def _summaries_apply_via_owner(entries: list) -> tuple:
+    """Flag ON: apply the valid entries through the owner, and open no store here. Returns (ok, errors, debt, warnings)
+    as `engram_recall_summaries._apply_in_process` does. In call order: the owner must serve this process's store; then,
+    per chunk of at most `SUMMARIES_READ_CHUNK` distinct ids, ONE read of the nodes; then, per entry, its vector made from
+    its own text just before ONE write with a request id of its own. A missing or superseded node is answered here, in
+    today's words, with no write. What each write came to is one of `WRITE_OUTCOMES`: `written` goes into `ok`;
+    `unverified` is an error, is never sent again, and puts its node into `needs_reembed`; `refused` is that entry's own
+    error and the batch goes on; `unavailable`, `not_served` and `unknown` stop it: that entry says why and what to do,
+    each entry after it says `not attempted`. So one row of `ok` or `errors` stands for each entry."""
+    rs = _recall_summaries_mod
+    ok, errors, debt = [], [], {}
+    ids = [entry["node_id"].strip() for entry in entries]
+
+    def stop(at: int, reason: str) -> tuple:
+        errors.append(rs.stop_row(ids[at], reason))
+        errors.extend(rs.stop_row(i, "not_attempted") for i in ids[at + 1:])
+        return ok, errors, debt, []
+
+    if not entries:
+        return ok, errors, debt, []
+    try:
+        import engramd_client as ec
+        sock = ec.socket_path_for_home(Path(core.DATA_DIR))
+    except Exception:  # noqa: BLE001 -- nothing has been sent
+        return stop(0, "unavailable")
+    unserved = _summaries_owner_serves_store(ec, sock)
+    if unserved is not None:
+        return stop(0, unserved)
+    start = 0
+    while start < len(entries):
+        chunk = {}
+        end = start
+        while end < len(entries) and (ids[end] in chunk or len(chunk) < SUMMARIES_READ_CHUNK):
+            chunk[ids[end]] = True
+            end += 1
+        rows, why = _summaries_read_rows(ec, sock, list(chunk))
+        if why is not None:
+            return stop(start, why)
+        for at in range(start, end):
+            node_id, entry, row = ids[at], entries[at], rows.get(ids[at])
+            if row is None or row[1] != 1:
+                errors.append(rs.refusal_row(node_id, "not_found" if row is None else "not_current"))
+                continue
+            block, refused = _summaries_entry_block(row, entry)
+            if refused is not None:
+                errors.append(rs.refusal_row(node_id, refused))
+                continue
+            payload = json.dumps({"summaries": [{"node_id": node_id, "recall_summary": entry["recall_summary"],
+                                                 "recall_keywords": entry["recall_keywords"]}]})
+            outcome, acks = {}, []
+            try:
+                _tool_write_via_owner(_ledger.SUMMARIES_WRITE_OP, payload, acks, outcome, block)
+            except Exception:  # noqa: BLE001 -- what was sent is not known unless the function said
+                outcome.setdefault("word", "unknown")
+            word, reason = outcome.get("word"), outcome.get("reason")
+            if word == "written":
+                item = _summaries_item(node_id, acks)
+                if item is not None:
+                    ok.append(item)
+                    debt[node_id] = item["embedding_refresh"] == "pending"
+                    continue
+                word = "unverified"  # committed, and no usable reply to say how
+            if word == "unverified":
+                errors.append(rs.stop_row(node_id, "unverified"))
+                debt[node_id] = True
+            elif word == "refused" and reason in rs.REFUSED_REASONS:
+                errors.append(rs.refusal_row(node_id, reason))
+            elif word == "not_served" and reason in rs.NOT_SERVED_REASONS:
+                return stop(at, reason)
+            elif word == "unavailable":
+                return stop(at, "unavailable")
+            else:  # `unknown`, and any word or reason this loop cannot place
+                return stop(at, "outcome_unknown")
+        start = end
+    return ok, errors, debt, []
 
 
 def _emit_contradict_event_for_owner_write(payload_json: str, result, resent: bool) -> None:
@@ -8353,7 +8595,14 @@ def engram_set_recall_summaries(payload_json: str) -> str:
             "needs_reembed": ["..."],  # unique targets whose latest applied entry is pending
             "summaries_file": "<path>"  # present only when summaries_file was used
         }
+        An error that says "not attempted" means nothing was sent for that entry:
+        repeat it after fixing the cause named by the entry before it. An error
+        that says "outcome unknown" means that entry may have been written: read
+        the node back before repeating it.
     """
+    if _tool_writes_flag_on(SUMMARIES_WRITE_FLAG_KEY):
+        return _attach_walguard_banner(
+            _recall_summaries_mod._set_recall_summaries_impl(payload_json, _summaries_apply_via_owner))
     return _attach_walguard_banner(_recall_summaries_mod._set_recall_summaries_impl(payload_json))
 
 
