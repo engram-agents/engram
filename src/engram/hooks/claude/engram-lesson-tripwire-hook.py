@@ -399,7 +399,10 @@ LOADER_NOTICE_WINDOW_SECONDS = 1800
 # State file beside the hook's other state (ENGRAM_HOME, like the overflow dir
 # and the ledgers). Module constant so a test can point it elsewhere.
 LOADER_NOTICE_STAMP_PATH = Path(ENGRAM_HOME) / "lesson-tripwire-loader-notice.json"
-_LOADER_NAMES = ("load_tripwires", "load_prevention_lessons")
+# #3945: the name under which the blocking gate records its own failures (same record, stderr line and
+# notice as a loader's).
+BLOCKING_GATE_NAME = "blocking_gate"
+_LOADER_NAMES = ("load_tripwires", "load_prevention_lessons", BLOCKING_GATE_NAME)
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
@@ -693,7 +696,7 @@ def check_command(match_target: str, tripwires, command_target: str | None = Non
                     "nudge": nudge, "node_id": node_id, "pattern": pattern,
                     "priority": priority,
                 })
-        except re.error:
+        except Exception:  # #3945: not only re.error (a huge repeat count raises OverflowError)
             pass  # malformed pattern — skip silently
     return hits
 
@@ -1481,53 +1484,108 @@ def load_prevention_lessons(db_path: Path = DB_PATH):
         return []
 
 
-# alpha#1944 step 3 — override token detection. Kepler's verified design
-# (Lei-authorized throwaway test, PreToolUse deny confirmed reachable on
-# this plugin): the override is STATELESS and single-call-scoped — nothing
-# persists, nothing to re-arm. The retry IS the override. Bash embeds it as
-# a harmless leading env-var assignment (ENGRAM_OVERRIDE="ls_NNNN: <reason>"
-# <same command> — the shell sets the var and runs the command unchanged;
-# the hook only reads the literal command STRING, never executes it). MCP
-# tools carry it as an "override_lesson" field in payload_json, which lands
-# inside build_match_target's compact-JSON args string the same way any
-# other field would. One regex covers both shapes since both end up
-# somewhere inside match_target.
+# ---------------------------------------------------------------------------
+# alpha#1944 step 3, rebuilt by #3945 — where a refusal can be answered
+# ---------------------------------------------------------------------------
+# The override is stateless and single-call-scoped: the retry IS the override. It is the top-level
+# `override_lesson` key of the object in `payload_json`, read by PARSING that object. The hook can only
+# allow or deny; the ENGRAM server takes the key out before any tool checks its fields
+# (engram_tool_reads._take_override_lesson).
 #
-# The hook itself can only ALLOW or DENY — it cannot strip override_lesson
-# before the call reaches the tool. That gap is closed centrally instead:
-# server.py's _parse_payload() pops override_lesson before any tool's own
-# unknown-field check runs, so every MCP tool is covered without touching
-# each one's individual allowlist (see _parse_payload's own docstring).
-_OVERRIDE_TOKEN_RE = r'(?:ENGRAM_OVERRIDE\s*=\s*"|"override_lesson"\s*:\s*")%s\s*:\s*([^"]*)"'
+# A call is refused only where that retry works ("escape-capable"): the tool name starts with one of
+# these prefixes AND `payload_json` is a string that parses to a JSON object. Every other call (Bash,
+# Agent, any other MCP server, an ENGRAM tool without payload_json) is advisory only.
+ESCAPE_TOOL_PREFIXES = ("mcp__plugin_engram_engram__", "mcp__engram__")
+# Umwelt is not in the list: its running server does not yet say that it takes `override_lesson`, so a refusal could not be answered (umwelt issue 1056).
+# The harnesses on which this hook refuses. None, any other name, or a failed detection: advisory.
+DENY_HARNESSES = ("claude-code",)
+OVERRIDE_KEY = "override_lesson"
+# What the refusal prints where the reason goes; unchanged, it is not a reason.
+OVERRIDE_PLACEHOLDER = "<your reason>"
+_DENY_SPAN_CHARS = 160
 
 
-def _find_override(match_target: str, lesson_id: str) -> str | None:
-    """Return the override reason for lesson_id if a matching
-    ENGRAM_OVERRIDE / override_lesson token is present in match_target,
-    else None. Never raises."""
-    try:
-        m = re.search(_OVERRIDE_TOKEN_RE % re.escape(lesson_id), match_target)
-    except re.error:
+def _escape_payload(hook_input: dict) -> dict | None:
+    """The parsed `payload_json` object of an escape-capable call, else None."""
+    tool_name = hook_input.get("tool_name")
+    if not isinstance(tool_name, str) or not tool_name.startswith(ESCAPE_TOOL_PREFIXES):
         return None
-    return m.group(1).strip() if m else None
+    ti = hook_input.get("tool_input") or hook_input.get("input")
+    if not isinstance(ti, dict):
+        return None
+    raw = ti.get("payload_json")
+    if not isinstance(raw, str):
+        return None
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
-def check_shadow_block(match_target: str, prevention_lessons, hook_input: dict | None = None) -> list:
+def _rewrite_payload(hook_input: dict, payload: dict) -> dict:
+    """A copy of an escape-capable call whose `payload_json` is `payload` without the override key,
+    written compactly."""
+    ti = hook_input.get("tool_input") or hook_input.get("input")
+    rest = {k: v for k, v in payload.items() if k != OVERRIDE_KEY}
+    text = json.dumps(rest, separators=(",", ":"), ensure_ascii=False)
+    return {**hook_input, "tool_input": {**ti, "payload_json": text}}
+
+
+def _without_override_key(hook_input: dict) -> dict:
+    """What the advisory views and the in-turn recall see: an override reason is not part of the call.
+    A call without the key is returned as it is, so its views stay byte-identical."""
+    try:
+        payload = _escape_payload(hook_input)
+        if payload is None or OVERRIDE_KEY not in payload:
+            return hook_input
+        return _rewrite_payload(hook_input, payload)
+    except Exception:
+        return hook_input
+
+
+def build_gate_text(hook_input: dict) -> str:
+    """The text the blocking gate and the shadow check match on. On an escape-capable call the payload
+    is ALWAYS re-written (override or not), so a call and its retry match alike whatever the spaces in
+    the caller's JSON. Every other call: build_match_target."""
+    payload = _escape_payload(hook_input)
+    if payload is None:
+        return build_match_target(hook_input)
+    return build_match_target(_rewrite_payload(hook_input, payload))
+
+
+def parse_overrides(payload: dict | None) -> dict:
+    """{lesson id: reason} from the payload's `override_lesson` (a string or a list of strings). An entry
+    is "<lesson id>: <reason>", split at the first colon. Any other entry clears nothing."""
+    value = payload.get(OVERRIDE_KEY) if payload else None
+    entries = value if isinstance(value, list) else [value]
+    overrides: dict = {}
+    for entry in entries:
+        if not isinstance(entry, str):
+            continue
+        lesson_id, colon, reason = entry.partition(":")
+        lesson_id, reason = lesson_id.strip(), reason.strip()
+        if colon and reason and reason != OVERRIDE_PLACEHOLDER:
+            overrides.setdefault(lesson_id, reason)
+    return overrides
+
+
+def check_shadow_block(match_target: str, prevention_lessons, hook_input: dict | None = None,
+                       overrides: dict | None = None) -> list:
     """Return a list of would-have-blocked fire records — one per matching
-    shadow/blocking lesson, including whether an override token for that
-    lesson was present (#1944 step 3 — the override token IS the label
+    shadow/blocking lesson, including whether a valid override for that
+    lesson was present (#1944 step 3 — the override IS the label
     step 4's auto-demotion counter reads). Never raises: a malformed
-    pattern is skipped silently, matching check_command's posture."""
+    pattern is skipped, matching check_command's posture."""
     hits = []
     for lesson in prevention_lessons:
-        pattern = lesson["pattern"]
         try:
-            match = re.search(pattern, match_target, re.IGNORECASE)
-        except re.error:
-            continue  # malformed pattern — skip silently, same as check_command
+            match = re.search(lesson["pattern"], match_target, re.IGNORECASE)
+        except Exception:
+            continue  # malformed pattern — skip, same as check_command
         if not match:
             continue
-        override_reason = _find_override(match_target, lesson["id"])
+        override_reason = (overrides or {}).get(lesson["id"])
         hits.append({
             "lesson_id": lesson["id"],
             "prevention_type": lesson["prevention_type"],
@@ -1581,7 +1639,8 @@ def _demotion_config() -> dict:
 
 def _count_recent_overrides(lesson_id: str, window_days: float, now: float) -> int:
     """Count override_present=True ledger entries for lesson_id within the
-    last window_days. Best-effort: any read failure counts as 0, never
+    last window_days, leaving out rows of denied calls (#3945: an override
+    counts only for a call that was let through). Best-effort: any read failure counts as 0, never
     raises. Only called on an actual blocking-lesson match (rare by
     design — the whole point of blocking is deterrence), so scanning the
     full ledger stays cheap in practice."""
@@ -1599,6 +1658,7 @@ def _count_recent_overrides(lesson_id: str, window_days: float, now: float) -> i
                 if (
                     entry.get("lesson_id") == lesson_id
                     and entry.get("override_present")
+                    and not entry.get("denied")
                     and entry.get("ts", 0) >= cutoff
                 ):
                     count += 1
@@ -1607,78 +1667,84 @@ def _count_recent_overrides(lesson_id: str, window_days: float, now: float) -> i
     return count
 
 
-def check_blocking_deny(match_target: str, prevention_lessons, now: float | None = None) -> dict | None:
-    """Return a decision for the FIRST 'blocking' lesson matched without a
-    valid override this call, or None if nothing to report.
-
-    Only prevention_type == 'blocking' is ever consulted — 'shadow' never
-    denies or demotes (that is the entire distinction; shadow only logs,
-    via check_shadow_block above). A lesson-id-matching override token
-    lets THIS call through outright (still recorded as a hit by
-    check_shadow_block); it is checked before the demotion count so an
-    overridden call is never ALSO reported as a demotion.
-
-    Otherwise checks the read-time lease: if this lesson already has
-    demotion_config()["overrides"] overrides inside the window, the
-    returned dict carries demoted=True and override_count/threshold —
-    main() must NOT deny on that, only log + warn. A genuine denial (no
-    override this call, threshold not yet crossed) carries demoted=False.
-    """
-    if now is None:
-        import time as _time
-        now = _time.time()
-    cfg = _demotion_config()
+def _check_blocking_patterns(prevention_lessons) -> None:
+    """A blocking lesson whose pattern does not compile can never refuse: say so (#3945), on any call.
+    Each bad one is recorded; the others are judged as usual."""
     for lesson in prevention_lessons:
         if lesson["prevention_type"] != "blocking":
             continue
-        pattern = lesson["pattern"]
         try:
-            match = re.search(pattern, match_target, re.IGNORECASE)
-        except re.error:
+            re.compile(lesson["pattern"], re.IGNORECASE)
+        except Exception as exc:
+            _record_loader_failure(BLOCKING_GATE_NAME, exc)
+
+
+def judge_blocking_lessons(gate_text: str, prevention_lessons, overrides: dict,
+                           now: float | None = None) -> list:
+    """One verdict per matching 'blocking' lesson, in the lessons' order; none hides another.
+
+    Each has lesson_id, matched_span, nudge and state: "overridden" (with reason; checked before the
+    demotion count, so an overridden call is never also reported as a demotion), "demoted" (the
+    read-time lease: the lesson already has demotion_config()["overrides"] overrides inside the
+    window; with override_count, threshold, window_days) or "denying". 'shadow' lessons are never
+    judged (they only log, via check_shadow_block)."""
+    if now is None:
+        now = time.time()
+    cfg = _demotion_config()
+    verdicts = []
+    for lesson in prevention_lessons:
+        if lesson["prevention_type"] != "blocking":
             continue
+        try:
+            match = re.search(lesson["pattern"], gate_text, re.IGNORECASE)
+        except Exception:
+            continue  # recorded by _check_blocking_patterns
         if not match:
             continue
-        if _find_override(match_target, lesson["id"]) is not None:
-            continue  # overridden this call — do not deny or demote-report
-        override_count = _count_recent_overrides(lesson["id"], cfg["window_days"], now)
-        base = {
+        verdict = {
             "lesson_id": lesson["id"],
             "matched_span": match.group(0),
             "nudge": lesson.get("nudge", ""),
         }
-        if override_count >= cfg["overrides"]:
-            base.update({
-                "demoted": True,
-                "override_count": override_count,
-                "threshold": cfg["overrides"],
-                "window_days": cfg["window_days"],
-            })
+        if lesson["id"] in overrides:
+            verdict.update(state="overridden", reason=overrides[lesson["id"]])
         else:
-            base["demoted"] = False
-        return base
-    return None
+            count = _count_recent_overrides(lesson["id"], cfg["window_days"], now)
+            if count >= cfg["overrides"]:
+                verdict.update(state="demoted", override_count=count,
+                               threshold=cfg["overrides"], window_days=cfg["window_days"])
+            else:
+                verdict["state"] = "denying"
+        verdicts.append(verdict)
+    return verdicts
 
 
-def build_deny_reason(deny: dict) -> str:
-    """Build the permissionDecisionReason text for a blocking denial —
-    lesson id, matched span, the nudge, and the exact override recipe
-    (Kepler's verified design: JSON permissionDecision form, its reason
-    rendering cleanly as the tool error rather than a hook-crash-shaped
-    exit-2 message)."""
-    lesson_id = deny["lesson_id"]
-    return (
-        f"[lesson-tripwire BLOCKING] {lesson_id} matched {deny['matched_span']!r} "
-        f"— this call is blocked, not merely advised.\n"
-        f"{deny['nudge']}\n\n"
-        f"If you've reviewed this and the call is correct, retry with the exact "
-        f"same call plus a single-use override naming this lesson and your reason:\n"
-        f"  Bash:  ENGRAM_OVERRIDE=\"{lesson_id}: <your reason>\" <same command>\n"
-        f"  MCP:   add \"override_lesson\": \"{lesson_id}: <your reason>\" to payload_json\n"
-        f"The override is single-call-scoped — nothing persists, nothing to re-arm."
-    )
+def build_deny_reason(verdicts: list) -> str:
+    """The permissionDecisionReason of a refusal: the ONE line to copy, then each denying lesson with
+    its matched span and nudge. The line comes first, so that a long nudge cannot push it out of
+    sight. It also holds every override the denied call already gave for another matching lesson, so
+    the retry does not lose it."""
+    entries = [
+        f"{v['lesson_id']}: {v['reason'] if v['state'] == 'overridden' else OVERRIDE_PLACEHOLDER}"
+        for v in verdicts if v["state"] in ("overridden", "denying")
+    ]
+    lines = [
+        "[lesson-tripwire BLOCKING] this call is blocked, not merely advised.",
+        "Read each lesson below. If the call is correct, retry the same call with this line, "
+        "your reason in place of each placeholder:",
+        f'"{OVERRIDE_KEY}": {json.dumps(entries)}',
+        f"It goes to the top level of the object in payload_json, in place of any {OVERRIDE_KEY} "
+        "already there. An override already given must stay in the list. It counts for this call only.",
+        "",
+    ]
+    for v in verdicts:
+        if v["state"] == "denying":
+            lines.append(f"- {v['lesson_id']} matched {repr(v['matched_span'])[:_DENY_SPAN_CHARS]}")
+            lines.append(str(v["nudge"]))
+    return "\n".join(lines)
 
 
-def _log_threshold_crossed(now: float, deny: dict, agent_fields=None) -> None:
+def _log_threshold_crossed(now: float, deny: dict, agent_fields=None, denied: bool = False) -> None:
     """alpha#1944 step 4 — the read-time-lease signal: a loud stderr line
     (hook stdout is reserved for the additionalContext/deny JSON contract;
     stderr is safe to use freely) plus a distinct ledger entry, emitted
@@ -1704,13 +1770,14 @@ def _log_threshold_crossed(now: float, deny: dict, agent_fields=None) -> None:
                 "override_count": deny["override_count"],
                 "threshold": deny["threshold"],
                 "window_days": deny["window_days"],
+                **({"denied": True} if denied else {}),  # #3945
                 **(agent_fields or {}),  # #4395: only present keys
             }) + "\n")
     except Exception:
         pass
 
 
-def _append_prevention_ledger(now: float, hits: list, agent_fields=None) -> None:
+def _append_prevention_ledger(now: float, hits: list, agent_fields=None, denied: bool = False) -> None:
     """Best-effort append of one JSONL entry per would-have-blocked fire
     (alpha#1944 step 2, extended step 3 with override fields — the log a
     future promotion/demotion gate reads). Mirrors _append_ledger's
@@ -1732,6 +1799,7 @@ def _append_prevention_ledger(now: float, hits: list, agent_fields=None) -> None
                     "override_reason": hit.get("override_reason"),
                     # step 4 field (independent-predicate verdict) lands
                     # when the auto-demotion counter is wired.
+                    **({"denied": True} if denied else {}),  # #3945
                     **(agent_fields or {}),  # #4395: only present keys
                 }) + "\n")
     except Exception:
@@ -1859,7 +1927,9 @@ def _redact_prose(value, key=None):
 
 
 def build_match_views(hook_input: dict) -> tuple:
-    """(full, command) match targets for one call. `full` is exactly build_match_target's result."""
+    """(full, command) match targets for one call. `full` is exactly build_match_target's result.
+    Neither holds the override key (#3945)."""
+    hook_input = _without_override_key(hook_input)
     full = build_match_target(hook_input)
     if not full:
         return ("", "")
@@ -1898,7 +1968,10 @@ def build_match_target(hook_input: dict) -> str:
     Agent calls  → "Agent {subagent_type} {description} {first AGENT_PROMPT_HEAD_CHARS
                    chars of prompt}" (alpha#4522); "" when tool_input is not a dict.
     Other calls  → "" (caller exits early).
+
+    An escape-capable call that carries `override_lesson` is built without it (#3945).
     """
+    hook_input = _without_override_key(hook_input)
     tool_name = hook_input.get("tool_name", "")
     ti = hook_input.get("tool_input") or hook_input.get("input") or {}
 
@@ -2605,52 +2678,67 @@ def _main_impl() -> None:
         # inside its own fail-open try/except. This is the one place this
         # hook can refuse a tool call at all; every other check in this
         # function only ever ADDS advisory context. A failure loading
-        # prevention lessons, or any other exception while computing the
-        # deny decision, MUST resolve to "do not deny" — infra failure is
-        # never a reason to block a call (Kepler's design point 5: the only
-        # reachable failure mode is loud-advisory, never silent no-op and
-        # never deadlock). prevention_lessons is computed once and reused
-        # by the shadow-block logging below.
+        # prevention lessons, or any other exception while deciding, MUST
+        # resolve to "do not deny" — infra failure is never a reason to block
+        # a call (Kepler's design point 5: the only reachable failure mode is
+        # loud-advisory, never silent no-op and never deadlock), and it is
+        # recorded for the visible notice (#3945). prevention_lessons is
+        # computed once and reused by the shadow-block logging below.
         prevention_lessons = []
-        deny = None
+        gate_text = match_target
+        overrides: dict = {}
+        verdicts: list = []
         try:
-            # alpha#4522: an Agent (fairy dispatch) call is advisory only. Lei's standing ruling of
-            # 2026-10-18 limits blocking to ENGRAM and Umwelt calls, and a dispatch is outside that
-            # set: no prevention lessons are loaded, so no deny, shadow-block record, ledger row or
-            # override handling can happen for it.
+            # alpha#4522: no prevention lessons are loaded for an Agent (fairy dispatch) call, so no
+            # ledger row either. It is never denied because it is not escape-capable (#3945,
+            # ESCAPE_TOOL_PREFIXES), as for Bash.
             if hook_input.get("tool_name") != "Agent":
                 prevention_lessons = load_prevention_lessons()
             if prevention_lessons:
-                deny = check_blocking_deny(match_target, prevention_lessons)
-        except Exception:
-            deny = None
+                _check_blocking_patterns(prevention_lessons)
+                payload = _escape_payload(hook_input)
+                if payload is not None:
+                    gate_text = build_gate_text(hook_input)
+                    overrides = parse_overrides(payload)
+                    if detect_harness() in DENY_HARNESSES:
+                        verdicts = judge_blocking_lessons(gate_text, prevention_lessons, overrides)
+        except Exception as exc:
+            verdicts = []
+            _record_loader_failure(BLOCKING_GATE_NAME, exc)
 
-        if deny is not None and deny.get("demoted"):
-            # Read-time lease (step 4): do NOT deny — this lesson's
-            # override count already crossed the auto-demotion threshold,
-            # so the effective state is advisory for this call even though
-            # the durable prevention_type write hasn't landed. Log loudly
-            # and fall through to the normal advisory path below.
-            try:
-                import time as _time
-                _log_threshold_crossed(_time.time(), deny, agent_fields)
-            except Exception:
-                pass
-            deny = None
-
-        if deny is not None:
-            _fire_note(nudges=1)
+        denying = [v for v in verdicts if v["state"] == "denying"]
+        if denying:
+            _fire_note(nudges=len(denying))
             response = {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "deny",
-                    "permissionDecisionReason": build_deny_reason(deny),
+                    "permissionDecisionReason": build_deny_reason(verdicts),
                 }
             }
+            # The refusal goes out FIRST: a ledger that cannot be written neither stops nor causes it.
             print(json.dumps(response))
-            # Defensive only: sys.exit(0) below raises SystemExit, which the
-            # `except Exception` handler cannot see, so this is not load-bearing.
             response_printed = True
+            sys.stdout.flush()
+
+        # Read-time lease (step 4): a demoted lesson does not deny — its
+        # override count already crossed the auto-demotion threshold, so the
+        # effective state is advisory for this call even though the durable
+        # prevention_type write hasn't landed. Log loudly.
+        for verdict in verdicts:
+            if verdict["state"] == "demoted":
+                try:
+                    _log_threshold_crossed(time.time(), verdict, agent_fields, denied=bool(denying))
+                except Exception:
+                    pass
+
+        if denying:
+            try:
+                _append_prevention_ledger(
+                    time.time(), check_shadow_block(gate_text, prevention_lessons, hook_input, overrides),
+                    agent_fields, denied=True)
+            except Exception:
+                pass
             sys.exit(0)
 
         parts = []
@@ -2669,6 +2757,12 @@ def _main_impl() -> None:
 
         tripwires = load_tripwires()
         hits = check_command(match_target, tripwires, command_target=command_target) if tripwires else []
+        # #3945: the gate reads the decoded payload, the nudge the raw call. A demoted lesson that
+        # matched only the decoded text must still be shown: it lets the call through, not unseen.
+        shown_ids = {h["node_id"] for h in hits}
+        demoted_ids = {v["lesson_id"] for v in verdicts if v["state"] == "demoted"} - shown_ids
+        hits += [{"nudge": t[1], "node_id": t[2], "pattern": t[0], "priority": t[3] if len(t) > 3 else "normal"}
+                 for t in tripwires if t[2] in demoted_ids]
         # #3503: at most one visible loader-failure line per window; "" when
         # nothing failed (clean path: head/body below stay byte-identical).
         loader_notice, loader_notice_now = _pending_loader_notice()
@@ -3118,16 +3212,15 @@ def _main_impl() -> None:
         # same posture as in-turn recall below: a logging failure must never
         # suppress a tripwire hit, and a tripwire failure must never suppress
         # this. Nothing here changes what the agent sees — shadow lessons
-        # (and any blocking lesson that WAS overridden, since deny already
-        # returned above otherwise) still only ever inject the advisory
-        # nudge above; this purely appends to the promotion-gate ledger.
+        # (and any blocking lesson on a call that was let through) still only
+        # ever inject the advisory nudge above; this purely appends to the
+        # promotion-gate ledger.
         try:
-            import time as _time
             shadow_hits = (
-                check_shadow_block(match_target, prevention_lessons, hook_input)
+                check_shadow_block(gate_text, prevention_lessons, hook_input, overrides)
                 if prevention_lessons else []
             )
-            _append_prevention_ledger(_time.time(), shadow_hits, agent_fields)
+            _append_prevention_ledger(time.time(), shadow_hits, agent_fields)
         except Exception:
             pass
 

@@ -11,7 +11,7 @@ Contract:
   A4  head boundary: a pattern only after char 500 of the prompt does not fire; ending at 500 does
   A5  match_scope command: sees subagent_type + description, NOT the prompt
   A6  advisory only: a blocking lesson matching an Agent payload -> advisory, no deny, no ledger row
-  A7  control: the same lesson on an mcp__ call still denies
+  A7  control: the same lesson on an ENGRAM tool call still denies
   A8  malformed tool_input / fields: no crash, exit 0, no deny
   A9  Bash and mcp__ targets and views are byte-identical to before
   A10 hooks.json registers an Agent matcher routing the tripwire hook
@@ -61,7 +61,11 @@ def home(tmp_path):
 
 @pytest.fixture
 def hook(home):
-    return _load_hook(str(home))
+    mod = _load_hook(str(home))
+    # The source tree has no platform.json, so the harness reads as None. Without this no call could
+    # be refused here at all, and "no deny" would prove nothing about Agent calls (#3945).
+    mod.DENY_HARNESSES = (None,)
+    return mod
 
 
 def _agent(prompt="do the review", description="review PR", subagent_type=SUBAGENT):
@@ -168,7 +172,9 @@ def test_a6_blocking_lesson_is_advisory_only_on_agent(hook, home):
 
 
 def test_a7_control_same_lesson_on_mcp_still_denies(hook, home):
-    out, code, _ = _run(hook, home, _mcp("mcp__x__tool", body="please frobnicate"),
+    # #3945: only an ENGRAM call with a payload_json object can be refused.
+    out, code, _ = _run(hook, home,
+                        _mcp("mcp__engram__engram_add_observation", payload_json='{"claim": "please frobnicate"}'),
                         prevention=[BLOCKING], tripwires=[TW])
     assert code == 0
     assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"

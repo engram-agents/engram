@@ -185,6 +185,9 @@ def load_hook(home: Path, monkeypatch, path: Path = _HOOK_PATH):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     mod._query_recall_daemon = lambda q, top_k=5: DAEMON_RESULT
+    # #3945: the hook refuses only on a harness that can deny, and the source tree has no platform.json
+    # (detect_harness() gives None): let None deny. The unmodified base hook does not read this.
+    mod.DENY_HARNESSES = (None,)
     return mod
 
 
@@ -206,7 +209,11 @@ class Run:
 
 
 def payload(cmd: str) -> dict:
-    return {"session_id": "s-3665", "transcript_path": "", "tool_name": "Bash", "tool_input": {"command": cmd}}
+    base = {"session_id": "s-3665", "transcript_path": ""}
+    if cmd == BLOCK_CMD:  # #3945: only an ENGRAM call with a payload_json object can be refused
+        return {**base, "tool_name": "mcp__engram__engram_query",
+                "tool_input": {"payload_json": json.dumps({"q": cmd})}}
+    return {**base, "tool_name": "Bash", "tool_input": {"command": cmd}}
 
 
 def run_main(mod, cmd: str = FULL_CMD) -> Run:
@@ -1175,7 +1182,18 @@ def test_c0_flag_off_equals_the_unmodified_hook_byte_for_byte(cmd, home, monkeyp
     mod_new = load_hook(home, monkeypatch)
     reset_state(home)
     new = run_main(mod_new, cmd)
-    assert (new.stdout, new.stderr, snapshot(home)) == (old.stdout, old.stderr, old_snap)
+    new_snap = snapshot(home)
+    if cmd == BLOCK_CMD:
+        # #3945 changed the refusal's text and writes ledger rows for a denied call: what stays the
+        # same as the base is the decision, the lesson named, stderr and every other state file.
+        assert old.denied and new.denied
+        assert "ls_0003" in old.stdout and "ls_0003" in new.stdout
+        rows = new_snap.pop("lesson-prevention-ledger.jsonl")
+        assert sorted(r["lesson_id"] for r in rows) == ["ls_0002", "ls_0003"]
+        assert all(r["denied"] is True for r in rows)
+        assert (new.stderr, new_snap) == (old.stderr, old_snap)
+        return
+    assert (new.stdout, new.stderr, new_snap) == (old.stdout, old.stderr, old_snap)
 
 
 def test_c0_the_client_is_never_imported_in_a_flag_off_process(home, tmp_path):

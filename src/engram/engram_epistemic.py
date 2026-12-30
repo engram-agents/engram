@@ -31,8 +31,8 @@ _VALID_EXEMPLAR_TARGET_TYPES = frozenset({"lesson", "cornerstone"})
 # only behavior. "shadow" is a candidate for blocking: still always allows
 # the call, but the hook logs every would-have-blocked fire so a promotion
 # gate can measure precision before anything actually blocks. "blocking"
-# denies the first matching call and requires a single-use
-# ENGRAM_OVERRIDE token to let an identical retry through (see
+# refuses a matching ENGRAM tool call until a retry carries
+# `override_lesson` in payload_json; every other call is only advised (see
 # engram-lesson-tripwire-hook.py). Promotion path is advisory -> shadow ->
 # blocking, earned by a measured zero-false-positive shadow window, never
 # declared at mint.
