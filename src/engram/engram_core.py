@@ -1019,7 +1019,7 @@ def _setup_lock_unusable(lock_path: str, exc: BaseException, stage: str) -> "DbS
     )
 
 
-def _open_db_setup_lock_dir(lock_path: str, unusable=None) -> int:
+def _open_db_setup_lock_dir(lock_path: str, unusable=None, acl_check=None) -> int:
     """Create (if absent) + open + validate the setup lock DIRECTORY; return the
     open fd (not yet flocked).
 
@@ -1037,12 +1037,14 @@ def _open_db_setup_lock_dir(lock_path: str, unusable=None) -> int:
     longer refers to the locked directory (#3791).
     """
     fd = None
+    created = False
     try:
         import errno as _errno
         import stat as _stat
 
         try:
             os.mkdir(lock_path, 0o700)
+            created = True
         except FileExistsError:
             pass
         try:
@@ -1064,6 +1066,24 @@ def _open_db_setup_lock_dir(lock_path: str, unusable=None) -> int:
             raise OSError(
                 f"is owned by uid {st.st_uid}, not the current uid {os.geteuid()}"
             )
+        if created and _stat.S_IMODE(st.st_mode) != 0o700:
+            # A directory THIS call just created is still umask-filtered (e.g.
+            # 0o500 / 0o600 under an owner-masking umask) and may carry an
+            # inherited default ACL. Normalise it before the ACL check; a
+            # directory already at 0o700 needs no fchmod (#3791 m5), and an
+            # EXISTING directory is left unrepaired until after the check.
+            try:
+                os.fchmod(fd, 0o700)
+            except Exception as exc:
+                mode = _stat.S_IMODE(st.st_mode)
+                what = "wider than 0o700" if mode & 0o077 else "not 0o700"
+                raise OSError(
+                    f"has mode {mode:#o}, {what}, and cannot be set to 0o700: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
+            st = os.fstat(fd)
+        if acl_check is not None:
+            acl_check(lock_path, fd)
         mode = _stat.S_IMODE(st.st_mode)
         if mode != 0o700:
             # mkdir's mode is umask-filtered and ignored for an existing
@@ -1111,6 +1131,7 @@ class _LockPolicy(NamedTuple):
     expired: object             # (lock_path, holder) -> exception, raised when wait_s runs out
     log_wait: object            # (lock_path, holder) -> None, or None for a lock that never logs
     holder_payload: bytes       # written into `holder` once the flock is held
+    acl_check: object           # (lock_path, fd) -> None, or None for the plain mode rule
 
 
 def _acquire_lock_dir(lock_path: str, policy: _LockPolicy) -> int:
@@ -1123,7 +1144,7 @@ def _acquire_lock_dir(lock_path: str, policy: _LockPolicy) -> int:
         import fcntl
     except Exception as exc:
         raise policy.unusable(lock_path, exc, "use") from exc
-    fd = _open_db_setup_lock_dir(lock_path, policy.unusable)
+    fd = _open_db_setup_lock_dir(lock_path, policy.unusable, policy.acl_check)
     deadline = time.monotonic() + policy.wait_s
     next_log = 0.0
 
@@ -1153,7 +1174,7 @@ def _acquire_lock_dir(lock_path: str, policy: _LockPolicy) -> int:
                 os.close(fd)
                 fd = None
                 time.sleep(min(_SETUP_LOCK_POLL_S, max(deadline - time.monotonic(), 0.001)))
-                fd = _open_db_setup_lock_dir(lock_path, policy.unusable)
+                fd = _open_db_setup_lock_dir(lock_path, policy.unusable, policy.acl_check)
                 continue
             now = time.monotonic()
             holder = policy.read_holder(fd)
@@ -1232,6 +1253,7 @@ def _acquire_db_setup_lock(setup_wait: str) -> int:
         expired=_expired,
         log_wait=None if is_hook else _log_wait,
         holder_payload=f"{os.getpid()}\n".encode("ascii"),
+        acl_check=None,
     ))
 
 
@@ -1351,6 +1373,7 @@ def acquire_store_maint_lock(db_path, role: str) -> int:
         expired=_store_maint_held,
         log_wait=None,
         holder_payload=f"{os.getpid()} {role}\n".encode("ascii"),
+        acl_check=None,
     ))
 
 
@@ -1383,6 +1406,138 @@ def _daemon_lock_held(lock_path: str, holder) -> "DaemonLockHeld":
     return DaemonLockHeld(f"another process holds the daemon lock {lock_path}")
 
 
+_DAEMON_LOCK_ACL_XATTR = "system.posix_acl_access"
+
+
+def _daemon_lock_perm_text(bits: int) -> str:
+    return ("r" if bits & 4 else "-") + ("w" if bits & 2 else "-") + ("x" if bits & 1 else "-")
+
+
+def _check_daemon_lock_acl(lock_path: str, fd: int) -> None:
+    """Refuse a daemon lock directory another principal can effectively use (#4840).
+
+    Runs on the opened directory fd (the same inode as the flock target) BEFORE
+    `_open_db_setup_lock_dir`'s fchmod, which zeroes the ACL mask and would hide
+    a real grant. The owner needs USER_OBJ rwx, and no other principal may hold
+    an effective permission: the access ACL is judged when one exists (its mask
+    is applied, so a zero-effective entry grants nothing), otherwise the mode.
+    Raises OSError on refusal and returns None on pass. A malformed ACL or an
+    xattr read failure other than ENODATA/EOPNOTSUPP/ENOTSUP refuses (fail
+    closed)."""
+    import stat as _stat
+    import struct as _struct
+
+    def _mode_fallback() -> None:
+        mode = _stat.S_IMODE(os.fstat(fd).st_mode)
+        if (mode & 0o700) == 0o700 and (mode & 0o077) == 0:
+            return
+        raise OSError(f"has mode {mode:#o}, not 0o700")
+
+    if not hasattr(os, "getxattr"):
+        _mode_fallback()
+        return
+    try:
+        blob = os.getxattr(fd, _DAEMON_LOCK_ACL_XATTR)
+    except OSError as exc:
+        absent = {
+            errno.ENODATA,
+            errno.EOPNOTSUPP,
+            getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+        }
+        if exc.errno in absent:
+            _mode_fallback()
+            return
+        name = errno.errorcode.get(exc.errno, str(exc.errno))
+        raise OSError(
+            f"cannot read the access ACL ({_DAEMON_LOCK_ACL_XATTR}) of this lock "
+            f"directory: {type(exc).__name__}: {exc} [{name}]"
+        ) from exc
+
+    def _unparsable(reason: str) -> OSError:
+        return OSError(
+            f"access ACL is unparsable ({reason}); refusing to use this lock directory"
+        )
+
+    if not isinstance(blob, (bytes, bytearray)):
+        raise _unparsable(f"expected bytes, got {type(blob).__name__}")
+    if len(blob) < 4:
+        raise _unparsable(f"{len(blob)} bytes is shorter than the version header")
+    (version,) = _struct.unpack_from("<I", blob, 0)
+    if version != 2:
+        raise _unparsable(f"version {version}, expected 2")
+    if (len(blob) - 4) % 8:
+        raise _unparsable(f"length {len(blob)} is not 4 + 8k")
+
+    entries = []
+    seen_fixed = set()
+    for off in range(4, len(blob), 8):
+        tag, perm, ident = _struct.unpack_from("<HHI", blob, off)
+        if tag not in (0x01, 0x02, 0x04, 0x08, 0x10, 0x20):
+            raise _unparsable(f"unknown entry tag {tag:#x}")
+        if perm & ~0o7:
+            raise _unparsable(f"entry tag {tag:#x} has permission bits {perm:#o}")
+        if tag in (0x01, 0x04, 0x10, 0x20):
+            if tag in seen_fixed:
+                raise _unparsable(f"duplicate entry tag {tag:#x}")
+            seen_fixed.add(tag)
+        entries.append((tag, perm, ident))
+
+    if 0x01 not in seen_fixed:
+        raise _unparsable("missing USER_OBJ entry")
+    if 0x04 not in seen_fixed:
+        raise _unparsable("missing GROUP_OBJ entry")
+    if 0x20 not in seen_fixed:
+        raise _unparsable("missing OTHER entry")
+
+    fixed = {tag: perm for tag, perm, _ in entries if tag not in (0x02, 0x08)}
+    mask = fixed.get(0x10)
+
+    def _effective(perm: int, tag: int) -> int:
+        return perm & mask if mask is not None and tag in (0x02, 0x04, 0x08) else perm
+
+    def _label(tag: int, perm: int, ident) -> str:
+        text = _daemon_lock_perm_text(perm)
+        eff = _daemon_lock_perm_text(_effective(perm, tag))
+        if tag == 0x01:
+            return f"user::{text} (effective {eff})"
+        if tag == 0x20:
+            return f"other::{text} (effective {eff})"
+        if tag == 0x04:
+            return f"group::{text} (effective {eff})"
+        kind = "user" if tag == 0x02 else "group"
+        return f"{kind}:{ident}:{text} (effective {eff})"
+
+    owner_bad = fixed[0x01] != 0o7
+    offending = None
+    if owner_bad:
+        offending = (0x01, fixed[0x01], None)
+    elif fixed[0x20] != 0:
+        offending = (0x20, fixed[0x20], None)
+    elif _effective(fixed[0x04], 0x04) != 0:
+        offending = (0x04, fixed[0x04], None)
+    else:
+        for tag, perm, ident in entries:
+            if tag in (0x02, 0x08) and _effective(perm, tag) != 0:
+                offending = (tag, perm, ident)
+                break
+    if offending is None:
+        return
+    tag, perm, ident = offending
+    entry = _label(tag, perm, ident)
+    mask_note = (
+        f" under mask::{_daemon_lock_perm_text(mask)}" if mask is not None else ""
+    )
+    lead = (
+        "access ACL does not grant the owner full access"
+        if owner_bad
+        else "access ACL grants non-owner access"
+    )
+    raise OSError(
+        f"{lead}: {entry}{mask_note}; clear the effective access with: "
+        f"chmod 700 {lock_path}"
+    )
+
+
 def acquire_daemon_lock(lock_path: str) -> int:
     """Take the surface daemon's lifetime lock at `lock_path` (NON-BLOCKING); return the open fd (#4374).
 
@@ -1394,20 +1549,6 @@ def acquire_daemon_lock(lock_path: str) -> int:
 
     One non-blocking attempt plus the inode recheck, no wait loop (wait_s=0). This copies the store-maintenance
     lock's policy ("a held lock is the answer"), not the setup lock's wait loop."""
-    try:
-        existing = os.lstat(lock_path)
-    except FileNotFoundError:
-        existing = None
-    except OSError as exc:
-        raise _daemon_lock_unusable(lock_path, exc, "use") from exc
-    if existing is not None:
-        import stat as _stat
-        mode = _stat.S_IMODE(existing.st_mode)
-        if _stat.S_ISDIR(existing.st_mode) and mode != 0o700:
-            # The shared primitive would fchmod a wrong-mode directory to 0700; for the daemon lock a
-            # directory someone else could have opened is refused instead (#4374 D4).
-            raise _daemon_lock_unusable(
-                lock_path, OSError(f"has mode {mode:#o}, not 0o700"), "use")
     return _acquire_lock_dir(lock_path, _LockPolicy(
         wait_s=0,
         error_base=DaemonLockError,
@@ -1416,6 +1557,7 @@ def acquire_daemon_lock(lock_path: str) -> int:
         expired=_daemon_lock_held,
         log_wait=None,
         holder_payload=f"{os.getpid()} daemon\n".encode("ascii"),
+        acl_check=_check_daemon_lock_acl,
     ))
 
 
@@ -14859,6 +15001,7 @@ def _incident_index_lock(path: str):
         expired=_incident_lock_expired,
         log_wait=None,
         holder_payload=f"{os.getpid()} incident-index\n".encode("ascii"),
+        acl_check=None,
     ))
     try:
         yield
