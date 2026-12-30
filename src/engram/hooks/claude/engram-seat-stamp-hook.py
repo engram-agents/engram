@@ -80,7 +80,7 @@ def main():
         kind = "the write failed"
         stamp.record(home, payload, os.environ, time.time(),
                      lambda: _tell(home, session, "unreadable wake", UNREADABLE_WAKE))
-    except (Exception, SystemExit) as exc:  # noqa: BLE001 - never fails the turn; _hooklib exits on a relative home
+    except Exception as exc:  # noqa: BLE001 - never fails the turn. _hooklib itself refuses a relative home: exit 0
         status = getattr(exc, "status", None)  # of engram_state.StateNotWritten: one of a closed list of words
         if status == "busy":
             return

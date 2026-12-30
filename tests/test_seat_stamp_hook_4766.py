@@ -390,7 +390,7 @@ BROKEN = {"cannot be read": b"{", "too large": b" " * (16 * 1024 * 1024 + 1)}
 @pytest.mark.parametrize("kind", [*BROKEN, "not start"])
 def test_a_failure_before_the_input_is_known_is_said_once_for_each_session(seat, kind):
     """The input may be what fails, so the session comes from the environment."""
-    home = {"ENGRAM_HOME": "relative"} if kind == "not start" else {}
+    home = {"ENGRAM_RUNTIME_DIR": str(HOOK.parents[4])} if kind == "not start" else {}  # a folder without the modules
     def said(**env):
         return seat.run(BROKEN.get(kind, b"{}"), env={**SEAT_ENV, **home, **env})
     first = said(CLAUDE_CODE_SESSION_ID="one")
@@ -502,8 +502,12 @@ def test_a_home_that_is_not_there_is_said_and_not_made(seat):
     assert not os.path.exists(gone)
 
 
-def test_a_relative_home_is_said(seat):
-    assert "the hook could not start" in seat.fire("Stop", env={**SEAT_ENV, "ENGRAM_HOME": "here"})
+def test_a_relative_home_is_left_to_the_shared_refusal_on_stderr(tmp_path):
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "TMPDIR": str(tmp_path), **SEAT_ENV, "ENGRAM_HOME": "here"}
+    done = subprocess.run([sys.executable, str(HOOK)], input=b'{"hook_event_name": "Stop", "session_id": "one"}',
+                          capture_output=True, env=env, cwd=tmp_path, timeout=60)
+    assert (done.returncode, done.stdout) == (0, b"") and done.stderr.count(b"\n") == 1
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_many_hooks_at_once_leave_one_good_stamp_and_say_nothing(seat):
@@ -534,9 +538,3 @@ def test_the_command_says_fresh_or_stale_with_its_exit_code(seat):
     assert ask(str(seat.home)) == (1, "STALE: no finished turn or tool call from the seat session for 120 minutes; "
                                       "no loop was declared\n")
     assert ask()[0] == ask("--help")[0] == ask("a", "b")[0] == 2
-
-
-def test_no_hook_list_names_the_hook_yet():
-    """The registration waits for the project owner (#4766)."""
-    lists = [p for p in (SRC / "hooks").rglob("*.json") if "engram-state-start-hook.py" in p.read_text()]
-    assert lists and not [p for p in lists if "seat-stamp" in p.read_text()]

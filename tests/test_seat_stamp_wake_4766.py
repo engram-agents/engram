@@ -90,6 +90,7 @@ OUTSIDE = {"woken_by": "outside"}
     ({"cron": "2 8 * * *", "woken_by": "outside"}, None, True),
     ({"prompt_file": "wake.md", "woken_by": "outside"}, None, True),
     ({"woken_by": "inside"}, None, True),
+    ({"woken_by": "inside", "note": "x"}, None, True),
     ({"woken_by": None}, None, True),
     ({"woken_by": ["outside"]}, None, True),
     ({"prompt_file": "wake.md"}, None, True),
@@ -134,3 +135,12 @@ def test_the_reader_after_a_scheduled_wake_that_did_not_come():
 @pytest.mark.parametrize("until", [None, "x", NOW - 1, NOW + 37 * HOUR])
 def test_an_outside_stamp_needs_a_usable_end(until):
     assert s.problem({**written(OUTSIDE), "return_by": until}) is not None
+
+
+def test_a_key_of_neither_form_does_not_make_the_entry_unreadable():
+    now = time.time()
+    assert s.declared_wake({**OUTSIDE, "note": "x"}, now) == s.declared_wake(OUTSIDE, now)
+    schedule = {"cron": "2 8 * * *"}
+    for extra in ({"note": "x"}, {"prompt_file": "wake.md"}):
+        found = s.declared_wake({**schedule, **extra}, now)
+        assert found == s.declared_wake(schedule, now) and found[1] is not None and found[2] is False

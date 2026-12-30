@@ -159,13 +159,15 @@ def declared_wake(entry, now):
     """What `cadence.morning_wake` in config.json declares: a schedule, `{"woken_by": "outside"}`, or None for nothing.
 
     -> (state, quiet until or None, whether it cannot be read). Both forms at once cannot be read. A wake from outside
-    has no known time, so the seat is quiet for the longest quiet allowed.
+    has no known time, so the seat is quiet for the longest quiet allowed. `prompt_file` belongs to the
+    schedule (another reader uses it); a key of neither form is not judged.
     """
     if entry is None:
         return "no_loop", None, False
-    if entry == {"woken_by": "outside"}:
+    entry = entry if isinstance(entry, dict) else {}
+    if entry.get("woken_by") == "outside" and not {"cron", "prompt_file"} & set(entry):
         return "outside", now + MAX_QUIET, False
-    wake = next_wake(entry.get("cron"), now) if isinstance(entry, dict) and "woken_by" not in entry else None
+    wake = next_wake(entry.get("cron"), now) if "woken_by" not in entry else None
     return ("no_loop", None, True) if wake is None else ("no_loop", min(wake + WAKE_MARGIN, now + MAX_QUIET), False)
 
 
@@ -312,7 +314,7 @@ def _marker(home, session):
     return None if engram_loop_marker.ownership(look.data, session) == "other" else look.data
 
 
-def _morning_wake(home):
+def morning_wake(home):
     """`cadence.morning_wake` from config.json; None when there is none, False when the way to it cannot be read."""
     import engram_config_io
     try:
@@ -347,7 +349,7 @@ def record(home, payload, env, now, unreadable_wake=None):
     if event in REFRESHES:
         marker, until, no_loop, bad = _marker(home, session), None, "no_loop", False
         if marker is None:
-            no_loop, until, bad = declared_wake(_morning_wake(home), now)
+            no_loop, until, bad = declared_wake(morning_wake(home), now)
         new = next_stamp(None, payload, env, now, **declared(marker, now, until, no_loop))
         if new is None:
             return False

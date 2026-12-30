@@ -200,7 +200,9 @@ def test_absent_and_present(tmp_path, tier):
         assert not os.path.exists(os.path.join(agy, rel)), rel
     for rel in ("launch-engram-server.sh", "plugin.json", "platform.json"):
         assert os.path.isfile(os.path.join(agy, rel)), rel
-    assert _hook_scripts(agy) == _hook_scripts(cc) | {RECORD_HOOK, CONTEXT_HOOK}
+    claude_code_only = {"engram-seat-stamp-hook.py"}
+    assert claude_code_only <= _hook_scripts(cc)
+    assert _hook_scripts(agy) == _hook_scripts(cc) - claude_code_only | {RECORD_HOOK, CONTEXT_HOOK}
     assert _hook_scripts(agy)
     assert _skills(agy) == _skills(cc)
 
