@@ -521,8 +521,8 @@ class _Child:
         # and clipped, kept as evidence for a terminal-stop record. stderr never
         # sets it (an interpreter's traceback is not the child's last stdout).
         self.last_line: str | None = None
-        # The stdout reader thread, joined before the exit is announced so a line
-        # printed just before exit is neither lost nor printed after it.
+        # The stdout reader thread. The watcher waits for it, for a bounded time,
+        # before it announces the exit, so the child's last lines come out first.
         self.stdout_reader: threading.Thread | None = None
         self.started_at: float | None = None
         # Set when this child exited with a code in TERMINAL_EXIT_CODES[name];
@@ -626,6 +626,8 @@ class Supervisor:
         # the pipe open (#4143).
         if child.stdout_reader is not None:
             child.stdout_reader.join(timeout=READER_JOIN_TIMEOUT_SECONDS)
+            if self.shutdown.is_set():
+                return  # stopped while waiting: announce no restart that will not happen
         if code in TERMINAL_EXIT_CODES.get(name, ()):
             # Terminal exit: retrying cannot help (the bell's auth failure), and
             # a 60s restart loop would wake the agent forever. One line, record
