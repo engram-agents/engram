@@ -691,6 +691,7 @@ BAD_FORMS = [
     ("both_goal_keys", lambda f: f.update(non_current_goal_id=None)),
     ("both_parent_keys", lambda f: f.update(non_current_parent_task_id=None)),
     ("undeclared_key", lambda f: f.update(SENTINEL="SENTINEL")),
+    ("rebuild_slot", lambda f: f.update({"$rebuild": 0})),  # a slot that other tools have
 ]
 
 

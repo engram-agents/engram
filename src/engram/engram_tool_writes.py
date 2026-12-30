@@ -1210,7 +1210,7 @@ def _checked_task_form(form: dict) -> dict:
             and form.get("scope") in ("milestone", "routine") and form.get("task_status") == "planned"
             and type(base) is float and base == _tasks_mod.TASK_IMPORTANCE["planned"]
             and not any(first in form and second in form for first, second in _TASK_EITHER_KEYS)
-            and all(key in REPLY_FIELDS["engram_add_task"] or key == _STORED_REBUILD_KEY for key in form)):
+            and all(key in REPLY_FIELDS["engram_add_task"] for key in form)):
         raise ValueError("engram_add_task: the stored form of the reply holds a value this tool never gives")
     return form
 
