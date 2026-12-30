@@ -193,7 +193,8 @@ def _parse_payload(payload_json):
     exception (issue #1683). Error strings are byte-identical to the prior inline
     blocks — this is behavior-preserving except that TypeError is now caught.
 
-    alpha#1944 — pops "override_lesson" before returning, if present. It is a
+    alpha#1944 — takes "override_lesson" out before returning, if present
+    (`_take_override_lesson`, which refuses a value of another shape). It is a
     reserved field: engram-lesson-tripwire-hook.py's PreToolUse deny gate reads
     it directly off the RAW tool_input (before the server ever sees the call)
     to let a single overridden call through a "blocking" lesson. By the time
@@ -210,8 +211,23 @@ def _parse_payload(payload_json):
         return None, json.dumps({"error": f"Invalid JSON in payload_json: {e}"})
     if not isinstance(params, dict):
         return None, json.dumps({"error": "payload_json must be a JSON object"})
-    params.pop("override_lesson", None)
+    err = _take_override_lesson(params)
+    if err:
+        return None, err
     return params, None
+
+
+def _take_override_lesson(params):
+    """Remove "override_lesson" from the parsed payload `params`. The value is a string or a list of strings.
+
+    Returns None, or the error envelope for any other value. The envelope names the field and holds no value.
+    """
+    if "override_lesson" not in params:
+        return None
+    value = params.pop("override_lesson")
+    if isinstance(value, str) or (isinstance(value, list) and all(isinstance(v, str) for v in value)):
+        return None
+    return json.dumps({"error": "override_lesson must be a string or a list of strings"})
 
 
 _LIST_FIELDS = frozenset({

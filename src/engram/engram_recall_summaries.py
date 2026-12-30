@@ -14,6 +14,7 @@ import os
 
 import engram_core as core
 import engram_embedding_publish as publish
+from engram_tool_reads import _take_override_lesson
 from tools.recall_summary_validator import validate_summary_entry
 
 
@@ -339,6 +340,11 @@ def _set_recall_summaries_impl(payload_json: str, apply_entries=None) -> str:
 
     if not isinstance(payload, dict):
         return json.dumps({"error": "payload_json must have 'summaries' as a list"})
+
+    # This tool reads its own payload, so it takes the reserved key out itself.
+    override_err = _take_override_lesson(payload)
+    if override_err:
+        return override_err
 
     has_inline = "summaries" in payload
     has_file = "summaries_file" in payload
