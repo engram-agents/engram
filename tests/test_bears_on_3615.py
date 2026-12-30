@@ -420,7 +420,9 @@ def test_ask_context_ids_stays_lenient():
 
 
 def _resolve(server, qu, resolver):
-    return _call(server.engram_resolve, target_id=qu, resolving_node_id=resolver)
+    # #1824: a question is resolved with a stated coverage; these cells are about the bears_on reply, so each
+    # answer is a full one and the threshold alone decides resolved vs partially_resolved.
+    return _call(server.engram_resolve, target_id=qu, resolving_node_id=resolver, coverage="full")
 
 
 def test_resolve_lists_live_targets_and_prompts_for_each():

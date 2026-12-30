@@ -648,6 +648,8 @@ def test_resolution_bucket_divergence_fires_before_write():
         _make_finding("qu_0002", "close as resolved", action="resolve", status="open"),  # snapshot says open; DB says resolved
         _make_finding("qu_0003", "close as resolved", action="resolve", status="open"),
     ]
+    for f in findings:
+        f["coverage"] = "full"  # #1824: a question resolve finding states its coverage, or it is not routed here
     report = _make_report(findings)
     buckets = bucket_findings([report])
     resolution_findings = buckets[BUCKET_RESOLUTIONS]

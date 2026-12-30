@@ -272,6 +272,7 @@ def _seed_question_and_resolver(server, question_text="Is X the case?"):
     r = json.loads(server.engram_resolve(payload_json=json.dumps({
         "target_id": q_id,
         "resolving_node_id": dv_id,
+        "coverage": "full",
     })))
     assert r.get("status") == "resolution_created", f"Resolution failed: {r}"
     return q_id, dv_id
@@ -325,6 +326,7 @@ def test_retract_resolution_with_other_valid_resolution_preserves_others():
     r2 = json.loads(server.engram_resolve(payload_json=json.dumps({
         "target_id": q_id,
         "resolving_node_id": dv_id_second,
+        "coverage": "full",
     })))
     assert r2.get("status") == "resolution_created", f"Second resolution failed: {r2}"
 
@@ -388,12 +390,12 @@ def test_retract_resolution_multiple_targets_deletes_all_own_edges():
 
     # Wire the SAME derivation to both targets — produces two separate resolves edges
     r1 = json.loads(server.engram_resolve(payload_json=json.dumps({
-        "target_id": q1_id, "resolving_node_id": dv_id,
+        "target_id": q1_id, "resolving_node_id": dv_id, "coverage": "full",
     })))
     assert r1.get("status") == "resolution_created", f"First resolution failed: {r1}"
 
     r2 = json.loads(server.engram_resolve(payload_json=json.dumps({
-        "target_id": q2_id, "resolving_node_id": dv_id,
+        "target_id": q2_id, "resolving_node_id": dv_id, "coverage": "full",
     })))
     assert r2.get("status") == "resolution_created", f"Second resolution failed: {r2}"
 

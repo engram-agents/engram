@@ -890,10 +890,12 @@ def test_d11_a_writer_with_no_audit_row_is_named_and_its_difference_fails(home, 
     live_exec(home, "UPDATE nodes SET resolved_by='ob_0002' WHERE id='ob_0001'")
     rep = drill(home, tmp_path / "scratch")
     assert rep.exit_code == 1
+    # #1824: _backfill_resolved_by and the _resolve_impl self-heal now write a 'resolution_recomputed' row, so they
+    # are no longer named as writers that leave no audit row; the difference itself still fails.
     hit = _hits(rep, "nodes", "ob_0001", "column resolved_by", "no audit record")
-    assert hit and "_backfill_resolved_by" in hit[0] and "_resolve_impl" in hit[0], rep.failures
+    assert hit and "_backfill_resolved_by" not in hit[0] and "_resolve_impl" not in hit[0], rep.failures
     gaps = " ".join(rd.NO_AUDIT_WRITERS)
-    assert "engram_core._backfill_resolved_by" in gaps and "engram_revision._resolve_impl" in gaps
+    assert "engram_core._backfill_resolved_by" not in gaps and "engram_revision._resolve_impl" not in gaps
     assert "Known gaps" in rd.__doc__ and "_backfill_resolved_by" in rd.__doc__
     assert "known gap" in rd.format_report(rep).lower()
 
@@ -1578,7 +1580,8 @@ def test_d19_source_type_changed_needs_an_audit_row_after_the_dump(tmp_path):
 def test_d19_the_known_gaps_name_the_two_new_no_audit_writers_by_function():
     gaps = " ".join(rd.NO_AUDIT_WRITERS)
     assert "_run_db_one_time_setup" in gaps and "_backfill_source_type" in gaps
-    assert "_backfill_resolved_by" in gaps and "_resolve_impl" in gaps
+    # #1824: the two resolution writers log a 'resolution_recomputed' row now, so they left the list
+    assert "_backfill_resolved_by" not in gaps and "_resolve_impl" not in gaps
 
 
 # ---------------------------------------------------------------- D20 failure text (fold 4)
@@ -1635,8 +1638,9 @@ def test_d20_a_resolved_by_failure_with_no_audit_row_names_the_two_no_audit_writ
     mark_dump(home)
     live_exec(home, "UPDATE nodes SET resolved_by='ob_0002' WHERE id='ob_0001'")
     hit = _hits(drill(home, tmp_path / "s"), "column resolved_by", "no audit record")
-    assert hit and "possible cause" in hit[0]
-    assert "_backfill_resolved_by" in hit[0] and "_resolve_impl" in hit[0]
+    # #1824: no resolution writer leaves a row out any more, so the failure carries no "possible cause" hint
+    assert hit and "possible cause" not in hit[0]
+    assert "_backfill_resolved_by" not in hit[0] and "_resolve_impl" not in hit[0]
 
 
 def test_d20_a_status_failure_on_the_resolve_path_with_no_audit_row_names_them_too(tmp_path):
@@ -1644,7 +1648,7 @@ def test_d20_a_status_failure_on_the_resolve_path_with_no_audit_row_names_them_t
     _dump_with(h, "UPDATE nodes SET status='resolved', resolved_by='ob_0002' WHERE id='ob_0001'")
     live_exec(h, "UPDATE nodes SET status='open', resolved_by=NULL WHERE id='ob_0001'")  # no audit row at all
     hit = _hits(drill(h, tmp_path / "s"), "column status", "no audit record")
-    assert hit and "_backfill_resolved_by" in hit[0] and "_resolve_impl" in hit[0]
+    assert hit and "_backfill_resolved_by" not in hit[0] and "_resolve_impl" not in hit[0]  # #1824: no hint now
     # a retraction is not the resolve path: its message does not carry the hint
     h2 = make_home(tmp_path, "h2")
     mark_dump(h2)

@@ -122,9 +122,13 @@ def _edit_rows(core, action="resolution_recomputed"):
 
 
 def _resolve(rev, target, resolver, **kw):
+    # #1824: a question is resolved with a stated coverage. Every question here is a full answer, so the helper
+    # supplies "full" unless a cell says otherwise.
+    if target.startswith("qu_"):
+        kw.setdefault("coverage", "full")
     r = json.loads(rev._resolve_impl(
         target_id=target, resolving_node_id=resolver, **kw))
-    assert r.get("status") in ("resolution_created", "no_op"), r
+    assert r.get("status") in ("resolution_created", "no_op", "resolution_updated"), r
     return r
 
 

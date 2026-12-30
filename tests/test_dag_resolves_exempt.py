@@ -156,6 +156,7 @@ def test_dag_scan_no_violation_for_back_reference_resolves():
     r = json.loads(server.engram_resolve(payload_json=json.dumps({
         "resolving_node_id": obs_id,
         "target_id": qu_id,
+        "coverage": "full",
     })))
     assert "error" not in r, f"engram_resolve failed: {r}"
 
@@ -187,6 +188,7 @@ def test_dag_scan_would_flag_resolves_without_exemption():
     r = json.loads(server.engram_resolve(payload_json=json.dumps({
         "resolving_node_id": obs_id,
         "target_id": qu_id,
+        "coverage": "full",
     })))
     assert "error" not in r, f"engram_resolve failed: {r}"
 

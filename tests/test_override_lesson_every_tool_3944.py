@@ -271,7 +271,7 @@ PAYLOADS = {
         "logical_chain": "Both fixture claims hold.", "reasoning_type": "deductive_modus_ponens"},
     "engram_contradict": lambda i: {"node_id_a": i["o14"], "node_id_b": i["o15"], "description": "they differ"},
     "engram_ask": lambda i: {"question": "Why does the fixture count?"},
-    "engram_resolve": lambda i: {"target_id": i["question"], "resolving_node_id": i["o14"]},
+    "engram_resolve": lambda i: {"target_id": i["question"], "resolving_node_id": i["o14"], "coverage": "full"},
     "engram_supersede": lambda i: {"old_node_id": i["o16"], "new_node_id": i["o17"], "supersede_reason": "newer"},
     "engram_retract": lambda i: {"node_id": i["o18"], "error_type": "other", "reason": "fixture",
                                  "replacement_absent_because": "NONE_BECAUSE_NO_SUCCESSOR"},

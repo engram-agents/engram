@@ -818,6 +818,7 @@ def test_resolve_with_reasoning_type():
     result = client.call("engram_resolve", {
         "target_id": q_id,
         "resolving_node_id": dv["derivation_id"],
+        "coverage": "full",
     })
     assert result.get("status") == "resolution_created", f"Failed: {result}"
     assert result["confidence"] == expected, f"Expected {expected}, got {result['confidence']}"
