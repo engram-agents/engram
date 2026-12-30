@@ -28,7 +28,8 @@ FOLDERS = ("state", "seat")  # below the data directory; engram_state writes the
 MAX_BYTES = 4096
 
 VERSION = 1
-STATES = ("awake", "waiting", "asleep", "no_loop")  # what the seat declared; no_loop: it declared no loop
+# What the seat declared. no_loop: it declared no loop; outside: no loop, and something outside the session wakes it.
+STATES = ("awake", "waiting", "asleep", "no_loop", "outside")
 DEFAULT_CADENCE = 900  # when nothing usable is declared
 MAX_CADENCE = 6 * 3600  # a larger cadence would switch the alarm off
 MAX_QUIET = 36 * 3600  # the longest quiet a seat can declare; with 2 * MAX_CADENCE the alarm is off for 48 h at most
@@ -92,15 +93,15 @@ def _quiet_until(value, now):
     return min(value, now + MAX_QUIET) if _num(value) and value > now else None
 
 
-def declared(marker, now, quiet_until=None):
+def declared(marker, now, quiet_until=None, no_loop="no_loop"):
     """What the seat has declared, as the arguments of `next_stamp`.
 
     `marker` is the loop marker's content; None when there is none or it is another session's; an empty dict when it
-    cannot be read. `quiet_until` is the declared next wake of a seat with no loop. The stamp repeats what was
+    cannot be read. `quiet_until` and `no_loop` are what `declared_wake` says of a seat with no loop. The stamp repeats what was
     declared and does not guess why a seat is quiet.
     """
     if marker is None:
-        return {"state": "no_loop", "cadence_s": DEFAULT_CADENCE, "return_by": _quiet_until(quiet_until, now)}
+        return {"state": no_loop, "cadence_s": DEFAULT_CADENCE, "return_by": _quiet_until(quiet_until, now)}
     cadence = marker.get("cadence_seconds")
     cadence = min(cadence, MAX_CADENCE) if _num(cadence) and cadence > 0 else DEFAULT_CADENCE
     until = _quiet_until(_wait_until(marker.get("waiting_on")), now)
@@ -155,13 +156,17 @@ def next_wake(cron, now):
 
 
 def declared_wake(entry, now):
-    """What `cadence.morning_wake` in config.json declares. -> (quiet until or None, whether it cannot be read)"""
+    """What `cadence.morning_wake` in config.json declares: a schedule, `{"woken_by": "outside"}`, or None for nothing.
+
+    -> (state, quiet until or None, whether it cannot be read). Both forms at once cannot be read. A wake from outside
+    has no known time, so the seat is quiet for the longest quiet allowed.
+    """
     if entry is None:
-        return None, False
-    if not isinstance(entry, dict) or "woken_by" in entry:
-        return None, True
-    wake = next_wake(entry.get("cron"), now)
-    return (None, True) if wake is None else (wake + WAKE_MARGIN, False)
+        return "no_loop", None, False
+    if entry == {"woken_by": "outside"}:
+        return "outside", now + MAX_QUIET, False
+    wake = next_wake(entry.get("cron"), now) if isinstance(entry, dict) and "woken_by" not in entry else None
+    return ("no_loop", None, True) if wake is None else ("no_loop", min(wake + WAKE_MARGIN, now + MAX_QUIET), False)
 
 
 def _wait_until(waiting):
@@ -210,6 +215,10 @@ def _reason_word(d):
     return word if isinstance(word, str) and word in FAILURE_WORDS else "unknown"
 
 
+NOT_WATCHED = ("woken from outside, time not declared: this stamp does not watch the seat overnight, and a missed wake "
+               "shows at the waker, or at the morning roll when the waker is a person")
+
+
 def judge(d, now):
     """-> (stale, why). By the clock alone: a failure reason only makes the notice useful."""
     bad = problem(d)
@@ -219,13 +228,15 @@ def judge(d, now):
         return True, "written in the future"
     start = d["written_at"] if d["return_by"] is None else d["return_by"]
     if now - start <= 2 * d["cadence_s"]:
-        return False, d["state"]
+        return False, NOT_WATCHED if d["state"] == "outside" else d["state"]
     why = f"no finished turn or tool call from the seat session for {int((now - d['written_at']) // 60)} minutes"
     if d["state"] == "no_loop":
         why += "; no loop was declared"
+    elif d["state"] == "outside":
+        why += "; it is woken from outside and declared no time; the longest quiet has passed"
     elif d["state"] != "awake":
         why += f"; it had said {d['state']}"
-    if d["return_by"] is not None:
+    if d["return_by"] is not None and d["state"] != "outside":
         why += "; the declared return time has passed"
     word = _reason_word(d)
     return True, why + (f"; the last turn failed: {word}" if word else "")
@@ -301,12 +312,30 @@ def _marker(home, session):
     return None if engram_loop_marker.ownership(look.data, session) == "other" else look.data
 
 
+def _morning_wake(home):
+    """`cadence.morning_wake` from config.json; None when there is none, False when the way to it cannot be read."""
+    import engram_config_io
+    try:
+        found = engram_config_io.read_config_json(os.path.join(home, "config.json"), attempts=1)
+        for key in ("cadence", "morning_wake"):
+            if found is None:
+                return None
+            if not isinstance(found, dict):
+                return False
+            found = found.get(key)
+        return found
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
 class _WriteNothing(Exception):
     """Leaves the stored stamp as it is."""
 
 
-def record(home, payload, env, now, quiet_until=None):
+def record(home, payload, env, now, unreadable_wake=None):
     """Write what this event shows. -> True when written, False when there is nothing to write.
+
+    `unreadable_wake()` is called after a write for a seat with no loop whose declared next wake cannot be read.
 
     Raises `engram_state.StateNotWritten` when the write failed (`busy`: another hook of the seat is writing). An
     event that writes nothing makes no file or folder.
@@ -316,11 +345,16 @@ def record(home, payload, env, now, quiet_until=None):
     if session is None or not isinstance(event, str):
         return False
     if event in REFRESHES:
-        new = next_stamp(None, payload, env, now, **declared(_marker(home, session), now, quiet_until))
+        marker, until, no_loop, bad = _marker(home, session), None, "no_loop", False
+        if marker is None:
+            no_loop, until, bad = declared_wake(_morning_wake(home), now)
+        new = next_stamp(None, payload, env, now, **declared(marker, now, until, no_loop))
         if new is None:
             return False
         import engram_state
         engram_state.StateStore(home).write(STATE_NAME, engram_state.SEAT, new)
+        if bad and unreadable_wake is not None:
+            unreadable_wake()
         return True
     # A failure adds its reason to a stamp the reader believes. The store would repair a file that others may write
     # to and keep what it holds, so the strict reader looks first, and the store must then find the same stamp.

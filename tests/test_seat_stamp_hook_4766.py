@@ -26,6 +26,7 @@ class Seat:
     def __init__(self, base):
         self.home = base / "home"
         self.home.mkdir(mode=0o700)
+        self.config = self.home / "config.json"
         self.tmp = base / "tmp"
         self.tmp.mkdir()
         self.folder = self.home / "state" / "seat"
@@ -63,6 +64,9 @@ class Seat:
 
     def marker(self, **fields):
         (self.home / "loop-mode.json").write_text(json.dumps({"owner_session": "one", "cadence_seconds": 300, **fields}))
+
+    def wake(self, entry):
+        self.config.write_text(json.dumps({"cadence": {"morning_wake": entry}}))
 
     def nothing_there(self):
         return sorted(p.name for p in self.home.iterdir()) == []
@@ -229,21 +233,80 @@ def test_a_marker_that_cannot_be_read_is_awake_at_the_default_cadence(seat, make
     assert (d["state"], d["cadence_s"], d["return_by"]) == ("awake", stamp.DEFAULT_CADENCE, None)
 
 
-def test_a_seat_with_no_loop_can_name_its_next_wake(seat):
-    until = int(time.time()) + 7200
-    text = datetime.fromtimestamp(until, timezone.utc).isoformat()
-    seat.fire("Stop", "one", "--quiet-until", text)
+# -- the declared next wake of a seat with no loop: `cadence.morning_wake` in config.json
+
+
+OUTSIDE = {"woken_by": "outside"}
+UNREADABLE = ("ENGRAM seat stamp: `cadence.morning_wake` in config.json cannot be read, so this seat has no declared next "
+              "wake. While it is quiet for longer than 30 minutes with no loop, it reads as stale.")
+
+
+def in_two_hours():
+    """A schedule for about two hours from now, and the end of the quiet it gives: that minute and 60 more."""
+    wake = datetime.fromtimestamp(int(time.time() + 7200) // 60 * 60)
+    return f"{wake.minute} {wake.hour} * * *", wake.timestamp() + 3600
+
+
+def test_a_seat_with_a_scheduled_wake_is_quiet_until_60_minutes_after_it(seat):
+    cron, until = in_two_hours()
+    seat.wake({"cron": cron, "prompt_file": "wake.md"})
+    assert seat.fire("Stop") is None
     assert (seat.read()["state"], seat.read()["return_by"]) == ("no_loop", until)
+
+
+@pytest.mark.parametrize("config", [None, {}, {"cadence": {}}, {"cadence": None}, {"cadence": {"morning_wake": None}}, {"cadence": {"x": 1}}])
+def test_a_seat_that_declares_nothing_has_no_quiet_and_nothing_is_said(seat, config):
+    if config is not None:
+        seat.config.write_text(json.dumps(config))
+    assert seat.fire("Stop") is None
+    assert (seat.read()["state"], seat.read()["return_by"]) == ("no_loop", None)
+
+
+def test_a_seat_woken_from_outside_is_quiet_for_36_hours(seat):
+    seat.wake(OUTSIDE)
+    assert seat.fire("Stop") is None
+    d = seat.read()
+    assert (d["state"], d["return_by"]) == ("outside", d["written_at"] + 36 * 3600)
+    assert stamp.status(seat.home, time.time())[1].startswith("woken from outside, time not declared")
+
+
+@pytest.mark.parametrize("entry", [{"cron": "2 8 * * *", **OUTSIDE}, {"woken_by": "x"}, {"cron": SECRET}, {}, SECRET, 7, False])
+@pytest.mark.parametrize("event", REFRESH)
+def test_an_entry_that_cannot_be_read_is_no_entry_and_the_person_is_told_once(seat, event, entry):
+    seat.wake(entry)
+    assert seat.fire(event) == UNREADABLE
+    assert (seat.read()["state"], seat.read()["return_by"]) == ("no_loop", None)
+    assert seat.fire(event) is None and seat.fire(event, "two") == UNREADABLE
+
+
+@pytest.mark.parametrize("make", [lambda p: p.write_text("{" + SECRET), lambda p: p.write_text("[]"), lambda p: p.write_text("7"),
+                                  lambda p: p.write_text('{"cadence": "x"}'), lambda p: p.write_text('{"cadence": []}'),
+                                  lambda p: p.write_bytes(b"\xff\xfe"), lambda p: p.write_text("[" * 100000), lambda p: p.mkdir(),
+                                  lambda p: os.mkfifo(p), lambda p: p.symlink_to(p)])
+def test_a_config_that_cannot_be_read_is_no_entry_and_the_person_is_told(seat, make):
+    make(seat.config)
+    assert seat.fire("Stop") == UNREADABLE
+    assert (seat.read()["state"], seat.read()["return_by"]) == ("no_loop", None)
+
+
+@pytest.mark.parametrize("entry", [OUTSIDE, {"cron": "* * * * *"}, "unreadable"])
+def test_a_loop_marker_goes_before_the_declared_wake(seat, entry):
+    seat.wake(entry)
     seat.marker()
-    seat.fire("Stop", "one", "--quiet-until", text)
+    assert seat.fire("Stop") is None
     assert (seat.read()["state"], seat.read()["return_by"]) == ("awake", None)
 
 
-@pytest.mark.parametrize("args", [("--quiet-until",), ("--quiet-until", "tomorrow"), ("--quiet-until", "2099-01-01T00:00:00"),
-                                  ("--other", "2099-01-01T00:00:00Z"), ("--quiet-until", "2001-01-01T00:00:00Z")])
-def test_a_next_wake_that_cannot_be_used_is_not_declared(seat, args):
-    assert seat.fire("Stop", "one", *args) is None
-    assert (seat.read()["state"], seat.read()["return_by"]) == ("no_loop", None)
+def test_a_failed_turn_and_a_helper_say_nothing_about_the_entry(seat):
+    seat.wake("unreadable")
+    assert seat.fire("Stop", env=HELPER_ENV) is None and seat.fire("StopFailure", error="server_error") is None
+    assert not seat.folder.exists()
+
+
+def test_a_stamp_that_was_not_written_is_said_and_not_the_entry(seat):
+    seat.wake("unreadable")
+    (seat.home / "state").write_text("in the way")
+    assert seat.fire("Stop").startswith("ENGRAM seat stamp: not written")
 
 
 # -- an input or a disk that does not work

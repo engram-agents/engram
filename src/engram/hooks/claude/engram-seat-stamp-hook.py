@@ -13,7 +13,8 @@ ages, and its reader says so too. That session is the one the environment names,
 when it names none, every failure is shown. `busy` is no failure: another hook of the seat is writing at that moment.
 An input without a usable session id or event name is refused without a line; only the reader shows it, as stale.
 
-`--quiet-until TIME` (ISO 8601 with a zone): the declared next wake of a seat that has no loop marker.
+For a seat with no loop marker the declared next wake is `cadence.morning_wake` in config.json. When that cannot be
+read, the stamp is written as if there were none, and the person is told once per session.
 """
 
 import json
@@ -44,18 +45,18 @@ def _first_time(home, session, kind):
     return True
 
 
-def _tell(home, session, kind):
+def _tell(home, session, kind, line=None):
     if _first_time(home, session, kind):
-        line = f"ENGRAM seat stamp: not written ({kind}). While this lasts, this seat reads as stale."
+        line = line or f"ENGRAM seat stamp: not written ({kind}). While this lasts, this seat reads as stale."
         # Not through sys.stdout: with a closed pipe its buffer would fail again at exit, with exit code 120.
         os.write(1, (json.dumps({"systemMessage": line}) + "\n").encode())
 
 
-def _quiet_until(stamp, argv):
-    return stamp.iso_seconds(argv[1]) if len(argv) == 2 and argv[0] == "--quiet-until" else None
+UNREADABLE_WAKE = ("ENGRAM seat stamp: `cadence.morning_wake` in config.json cannot be read, so this seat has no declared next "
+                   "wake. While it is quiet for longer than 30 minutes with no loop, it reads as stale.")
 
 
-def main(argv):
+def main():
     session = os.environ.get("CLAUDE_CODE_SESSION_ID")
     home = None  # until the shared layer has resolved it
     kind = "the hook could not start"
@@ -77,7 +78,8 @@ def main(argv):
         del raw
         payload = {key: payload.get(key) for key in ("hook_event_name", "session_id", "error")}
         kind = "the write failed"
-        stamp.record(home, payload, os.environ, time.time(), _quiet_until(stamp, argv))
+        stamp.record(home, payload, os.environ, time.time(),
+                     lambda: _tell(home, session, "unreadable wake", UNREADABLE_WAKE))
     except (Exception, SystemExit) as exc:  # noqa: BLE001 - never fails the turn; _hooklib exits on a relative home
         status = getattr(exc, "status", None)  # of engram_state.StateNotWritten: one of a closed list of words
         if status == "busy":
@@ -87,6 +89,6 @@ def main(argv):
 
 if __name__ == "__main__":
     try:
-        main(sys.argv[1:])
+        main()
     except Exception:  # noqa: BLE001 - for example a closed stdout
         pass

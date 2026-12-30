@@ -79,6 +79,9 @@ def test_the_night_in_which_the_clock_changes(before, hours):
     assert s.next_wake("0 8 * * *", at(*before)) == at(*before) + hours * HOUR
 
 
+OUTSIDE = {"woken_by": "outside"}
+
+
 @pytest.mark.parametrize("entry, quiet, bad", [
     (None, None, False),
     ({"cron": "2 8 * * *"}, (2027, 1, 14, 9, 2), False),
@@ -88,9 +91,46 @@ def test_the_night_in_which_the_clock_changes(before, hours):
     ({"prompt_file": "wake.md", "woken_by": "outside"}, None, True),
     ({"woken_by": "inside"}, None, True),
     ({"woken_by": None}, None, True),
+    ({"woken_by": ["outside"]}, None, True),
     ({"prompt_file": "wake.md"}, None, True),
     ({}, None, True), ([], None, True), ("2 8 * * *", None, True), (0, None, True), (False, None, True),
 ])
 def test_what_an_entry_declares(entry, quiet, bad):
     """The wake can come late, so the quiet lasts 60 minutes longer. What cannot be read is no declaration, and is said."""
-    assert s.declared_wake(entry, NOW) == (at(*quiet) if quiet else None, bad)
+    assert s.declared_wake(entry, NOW) == ("no_loop", at(*quiet) if quiet else None, bad)
+
+
+def test_a_seat_woken_from_outside_is_quiet_for_the_longest_quiet_and_says_that_no_time_is_known():
+    assert s.declared_wake(OUTSIDE, NOW) == ("outside", NOW + 36 * HOUR, False)
+
+
+@pytest.mark.parametrize("cron", ["30 9 15 * *", "0 8 1 * *"])
+def test_wake_and_margin_together_stay_within_the_longest_quiet(cron):
+    assert s.declared_wake({"cron": cron}, NOW) == ("no_loop", NOW + 36 * HOUR, False)
+
+
+def written(entry):
+    env = {"CLAUDE_CODE_SESSION_ATTENDED": "1", "CLAUDE_CODE_ENTRYPOINT": "cli"}
+    state, until, _ = s.declared_wake(entry, NOW)
+    return s.next_stamp(None, {"hook_event_name": "Stop", "session_id": "one"}, env, NOW, **s.declared(None, NOW, until, state))
+
+
+def test_the_reader_says_what_it_does_not_watch_for_a_seat_woken_from_outside():
+    made, end = written(OUTSIDE), NOW + 36 * HOUR + 30 * 60
+    for now in (NOW, end):
+        assert s.judge(made, now) == (False, "woken from outside, time not declared: this stamp does not watch the seat overnight, and a "
+                                             "missed wake shows at the waker, or at the morning roll when the waker is a person")
+    stale, why = s.judge(made, end + 1)
+    assert stale and why.endswith("for 2190 minutes; it is woken from outside and declared no time; the longest quiet has passed")
+
+
+def test_the_reader_after_a_scheduled_wake_that_did_not_come():
+    made, end = written({"cron": "2 8 * * *"}), at(2027, 1, 14, 9, 32)
+    assert s.judge(made, end) == (False, "no_loop")
+    stale, why = s.judge(made, end + 1)
+    assert stale and why.endswith("; no loop was declared; the declared return time has passed")
+
+
+@pytest.mark.parametrize("until", [None, "x", NOW - 1, NOW + 37 * HOUR])
+def test_an_outside_stamp_needs_a_usable_end(until):
+    assert s.problem({**written(OUTSIDE), "return_by": until}) is not None
