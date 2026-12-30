@@ -5,12 +5,13 @@ leaves out of its population. It is named by file, function and call text.
 If someone rewords it, nothing matches, and the call would silently join the
 population. `--check` must then say so and exit 1.
 
-Cells a to e below:
+Cells a to f below:
   a. a reworded transport call (a trailing comma) fails `--check`
   b. the call twice in the same function fails `--check`
   c. the emitter file deleted, manifest unchanged, fails `--check`
   d. a synthetic tree and manifest without the emitter stay valid
   e. the real tree has exactly one match and `--check` passes
+  f. the emitter file in the tree is enough: the manifest need not name it
 """
 
 from __future__ import annotations
@@ -58,7 +59,7 @@ def _cli(*args):
 
 
 def _check_copy(root: str):
-    return _cli("--check", "--manifest", gate.MANIFEST_PATH, "--src-root", root)
+    return _cli("--report", "--check", "--manifest", gate.MANIFEST_PATH, "--src-root", root)
 
 
 # ---------------------------------------------------------------------------
@@ -76,6 +77,7 @@ def test_cella_trailing_comma_in_the_transport_call_fails_check_and_prints_live_
     assert "found 0" in res.stderr
     # the live text of the call that now stands in the function, to copy from
     assert reworded in res.stderr
+    assert reworded in res.stdout, "--report shows it too"
     # the constants to compare with
     assert EMITTER in res.stderr
     assert gate.TRANSPORT_EXCLUSION_FUNCTION in res.stderr
@@ -89,6 +91,9 @@ def test_cella_report_run_gate_counts_zero_matches_and_requires_one(tmp_path):
     assert report.transport_matches == []
     assert report.transport_required is True
     assert not gate.check_ok(report)
+    # only the calls of the transport function, none from elsewhere in the tree
+    assert len(report.transport_live_calls) == 1, report.transport_live_calls
+    assert report.transport_live_calls[0].endswith(CALL[:-1] + ",)")
 
 
 # ---------------------------------------------------------------------------
@@ -121,6 +126,7 @@ def test_cellc_emitter_deleted_with_manifest_unchanged_fails_check(tmp_path):
     res = _check_copy(root)
     assert res.returncode == 1, res.stdout + res.stderr
     assert "found 0" in res.stderr
+    assert "No emit call in" in res.stderr
     report = gate.run_gate(root, gate.load_manifest())
     assert report.transport_required is True
     assert report.transport_matches == []
