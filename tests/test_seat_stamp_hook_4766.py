@@ -229,6 +229,7 @@ def test_a_marker_without_an_owner_counts(seat):
                                   lambda p: os.mkfifo(p), lambda p: p.symlink_to("/etc/hostname")])
 def test_a_marker_that_cannot_be_read_is_awake_at_the_default_cadence(seat, make):
     make(seat.home / "loop-mode.json")
+    seat.wake("no schedule")  # not read beside a marker, so nothing is said about it
     assert seat.fire("Stop") is None
     d = seat.read()
     assert (d["state"], d["cadence_s"], d["return_by"]) == ("awake", stamp.DEFAULT_CADENCE, None)
@@ -296,6 +297,22 @@ def test_a_loop_marker_goes_before_the_declared_wake(seat, entry):
     seat.marker()
     assert seat.fire("Stop") is None
     assert (seat.read()["state"], seat.read()["return_by"]) == ("awake", None)
+
+
+@pytest.mark.parametrize("entry", [OUTSIDE, {"cron": "* * * * *"}, "unreadable"])
+def test_the_declared_wake_is_not_read_beside_another_sessions_marker(seat, entry):
+    """It may be a loop seat whose new session has not claimed the marker yet. A quiet until tomorrow would hide it."""
+    seat.wake(entry)
+    seat.marker(owner_session="another")
+    assert seat.fire("Stop") is None
+    assert (seat.read()["state"], seat.read()["return_by"]) == ("no_loop", None)
+
+
+def test_a_failure_during_a_declared_quiet_is_named(seat):
+    seat.wake(OUTSIDE)
+    seat.fire("Stop")
+    seat.fire("StopFailure", error="authentication_failed")
+    assert stamp.status(seat.home, time.time()) == (False, stamp.NOT_WATCHED + "; the last turn failed: authentication_failed")
 
 
 def test_a_failed_turn_and_a_helper_say_nothing_about_the_entry(seat):
@@ -423,15 +440,21 @@ def test_a_closed_output_does_not_fail_the_turn(seat):
     assert done.returncode == 0 and b"Traceback" not in done.stderr
 
 
-def test_a_reason_that_cannot_be_written_is_said(seat):
-    """The write itself fails: no file of this run may grow."""
+def test_a_reason_that_cannot_be_written_is_left_to_the_next_event_to_say(seat):
+    """The write itself fails: no file may grow past 4 bytes, which `tempfile` needs to find its folder for the note.
+    Claude Code throws away what a StopFailure hook prints, so that run must not count as having told the person."""
     seat.fire("Stop")
-    payload = {"hook_event_name": "StopFailure", "session_id": "one", "error": "rate_limit"}
-    done = subprocess.run([sys.executable, "-B", str(HOOK)], input=json.dumps(payload).encode(), capture_output=True, timeout=60,
-                          env={"PATH": os.environ["PATH"], "ENGRAM_HOME": str(seat.home), "TMPDIR": str(seat.tmp), **SEAT_ENV},
-                          preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0)))
-    assert done.returncode == 0 and b"not written (the write failed" in done.stdout
-    assert "reason" not in seat.read()
+    def run(event):
+        payload = {"hook_event_name": event, "session_id": "one", "error": "rate_limit"}
+        done = subprocess.run([sys.executable, "-B", str(HOOK)], input=json.dumps(payload).encode(), capture_output=True,
+                              timeout=60, env={"PATH": os.environ["PATH"], "ENGRAM_HOME": str(seat.home), "TMPDIR": str(seat.tmp),
+                                               **SEAT_ENV, "CLAUDE_CODE_SESSION_ID": "one"},
+                              preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4)))
+        assert done.returncode == 0
+        return done.stdout
+    assert run("StopFailure") == b"" and "reason" not in seat.read()
+    assert b"not written (the write failed" in run("Stop")
+    assert run("Stop") == b""
 
 
 @pytest.mark.parametrize("named", [{}, {"CLAUDE_CODE_SESSION_ID": ""}])

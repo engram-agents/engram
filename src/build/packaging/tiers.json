@@ -380,7 +380,7 @@
     {
       "path": "engram_seat_stamp.py",
       "tier": "essential",
-      "note": "engram#4766: the rules, the strict reader and the writer of the seat's local stamp (when its own session last finished a turn or got a tool result). Stdlib-only at import; engram_loop_marker and engram_state are imported inside the write. Essential because hooks/claude/engram-seat-stamp-hook.py imports it."
+      "note": "engram#4766: the rules, the strict reader and the writer of the seat's local stamp (when its own session last finished a turn or got a tool result). Stdlib-only at import; engram_loop_marker, engram_config_io and engram_state are imported inside the write. Essential because hooks/claude/engram-seat-stamp-hook.py imports it."
     },
     {
       "path": "engram_state_list.py",

@@ -12,6 +12,8 @@ It always exits 0. When it cannot write, it shows the person one line per kind o
 ages, and its reader says so too. That session is the one the environment names, because the input may be what fails;
 when it names none, every failure is shown. `busy` is no failure: another hook of the seat is writing at that moment.
 An input without a usable session id or event name is refused without a line; only the reader shows it, as stale.
+Claude Code throws away what a StopFailure hook prints, so there a failed write is not shown and not noted as shown:
+the next event says it. A data directory given as a relative path gets one line on stderr from `_hooklib`, not this one.
 
 For a seat with no loop marker the declared next wake is `cadence.morning_wake` in config.json. When that cannot be
 read, the stamp is written as if there were none, and the person is told once per session.
@@ -59,6 +61,7 @@ UNREADABLE_WAKE = ("ENGRAM seat stamp: `cadence.morning_wake` in config.json can
 def main():
     session = os.environ.get("CLAUDE_CODE_SESSION_ID")
     home = None  # until the shared layer has resolved it
+    heard = True  # whether a line of this run can reach the person
     kind = "the hook could not start"
     try:
         from _hooklib import engram_home, resolve_runtime_dir
@@ -77,12 +80,13 @@ def main():
         payload = json.loads(raw)
         del raw
         payload = {key: payload.get(key) for key in ("hook_event_name", "session_id", "error")}
+        heard = payload["hook_event_name"] != "StopFailure"
         kind = "the write failed"
         stamp.record(home, payload, os.environ, time.time(),
                      lambda: _tell(home, session, "unreadable wake", UNREADABLE_WAKE))
     except Exception as exc:  # noqa: BLE001 - never fails the turn. _hooklib itself refuses a relative home: exit 0
         status = getattr(exc, "status", None)  # of engram_state.StateNotWritten: one of a closed list of words
-        if status == "busy":
+        if status == "busy" or not heard:
             return
         _tell(home, session, f"{kind}: {status}" if isinstance(status, str) else kind)
 

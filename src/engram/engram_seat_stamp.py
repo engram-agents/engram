@@ -6,9 +6,9 @@ clock alone. Everything the reader cannot read or does not understand is STALE, 
 
 `next_stamp` and `judge` are pure. `load` and `status` read the stamp from the disk. They do not use the reader of
 `engram_state`, which repairs a file that others may write to and then believes what it holds: here such a file is
-stale. `record` writes through `engram_state`; `hooks/claude/engram-seat-stamp-hook.py` calls it. That hook is not
-registered yet. `python3 engram_seat_stamp.py DATA_DIR` prints one line, "fresh: ..." or "STALE: ...", and exits
-with 0 or 1; it needs no other ENGRAM module.
+stale. `record` writes through `engram_state`; `hooks/claude/engram-seat-stamp-hook.py` calls it. That hook is
+registered in the Claude Code build only. `python3 engram_seat_stamp.py DATA_DIR` prints one line, "fresh: ..." or
+"STALE: ...", and exits with 0 or 1; it needs no other ENGRAM module.
 
 Limits, by design: any process of the seat's account can write the stamp; a SECOND interactive session on the same
 account counts as the seat; the two environment values that tell a helper run from the seat were measured on Claude
@@ -222,15 +222,18 @@ NOT_WATCHED = ("woken from outside, time not declared: this stamp does not watch
 
 
 def judge(d, now):
-    """-> (stale, why). By the clock alone: a failure reason only makes the notice useful."""
+    """-> (stale, why). By the clock alone: a failed last turn is named, also while the stamp is fresh, and decides
+    nothing. A seat whose turns fail is fresh until its declared return time has passed."""
     bad = problem(d)
     if bad:
         return True, f"malformed: {bad}"
     if d["written_at"] - now > SKEW:
         return True, "written in the future"
+    word = _reason_word(d)
+    failed = f"; the last turn failed: {word}" if word else ""
     start = d["written_at"] if d["return_by"] is None else d["return_by"]
     if now - start <= 2 * d["cadence_s"]:
-        return False, NOT_WATCHED if d["state"] == "outside" else d["state"]
+        return False, (NOT_WATCHED if d["state"] == "outside" else d["state"]) + failed
     why = f"no finished turn or tool call from the seat session for {int((now - d['written_at']) // 60)} minutes"
     if d["state"] == "no_loop":
         why += "; no loop was declared"
@@ -240,8 +243,7 @@ def judge(d, now):
         why += f"; it had said {d['state']}"
     if d["return_by"] is not None and d["state"] != "outside":
         why += "; the declared return time has passed"
-    word = _reason_word(d)
-    return True, why + (f"; the last turn failed: {word}" if word else "")
+    return True, why + failed
 
 
 def _owner_only(st):
@@ -304,14 +306,15 @@ def status(home, now):
 
 
 def _marker(home, session):
-    """The loop marker for `declared`: its content, None (none, or another session's), {} when it cannot be read."""
+    """The loop marker for `declared`, and whether there is one: its content; None when there is none or it is another
+    session's; {} when it cannot be read."""
     import engram_loop_marker
     look = engram_loop_marker.Look(os.path.join(home, "loop-mode.json"))
     if look.kind == "absent":
-        return None
+        return None, False
     if look.kind != "ok":
-        return {}
-    return None if engram_loop_marker.ownership(look.data, session) == "other" else look.data
+        return {}, True
+    return None if engram_loop_marker.ownership(look.data, session) == "other" else look.data, True
 
 
 def morning_wake(home):
@@ -337,7 +340,7 @@ class _WriteNothing(Exception):
 def record(home, payload, env, now, unreadable_wake=None):
     """Write what this event shows. -> True when written, False when there is nothing to write.
 
-    `unreadable_wake()` is called after a write for a seat with no loop whose declared next wake cannot be read.
+    `unreadable_wake()` is called after a write for a seat with no loop marker whose declared next wake cannot be read.
 
     Raises `engram_state.StateNotWritten` when the write failed (`busy`: another hook of the seat is writing). An
     event that writes nothing makes no file or folder.
@@ -347,8 +350,8 @@ def record(home, payload, env, now, unreadable_wake=None):
     if session is None or not isinstance(event, str):
         return False
     if event in REFRESHES:
-        marker, until, no_loop, bad = _marker(home, session), None, "no_loop", False
-        if marker is None:
+        (marker, there), until, no_loop, bad = _marker(home, session), None, "no_loop", False
+        if not there:  # beside another session's marker this may be a loop seat that has not claimed it: no quiet then
             no_loop, until, bad = declared_wake(morning_wake(home), now)
         new = next_stamp(None, payload, env, now, **declared(marker, now, until, no_loop))
         if new is None:

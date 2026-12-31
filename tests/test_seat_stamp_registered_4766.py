@@ -47,7 +47,7 @@ def test_the_codex_build_has_neither_the_hook_nor_the_events_codex_does_not_know
     path = built(tmp_path, "codex")
     config = json.loads(path.read_text())
     assert registered(config) == [] and not (path.parent / NAME).exists()
-    assert not EVENTS - {"Stop"} & set(config["hooks"])
+    assert not {"PostToolUseFailure", "StopFailure"} & set(config["hooks"])
 
 
 @pytest.mark.parametrize("event", sorted(EVENTS))

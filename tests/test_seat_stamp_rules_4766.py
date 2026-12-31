@@ -92,6 +92,7 @@ def test_a_failed_turn_adds_its_reason_and_moves_no_time():
     assert new["reason"] == {"word": "rate_limit", "at": T + 500}
     assert s.judge(new, T + 600)[0] is False and s.judge(new, T + 601)[0] is True
     assert "rate_limit" in s.judge(new, T + 601)[1]
+    assert s.judge(new, T + 600) == (False, "awake; the last turn failed: rate_limit")
 
 
 def test_a_failed_turn_makes_no_stamp():
