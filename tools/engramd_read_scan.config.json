@@ -551,7 +551,6 @@
   "hooks/claude/engram-stale-tree-warn-hook.py:main",
   "hooks/claude/engram-seat-stamp-hook.py:_first_time",
   "hooks/claude/engram-seat-stamp-hook.py:_tell",
-  "hooks/claude/engram-seat-stamp-hook.py:_quiet_until",
   "hooks/claude/engram-seat-stamp-hook.py:main",
   "hooks/claude/engram-state-start-hook.py:_say",
   "hooks/claude/engram-state-start-hook.py:_tell",
