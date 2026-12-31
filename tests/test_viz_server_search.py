@@ -193,6 +193,56 @@ class TestSearchNodesWords(unittest.TestCase):
         self.assertEqual(self._ids("merge " + " ".join(f"w{i}" for i in range(1100))), [])
 
 
+class TestSearchNodesWholeAnswer(unittest.TestCase):
+    """The whole answer for one graph: the fields, the order, the default limit, the echoed query."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="engram_search_answer_test_")
+        def node(i, claim, ts, **kw):
+            return {"id": i, "type": "observation_factual", "claim": claim, "created_at": ts, "confidence": 0.9,
+                    "status": "active", "is_current": 1, **kw}
+        rows = [node(f"ob_many{n:02}", "many of these", f"2026-05-01T00:00:{n:02}Z") for n in range(25)]
+        rows += [
+            node("ob_exact", "the content_hash field", "2026-05-01T00:00:00Z"),
+            node("ob_alike", "the contentXhash field, not content_hash", "2026-05-02T00:00:00Z"),
+            node("ob_nostatus", "a node without status", "2026-05-01T00:00:00Z", status=None, confidence=None),
+        ]
+        self.snap = fx.open_own_snapshot(Path(self.tmpdir), rows)
+
+    tearDown = TestSearchNodesWords.tearDown
+
+    def test_a_result_has_exactly_these_fields(self):
+        self.assertEqual(viz_graph_data.search_nodes(self.snap, "content_hash field", limit=1), {
+            "results": [{"id": "ob_exact", "type": "observation_factual", "claim": "the content_hash field",
+                         "confidence": 0.9, "status": "active"}],
+            "query": "content_hash field"})
+
+    def test_a_node_without_status_or_confidence_is_found(self):
+        row = self.snap.conn.execute("SELECT status FROM nodes WHERE id = 'ob_nostatus'").fetchone()
+        self.assertIsNone(row[0], "the view must really hold a node without status")
+        result = viz_graph_data.search_nodes(self.snap, "without status")
+        self.assertEqual([(r["id"], r["confidence"], r["status"]) for r in result["results"]],
+                         [("ob_nostatus", None, None)])
+
+    def test_an_underscore_in_the_whole_query_is_no_wildcard_for_the_order(self):
+        """Both claims hold both words. Only the older one holds the query as typed."""
+        result = viz_graph_data.search_nodes(self.snap, "content_hash field")
+        self.assertEqual([r["id"] for r in result["results"]], ["ob_exact", "ob_alike"])
+
+    def test_a_query_of_white_space_only_is_no_query(self):
+        for query in (" ", " \t\n", "\u00a0"):
+            self.assertEqual(viz_graph_data.search_nodes(self.snap, query), {"results": [], "error": "query is required"})
+
+    def test_twenty_results_unless_asked_for_another_number(self):
+        def found(**kw):
+            return [r["id"] for r in viz_graph_data.search_nodes(self.snap, "many", **kw)["results"]]
+        self.assertEqual(found(), [f"ob_many{n:02}" for n in range(24, 4, -1)])
+        self.assertEqual(len(found(limit=30)), 25)
+
+    def test_the_query_comes_back_as_typed(self):
+        self.assertEqual(viz_graph_data.search_nodes(self.snap, "  Many  of ")["query"], "  Many  of ")
+
+
 class TestSearchEndpointHTTP(unittest.TestCase):
     """Verify /api/search HTTP route returns 200 + valid JSON with expected shape."""
 
