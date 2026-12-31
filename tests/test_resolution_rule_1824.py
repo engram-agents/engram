@@ -1396,6 +1396,27 @@ def test_cell_37_a_repeat_call_repairs_the_status_of_a_question_whose_resolver_l
     assert r["status"] == "no_op" and r["target_status"] == "partially_resolved" and "repaired" in r["message"], r
 
 
+@pytest.mark.parametrize("before,after,confidence", [("resolved", "partially_resolved", 0.4),
+                                                     ("partially_resolved", "resolved", 0.9)])
+def test_cell_37_the_bears_on_prompt_of_a_repair_speaks_of_the_repaired_status(before, after, confidence):
+    """One reply never says two things about the same question. Wrong build: the prompt is worded from the row that
+    was read before the repair."""
+    rev, obs, derive, epi, core = _env()
+    q, claim = _question(derive), _conjecture(epi)
+    a, _ = _two_derivations(derive, core, obs, 0.9, 0.8)
+    _resolve(rev, q, a, coverage="full")
+    _sql(core, "INSERT INTO edges (source_id, target_id, relation, created_at) VALUES (?, ?, 'bears_on', ?)",
+         (q, claim, T1))
+    _sql(core, "UPDATE nodes SET confidence = ? WHERE id = ?", (confidence, a))
+    _set_state(core, q, before, a)
+    r = _resolve(rev, q, a, coverage="full")
+    assert r["status"] == "no_op" and r["target_status"] == after and "repaired" in r["message"], r
+    assert [b["target_id"] for b in r["bears_on"]] == [claim], r
+    again = _resolve(rev, q, a, coverage="full")
+    assert "repaired" not in again["message"], again
+    assert r["bears_on_prompt"] == again["bears_on_prompt"], r
+
+
 UNREADABLE = ['{"coverage": "full"', '["full"]', '"full"', "5", "null", "[" * 200000]
 
 

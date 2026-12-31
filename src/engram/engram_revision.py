@@ -2909,7 +2909,7 @@ def _bears_on_replacement_of(conn, node_id):
     return walk(node_id, 0)
 
 
-def _bears_on_resolve_fields(conn, question_row, resolution_status=None) -> dict:
+def _bears_on_resolve_fields(conn, question_row, resolution_status) -> dict:
     """The `bears_on` surfacing for an engram_resolve return (#3615, #3625).
 
     When ``question_row`` is a question with >=1 ``bears_on`` edge, returns
@@ -2933,9 +2933,9 @@ def _bears_on_resolve_fields(conn, question_row, resolution_status=None) -> dict
     ``bears_on`` edge, so the response shape of every other resolve is
     unchanged. Read-only: it touches no status, edge or confidence.
 
-    ``resolution_status`` is the outcome of THIS resolve (``resolved`` or
-    ``partially_resolved``); the prompt wording depends on it. ``None`` (the
-    idempotent no_op path) uses the question's stored status.
+    ``resolution_status`` is the question's status AFTER this call (``resolved`` or
+    ``partially_resolved``); the prompt wording depends on it. ``question_row`` was read
+    before the call wrote or repaired anything, so its own status is never used.
     """
     if question_row["type"] != "question":
         return {}
@@ -2947,8 +2947,6 @@ def _bears_on_resolve_fields(conn, question_row, resolution_status=None) -> dict
     ).fetchall()
     if not rows:
         return {}
-    if resolution_status is None:
-        resolution_status = question_row["status"]
     partial = resolution_status == "partially_resolved"
 
     live: list = []
@@ -3365,7 +3363,8 @@ def _resolve_impl(
                     "resolving_node_id": resolving_node_id,
                     "target_status": state_now["status"],
                     # #3615: a retry keeps the bears_on prompt (empty dict when n/a).
-                    **_bears_on_best_effort(_bears_on_resolve_fields, conn, target),
+                    **_bears_on_best_effort(
+                        _bears_on_resolve_fields, conn, target, state_now["status"]),
                 })
 
         # ---- the write: one transaction (edge, metadata, status, pointer, history, reward)
