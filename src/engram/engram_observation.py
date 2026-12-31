@@ -2764,18 +2764,20 @@ def _op_source_faults(params: dict) -> list:
 
 
 def _encodable(value) -> bool:
-    """Whether a text column can hold `value`: a lone surrogate cannot be written, now or on a retry."""
+    """Whether the store can take `value` (a text, or the list of keywords): a lone surrogate cannot be written or
+    looked up, now or on a retry."""
     try:
-        value.encode("utf-8")
+        "".join(value or ()).encode("utf-8")
     except UnicodeEncodeError:
         return False
     return True
 
 
-#: The fields that go into a text column as they are. The others are inside JSON, which escapes a surrogate.
-_OP_COLUMN_FIELDS = ("evidence_url", "evidence_title", "evidence_domain", "evidence_source_date", "claim", "quoted_text",
-                     "interpretation", "standpoint_author_id", "standpoint_collection_id", "standpoint_override_tag",
-                     "recall_summary", "predicted_event", "resolution_timeframe")
+#: The free text the store is given as it is: a column, the look-up by id, and the keywords (their
+#: column holds JSON, but the write fails all the same). The other fields have a closed form, or are inside JSON only (`original_url`).
+_OP_STORE_TEXT = ("evidence_id", "recall_keywords", "evidence_url", "evidence_title", "evidence_domain",
+                  "evidence_source_date", "claim", "quoted_text", "interpretation", "standpoint_author_id",
+                  "standpoint_collection_id", "standpoint_override_tag", "recall_summary", "predicted_event", "resolution_timeframe")
 
 
 _OP_VALUE_CHECKS = {
@@ -2817,7 +2819,7 @@ def _op_payload(payload_json: str) -> dict:
     unknown = sum(1 for key in params if key not in known)
     wrong = [f for f in OBSERVATION_OP_FIELDS if f in params and f not in _OP_VALUE_CHECKS]
     wrong += [f for f, check in _OP_VALUE_CHECKS.items() if f in params and not check(params[f])]
-    wrong += [f for f in _OP_COLUMN_FIELDS if f in params and f not in wrong and not _encodable(params[f])]
+    wrong += [f for f in _OP_STORE_TEXT if f in params and f not in wrong and not _encodable(params[f])]
     # the checks that read two fields
     if not (missing or unknown or wrong):
         wrong += _recall_faults(params) + _op_source_faults(params)

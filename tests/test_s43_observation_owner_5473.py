@@ -325,6 +325,9 @@ BAD_FIELDS = [
     *[(f"surrogate_{f}", lambda p, f=f: p.update({f: "a text that is long enough \ud800"})) for f in (
         "claim", "quoted_text", "interpretation", "evidence_title", "evidence_domain", "evidence_source_date",
         "standpoint_collection_id", "standpoint_override_tag", "resolution_timeframe")],
+    ("surrogate_keyword", lambda p: p.update(recall_keywords=["good", "a \ud800"])),
+    ("surrogate_id", lambda p: p.update(evidence_form="id", evidence_id="ev_\ud800", evidence_title="",
+                                        evidence_domain="")),
     ("surrogate_url", lambda p: p.update(evidence_url="https://example.com/\ud800")),
     ("surrogate_author", lambda p: p.update(standpoint_author_id="orcid:\ud800")),
     ("surrogate_summary", lambda p: p.update(recall_summary="a \ud800", summary_missing=False)),
@@ -1413,8 +1416,8 @@ def test_a_row_without_a_url_is_cited_by_its_id(armed, stored):
 
 
 @pytest.mark.parametrize("summary", ["", "   ", "a summary", "  padded  ", "s" * 140, "s" * 141, "s" * 279])
-@pytest.mark.parametrize("keywords", [None, [], [" a ", "a", "", "b"], list("abcdefgh"), ["a\ud800"]],
-                         ids=["none", "empty", "untidy", "eight", "surrogate"])
+@pytest.mark.parametrize("keywords", [None, [], [" a ", "a", "", "b"], list("abcdefgh")],
+                         ids=["none", "empty", "untidy", "eight"])
 def test_what_the_server_prepares_is_what_the_op_takes(env, summary, keywords):
     """GREEN BECAUSE the op refuses only what `_observation_prepare` never makes: its own output passes. Wrong build:
     a check of the op stricter than the server's own (a refusal of a good call)."""
