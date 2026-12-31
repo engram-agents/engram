@@ -42,6 +42,7 @@ import json
 import re
 
 import engram_core as _core
+import engram_epistemic as _epistemic_mod
 import engram_focus as _focus_mod
 import engram_observation as _observation_mod
 import engram_query as _query_mod
@@ -92,16 +93,20 @@ def run_embedding_body(tool, payload_json):
     raise KeyError(tool)
 
 
-# The owner's own read for the observation write (#5473, piece 3a): not a tool, so not a key of TOOL_READS. The owner
-# runs it through the same lane, lock, deadline and size rules as the tool reads (`engramd_owner.INTERNAL_READ_METHODS`).
+# The owner's own reads for the observation write (piece 3a) and the lesson write (step 6) of #5473: not tools, so not
+# keys of TOOL_READS. The owner runs them through the same lane, lock, deadline and size rules as the tool reads
+# (`engramd_owner.INTERNAL_READ_METHODS`).
 ADD_OBSERVATION_READ = "engram_add_observation_read"
+ADD_LESSON_READ = "engram_add_lesson_read"
 
 
-def run_internal_body(tool, claim, author_id, evidence, window, max_bytes):
-    """The owner's dispatch for its own reads. `window` is the owner's context manager for the search's own deadline;
+def run_internal_body(tool, args, window, max_bytes):
+    """The owner's dispatch for its own reads. `args` are the read's own, in its order; `window` is the owner's context manager for the search's own deadline;
     `max_bytes` the reply size limit the owner enforces on every read. KeyError for any other name."""
     if tool == ADD_OBSERVATION_READ:
-        return add_observation_read(claim, author_id, evidence, window, max_bytes)
+        return add_observation_read(*args, window, max_bytes)
+    if tool == ADD_LESSON_READ:
+        return add_lesson_read(*args, window, max_bytes)
     raise KeyError(tool)
 
 
@@ -285,8 +290,8 @@ def _evidence_block(conn, evidence):
     return {"id": row["id"], "source_url": row["source_url"], "source_type": row["source_type"]}
 
 
-def _similar_block(conn, claim, window):
-    """The advisory list of similar observations, under the search's own deadline. It never costs the facts: any
+def _similar_block(conn, claim, window, search):
+    """The advisory list of similar nodes (`search` says of which kind), under the search's own deadline. It never costs the facts: any
     failure of the search is a `ran` and a `reason`, except the three exceptions that are defects or write attempts
     (a vector that was not lent, a vector the lender cannot use, a write on the read connection), which go on up.
     A stop recorded by the search's own deadline always gives the reason `deadline`, whatever the helper says, and a
@@ -301,7 +306,7 @@ def _similar_block(conn, claim, window):
             probe_vector = _core._similarity_probe_vector(claim)
             outcome = {}
             matches = _core._similar_existing_matches(
-                conn, claim, probe_vector=probe_vector, outcome=outcome, **_observation_mod.SIMILAR_OBSERVATION_SEARCH)
+                conn, claim, probe_vector=probe_vector, outcome=outcome, **search)
             ran, reason = outcome.get("ran", "none"), outcome.get("reason", "search_failed")
             json.dumps(matches)  # a matched note with a value JSON cannot carry fails here, not in the whole reply
         except (_core.VectorNotLent, _core.LentVectorError, _core.LentConnectionError):
@@ -323,8 +328,21 @@ def add_observation_read(claim, author_id, evidence, window, max_bytes):
     reply = {
         "author": _author_block(conn, author_id),
         "evidence": _evidence_block(conn, evidence),
-        "similar": _similar_block(conn, claim, window),
+        "similar": _similar_block(conn, claim, window, _observation_mod.SIMILAR_OBSERVATION_SEARCH),
     }
+    return _internal_reply_text(reply, max_bytes)
+
+
+def add_lesson_read(claim, window, max_bytes):
+    """The body of `engram_add_lesson_read`: the similar lessons a lesson write shows its caller, and nothing else
+    (#5473, step 6). Returns the JSON text."""
+    conn = _core._get_db()
+    return _internal_reply_text(
+        {"similar": _similar_block(conn, claim, window, _epistemic_mod.SIMILAR_LESSON_SEARCH)}, max_bytes)
+
+
+def _internal_reply_text(reply, max_bytes):
+    """The JSON text of an internal read's reply; one that does not fit `max_bytes` loses its list, and says so."""
     text = json.dumps(reply)
     if len(text.encode("utf-8", "surrogatepass")) > max_bytes:
         reply["similar"] = {"ran": "none", "reason": "too_large", "matches": []}

@@ -17,6 +17,7 @@ import json
 import re
 import sqlite3
 import sys
+import types
 
 import engram_core as core
 
@@ -1059,6 +1060,14 @@ def _goal_tension_impl(
         conn.close()
 
 
+# What the similar-lesson search asks the helper for. The write and the owner's read of the same search both pass exactly
+# this, so they cannot drift apart (the lesson's counterpart of `engram_observation.SIMILAR_OBSERVATION_SEARCH`).
+SIMILAR_LESSON_SEARCH = types.MappingProxyType({
+    "type_filter": frozenset({"lesson"}),
+    "extra_metadata_keys": ("scaffolding_nudge",),
+})
+
+
 def _add_lesson_impl(
     claim: str = "",
     incident_ids: str = "",
@@ -1317,9 +1326,8 @@ def _add_lesson_impl(
         similar_lessons = core._similar_existing_matches(
             conn, claim,
             probe_vector=probe_vector,
-            type_filter={"lesson"},
-            extra_metadata_keys=("scaffolding_nudge",),
             outcome=_similar_outcome,
+            **SIMILAR_LESSON_SEARCH,
         )
 
         # Lessons are non-claim-bearing (alpha#2252) — no confidence is

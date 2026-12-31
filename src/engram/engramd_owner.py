@@ -406,8 +406,14 @@ EMBEDDING_READ_METHODS = frozenset({"engram_surface", "engram_query", "engram_qu
 # loop refusal and shutdown; they embed nothing and take the lent `vectors` block. Never on the light lane: no row of
 # MEASURED_LIGHT, and no index required. `engram_add_observation_read` answers the three facts an observation write needs
 # (the author check, the evidence row, the similar observations) in one request.
-INTERNAL_READ_METHODS = frozenset({"engram_add_observation_read"})
-# The similar-observation search of that read gets a deadline of its own, shorter than the request's, so a slow
+# `engram_add_lesson_read` answers the similar lessons only (step 6). Each name has its own parameters here and its own
+# check in `_INTERNAL_READ_CHECKS`; the value is what the body is given, in its order.
+INTERNAL_READ_ARGS = {
+    "engram_add_observation_read": ("claim", "author_id", "evidence"),
+    "engram_add_lesson_read": ("claim",),
+}
+INTERNAL_READ_METHODS = frozenset(INTERNAL_READ_ARGS)
+# The similar search of such a read gets a deadline of its own, shorter than the request's, so a slow
 # advisory search is never what stops the facts: the search stops at the earlier of this long after it starts and this
 # long before the request's own execution deadline. Both numbers are chosen, not measured.
 SIMILAR_SEARCH_DEADLINE_S = 1.0
@@ -2097,6 +2103,29 @@ def _add_observation_read_param_refusal(name: str, params) -> "dict | None":
         "invalid_params", f"{name} takes exactly claim, author_id, evidence and vectors ({'; '.join(parts)})",
         'send {"claim": <non-empty string>, "author_id": <non-empty string or null>, '
         '"evidence": {"id": <non-empty string>} or {"url": <non-empty string>}, "vectors": {...}}')
+
+
+def _add_lesson_read_param_refusal(name: str, params) -> "dict | None":
+    """Validate the wire params of `engram_add_lesson_read`; None = valid. Exactly claim (a non-empty string) and
+    vectors. The refusal names the keys at fault, never a value."""
+    keys = ("claim", "vectors")
+    params = params if isinstance(params, dict) else {}
+    unknown = sorted(str(key) for key in params if key not in keys)
+    missing = [key for key in keys if key not in params]
+    faulty = "claim" in params and not (isinstance(params["claim"], str) and params["claim"] != "")
+    if not (unknown or missing or faulty):
+        return None
+    parts = ([f"unknown: {', '.join(unknown)}"] if unknown else []) + ([f"missing: {', '.join(missing)}"] if missing else []) \
+        + (["wrong type or value: claim"] if faulty else [])
+    return _df_rejection("invalid_params", f"{name} takes exactly claim and vectors ({'; '.join(parts)})",
+                         'send {"claim": <non-empty string>, "vectors": {...}}')
+
+
+# The parameter check of each internal read, by name. A name without one is a KeyError, never another read's check.
+_INTERNAL_READ_CHECKS = {
+    "engram_add_observation_read": _add_observation_read_param_refusal,
+    "engram_add_lesson_read": _add_lesson_read_param_refusal,
+}
 
 
 def _embedding_read_param_refusal(name: str, params) -> "dict | None":
@@ -8941,7 +8970,7 @@ class EngramdOwner:
                     try:
                         if name in INTERNAL_READ_METHODS:
                             result = tool_reads.run_internal_body(
-                                name, *args,
+                                name, args,
                                 lambda: self._similar_search_window(conn, execution_deadline, stopped),
                                 MAX_READ_RESPONSE_BYTES)
                         elif name in EMBEDDING_READ_METHODS:
@@ -8986,7 +9015,7 @@ class EngramdOwner:
 
     @contextlib.contextmanager
     def _similar_search_window(self, conn, execution_deadline: float, outer_stopped: list):
-        """The deadline of the similar-observation search inside `engram_add_observation_read`. The runner turns ANY
+        """The deadline of the similar search inside an internal read. The runner turns ANY
         entry of its `stopped` list into a refusal of the whole read, and a connection has one progress handler, so the
         search gets a handler of its own with a list of its own, and the request's handler and list are put back on
         the way out, also after an exception. Yields that list, or None when the moment is already past (nothing is
@@ -9027,7 +9056,7 @@ class EngramdOwner:
         displacement self-check in `_dispatch` guards it.
 
         The methods of INTERNAL_READ_METHODS (#5473) come through here too and are not tools: their own params are
-        validated first (`_add_observation_read_param_refusal`, then the `vectors` block and its one-text rule), they
+        validated first (`_INTERNAL_READ_CHECKS`, by name, then the `vectors` block and its one-text rule), they
         always run on `heavy`, with no index required, and their body gets a window for the deadline of its own search.
 
         `tool_timing` stays server-side: the wrapper in `server` times the whole call, this hop included.
@@ -9036,7 +9065,7 @@ class EngramdOwner:
         reach only the vectors lent to them."""
         internal = name in INTERNAL_READ_METHODS  # #5473: an owner read that is not a tool; params are its own
         embeds = internal or name in EMBEDDING_READ_METHODS
-        refusal = (_add_observation_read_param_refusal(name, params) if internal
+        refusal = (_INTERNAL_READ_CHECKS[name](name, params) if internal
                    else _embedding_read_param_refusal(name, params) if embeds
                    else _tool_read_param_refusal(name, TOOL_READ_METHODS[name], params))
         if refusal is not None:
@@ -9052,7 +9081,7 @@ class EngramdOwner:
             tool_reads = _engram_tool_reads(self.engram_home)
         except ImportError as exc:
             return self._tool_read_runtime_unavailable(exc)
-        args = ((params["claim"], params["author_id"], params["evidence"]) if internal
+        args = (tuple(params[key] for key in INTERNAL_READ_ARGS[name]) if internal
                 else (params["payload_json"],) if TOOL_READ_METHODS[name] else ())
         lending = None
         if embeds:
