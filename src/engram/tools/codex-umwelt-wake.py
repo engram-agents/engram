@@ -6,6 +6,13 @@ crossings / granted mentions (with a route-unavailable per-place fallback),
 queues stable event IDs durably, and starts a new SAME-THREAD Codex turn over
 an already-running local app-server when the target thread is idle.
 
+A thread in system error (#5609): Codex sets that mark when a turn ends with an
+error, for example a usage limit, and clears it only when the next turn starts.
+So the bridge does not wait for `idle` there. It waits a growing delay
+(ERROR_RETRY_FIRST_S, doubled up to ERROR_RETRY_MAX_S), then starts a turn. The
+events of a wake turn that failed go back to the queue. It acts only when an
+event is queued: a failed human turn with an empty queue is not retried.
+
 Transport selection:
 - `unix://` (default) — talk directly to the managed local app-server over its
   Unix domain socket, auto-discovering the daemon control socket.
@@ -165,6 +172,8 @@ DEFAULT_REFUSAL_RECHECK_S = 60.0
 EXIT_LOG_NOT_REGULAR = 4  # `start` on a non-regular watcher.log (#3781)
 STATE_VERSION = 6
 MAX_RECENT_DELIVERED = 256
+ERROR_RETRY_FIRST_S = 60
+ERROR_RETRY_MAX_S = 1800
 MAX_MONITOR_RECOVERY_TURNS = 32
 MAX_MONITOR_RECOVERY_ITEMS = 256
 MAX_MONITOR_SEEN_TERMINAL_EVENTS = 256
@@ -291,6 +300,14 @@ class Logger:
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _now() -> float:
+    return time.time()
+
+
+def utc_text(epoch: float) -> str:
+    return datetime.fromtimestamp(int(epoch), timezone.utc).isoformat()
 
 
 def stable_hash(value: str, length: int = 16) -> str:
@@ -453,8 +470,22 @@ def default_state() -> dict[str, Any]:
         "delivered_event_ids": [],
         "inflight_batch": None,
         "active_wake": None,
+        "error_wait": None,
         "codex_monitor_recovery": default_monitor_recovery(),
     }
+
+
+def normalize_error_wait(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    failures, next_try_at = value.get("failures"), value.get("next_try_at")
+    if not isinstance(value.get("thread_id"), str) or not value["thread_id"]:
+        return None
+    if type(failures) is not int or failures < 1:
+        return None
+    if type(next_try_at) not in (int, float) or not math.isfinite(next_try_at):
+        return None
+    return value
 
 
 def normalize_state(state: dict[str, Any]) -> dict[str, Any]:
@@ -476,6 +507,7 @@ def normalize_state(state: dict[str, Any]) -> dict[str, Any]:
     active_wake = normalized.get("active_wake")
     if active_wake is not None and not isinstance(active_wake, dict):
         normalized["active_wake"] = None
+    normalized["error_wait"] = normalize_error_wait(normalized.get("error_wait"))
     normalized["codex_monitor_recovery"] = normalize_monitor_recovery(normalized.get("codex_monitor_recovery"))
     normalized["state_version"] = STATE_VERSION
     return normalized
@@ -825,6 +857,17 @@ def render_prompt(event: dict[str, Any]) -> str:
     return render_batch_prompt([event])
 
 
+def batch_token(events: list[dict[str, Any]]) -> str:
+    """Text the client message id is made from. An event that was in a failed turn
+    carries its number of tries, so that each try has its own id and a search for
+    one try cannot find the turn of an earlier one."""
+    parts = []
+    for event in events:
+        tries = event.get("failed_tries")
+        parts.append(f"{event['id']}#{tries}" if tries else event["id"])
+    return "|".join(parts)
+
+
 def build_inflight_batch(queue: list[dict[str, Any]], thread_id: str) -> dict[str, Any]:
     captured_events = [event for event in queue if isinstance(event, dict) and isinstance(event.get("id"), str)]
     if not captured_events:
@@ -833,7 +876,7 @@ def build_inflight_batch(queue: list[dict[str, Any]], thread_id: str) -> dict[st
     return {
         "thread_id": thread_id,
         "event_ids": event_ids,
-        "client_user_message_id": f"engram-umwelt-{stable_hash('|'.join(event_ids), 24)}",
+        "client_user_message_id": f"engram-umwelt-{stable_hash(batch_token(captured_events), 24)}",
         "prompt": render_batch_prompt(captured_events),
         "captured_at": utc_now(),
     }
@@ -848,7 +891,7 @@ def build_active_steer_batch(queue: list[dict[str, Any]], active_wake: dict[str,
         "thread_id": active_wake["thread_id"],
         "wake_turn_id": active_wake["wake_turn_id"],
         "event_ids": event_ids,
-        "client_user_message_id": f"engram-umwelt-steer-{stable_hash('|'.join(event_ids), 24)}",
+        "client_user_message_id": f"engram-umwelt-steer-{stable_hash(batch_token(captured_events), 24)}",
         "prompt": render_active_wake_prompt(captured_events),
         "captured_at": utc_now(),
     }
@@ -860,6 +903,21 @@ def queue_without_event_ids(queue: list[dict[str, Any]], event_ids: set[str]) ->
         for item in queue
         if not (isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"] in event_ids)
     ]
+
+
+def queued_events_with_ids(state: dict[str, Any], event_ids: Any) -> list[dict[str, Any]]:
+    wanted = {event_id for event_id in event_ids or [] if isinstance(event_id, str)}
+    return [event for event in state.get("queue", []) if isinstance(event, dict) and event.get("id") in wanted]
+
+
+def return_failed_events(state: dict[str, Any], events: Any) -> int:
+    """Put the events of a failed turn back in front of the queue."""
+    events = [event for event in events or [] if isinstance(event, dict) and isinstance(event.get("id"), str)]
+    ids = {event["id"] for event in events}
+    returned = [{**event, "failed_tries": int(event.get("failed_tries") or 0) + 1} for event in events]
+    state["queue"] = returned + queue_without_event_ids(state.get("queue", []), ids)
+    state["delivered_event_ids"] = [x for x in state.get("delivered_event_ids", []) if x not in ids]
+    return len(returned)
 
 
 def ack_event_ids(
@@ -918,12 +976,15 @@ def build_active_wake(
     *,
     wake_turn_id: str,
     wake_turn_status: str | None = None,
+    accepted_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return {
         "thread_id": inflight["thread_id"],
         "wake_turn_id": wake_turn_id,
         "client_user_message_id": inflight["client_user_message_id"],
         "accepted_event_ids": list(inflight.get("event_ids", [])),
+        # Kept until the turn has ended well; a failed turn gives them back.
+        "accepted_events": list(accepted_events or []),
         "accepted_at": utc_now(),
         "accepted_batch_token": stable_hash("|".join(inflight.get("event_ids", [])), 24),
         "wake_turn_status": wake_turn_status,
@@ -936,11 +997,17 @@ def build_active_wake(
 def active_wake_from_turn(
     inflight: dict[str, Any],
     turn: dict[str, Any],
+    accepted_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     turn_id = str(turn.get("id") or "").strip()
     if not turn_id:
         raise ValueError("cannot recover active wake without turn id")
-    return build_active_wake(inflight, wake_turn_id=turn_id, wake_turn_status=bounded_meta(turn.get("status"), 24))
+    return build_active_wake(
+        inflight,
+        wake_turn_id=turn_id,
+        wake_turn_status=bounded_meta(turn.get("status"), 24),
+        accepted_events=accepted_events,
+    )
 
 
 def event_kind(event: dict[str, Any]) -> str:
@@ -1449,7 +1516,9 @@ def resolve_live_thread(
         except Exception:
             continue
         status = _thread_status(result)
-        if status in {"active", "idle"}:
+        # The newest loaded thread is the one in use, also after an error: going
+        # on to an older idle one would wake the wrong session (#5609).
+        if status in {"active", "idle", "systemError"}:
             return ThreadResolution(thread_id=candidate.thread_id, status=status)
     return None
 
@@ -1607,6 +1676,96 @@ def turn_is_active(turn: dict[str, Any] | None) -> bool:
     if status in {"inprogress", "active", "queued"}:
         return True
     return turn.get("completedAt") is None and status not in {"completed", "failed", "cancelled"}
+
+
+def turn_failed(turn: dict[str, Any] | None) -> bool:
+    """True for a turn that ended with an error, also one Codex calls interrupted."""
+    status = (turn_status_text(turn) or "").casefold()
+    return status == "failed" or (status == "interrupted" and bool((turn or {}).get("error")))
+
+
+def turn_error_name(turn: dict[str, Any] | None) -> str | None:
+    """The kind of error, never its message, which can hold text of the session."""
+    error = (turn or {}).get("error")
+    info = error.get("codexErrorInfo") if isinstance(error, dict) else None
+    if isinstance(info, dict):
+        info = next(iter(info), None)
+    return bounded_meta(info, 48) if isinstance(info, str) and info else None
+
+
+def error_wait_text(wait: dict[str, Any]) -> str:
+    cause = f" ({wait['error']})" if wait.get("error") else ""
+    return f"thread is in system error{cause}, failure {wait['failures']}, next try at {utc_text(wait['next_try_at'])}"
+
+
+def note_thread_failure(
+    state: dict[str, Any],
+    thread_id: str,
+    turn: dict[str, Any] | None,
+    logger: Logger,
+) -> dict[str, Any]:
+    previous = state.get("error_wait") or {}
+    if previous.get("thread_id") != thread_id:
+        previous = {}
+    failures = previous.get("failures", 0) + 1
+    delay = min(ERROR_RETRY_FIRST_S * 2 ** min(failures - 1, 16), ERROR_RETRY_MAX_S)
+    wait = {
+        "thread_id": thread_id,
+        "failures": failures,
+        "next_try_at": _now() + delay,
+        "failed_turn_id": (turn or {}).get("id") or previous.get("failed_turn_id"),
+        "error": turn_error_name(turn) if turn else previous.get("error"),
+    }
+    state["error_wait"] = wait
+    logger.log(f"thread {thread_id}: {error_wait_text(wait)}")
+    return wait
+
+
+def end_error_wait(state: dict[str, Any], thread_id: str, reason: str, logger: Logger) -> None:
+    if state.get("error_wait") is not None:
+        logger.log(f"error wait of thread {thread_id} ended: {reason}")
+        state["error_wait"] = None
+
+
+def good_turn_since_failure(turns: list[dict[str, Any]], failed_turn_id: str | None) -> bool:
+    """A turn that ended well after the failed one. If the failed turn is not in the
+    list, only the latest turn can tell."""
+    ids = [turn.get("id") for turn in turns]
+    later = turns[ids.index(failed_turn_id) + 1:] if failed_turn_id in ids else turns[-1:]
+    return any(turn_status_text(turn) == "completed" for turn in later)
+
+
+def hold_after_error(
+    state: dict[str, Any],
+    rpc: BaseRpc,
+    thread_id: str,
+    thread_status: str,
+    logger: Logger,
+) -> DeliveryResult | None:
+    """None when a turn may start now; otherwise the wait, by its name."""
+    wait = state.get("error_wait")
+    if wait is not None and wait["thread_id"] != thread_id:
+        end_error_wait(state, wait["thread_id"], "another thread is in use", logger)
+        wait = None
+    if wait is None and thread_status != "systemError":
+        return None
+    if wait is not None:
+        # A clock that was set back must not stretch the wait.
+        wait["next_try_at"] = min(wait["next_try_at"], _now() + ERROR_RETRY_MAX_S)
+    # The turns are read only when they can change the answer: this runs each cycle.
+    if wait is None or thread_status != "systemError" or _now() >= wait["next_try_at"]:
+        turns = thread_turns(rpc.call("thread/read", {"threadId": thread_id, "includeTurns": True}))
+        if wait is not None and good_turn_since_failure(turns, wait.get("failed_turn_id")):
+            end_error_wait(state, thread_id, "a later turn ended well", logger)
+            wait = None
+        if wait is None:
+            if thread_status != "systemError":
+                return None
+            wait = note_thread_failure(state, thread_id, turns[-1] if turns else None, logger)
+    if _now() < wait["next_try_at"]:
+        return DeliveryResult(status="waiting_after_error", detail=error_wait_text(wait), thread_id=thread_id)
+    logger.log(f"thread {thread_id}: trying again after failure {wait['failures']}")
+    return None
 
 
 def reconcile_inflight_batch(
@@ -2370,11 +2529,22 @@ def attempt_delivery(
                         detail=f"in-flight batch thread unavailable: {exc}",
                         thread_id=inflight["thread_id"],
                     )
-                if found_turn is not None:
+                if found_turn is not None and turn_failed(found_turn):
+                    # Its events are still queued; the next try is a new batch.
+                    return_failed_events(state, queued_events_with_ids(state, inflight.get("event_ids")))
+                    note_thread_failure(state, inflight["thread_id"], found_turn, logger)
+                    state["inflight_batch"] = None
+                    if persist_state is not None:
+                        persist_state(state)
+                    inflight = None
+                elif found_turn is not None:
+                    accepted_events = queued_events_with_ids(state, inflight.get("event_ids"))
                     commit_inflight_batch(state, inflight, logger)
                     state["inflight_batch"] = None
                     if turn_is_active(found_turn):
-                        state["active_wake"] = active_wake_from_turn(inflight, found_turn)
+                        state["active_wake"] = active_wake_from_turn(inflight, found_turn, accepted_events)
+                    else:
+                        end_error_wait(state, inflight["thread_id"], "the wake turn ended", logger)
                     if persist_state is not None:
                         persist_state(state)
                     return DeliveryResult(
@@ -2382,7 +2552,7 @@ def attempt_delivery(
                         detail=inflight["client_user_message_id"],
                         thread_id=inflight["thread_id"],
                     )
-                if status != "idle":
+                elif status not in {"idle", "systemError"}:
                     if status in {"active"}:
                         return DeliveryResult(
                             status="waiting_for_idle",
@@ -2394,6 +2564,10 @@ def attempt_delivery(
                         detail=f"in-flight batch pinned to unavailable thread status {status or 'unknown'}",
                         thread_id=inflight["thread_id"],
                     )
+                if inflight is not None:
+                    held = hold_after_error(state, rpc, inflight["thread_id"], status, logger)
+                    if held is not None:
+                        return held
             if active_wake is not None:
                 delivery_notification_thread_id = active_wake["thread_id"]
                 try:
@@ -2414,6 +2588,9 @@ def attempt_delivery(
                 steer_inflight = active_wake.get("steer_inflight")
                 if isinstance(steer_inflight, dict):
                     if thread_contains_client_message(thread_result, steer_inflight["client_user_message_id"]):
+                        active_wake.setdefault("accepted_events", []).extend(
+                            queued_events_with_ids(state, steer_inflight.get("event_ids"))
+                        )
                         ack_event_ids(
                             state,
                             steer_inflight.get("event_ids", []),
@@ -2428,7 +2605,20 @@ def attempt_delivery(
                         if persist_state is not None:
                             persist_state(state)
 
-                if wake_turn is None:
+                if turn_failed(wake_turn) or (wake_turn is None and thread_status == "systemError"):
+                    count = return_failed_events(state, active_wake.get("accepted_events"))
+                    logger.log(f"wake turn {active_wake.get('wake_turn_id')} failed; {count} events back in the queue")
+                    note_thread_failure(
+                        state,
+                        active_wake["thread_id"],
+                        wake_turn or {"id": active_wake.get("wake_turn_id")},
+                        logger,
+                    )
+                    close_active_wake_interval(state, active_wake, logger=logger)
+                    if persist_state is not None:
+                        persist_state(state)
+                    active_wake = None
+                elif wake_turn is None:
                     if thread_status == "idle":
                         close_active_wake_interval(state, active_wake, logger=logger)
                         if persist_state is not None:
@@ -2525,6 +2715,9 @@ def attempt_delivery(
                             thread_id=active_wake["thread_id"],
                         )
 
+                    active_wake.setdefault("accepted_events", []).extend(
+                        queued_events_with_ids(state, steer_batch.get("event_ids"))
+                    )
                     ack_event_ids(
                         state,
                         steer_batch.get("event_ids", []),
@@ -2541,6 +2734,7 @@ def attempt_delivery(
                         thread_id=active_wake["thread_id"],
                     )
                 else:
+                    end_error_wait(state, active_wake["thread_id"], "the wake turn ended", logger)
                     close_active_wake_interval(state, active_wake, logger=logger)
                     if persist_state is not None:
                         persist_state(state)
@@ -2558,12 +2752,15 @@ def attempt_delivery(
                         thread_id=target_thread_id,
                     )
                 delivery_notification_thread_id = resolution.thread_id
-                if resolution.status != "idle":
+                if resolution.status not in {"idle", "systemError"}:
                     return DeliveryResult(
                         status="waiting_for_idle",
                         detail=f"thread status is {resolution.status or 'unknown'}",
                         thread_id=resolution.thread_id,
                     )
+                held = hold_after_error(state, rpc, resolution.thread_id, resolution.status, logger)
+                if held is not None:
+                    return held
                 inflight = build_inflight_batch(state.get("queue", []), resolution.thread_id)
                 state["inflight_batch"] = inflight
                 if persist_state is not None:
@@ -2571,14 +2768,19 @@ def attempt_delivery(
                 if after_inflight_persist is not None:
                     after_inflight_persist(state, inflight)
 
-            turn_start_result = rpc.call(
-                "turn/start",
-                {
-                    "threadId": inflight["thread_id"],
-                    "clientUserMessageId": inflight["client_user_message_id"],
-                    "input": [{"type": "text", "text": inflight["prompt"]}],
-                },
-            )
+            try:
+                turn_start_result = rpc.call(
+                    "turn/start",
+                    {
+                        "threadId": inflight["thread_id"],
+                        "clientUserMessageId": inflight["client_user_message_id"],
+                        "input": [{"type": "text", "text": inflight["prompt"]}],
+                    },
+                )
+            except Exception:
+                if state.get("error_wait") is not None:
+                    note_thread_failure(state, inflight["thread_id"], None, logger)
+                raise
     except Exception as exc:
         return DeliveryResult(
             status="wake_failed",
@@ -2594,10 +2796,12 @@ def attempt_delivery(
             detail="turn/start response missing turn.id",
             thread_id=inflight["thread_id"],
         )
+    accepted_events = queued_events_with_ids(state, inflight.get("event_ids"))
     commit_inflight_batch(state, inflight, logger)
     state["inflight_batch"] = None
     state["active_wake"] = build_active_wake(
         inflight,
+        accepted_events=accepted_events,
         wake_turn_id=turn_id,
         wake_turn_status=turn_status_text((turn_start_result.get("turn") or {})),
     )

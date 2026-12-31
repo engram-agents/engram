@@ -270,6 +270,10 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- The Codex wake bridge (`codex-umwelt-wake.py`) no longer stops at a thread that Codex marked `systemError`, for
+  example after a usage limit. It starts a turn there after a delay that grows from 1 to 30 minutes, puts the
+  messages of a wake turn that failed back in the queue, does not go on to an older idle thread, and names the
+  state in `status` (`waiting_after_error`) and in its log. It acts only while a message is queued (addresses #5609).
 - `monitor-supervisor.py` refuses a `--purpose` that its forum monitors would refuse (exit 2, nothing started),
   instead of restarting them without end (addresses #5378).
 - Dream findings are routed by a structured `action` field with a `target_id`, no longer by the report category or
