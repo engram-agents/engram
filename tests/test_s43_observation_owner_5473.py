@@ -297,6 +297,38 @@ BAD_FIELDS = [
     ("new_url_without_title", lambda p: p.update(evidence_title="")),
     ("url_form_with_an_id", lambda p: p.update(evidence_id="ev_00001")),
     ("url_empty", lambda p: p.update(evidence_url="")),
+    ("url_blank", lambda p: p.update(evidence_url="   ")),
+    ("url_invented_scheme", lambda p: p.update(evidence_url="conversation://x")),
+    ("url_no_scheme", lambda p: p.update(evidence_url="example.com/page")),
+    ("url_no_host", lambda p: p.update(evidence_url="https:///page")),
+    ("url_host_without_a_dot", lambda p: p.update(evidence_url="https://conversation/x")),
+    ("url_localhost", lambda p: p.update(evidence_url="http://localhost:5002/t/1")),
+    ("url_that_cannot_be_parsed", lambda p: p.update(evidence_url="https://[bad/x")),
+    ("url_file_not_absolute", lambda p: p.update(evidence_url="file://notes.txt")),
+    ("summary_there_but_said_missing", lambda p: p.update(recall_summary="a summary", summary_missing=True)),
+    ("summary_missing_but_said_there", lambda p: p.update(summary_missing=False)),
+    ("summary_long_but_said_short", lambda p: p.update(
+        recall_summary="s" * 200, summary_missing=False, needs_tightening=False)),
+    ("summary_short_but_said_long", lambda p: p.update(
+        recall_summary="s" * 100, summary_missing=False, needs_tightening=True)),
+    ("summary_blank", lambda p: p.update(recall_summary="   ")),
+    ("summary_not_stripped", lambda p: p.update(recall_summary=" a summary ", summary_missing=False)),
+    ("keywords_blank", lambda p: p.update(recall_keywords=["a", " "])),
+    ("keywords_not_trimmed", lambda p: p.update(recall_keywords=["a "])),
+    ("keywords_double", lambda p: p.update(recall_keywords=["a", "a"])),
+    ("keywords_seven", lambda p: p.update(recall_keywords=list("abcdefg"))),
+    ("hash_for_a_web_url", lambda p: p.update(content_hash="a" * 64)),
+    ("sha_for_a_web_url", lambda p: p.update(git_sha="a" * 40)),
+    ("short_quote_of_a_web_url", lambda p: p.update(quoted_text="too short")),
+    ("sha_surrogate", lambda p: p.update(git_sha="a\ud800b", evidence_url="file:///tmp/obs-cell.txt")),
+    ("outcome_free_text", lambda p: p.update(similar_outcome={"ran": "none", "reason": f"{PLANT}-free text"})),
+    *[(f"surrogate_{f}", lambda p, f=f: p.update({f: "a text that is long enough \ud800"})) for f in (
+        "claim", "quoted_text", "interpretation", "evidence_title", "evidence_domain", "evidence_source_date",
+        "standpoint_collection_id", "standpoint_override_tag", "resolution_timeframe")],
+    ("surrogate_url", lambda p: p.update(evidence_url="https://example.com/\ud800")),
+    ("surrogate_author", lambda p: p.update(standpoint_author_id="orcid:\ud800")),
+    ("surrogate_summary", lambda p: p.update(recall_summary="a \ud800", summary_missing=False)),
+    ("surrogate_event", lambda p: p.update(node_type=PREDICTIVE, predicted_event="an event \ud800")),
 ]
 
 
@@ -328,7 +360,7 @@ def test_the_hash_and_the_sha_are_checked_for_shape_at_the_owner(armed, field, v
     """GREEN BECAUSE the content hash is empty or 64 hex and the git sha is bounded text with no NUL, space or control
     character (a short sha or a name is good). Wrong build: the sha required to be 40 hex."""
     env, before, seq = armed
-    p = payload(**{field: value})
+    p = payload(**{field: value}, evidence_url="file:///tmp/obs-cell.txt")
     with env.owner() as o:
         answer = send(env, o, p, "cell-shape")
     if good:
@@ -1135,7 +1167,7 @@ def _all_marked(env) -> dict:
     """The payload with one marker in EACH text field, and the blocks with one in each block field."""
     return payload(
         claim=f"{MARK}claim", quoted_text=f"{MARK}quote", interpretation=f"{MARK}interp", evidence_title=f"{MARK}title",
-        evidence_url=f"https://example.com/{MARK}url", original_url=f"https://example.com/{MARK}orig",
+        evidence_url=f"file:///tmp/{MARK}url", original_url=f"https://example.com/{MARK}orig",
         evidence_type="web_page", standpoint_author_id=f"orcid:{MARK}author", standpoint_collection_id=f"{MARK}coll",
         standpoint_override_tag=f"{MARK}tag", recall_summary=f"{MARK}summary", recall_keywords=[f"{MARK}kw"],
         evidence_domain=f"{MARK}.example.com", node_type=PREDICTIVE, predicted_event=f"{MARK}event",
@@ -1216,8 +1248,8 @@ def _indexed(table):
 @requires_linux_owner
 def test_the_statements_are_measured_over_every_state(armed, monkeypatch):
     """GREEN BECAUSE the authorizer, recording through the owner, sees exactly the hand list over: a new url, a
-    found url, by id, a predictive call with a new and an existing prediction, each vector outcome and a call
-    across a vec0 chunk border. Printed for the handoff."""
+    found url, by id, a predictive call with a new and an existing prediction, each vector outcome. A
+    call across a vec0 chunk border is not among them. Printed for the handoff."""
     env, _, _ = armed
     seen: dict = {}
     real = env.eo._tool_write_allows
@@ -1342,3 +1374,107 @@ def test_new_node_fields_names_the_observation_text(env):
                                       "is_predictive": True})
     assert fields["node_type"] == PREDICTIVE and fields["claim"] == "a claim"
     assert tw.new_node_fields(OBS, {"claim": ""}) is None and tw.new_node_fields(OBS, {"is_predictive": "x"}) is None
+
+
+# --- the values a caller could get wrong (the peer read of PR 5606) ----------------------------------------------
+
+
+@requires_linux_owner
+def test_a_url_that_makes_no_new_row_can_still_be_found(armed):
+    """GREEN BECAUSE the url's form is judged for a NEW row only, as on the direct path: a row that is there is cited
+    whatever its url. Wrong build: the check moved to every call, which cuts an old row off."""
+    env, _, _ = armed
+    ev = evidence_id_of(env, URL_FOUND)
+    con = sqlite3.connect(env.home / "knowledge.db")
+    con.execute("UPDATE nodes SET source_url = 'conversation://old' WHERE id = ?", (ev,))
+    con.commit()
+    con.close()
+    with env.owner() as o:
+        reply = reply_of(send(env, o, payload(evidence_url="conversation://old"), "cell-old-url"))
+    assert reply["evidence_id"] == ev and reply["evidence_created"] is False
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("stored", [None, ""], ids=["null", "empty"])
+def test_a_row_without_a_url_is_cited_by_its_id(armed, stored):
+    """GREEN BECAUSE the direct path takes such a row, and the comparison under the lock reads NULL as empty. Wrong
+    build: an empty url refused for the id form too, with a remedy about the builds that never helps."""
+    env, _, _ = armed
+    ev = evidence_id_of(env, URL_FOUND)
+    con = sqlite3.connect(env.home / "knowledge.db")
+    con.execute("UPDATE nodes SET source_url = ? WHERE id = ?", (stored, ev))
+    con.commit()
+    con.close()
+    p = {**payload(evidence_title="", evidence_domain=""), "evidence_form": "id", "evidence_id": ev, "evidence_url": ""}
+    with env.owner() as o:
+        reply = reply_of(send(env, o, p, "cell-no-url"))
+    assert reply["evidence_id"] == ev
+    assert json.loads(metadata_of(env.home, reply[ID_KEY]))["quote_verified"] is False
+
+
+@pytest.mark.parametrize("summary", ["", "   ", "a summary", "  padded  ", "s" * 140, "s" * 141, "s" * 279])
+@pytest.mark.parametrize("keywords", [None, [], [" a ", "a", "", "b"], list("abcdefgh"), ["a\ud800"]],
+                         ids=["none", "empty", "untidy", "eight", "surrogate"])
+def test_what_the_server_prepares_is_what_the_op_takes(env, summary, keywords):
+    """GREEN BECAUSE the op refuses only what `_observation_prepare` never makes: its own output passes. Wrong build:
+    a check of the op stricter than the server's own (a refusal of a good call)."""
+    import engram_observation as eo
+
+    made = eo._observation_prepare(
+        quoted_text="a quote of some length", interpretation="i", claim="c", quote_type="editorial", url=URL_FOUND,
+        title="t", domain="", source_date="", evidence_id="", is_predictive=False, predicted_event="",
+        resolution_timeframe="", source_class=None, content_hash="", git_sha="", standpoint_author_id="",
+        standpoint_collection_id="", standpoint_override_tag="", standpoint_lineage="", standpoint_architecture="",
+        fs_class=None, lifetime=None, source_repo="", repo_path="", session_id="", recall_summary=summary,
+        recall_keywords=keywords, evidence_type="", original_url="")
+    assert isinstance(made, dict), made
+    sent = {f: made["fields"][f] for f in eo.OBSERVATION_OP_FIELDS if f in made["fields"]}
+    sent.update(evidence_form="url", evidence_id="", evidence_title="t", similar_outcome=made["similar_outcome"])
+    assert eo._op_payload(json.dumps(sent)) == sent
+
+
+@requires_linux_owner
+def test_a_payload_nested_too_deep_is_refused_in_words(armed):
+    """GREEN BECAUSE the parser's depth error is one more payload that is no object. Wrong build: only ValueError."""
+    env, before, seq = armed
+    with env.owner() as o:
+        answer = send(env, o, payload(), "cell-deep", payload_json="[" * 200000 + "]" * 200000)
+    assert answer.get("reason") == "invalid_field", answer
+    nothing_written(env, before, seq)
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("turn", [True, "5", None], ids=["true", "text", "null"])
+def test_a_turn_that_is_no_number_refuses(armed, turn):
+    """GREEN BECAUSE the type is checked, not only that the file can be read. Wrong build: `true` stored as turn 1."""
+    env, before, seq = armed
+    set_config(env.home, memory={"current_turn": turn})
+    with env.owner() as o:
+        answer = send(env, o, payload(), "cell-turn-type")
+    assert answer.get("reason") == "config_unreadable", answer
+    nothing_written(env, before, seq)
+
+
+@requires_linux_owner
+def test_each_failure_tells_the_reason_of_its_own_role(armed):
+    """GREEN BECAUSE each role's failure block is built from that role's outcome. Wrong build: one outcome told three
+    times."""
+    env, _, _ = armed
+    p = predictive()
+    with env.owner() as o:
+        reply = reply_of(send(env, o, p, "cell-own-reason", blocks={
+            role: failing(f"down-{role}") for role in blocks_for(env, p)}))
+    for role in ("observation", "evidence", "prediction"):
+        assert f"down-{role}" in reply[f"{role}_embedding_failure"]["detail"], (role, reply)
+
+
+@requires_linux_owner
+def test_a_role_sent_as_null_is_another_request_than_a_role_not_sent(armed):
+    """GREEN BECAUSE the digest covers which roles were sent. Wrong build: null dropped before the digest."""
+    env, _, _ = armed
+    p = payload()
+    blocks = blocks_for(env, p)
+    with env.owner() as o:
+        reply_of(send(env, o, p, "cell-null-role", blocks={**blocks, "prediction": None}))
+        answer = send(env, o, p, "cell-null-role", blocks=blocks)
+    assert answer.get("reason") == "request_id_reused", answer

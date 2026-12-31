@@ -33,7 +33,8 @@ OWNER_FAULTS = frozenset({
 
 
 def payload(**changes) -> dict:
-    """A complete, good payload: a new url, a factual observation. `changes` replace fields."""
+    """A complete, good payload: a new url, a factual observation. `changes` replace fields. The two flags of the
+    summary follow from it, as the server works them out, unless `changes` names them."""
     base = {
         "evidence_form": "url", "evidence_id": "", "evidence_url": URL_NEW, "evidence_title": f"{PLANT}-title",
         "evidence_domain": "example.com", "evidence_source_date": "", "node_type": FACTUAL,
@@ -45,6 +46,9 @@ def payload(**changes) -> dict:
         "lifetime": None, "evidence_type": "", "original_url": "", "predicted_event": "", "resolution_timeframe": "",
         "similar_outcome": {"ran": "full", "reason": None},
     }
+    summary = changes.get("recall_summary", "")
+    if isinstance(summary, str):
+        base["summary_missing"], base["needs_tightening"] = not summary.strip(), len(summary.strip()) > 140
     return {**base, **changes}
 
 

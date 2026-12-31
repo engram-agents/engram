@@ -102,7 +102,8 @@ with an `-alpha` suffix during the alpha phase.
   call it yet and no setting reaches it, so a seat sees no change; the setting `engramd.observation_single_via_owner`
   (default off) arrives with the server part and will cover the single tool only, not `engram_add_observation_batch`.
   The owner works out the confidence, whether the source is a file, and the state of the evidence row's metadata
-  inside the transaction, and checks the author again there; it refuses a vector block that is not of the row's text
+  inside the transaction, and checks the author again there; it refuses a value the direct path would refuse and that
+  the text alone can show (an invented url scheme, a recall flag that contradicts its text), a vector block that is not of the row's text
   or the store's current model, and a call whose evidence row, author or turn it cannot confirm, each by its own
   word [part of #5473].
 - `engramd.summaries_via_owner` in `config.json` (default off): with it on, `engram_set_recall_summaries` writes each

@@ -1266,35 +1266,17 @@ def _evidence_row_id_for_url(url: str) -> Optional[str]:
         conn.close()
 
 
-def _evidence_url_error(url: str, source_repo: str = "", repo_path: str = "") -> Optional[str]:
-    """Every rejection an evidence write makes about the url alone (#3399): the
-    file:// committed-before-cite capture check, and for web urls the hostname /
-    TLD / localhost / DNS checks, and the unrecognized-scheme check.
-
-    ITEM-INDEPENDENT and write-free: no DB, no observation input. Returns the
-    bare error text (no "Failed to create evidence node:" prefix), or None when
-    the url may be cited. Called by _add_evidence_impl itself, after its
-    existing-row reuse short-circuit, and by the batch's up-front check, so a
-    url the evidence write would refuse is refused once at batch level instead
-    of once per item (and one DNS lookup instead of one per item).
-    """
+def _evidence_url_form_error(url: str) -> Optional[str]:
+    """The checks of `_evidence_url_error` that need the text of the url and nothing else: the scheme, and the
+    hostname of a web url. No file, no network, so the owner's op can run them under the write lock (#5473)."""
     RECOGNIZED_SCHEMES = ("http://", "https://", "file://")
     _HONESTY_REMINDER = (
         "\n\nRemember: cheating blinds you. A fabricated URL corrupts your own memory "
         "and every future step built on it. If the real source is hard to find, "
         "raise the problem transparently — never solve it with a shortcut. (the provenance axiom)"
     )
-    if url.startswith("file://"):
-        # File:// URLs: enforce the committed-before-cite guard. Do NOT
-        # store the version state on the evidence — that lives on each
-        # citing observation now.
-        ver = _capture_file_version(url, source_repo=source_repo, repo_path=repo_path)
-        if not ver["ok"]:
-            return ver["error"]
-    elif url.startswith("http://") or url.startswith("https://"):
-        # --- Validation for web URLs ---
-        parsed_url = urlparse(url)
-        hostname = parsed_url.hostname or ""
+    if url.startswith("http://") or url.startswith("https://"):
+        hostname = urlparse(url).hostname or ""
 
         # Check 1: Structural — must have a valid hostname
         if not hostname:
@@ -1322,6 +1304,46 @@ def _evidence_url_error(url: str, source_repo: str = "", repo_path: str = "") ->
                 "with a TLD (e.g., 'arxiv.org', 'reuters.com')."
                 + _HONESTY_REMINDER
             )
+    elif not any(url.startswith(s) for s in RECOGNIZED_SCHEMES):
+        return (
+            f"Unrecognized URL scheme in '{url}'. Evidence URLs must be resolvable — "
+            "use file:// for local files or https:// for web sources. "
+            "Do not invent synthetic schemes (e.g., conversation://, measurement://)."
+            + _HONESTY_REMINDER
+        )
+    return None
+
+
+def _evidence_url_error(url: str, source_repo: str = "", repo_path: str = "") -> Optional[str]:
+    """Every rejection an evidence write makes about the url alone (#3399): the
+    file:// committed-before-cite capture check, and for web urls the hostname /
+    TLD / localhost / DNS checks, and the unrecognized-scheme check.
+
+    ITEM-INDEPENDENT and write-free: no DB, no observation input. Returns the
+    bare error text (no "Failed to create evidence node:" prefix), or None when
+    the url may be cited. Called by _add_evidence_impl itself, after its
+    existing-row reuse short-circuit, and by the batch's up-front check, so a
+    url the evidence write would refuse is refused once at batch level instead
+    of once per item (and one DNS lookup instead of one per item).
+    """
+    _HONESTY_REMINDER = (
+        "\n\nRemember: cheating blinds you. A fabricated URL corrupts your own memory "
+        "and every future step built on it. If the real source is hard to find, "
+        "raise the problem transparently — never solve it with a shortcut. (the provenance axiom)"
+    )
+    _form_error = _evidence_url_form_error(url)
+    if _form_error:
+        return _form_error
+    if url.startswith("file://"):
+        # File:// URLs: enforce the committed-before-cite guard. Do NOT
+        # store the version state on the evidence — that lives on each
+        # citing observation now.
+        ver = _capture_file_version(url, source_repo=source_repo, repo_path=repo_path)
+        if not ver["ok"]:
+            return ver["error"]
+    elif url.startswith("http://") or url.startswith("https://"):
+        # --- Validation for web URLs --- (checks 1 and 2 are in `_evidence_url_form_error`)
+        hostname = urlparse(url).hostname or ""
 
         # Check 3: DNS resolution — verify the domain actually exists.
         # If the agent is citing an online source, network should be available.
@@ -1343,14 +1365,6 @@ def _evidence_url_error(url: str, source_repo: str = "", repo_path: str = "") ->
         except (socket.timeout, OSError):
             # Network issues — warn but don't block, since the domain might be real
             pass
-
-    elif not any(url.startswith(s) for s in RECOGNIZED_SCHEMES):
-        return (
-            f"Unrecognized URL scheme in '{url}'. Evidence URLs must be resolvable — "
-            "use file:// for local files or https:// for web sources. "
-            "Do not invent synthetic schemes (e.g., conversation://, measurement://)."
-            + _HONESTY_REMINDER
-        )
     return None
 
 
@@ -2725,13 +2739,48 @@ def _search_outcome_ok(value) -> bool:
     return _op_in(reason, core.SIMILAR_NOT_RUN_REASONS | core.SIMILAR_READ_ONLY_REASONS)
 
 
-def _recall_ok(params: dict) -> bool:
-    return core._validate_recall_fields(params["recall_summary"], params["recall_keywords"])[4] is None
+def _recall_faults(params: dict) -> list:
+    """The recall fields that are not what the server's own check makes of them: the text unstripped, the keywords not
+    trimmed, a flag that contradicts the text. Refused, never corrected: the observation's vector is made from them."""
+    sent = {f: params[f] for f in ("recall_summary", "recall_keywords", "needs_tightening", "summary_missing")}
+    summary, keywords, tighten, missing, error = core._validate_recall_fields(
+        sent["recall_summary"], sent["recall_keywords"])
+    if error is not None:
+        return ["recall_summary"]
+    sent["recall_keywords"] = sent["recall_keywords"] or []
+    right = {"recall_summary": summary, "recall_keywords": keywords, "needs_tightening": tighten,
+             "summary_missing": missing}
+    return [f for f in right if sent[f] != right[f]]
+
+
+def _op_source_faults(params: dict) -> list:
+    """What `_observation_prepare` refuses or leaves out for a source that is no file, from the text alone: a quote
+    under the floor (nothing can show that it is a whole line), and a sha or a hash (a web url has none)."""
+    url = params["evidence_url"]
+    if url.startswith("file://"):
+        return []
+    return ([] if _short_quote_error(url, params["quoted_text"]) is None else ["quoted_text"]) \
+        + [f for f in ("git_sha", "content_hash") if params[f] != ""]
+
+
+def _encodable(value) -> bool:
+    """Whether a text column can hold `value`: a lone surrogate cannot be written, now or on a retry."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+#: The fields that go into a text column as they are. The others are inside JSON, which escapes a surrogate.
+_OP_COLUMN_FIELDS = ("evidence_url", "evidence_title", "evidence_domain", "evidence_source_date", "claim", "quoted_text",
+                     "interpretation", "standpoint_author_id", "standpoint_collection_id", "standpoint_override_tag",
+                     "recall_summary", "predicted_event", "resolution_timeframe")
 
 
 _OP_VALUE_CHECKS = {
     "evidence_form": lambda v: _op_in(v, ("id", "url")),
-    "evidence_id": _op_text, "evidence_url": _op_filled, "evidence_title": _op_text, "evidence_domain": _op_text,
+    "evidence_id": _op_text, "evidence_url": _op_text, "evidence_title": _op_text, "evidence_domain": _op_text,
     "evidence_source_date": _op_text,
     "node_type": lambda v: _op_in(v, _OP_NODE_TYPES),
     "claim": lambda v: _op_filled(v) and not core._text_has_nul(v),
@@ -2768,17 +2817,18 @@ def _op_payload(payload_json: str) -> dict:
     unknown = sum(1 for key in params if key not in known)
     wrong = [f for f in OBSERVATION_OP_FIELDS if f in params and f not in _OP_VALUE_CHECKS]
     wrong += [f for f, check in _OP_VALUE_CHECKS.items() if f in params and not check(params[f])]
-    if "recall_summary" in params and "recall_keywords" in params and "recall_summary" not in wrong \
-            and "recall_keywords" not in wrong and not _recall_ok(params):
-        wrong.append("recall_summary")
+    wrong += [f for f in _OP_COLUMN_FIELDS if f in params and f not in wrong and not _encodable(params[f])]
     # the checks that read two fields
     if not (missing or unknown or wrong):
+        wrong += _recall_faults(params) + _op_source_faults(params)
         if params["evidence_form"] == "id":
             if not (params["evidence_id"] and len(params["evidence_id"]) <= 256):
                 wrong.append("evidence_id")
             wrong += [f for f in ("evidence_title", "evidence_domain", "evidence_source_date") if params[f] != ""]
-        elif params["evidence_id"] != "":
-            wrong.append("evidence_id")
+        else:
+            # a row cited by id can hold no url (the direct path takes it); a url that is looked up is never blank
+            wrong += [f for f, bad in (("evidence_id", params["evidence_id"] != ""),
+                                       ("evidence_url", not params["evidence_url"].strip())) if bad]
         if params["node_type"] == "observation_factual" and params["predicted_event"] != "":
             wrong.append("predicted_event")
     if missing or unknown or wrong:
@@ -2814,6 +2864,18 @@ def _op_turn_check() -> None:
         raise _op_refusal("config_unreadable", "the owner could not read the current turn from its config")
 
 
+def _op_url_refused(url: str) -> bool:
+    """Whether a NEW evidence row may not hold this url, as far as its text can tell: an invented scheme, a web url
+    with no real hostname, a file url that is no absolute path. The DNS look-up and the git check of the file stay
+    with the server: neither belongs under the write lock."""
+    if url.startswith("file://"):
+        return not os.path.isabs(url[len("file://"):])
+    try:
+        return _evidence_url_form_error(url) is not None
+    except ValueError:  # a url that cannot be parsed
+        return True
+
+
 def _op_fill(conn, params: dict, blocks: dict) -> dict:
     """The values `_observation_write` takes, from the checked payload and what the store holds NOW: whether the
     evidence row is new, its raw metadata, `quote_verified` from its url, and the confidence. Runs inside the
@@ -2840,6 +2902,10 @@ def _op_fill(conn, params: dict, blocks: dict) -> dict:
             if not params["evidence_title"].strip():
                 raise core.PreparedVectorRefused(
                     "invalid_field", "the payload is not the closed set of fields (wrong value: evidence_title)",
+                    _OP_ROW_GONE_REMEDY)
+            if _op_url_refused(params["evidence_url"]):
+                raise core.PreparedVectorRefused(
+                    "invalid_field", "the payload is not the closed set of fields (wrong value: evidence_url)",
                     _OP_ROW_GONE_REMEDY)
             if blocks.get("evidence") is None:
                 raise core.PreparedVectorRefused(
