@@ -7312,8 +7312,7 @@ class EngramdOwner:
                             blocks: "dict | None" = None) -> dict:
         """The transaction of one tool write; runs with the tool's allowlist installed and `_owner_lock` held.
         `block`: the vector block of a tool in `lg.VECTOR_WRITE_OPS`. `facts`: that of `lg.FACT_WRITE_OPS`.
-        `blocks`: a SET of vector blocks keyed by role, for a call that makes more than one vector (#5473); no tool
-        sends one yet, and no wire field carries it."""
+        `blocks`: a SET of vector blocks keyed by role, for a tool in `lg.BLOCKS_WRITE_OPS` (#5473)."""
         tool = entry.method
         core = tw.core
         finished = []
@@ -7360,12 +7359,13 @@ class EngramdOwner:
             shadow_guard_before = _set_shadow_table_guard(conn, True)
             if shadow_guard_before is None:
                 summaries = tool == lg.SUMMARIES_WRITE_OP
+                flag = (tw.SUMMARIES_FLAG_KEY if summaries else
+                        tw.OBSERVATION_FLAG_KEY if tool in lg.BLOCKS_WRITE_OPS else "creates_via_owner")
                 return _df_rejection(
                     "create_guard_unavailable",
                     f"this Python cannot protect the index tables while a {'vector write' if summaries else 'create'} "
                     "runs; nothing was written",
-                    "run the owner with Python 3.12 or newer, or turn engramd."
-                    f"{tw.SUMMARIES_FLAG_KEY if summaries else 'creates_via_owner'} off")
+                    f"run the owner with Python 3.12 or newer, or turn engramd.{flag} off")
         try:
             try:
                 # As `_get_db` sets it on the direct path. A PRAGMA has no effect inside a transaction, so it runs

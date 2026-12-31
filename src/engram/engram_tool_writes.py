@@ -1466,7 +1466,8 @@ def _observation_form(reply: dict) -> dict:
         elif key in _OBSERVATION_CONFLICTS:
             if not isinstance(value, dict) or set(value) != {"existing", "attempted"}:
                 raise ValueError("engram_add_observation: a conflict block is not the declared one")
-            keeps = key == "evidence_type_conflict" and value["existing"] in _observation_mod._OP_EVIDENCE_TYPES
+            keeps = key == "evidence_type_conflict" and _observation_mod._op_in(
+                value["existing"], _observation_mod._OP_EVIDENCE_TYPES)
             form[key] = {"existing": value["existing"] if keeps else None, "attempted": None}
         elif key == "similar_existing_incomplete":
             if not (_observation_mod._search_outcome_ok(value) and value["ran"] != "full"):
@@ -1494,9 +1495,11 @@ def _checked_observation_form(form: dict, params: dict) -> None:
     if not (form.get("status") == "created" and all(isinstance(v, str) and _ids.NODE_ID_RE.fullmatch(v) for v in ids)
             and isinstance(node_id, str) and isinstance(evidence_id, str)
             and type(form.get("evidence_created")) is bool and form.get("node_type") == params.get("node_type")
-            and type(form.get("confidence")) in (int, float) and form.get("node_type") in _observation_mod._OP_NODE_TYPES
-            and (form.get("evidence_source_type") is None or form["evidence_source_type"] in core.VALID_SOURCE_TYPES)
-            and (form.get("metadata_replaced") is None or form["metadata_replaced"] in _observation_mod.METADATA_KINDS)
+            and type(form.get("confidence")) in (int, float) and _observation_mod._op_in(form.get("node_type"), _observation_mod._OP_NODE_TYPES)
+            and (form.get("evidence_source_type") is None or _observation_mod._op_in(
+                form["evidence_source_type"], core.VALID_SOURCE_TYPES))
+            and (form.get("metadata_replaced") is None or _observation_mod._op_in(
+                form["metadata_replaced"], _observation_mod.METADATA_KINDS))
             and ("prediction_id" in form) == ("prediction_status" in form)
             and form.get("prediction_status", "created") in _OBSERVATION_PREDICTION_STATUSES
             and (prediction_id is None or (form["node_type"] == "observation_predictive" and params.get("predicted_event")))
@@ -1518,7 +1521,8 @@ def _checked_observation_form(form: dict, params: dict) -> None:
             conflict = form[key]
             if not (isinstance(conflict, dict) and set(conflict) == {"existing", "attempted"} and conflict["attempted"] is None
                     and (conflict["existing"] is None or (key == "evidence_type_conflict"
-                                                          and conflict["existing"] in _observation_mod._OP_EVIDENCE_TYPES))):
+                                                          and _observation_mod._op_in(
+                                                              conflict["existing"], _observation_mod._OP_EVIDENCE_TYPES)))):
                 raise bad
     if "similar_existing_incomplete" in form and form["similar_existing_incomplete"] != params.get("similar_outcome"):
         raise bad

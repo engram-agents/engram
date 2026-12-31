@@ -2853,16 +2853,20 @@ def _op_fill(conn, params: dict, blocks: dict) -> dict:
 
 
 def _observation_person_mentions(conn, claim: str) -> list:
-    """The current people whose name or alias the claim mentions, as `_add_observation_impl` finds them after its
-    commit: `[{"person_id", "person_name", "message"}]`. A plain read."""
+    """The current people whose name or alias the claim mentions: `[{"person_id", "person_name", "message"}]`. A
+    plain read, and a hint only: a person row whose name is no text, or an alias that is none, is passed over and
+    never raises. In the owner this runs BEFORE the commit, so one damaged person row would else refuse every
+    observation of the seat."""
     mentions = []
     claim_lower = claim.lower()
     for prow in conn.execute("SELECT id, metadata FROM nodes WHERE type = 'person' AND is_current = 1").fetchall():
         pmeta = core._metadata_dict(prow["metadata"])
         pname = pmeta.get("name", "")
         paliases = pmeta.get("aliases", [])
+        if not isinstance(pname, str):
+            continue
         vocab = [pname] + (paliases if isinstance(paliases, list) else [])
-        if any(core.person_term_matches(term, claim_lower) for term in vocab if term):
+        if any(core.person_term_matches(term, claim_lower) for term in vocab if isinstance(term, str) and term):
             mentions.append({"person_id": prow["id"], "person_name": pname,
                              "message": f"mentions {pname} — wire an about-edge?"})
     return mentions

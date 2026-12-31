@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
@@ -618,6 +619,24 @@ def test_a_conflict_is_answered_with_what_the_row_holds_and_never_stored(armed):
     assert PLANT not in json.dumps(ledger_rows(env.home, OBS)[1], default=str)
 
 
+@requires_linux_owner
+@pytest.mark.parametrize("held", [["pdf"], {"pdf": 1}, 5, True, ""], ids=repr)
+def test_a_damaged_value_on_the_evidence_row_is_a_conflict_and_never_stops_the_write(armed, held):
+    """GREEN BECAUSE a value of the row that is no text is answered as what the row holds, as on the direct path.
+    Wrong build: a bare `value in words`, which raises TypeError on a list or an object, so no observation could
+    cite that row with an `evidence_type` any more."""
+    env, _, _ = armed
+    found_id = evidence_id_of(env, URL_FOUND)
+    set_metadata(env.home, found_id, json.dumps({"evidence_type": held, "original_url": held}))
+    p = payload(evidence_url=URL_FOUND, evidence_title="", evidence_type="web_page", original_url="https://example.com/n")
+    with env.owner() as o:
+        first = send(env, o, p, "cell-conflict-damaged")
+        assert reply_of(send(env, o, p, "cell-conflict-damaged")) == reply_of(first)
+    reply = reply_of(first)
+    assert reply["evidence_type_conflict"] == {"existing": held, "attempted": "web_page"}
+    assert reply["original_url_conflict"] == {"existing": held, "attempted": "https://example.com/n"}
+
+
 # --- the author -------------------------------------------------------------------------------------------------
 
 
@@ -808,6 +827,11 @@ BAD_FORMS = [
     ("prediction_status_open", lambda f: f.update(prediction_status="SENTINEL")),
     ("undeclared_key", lambda f: f.update(a_key_no_reply_has="SENTINEL")),
     ("metadata_kind_open", lambda f: f.update(metadata_replaced="SENTINEL")),
+    ("metadata_kind_list", lambda f: f.update(metadata_replaced=["SENTINEL"])),
+    ("source_type_object", lambda f: f.update(evidence_source_type={"SENTINEL": 1})),
+    ("type_list", lambda f: f.update(node_type=["SENTINEL"])),
+    ("conflict_list", lambda f: f.update(evidence_type_conflict={"existing": ["SENTINEL"], "attempted": None})),
+    ("failure_revive_list", lambda f: f["evidence_embedding_failure"].update(revive_result=["SENTINEL"])),
     ("failure_undeclared_sub_key", lambda f: f["evidence_embedding_failure"].update(SENTINEL="SENTINEL")),
     ("failure_status", lambda f: f["evidence_embedding_failure"].update(status="embedded")),
     ("failure_revive", lambda f: f["evidence_embedding_failure"].update(revive_result="SENTINEL")),
@@ -883,6 +907,36 @@ def test_person_mentions_are_worked_out_again_from_the_claim_on_a_replay(armed):
     assert again["person_mentions"][0]["person_id"] == env.ids["person"]
     assert [m["person_name"] for m in again["person_mentions"]] == ["Zed Renamed"]
     assert store_rows(env.home) == after
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("damaged", [{"name": 5}, {"name": ["x"]}, {"name": "Quill", "aliases": [5, None, "Zedalias"]}],
+                         ids=["name_number", "name_list", "alias_number"])
+def test_a_damaged_person_row_never_stops_a_write_nor_hides_another_person(armed, damaged):
+    """GREEN BECAUSE the people are a hint: a name or an alias that is no text is passed over. Wrong build: the scan
+    raises before the commit, so one damaged person row refuses EVERY observation of the seat."""
+    env, _, _ = armed
+    set_metadata(env.home, env.ids["person"], json.dumps(damaged))
+    execute(env.home, "INSERT INTO nodes (id, type, claim, created_at, metadata, is_current) "
+                      "VALUES ('pn_90001', 'person', 'Marlow', '2026-01-01T00:00:00+00:00', ?, 1)",
+            (json.dumps({"name": "Marlow"}),))
+    with env.owner() as o:
+        reply = reply_of(send(env, o, payload(claim="Marlow and Zedalias spoke of 5 things"), "cell-person-damaged"))
+    named = [m["person_name"] for m in reply["person_mentions"]]
+    assert named == (["Quill", "Marlow"] if "aliases" in damaged else ["Marlow"])
+
+
+@requires_linux_owner
+def test_a_python_that_cannot_guard_the_index_tables_names_the_setting_of_this_tool(armed, monkeypatch):
+    """GREEN BECAUSE the remedy names `observation_single_via_owner`. Wrong build: `creates_via_owner`, which turns
+    other tools off and leaves this one as it was."""
+    env, before, seq = armed
+    with env.owner() as o:
+        monkeypatch.setattr(sys.modules[type(o).__module__], "_set_shadow_table_guard", lambda *a, **k: None)
+        answer = send(env, o, payload(), "cell-no-guard")
+    assert answer["status"] == "rejected" and answer["reason"] == "create_guard_unavailable", answer
+    assert "engramd.observation_single_via_owner off" in answer["remedy"], answer
+    nothing_written(env, before, seq)
 
 
 # --- a fault at each statement ----------------------------------------------------------------------------------
