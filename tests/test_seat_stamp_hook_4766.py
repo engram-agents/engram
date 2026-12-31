@@ -384,6 +384,12 @@ def block(seat):
     (seat.home / "state").write_text("")
 
 
+@pytest.mark.parametrize("event", REFRESH)
+def test_a_failed_write_is_said_after_each_refreshing_event(seat, event):
+    block(seat)
+    assert "the write failed" in seat.fire(event)
+
+
 def test_a_failed_write_is_said_once_for_each_session(seat):
     block(seat)
     said = seat.fire("Stop")

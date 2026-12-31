@@ -13,7 +13,8 @@ ages, and its reader says so too. That session is the one the environment names,
 when it names none, every failure is shown. `busy` is no failure: another hook of the seat is writing at that moment.
 An input without a usable session id or event name is refused without a line; only the reader shows it, as stale.
 Claude Code throws away what a StopFailure hook prints, so there a failed write is not shown and not noted as shown:
-the next event says it. A data directory given as a relative path gets one line on stderr from `_hooklib`, not this one.
+the next event says it, if its write fails too. (A failure before the input is parsed is noted all the same.)
+A data directory given as a relative path gets one line on stderr from `_hooklib`, not this one.
 
 For a seat with no loop marker the declared next wake is `cadence.morning_wake` in config.json. When that cannot be
 read, the stamp is written as if there were none, and the person is told once per session.

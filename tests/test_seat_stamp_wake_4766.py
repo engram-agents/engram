@@ -1,6 +1,7 @@
 """The declared next wake of a seat (#4766, PR 2): `cadence.morning_wake` in config.json (#5146) -> a quiet time."""
 import time
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -24,7 +25,8 @@ def at(*when):
     return datetime(*when).timestamp()
 
 
-NOW = at(2027, 1, 13, 22, 0)  # a Wednesday
+# With its zone named: this line runs at import, before the fixture sets the zone, and CI runs in UTC.
+NOW = datetime(2027, 1, 13, 22, 0, tzinfo=ZoneInfo("America/New_York")).timestamp()  # a Wednesday
 
 
 @pytest.mark.parametrize("cron, when", [
