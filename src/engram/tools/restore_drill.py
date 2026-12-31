@@ -541,7 +541,7 @@ def _edit_stamp(ctx: _Ctx, node_id, actions: tuple = (), globs: tuple = (), fiel
         if field is not None:
             try:
                 d = json.loads(details)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 continue
             if not isinstance(d, dict) or d.get("field") != field:
                 continue
@@ -770,7 +770,7 @@ def _parse_metadata(raw):
         return {}, None
     try:
         value = json.loads(raw)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         return {}, f"not valid JSON ({exc})"
     if not isinstance(value, dict):
         return {}, f"valid JSON but not an object ({type(value).__name__})"

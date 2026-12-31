@@ -140,17 +140,6 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Changed
 
-- `engram_resolve` on a question now needs `coverage`: `"full"` when the resolver answers the whole question,
-  `"partial"` when a part stays open. A call without it is refused, writes nothing, and names both values. Only a
-  `full` answer at or above the threshold resolves the question. Old answers count as `full`, so no question that
-  names its resolver changes at the upgrade. A resolved node of any kind with an empty `resolved_by` (from before that
-  field was filled) gets the rule at the next start, which can also change its status; each change leaves a history
-  row. `tools/question_coverage_report.py` reads a copy of a store and lists old answers that sound partial
-  (addresses #1824).
-- The latest verdict on a conjecture or prediction now decides its status and its `resolved_by` together, also after a
-  retract or supersede. A second `engram_resolve` with another value updates the link (`resolution_updated`). The first
-  start after the upgrade can change the status of a conjecture or prediction whose `resolved_by` names a retracted or
-  superseded node (addresses #5562).
 - A nap or a turn advance now takes the backup snapshot first and writes the turn counter after it (part of #2652).
   A process that dies during the snapshot leaves the counter unchanged, so the call can be made again. The
   checkpoint waits at most 60 seconds for the snapshot; a failed or late one is reported in `version_control` and
@@ -165,6 +154,19 @@ with an `-alpha` suffix during the alpha phase.
   counter is no longer moved backwards: a call that finds the turn moved after its snapshot replies
   `turn_advanced: false` and writes no counter and no log line. A window of a few lines stays open between
   processes until a later unit.
+- `engram_resolve` on a question now needs `coverage`: `"full"` when the resolver answers the whole question,
+  `"partial"` when a part stays open. A call without it is refused, writes nothing, and names both values. Only a
+  `full` answer at or above the threshold resolves the question. Old answers count as `full`, so no question that
+  names its resolver changes at the upgrade. A resolved node of any kind with an empty `resolved_by` (from before that
+  field was filled) gets the rule at the next start, which can also change its status; each change leaves a history
+  row. `tools/question_coverage_report.py` reads a copy of a store and lists old answers that sound partial
+  (addresses #1824).
+- The latest verdict on a conjecture or prediction now decides its status and its `resolved_by` together, also after a
+  retract or supersede. A second `engram_resolve` with another value updates the link (`resolution_updated`). The first
+  start after the upgrade can change the status of a conjecture or prediction whose `resolved_by` names a retracted or
+  superseded node. Calling `engram_resolve` again with what is already stored repairs a result that does not follow
+  from the live answers, and says so. When a retract or supersede leaves only an answer without a recorded verdict,
+  the status is kept, and the reply says it may be the verdict of the node just removed (addresses #5562).
 
 - The engramd owner now holds its write lock only while a snapshot publish reads the store, not while it reads the
   event log or writes and syncs the view files, so a write is no longer refused as `busy` for the length of those

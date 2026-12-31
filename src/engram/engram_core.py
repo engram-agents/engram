@@ -4413,7 +4413,8 @@ def _live_resolver_edges(conn: sqlite3.Connection, target_id: str) -> list:
 
     Each is a dict: edge_id, resolver (source id), confidence (None kept as
     None), created_at, meta (the metadata object, {} when absent or not an
-    object: reading is lenient, only a WRITE refuses)."""
+    object: reading is lenient, only a WRITE refuses), unreadable (True when
+    there is metadata and it is not a JSON object, by the check a write uses)."""
     rows = conn.execute(
         "SELECT e.id AS edge_id, e.source_id, e.created_at, e.metadata, n.confidence "
         "FROM edges e JOIN nodes n ON e.source_id = n.id "
@@ -4422,7 +4423,8 @@ def _live_resolver_edges(conn: sqlite3.Connection, target_id: str) -> list:
         (target_id,),
     ).fetchall()
     return [{"edge_id": r["edge_id"], "resolver": r["source_id"], "confidence": r["confidence"],
-             "created_at": r["created_at"], "meta": _metadata_dict(r["metadata"])} for r in rows]
+             "created_at": r["created_at"], "meta": _metadata_dict(r["metadata"]),
+             "unreadable": _edge_metadata_for_write(r["metadata"])[1] is not None} for r in rows]
 
 
 def _resolved_history_row(conn: sqlite3.Connection, target_id: str, resolver_id: str):
@@ -4458,11 +4460,14 @@ def _known_word(value, words):
     return value if isinstance(value, str) and value in words else None
 
 
-def _edge_coverage(meta: dict):
-    """The coverage a question's resolver edge states: 'full' when it has no such key (an edge from before #1824),
-    the stored word when it is a known one, None for a damaged value (null, a number, another word). None is NOT
-    full: damage may leave a question open, which costs a second look; it may not close one, which nobody sees."""
-    return _known_word(meta.get("coverage", "full"), COVERAGE_VALUES)
+def _edge_coverage(edge: dict):
+    """The coverage a question's resolver edge (one of `_live_resolver_edges`) states: 'full' when it has no such key
+    (an edge from before #1824), the stored word when it is a known one, None for a damaged value (null, a number,
+    another word) and for metadata that cannot be read at all. None is NOT full: damage may leave a question open,
+    which costs a second look; it may not close one, which nobody sees."""
+    if edge["unreadable"]:
+        return None
+    return _known_word(edge["meta"].get("coverage", "full"), COVERAGE_VALUES)
 
 
 def _edge_outcome_and_time(conn, target_type: str, target_id: str, edge: dict):
@@ -4537,7 +4542,7 @@ def _decide_resolution(conn: sqlite3.Connection, target: dict, threshold: float)
             return e["confidence"] if e["confidence"] is not None else 0.0
 
         def is_full(e):
-            return _edge_coverage(e["meta"]) == "full"
+            return _edge_coverage(e) == "full"
 
         def key(e):
             return (is_full(e) and conf(e) >= threshold, is_full(e), conf(e), -e["edge_id"])

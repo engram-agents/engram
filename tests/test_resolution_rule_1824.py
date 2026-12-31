@@ -19,6 +19,8 @@ Cells (the name of each test carries its cell):
         contradiction and goal_tension unchanged
   23-25 the callers: no question resolve call without coverage in the shipped tree; the dream master's
         findings; needs_tightening only on a real status change
+  37-39 review round 2: a repeat call repairs a live but wrong pointer; metadata that cannot be read is not "no
+        metadata"; a kept status may be the removed node's
   26-36 found by wrong versions the cells above let through: ties; a stored value or history row that states no
         verdict; a stamp without a zone; the start-up backfill and the repeat call's repair; the reply lines
 
@@ -1340,3 +1342,139 @@ def test_the_backfill_applies_the_whole_rule_to_a_node_without_a_pointer_and_lea
     assert _backfill(core) == 1 and _state(core, q) == ("partially_resolved", a)
     assert len(_rows(core, "resolution_recomputed", q)) == 1
     assert _backfill(core) == 0
+
+
+# ------------------------------------------------------------------ a repeat call, a blob, a kept status (review round 2)
+@pytest.mark.parametrize("kind", ["conjecture", "prediction", "question", "contradiction", "goal_tension"])
+def test_cell_37_a_repeat_call_repairs_a_pointer_that_is_live_but_not_what_the_rule_says(kind):
+    """The state the old code could leave (#5562): the pointer names a LIVE resolver that does not decide. The
+    natural repair, the deciding call again, must repair it, say so, and write one history row; the same call once
+    more writes nothing. Wrong build: the repair runs only for an empty or dead pointer."""
+    rev, obs, derive, epi, core = _env()
+    if kind in ("conjecture", "prediction"):
+        target = _conjecture(epi) if kind == "conjecture" else _prediction(obs)
+        first, last = ("supported", "refuted") if kind == "conjecture" else ("confirmed", "refuted")
+        wrong, right = _two_derivations(derive, core, obs, 0.9, 0.5)
+        _stated(core, wrong, target, first, T1)
+        _stated(core, right, target, last, T2)
+        call, status = {"outcome": last}, last
+    else:
+        target = {"question": lambda: _question(derive), "contradiction": lambda: _contradiction(derive, obs),
+                  "goal_tension": lambda: _goal_tension(core, epi)}[kind]()
+        right, wrong = _two_derivations(derive, core, obs, 0.9, 0.8)
+        call = {"coverage": "full"} if kind == "question" else {}
+        _resolve(rev, target, right, **call)
+        _resolve(rev, target, wrong, **call)
+        status = "resolved"
+    _set_state(core, target, status, wrong)
+    before = len(_rows(core, "resolution_recomputed", target))
+    r = _resolve(rev, target, right, **call)
+    assert r["status"] == "no_op", r
+    assert _state(core, target) == (status, right)
+    rows = _rows(core, "resolution_recomputed", target)
+    assert len(rows) == before + 1
+    details = json.loads(rows[-1]["details"])
+    assert (details["before_resolved_by"], details["after_resolved_by"]) == (wrong, right)
+    assert "repaired" in r["message"] and wrong in r["message"], r
+    edge = _edge(core, right, target)
+    history = _q1(core, "SELECT count(*) AS n FROM edit_history")[0]["n"]
+    again = _resolve(rev, target, right, **call)
+    assert again["status"] == "no_op" and "repaired" not in again["message"], again
+    assert _q1(core, "SELECT count(*) AS n FROM edit_history")[0]["n"] == history
+    assert tuple(_edge(core, right, target)) == tuple(edge)
+
+
+def test_cell_37_a_repeat_call_repairs_the_status_of_a_question_whose_resolver_lost_confidence():
+    """Its pointer is right and live; only the STATUS no longer follows the rule."""
+    rev, obs, derive, epi, core = _env()
+    q = _question(derive)
+    a, _ = _two_derivations(derive, core, obs, 0.9, 0.8)
+    _resolve(rev, q, a, coverage="full")
+    _sql(core, "UPDATE nodes SET confidence = 0.4 WHERE id = ?", (a,))
+    r = _resolve(rev, q, a, coverage="full")
+    assert _state(core, q) == ("partially_resolved", a)
+    assert r["status"] == "no_op" and r["target_status"] == "partially_resolved" and "repaired" in r["message"], r
+
+
+UNREADABLE = ['{"coverage": "full"', '["full"]', '"full"', "5", "null", "[" * 200000]
+
+
+@pytest.mark.parametrize("raw", UNREADABLE, ids=["truncated", "array", "string", "number", "null", "too_deep"])
+@pytest.mark.parametrize("route", ["recompute", "retract", "startup"])
+def test_cell_38_metadata_that_cannot_be_read_is_not_no_metadata_and_never_closes_a_question(raw, route):
+    """`no coverage key` means full only for an edge whose metadata can be read (or that has none). Wrong build: the
+    lenient reader turns every unreadable text into an empty object, which counts as full."""
+    rev, obs, derive, epi, core = _env()
+    q = _question(derive)
+    a, b = _two_derivations(derive, core, obs, 0.95, 0.9)
+    _resolve(rev, q, a, coverage="partial")
+    _sql(core, "UPDATE edges SET metadata = ? WHERE source_id = ? AND target_id = ?", (raw, a, q))
+    if route == "recompute":
+        _set_state(core, q, "open", None)
+        _recompute(core, q)
+    else:
+        assert _resolve(rev, q, b, coverage="full")["resolution_status"] == "resolved"
+        if route == "retract":
+            _retract(rev, b)
+        else:
+            _sql(core, "UPDATE nodes SET is_current = 0 WHERE id = ?", (b,))
+            assert [r["id"] for r in _reconcile(core)] == [q]
+    assert _state(core, q) == ("partially_resolved", a)
+    refused = _resolve(rev, q, a, coverage="full")
+    assert "not a JSON object" in refused["error"], refused
+    assert _state(core, q) == ("partially_resolved", a)
+    assert _edge(core, a, q)["metadata"] == raw
+
+
+@pytest.mark.parametrize("raw", [None, "", "  ", "{}", '{"note": "x"}'], ids=["null", "empty", "blank", "object", "other"])
+def test_cell_38_an_edge_without_a_coverage_key_that_can_be_read_still_counts_as_full(raw):
+    rev, obs, derive, epi, core = _env()
+    q = _question(derive)
+    a, _ = _two_derivations(derive, core, obs, 0.95, 0.9)
+    _old_edge(core, q, a)
+    _sql(core, "UPDATE edges SET metadata = ? WHERE source_id = ? AND target_id = ?", (raw, a, q))
+    _recompute(core, q)
+    assert _state(core, q) == ("resolved", a)
+
+
+@pytest.mark.parametrize("verb", ["retract", "supersede"])
+def test_cell_39_a_kept_status_is_named_as_possibly_the_verdict_of_the_node_just_removed(verb):
+    """The status stays `refuted` though the node that said so is gone and what is left states nothing: the reply
+    says where the word may come from and how to state it again."""
+    rev, obs, derive, epi, core = _env()
+    cj = _conjecture(epi)
+    old, last = _two_derivations(derive, core, obs, 0.9, 0.5)
+    _old_edge(core, cj, old, created_at=T1)
+    _old_edge(core, cj, last, "refuted", created_at=T3, history_at=T3)
+    _set_state(core, cj, "refuted", last)
+    if verb == "retract":
+        r = _retract(rev, last)
+    else:
+        r = _supersede(rev, last, _dv(derive, core, _ob(obs), "Resolver two, restated.", 0.9))
+    assert _state(core, cj) == ("refuted", None)
+    text = r["resolution_unknown_prompt"]
+    assert f"{cj}: 'refuted'" in text and old in text and f"may be the verdict of {last}" in text, text
+    assert "engram_resolve" in text and "prediction_outcome" in text, text
+
+
+def test_cell_39_no_kept_status_no_such_sentence():
+    rev, obs, derive, epi, core = _env()
+    cj = _conjecture(epi)
+    a, b = _two_derivations(derive, core, obs, 0.9, 0.5)
+    _resolve(rev, cj, a, outcome="supported")
+    _resolve(rev, cj, b, outcome="refuted")
+    assert "resolution_unknown_prompt" not in _retract(rev, b)
+
+
+def test_the_drill_reads_past_history_details_and_metadata_that_nest_too_deep(rdt):
+    """GREEN BECAUSE both readers count such a text as unreadable. Wrong build: `RecursionError` ends the drill."""
+    from types import SimpleNamespace
+    deep = "[" * 200000
+    live = sqlite3.connect(":memory:")
+    live.execute("CREATE TABLE edit_history (node_id TEXT, action TEXT, timestamp TEXT, details TEXT)")
+    live.executemany("INSERT INTO edit_history VALUES ('ob_0001', 'field_patch', ?, ?)",
+                     [(T1, json.dumps({"field": "claim"})), (T2, deep)])
+    found = rdt.rd._edit_stamp(SimpleNamespace(live=live, has_edit_history=True), "ob_0001", ("field_patch",), field="claim")
+    assert found == rdt.rd._parse_time(T1)
+    meta, error = rdt.rd._parse_metadata(deep)
+    assert meta == {} and "not valid JSON" in error

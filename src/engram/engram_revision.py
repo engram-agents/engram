@@ -3060,6 +3060,17 @@ def _turned_and_unknown(conn, results: list, removed_id: str, successor_id: str 
     return turned, unknown
 
 
+def _unknown_prompt(conn, unknown: list, removed_id: str) -> str:
+    """Where a kept status may come from: nothing that is left states one, so the word may be the removed node's."""
+    lines = []
+    for u in unknown:
+        node = conn.execute("SELECT type, status FROM nodes WHERE id = ?", (u["target_id"],)).fetchone()
+        lines.append(f"{u['target_id']}: '{node['status']}' (to state it again: "
+                     f"{_wire_call(u['target_id'], u['resolving_node_id'], {}, node['type'])})")
+    return (f"The latest live resolver that is left has no recorded outcome, so the status is kept and resolved_by "
+            f"is empty; that status may be the verdict of {removed_id}, which was just removed. " + "; ".join(lines))
+
+
 def _turned_prompt(turned: list, removed_id: str, successor_id: str = "") -> str:
     lines = [f"{t['target_id']}: {t['status_before']} -> {t['status_after']}, decided now by "
              f"{t['decided_by']}" for t in turned]
@@ -3103,7 +3114,9 @@ def _resolve_impl(
       - An edge that already exists is UPDATED when the call states something
         new (a different or missing coverage; a conjecture/prediction whose
         outcome differs, or whose edge does not decide), reply status
-        'resolution_updated', no second utility reward; otherwise no_op.
+        'resolution_updated', no second utility reward; otherwise no_op. A
+        no_op still repairs a stored status or pointer that does not follow
+        from the live resolvers, and its message says so.
       - The edge, its metadata, the status, the pointer, the history row and
         the utility reward are one transaction.
       - Flags target.needs_tightening=1 when a real status change occurs and
@@ -3323,12 +3336,17 @@ def _resolve_impl(
                 same_verdict = (stored == verdict and decided["resolved_by"] == resolving_node_id
                                 and decided["status"] == verdict)
             if same_verdict:
-                # Self-heal (as before): a resolved_by that is NULL or names a
-                # NON-live node (#3586) is re-pointed, now by the one rule.
-                if not core._is_live_node(conn, before_node["resolved_by"]):
-                    core._recompute_resolution_target(
-                        conn, target_id, threshold,
-                        cause=f"resolve_noop_self_heal:{resolving_node_id}")
+                # Self-heal: the edge says what this call says, so only the node can
+                # be wrong. The one rule repairs it whatever is stored there: a
+                # pointer that is NULL, names a non-live node (#3586), or names a
+                # LIVE one that does not decide (the old code left these, #5562),
+                # or a status its resolvers no longer give. It writes nothing when
+                # the state is right.
+                healed = core._recompute_resolution_target(
+                    conn, target_id, threshold,
+                    cause=f"resolve_noop_self_heal:{resolving_node_id}")
+                repaired = healed["action"] != "unchanged"
+                if repaired:
                     conn.commit()
                 state_now = conn.execute(
                     "SELECT status FROM nodes WHERE id = ?", (target_id,)).fetchone()
@@ -3338,6 +3356,10 @@ def _resolve_impl(
                         f"Edge ({resolving_node_id} → {target_id}, resolves) already exists"
                         + (f" with {verdict_key} '{verdict}'" if verdict_key else "")
                         + f". Target status: {state_now['status']}."
+                        + (f" The target's stored state did not follow from its live resolvers and was repaired: "
+                           f"{healed['before_status']} (resolved_by: {healed['before_resolved_by'] or 'empty'}) -> "
+                           f"{healed['after_status']} (resolved_by: {healed['after_resolved_by'] or 'empty'})."
+                           if repaired else "")
                     ),
                     "target_id": target_id,
                     "resolving_node_id": resolving_node_id,
@@ -4050,6 +4072,7 @@ def _supersede_impl(
             result["resolution_turned_prompt"] = _turned_prompt(sup_turned, old_node_id, new_node_id)
         if sup_unknown:
             result["resolution_unknown_outcome"] = sup_unknown
+            result["resolution_unknown_prompt"] = _unknown_prompt(conn, sup_unknown, old_node_id)
         if resolution_targets:
             result["resolution_targets"] = resolution_targets
             _tids = ", ".join(t["id"] for t in resolution_targets)
@@ -4930,6 +4953,7 @@ def _retract_impl(
             result["resolution_turned_prompt"] = _turned_prompt(_ret_turned, node_id)
         if _ret_unknown:
             result["resolution_unknown_outcome"] = _ret_unknown
+            result["resolution_unknown_prompt"] = _unknown_prompt(conn, _ret_unknown, node_id)
         if retracted_predictions:
             result["retracted_predictions"] = retracted_predictions
             result["retracted_predictions_count"] = len(retracted_predictions)
