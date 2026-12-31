@@ -206,6 +206,11 @@ class TestSearchNodesWholeAnswer(unittest.TestCase):
             node("ob_exact", "the content_hash field", "2026-05-01T00:00:00Z"),
             node("ob_alike", "the contentXhash field, not content_hash", "2026-05-02T00:00:00Z"),
             node("ob_nostatus", "a node without status", "2026-05-01T00:00:00Z", status=None, confidence=None),
+            node("gl_open", "a goal still open", "2026-05-01T00:00:00Z", type="goal", status="open"),
+            node("ob_sure", "dated claim, the older one", "2026-05-01T00:00:00Z", confidence=0.99),
+            node("ob_unsure", "dated claim, the newer one", "2026-05-02T00:00:00Z", confidence=0.10),
+            node("ob_capital", "Plain Words in the older claim", "2026-05-01T00:00:00Z"),
+            node("ob_turned", "words that are plain", "2026-05-02T00:00:00Z"),
         ]
         self.snap = fx.open_own_snapshot(Path(self.tmpdir), rows)
 
@@ -228,6 +233,22 @@ class TestSearchNodesWholeAnswer(unittest.TestCase):
         """Both claims hold both words. Only the older one holds the query as typed."""
         result = viz_graph_data.search_nodes(self.snap, "content_hash field")
         self.assertEqual([r["id"] for r in result["results"]], ["ob_exact", "ob_alike"])
+
+    def _ids(self, query):
+        return [r["id"] for r in viz_graph_data.search_nodes(self.snap, query)["results"]]
+
+    def test_only_a_retracted_status_hides_a_node(self):
+        self.assertEqual(self._ids("goal still open"), ["gl_open"])
+
+    def test_the_fourth_word_counts(self):
+        self.assertEqual(self._ids("a node without status"), ["ob_nostatus"])
+        self.assertEqual(self._ids("a node without nowhere"), [])
+
+    def test_the_newer_claim_comes_before_the_surer_one(self):
+        self.assertEqual(self._ids("dated claim"), ["ob_unsure", "ob_sure"])
+
+    def test_the_whole_query_is_found_in_capitals_too(self):
+        self.assertEqual(self._ids("plain words"), ["ob_capital", "ob_turned"])
 
     def test_a_query_of_white_space_only_is_no_query(self):
         for query in (" ", " \t\n", "\u00a0"):
