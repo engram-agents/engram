@@ -142,8 +142,10 @@ with an `-alpha` suffix during the alpha phase.
 
 - `engram_resolve` on a question now needs `coverage`: `"full"` when the resolver answers the whole question,
   `"partial"` when a part stays open. A call without it is refused, writes nothing, and names both values. Only a
-  `full` answer at or above the threshold resolves the question. Old answers count as `full`, so no question changes
-  at the upgrade; `tools/question_coverage_report.py` reads a copy of a store and lists old answers that sound partial
+  `full` answer at or above the threshold resolves the question. Old answers count as `full`, so no question that
+  names its resolver changes at the upgrade. A resolved node of any kind with an empty `resolved_by` (from before that
+  field was filled) gets the rule at the next start, which can also change its status; each change leaves a history
+  row. `tools/question_coverage_report.py` reads a copy of a store and lists old answers that sound partial
   (addresses #1824).
 - The latest verdict on a conjecture or prediction now decides its status and its `resolved_by` together, also after a
   retract or supersede. A second `engram_resolve` with another value updates the link (`resolution_updated`). The first

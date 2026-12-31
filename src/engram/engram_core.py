@@ -4442,7 +4442,7 @@ def _resolved_history_row(conn: sqlite3.Connection, target_id: str, resolver_id:
             "ORDER BY id", (target_id,)):
         try:
             d = json.loads(r["details"] or "{}")
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             continue
         if not isinstance(d, dict) or d.get("backfilled"):
             continue
@@ -4450,6 +4450,19 @@ def _resolved_history_row(conn: sqlite3.Connection, target_id: str, resolver_id:
             continue
         best = (r["timestamp"], d)
     return best
+
+
+def _known_word(value, words):
+    """`value` when it is a string in `words`, else None. For a value read from stored JSON, which can be of any
+    type: a list or an object is not hashable, so a bare `value in words` would raise on it."""
+    return value if isinstance(value, str) and value in words else None
+
+
+def _edge_coverage(meta: dict):
+    """The coverage a question's resolver edge states: 'full' when it has no such key (an edge from before #1824),
+    the stored word when it is a known one, None for a damaged value (null, a number, another word). None is NOT
+    full: damage may leave a question open, which costs a second look; it may not close one, which nobody sees."""
+    return _known_word(meta.get("coverage", "full"), COVERAGE_VALUES)
 
 
 def _edge_outcome_and_time(conn, target_type: str, target_id: str, edge: dict):
@@ -4461,15 +4474,12 @@ def _edge_outcome_and_time(conn, target_type: str, target_id: str, edge: dict):
     else the edge's ``created_at``; as instants."""
     valid = _OUTCOMES_BY_TYPE[target_type]
     hist = None
-    outcome = edge["meta"].get("outcome")
+    outcome = _known_word(edge["meta"].get("outcome"), valid)
     stated = _instant(edge["meta"].get("stated_at"))
-    if outcome not in valid or stated is None:
+    if outcome is None or stated is None:
         hist = _resolved_history_row(conn, target_id, edge["resolver"])
-    if outcome not in valid:
-        outcome = None
-        if hist is not None:
-            cand = hist[1].get("outcome", hist[1].get("resolution_status"))
-            outcome = cand if cand in valid else None
+    if outcome is None and hist is not None:
+        outcome = _known_word(hist[1].get("outcome", hist[1].get("resolution_status")), valid)
     when = stated
     if when is None and hist is not None:
         when = _instant(hist[0])
@@ -4485,7 +4495,7 @@ def _decide_resolution(conn: sqlite3.Connection, target: dict, threshold: float)
     Over the live resolvers (``_LIVE_NODE_PREDICATE``):
       - none                      -> status 'open', pointer None
       - question                  -> an edge is FULL when its coverage is 'full' or
-                                     missing. 'resolved' iff a full one has confidence
+                                     missing; a damaged one is not (`_edge_coverage`). 'resolved' iff a full one has confidence
                                      (None counts as 0.0) >= threshold, else
                                      'partially_resolved'. Pointer: a full edge at or above
                                      the threshold first, then any full edge, then
@@ -4527,7 +4537,7 @@ def _decide_resolution(conn: sqlite3.Connection, target: dict, threshold: float)
             return e["confidence"] if e["confidence"] is not None else 0.0
 
         def is_full(e):
-            return e["meta"].get("coverage", "full") == "full"
+            return _edge_coverage(e["meta"]) == "full"
 
         def key(e):
             return (is_full(e) and conf(e) >= threshold, is_full(e), conf(e), -e["edge_id"])
@@ -4739,7 +4749,7 @@ def _resolver_edge_verdict(conn: sqlite3.Connection, target_id: str, resolver_id
     edge = {"edge_id": e["id"], "resolver": resolver_id, "created_at": e["created_at"],
             "meta": _metadata_dict(e["metadata"])}
     if t["type"] == "question":
-        return {"coverage": edge["meta"].get("coverage")}
+        return {"coverage": _known_word(edge["meta"].get("coverage"), COVERAGE_VALUES)}
     if t["type"] in _OUTCOMES_BY_TYPE:
         return {"outcome": _edge_outcome_and_time(conn, t["type"], target_id, edge)[0]}
     return {}

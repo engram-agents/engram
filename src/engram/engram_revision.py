@@ -3064,7 +3064,7 @@ def _turned_prompt(turned: list, removed_id: str, successor_id: str = "") -> str
     lines = [f"{t['target_id']}: {t['status_before']} -> {t['status_after']}, decided now by "
              f"{t['decided_by']}" for t in turned]
     text = (f"Taking {removed_id} away turned the verdict of: " + "; ".join(lines)
-            + ". That is meant (the state before the last call). ")
+            + ". The rule decided this from the live resolvers that are left. ")
     if successor_id:
         text += (f"If {successor_id} says what {removed_id} said, wire it with the call in each entry "
                  f"(wire_call); nothing was carried to it.")
@@ -3420,9 +3420,12 @@ def _resolve_impl(
         if earlier_disagree:
             result["earlier_resolver_disagrees"] = earlier_disagree
             names = ", ".join(f"{d['resolving_node_id']} ({d['outcome']})" for d in earlier_disagree)
+            decides = ("and is the latest, so it decides" if after["resolved_by"] == resolving_node_id else
+                       "but another live resolver carries a later time than this call, so that one still "
+                       f"decides (status: {resolution_status}, resolved_by: {after['resolved_by']})")
             result["earlier_resolver_disagrees_note"] = (
-                f"An earlier live resolver gave another outcome: {names}; this call says "
-                f"'{verdict}' and is the later, so it decides. If the earlier resolver is wrong, "
+                f"Another live resolver gave another outcome: {names}; this call says "
+                f"'{verdict}' {decides}. If the other resolver is wrong, "
                 f"engram_retract or engram_supersede it; if both claims still stand, register the "
                 f"conflict with engram_contradict.")
         # Safety: predictions and conjectures cannot reach this branch with

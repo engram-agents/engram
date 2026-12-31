@@ -1200,3 +1200,115 @@ def test_cell_13_the_report_finds_a_planted_old_edge_lists_none_with_coverage_an
     assert _sha(db) == before, "the report wrote to the store"
     assert report.main(["--db", live, "--json"]) == 2, "the live store must be refused"
     assert "live store" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ damaged values in stored JSON (review round 1)
+DAMAGED = [["refuted"], {"refuted": 1}, 5, True, None, "Refuted"]
+
+
+def _set_meta(core, src, tgt, meta):
+    _sql(core, "UPDATE edges SET metadata = ? WHERE source_id = ? AND target_id = ? AND relation = 'resolves'",
+         (json.dumps(meta), src, tgt))
+
+
+@pytest.mark.parametrize("value", DAMAGED, ids=repr)
+@pytest.mark.parametrize("route", ["resolve", "retract", "startup", "backfill"])
+def test_a_damaged_outcome_on_an_edge_counts_as_unknown_and_stops_no_route(route, value):
+    """GREEN BECAUSE a stored outcome that is no known word is read as none: the edge's own history row gives it.
+    Wrong build: a bare `value in words`, which raises TypeError on a list or an object (at the start of the server
+    too)."""
+    rev, obs, derive, epi, core = _env()
+    cj = _conjecture(epi)
+    a, b = _two_derivations(derive, core, obs)
+    _old_edge(core, cj, a, outcome="supported", created_at=T1, history_at=T1)
+    _set_meta(core, a, cj, {"outcome": value})
+    if route == "resolve":
+        assert _resolve(rev, cj, b, outcome="refuted").get("resolution_status") == "refuted"
+        assert _state(core, cj) == ("refuted", b)
+        return
+    if route == "retract":
+        assert _resolve(rev, cj, b, outcome="refuted").get("resolution_status") == "refuted"
+        _retract(rev, b)
+    elif route == "startup":
+        c = _dv(derive, core, _ob(obs), "Resolver three.", 0.9)
+        _set_state(core, cj, "refuted", c)
+        _sql(core, "UPDATE nodes SET is_current = 0 WHERE id = ?", (c,))
+        assert [r["id"] for r in _reconcile(core)] == [cj]
+    else:
+        _set_state(core, cj, "supported", None)
+        assert _backfill(core) == 1
+    assert _state(core, cj) == ("supported", a)
+
+
+@pytest.mark.parametrize("value", DAMAGED, ids=repr)
+def test_a_damaged_outcome_in_the_history_row_counts_as_unknown(value):
+    """GREEN BECAUSE the history row's word goes through the same check: no known outcome keeps the status and
+    leaves the pointer empty."""
+    rev, obs, derive, epi, core = _env()
+    cj = _conjecture(epi)
+    a, _ = _two_derivations(derive, core, obs)
+    _old_edge(core, cj, a, outcome=value, created_at=T1, history_at=T1)
+    _set_state(core, cj, "supported", None)
+    res = _recompute(core, cj)
+    assert res["unknown_outcome_resolver"] == a and _state(core, cj) == ("supported", None)
+
+
+@pytest.mark.parametrize("value", [["partial"], {"partial": 1}, 5, None, "Partial"], ids=repr)
+def test_a_damaged_coverage_never_closes_a_question_and_a_new_call_repairs_it(value):
+    """GREEN BECAUSE a value that is no known word is not `full` (as cell 27), whatever its type: it raises nowhere,
+    the call a reply suggests shows the placeholder and not the damaged value, and calling again with a real value
+    repairs the edge. Wrong build: the damaged value put into the suggested call."""
+    rev, obs, derive, epi, core = _env()
+    q = _question(derive)
+    a, _ = _two_derivations(derive, core, obs)
+    assert _resolve(rev, q, a, coverage="full")["resolution_status"] == "resolved"
+    _set_meta(core, a, q, {"coverage": value})
+    _recompute(core, q)
+    assert _state(core, q) == ("partially_resolved", a)
+    conn = core._get_db()
+    try:
+        assert core._resolver_edge_verdict(conn, q, a) == {"coverage": None}
+    finally:
+        conn.close()
+    assert _resolve(rev, q, a, coverage="full")["resolution_status"] == "resolved"
+    assert _meta(core, a, q)["coverage"] == "full"
+
+
+def test_the_disagreement_note_names_the_one_that_decides_when_it_is_not_this_call():
+    """GREEN BECAUSE the sentence is built from what the rule decided. Another edge with a time in the future still
+    decides after this call. Wrong build: `this call ... is the latest, so it decides` for every call."""
+    rev, obs, derive, epi, core = _env()
+    cj = _conjecture(epi)
+    a, b = _two_derivations(derive, core, obs)
+    _stated(core, a, cj, "supported", "2999-01-01T00:00:00+00:00")
+    _set_state(core, cj, "supported", a)
+    r = _resolve(rev, cj, b, outcome="refuted")
+    note = r["earlier_resolver_disagrees_note"]
+    assert _state(core, cj) == ("supported", a) and r["resolution_status"] == "supported"
+    assert "so it decides" not in note and f"resolved_by: {a}" in note, note
+
+
+def test_the_turned_prompt_says_nothing_of_a_last_call_for_a_question():
+    """GREEN BECAUSE the prompt says what the rule did (it decided from the resolvers that are left), which is true
+    for every kind."""
+    rev, obs, derive, epi, core = _env()
+    q = _question(derive)
+    a, b = _two_derivations(derive, core, obs)
+    _resolve(rev, q, a, coverage="full")
+    _resolve(rev, q, b, coverage="partial")
+    r = _retract(rev, a)
+    assert _state(core, q) == ("partially_resolved", b)
+    assert "last call" not in r["resolution_turned_prompt"]
+    assert "from the live resolvers that are left" in r["resolution_turned_prompt"]
+
+
+def test_the_backfill_applies_the_whole_rule_to_a_node_without_a_pointer_and_leaves_a_history_row():
+    """The release text says this: an empty `resolved_by` gets the rule at the next start, status included."""
+    rev, obs, derive, epi, core = _env()
+    q = _question(derive)
+    a, _ = _two_derivations(derive, core, obs, 0.4, 0.8)
+    _old_edge(core, q, a, created_at=T1)
+    _set_state(core, q, "resolved", None)
+    assert _backfill(core) == 1 and _state(core, q) == ("partially_resolved", a)
+    assert len(_rows(core, "resolution_recomputed", q)) == 1
+    assert _backfill(core) == 0
