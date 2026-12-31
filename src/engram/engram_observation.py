@@ -2774,10 +2774,11 @@ def _encodable(value) -> bool:
 
 
 #: The free text the store is given as it is: a column, the look-up by id, and the keywords (their
-#: column holds JSON, but the write fails all the same). The other fields have a closed form, or are inside JSON only (`original_url`).
+#: column holds JSON, but the write fails all the same). The other fields have a closed form or are
+#: inside JSON only (`original_url`); `resolution_timeframe` is judged with its prediction.
 _OP_STORE_TEXT = ("evidence_id", "recall_keywords", "evidence_url", "evidence_title", "evidence_domain",
                   "evidence_source_date", "claim", "quoted_text", "interpretation", "standpoint_author_id",
-                  "standpoint_collection_id", "standpoint_override_tag", "recall_summary", "predicted_event", "resolution_timeframe")
+                  "standpoint_collection_id", "standpoint_override_tag", "recall_summary", "predicted_event")
 
 
 _OP_VALUE_CHECKS = {
@@ -2828,11 +2829,14 @@ def _op_payload(payload_json: str) -> dict:
                 wrong.append("evidence_id")
             wrong += [f for f in ("evidence_title", "evidence_domain", "evidence_source_date") if params[f] != ""]
         else:
-            # a row cited by id can hold no url (the direct path takes it); a url that is looked up is never blank
+            # a row cited by id can hold no url (the direct path takes it); a url that is looked up is never blank,
+            # else it would find such a row
             wrong += [f for f, bad in (("evidence_id", params["evidence_id"] != ""),
                                        ("evidence_url", not params["evidence_url"].strip())) if bad]
         if params["node_type"] == "observation_factual" and params["predicted_event"] != "":
             wrong.append("predicted_event")
+        elif params["predicted_event"] and not _encodable(params["resolution_timeframe"]):
+            wrong.append("resolution_timeframe")  # stored with a prediction only
     if missing or unknown or wrong:
         parts = ([f"missing: {', '.join(missing)}"] if missing else []) \
             + ([f"{unknown} field(s) this build does not know"] if unknown else []) \
@@ -2906,9 +2910,9 @@ def _op_fill(conn, params: dict, blocks: dict) -> dict:
                     "invalid_field", "the payload is not the closed set of fields (wrong value: evidence_title)",
                     _OP_ROW_GONE_REMEDY)
             if _op_url_refused(params["evidence_url"]):
-                raise core.PreparedVectorRefused(
-                    "invalid_field", "the payload is not the closed set of fields (wrong value: evidence_url)",
-                    _OP_ROW_GONE_REMEDY)
+                # the server ran the same check before it asked for a new row, so a repeat cannot pass
+                raise _op_refusal("invalid_field",
+                                  "the payload is not the closed set of fields (wrong value: evidence_url)")
             if blocks.get("evidence") is None:
                 raise core.PreparedVectorRefused(
                     "no_block_for_role", "the call has no vector block for its evidence row", _OP_ROW_GONE_REMEDY)

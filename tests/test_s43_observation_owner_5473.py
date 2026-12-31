@@ -324,7 +324,9 @@ BAD_FIELDS = [
     ("outcome_free_text", lambda p: p.update(similar_outcome={"ran": "none", "reason": f"{PLANT}-free text"})),
     *[(f"surrogate_{f}", lambda p, f=f: p.update({f: "a text that is long enough \ud800"})) for f in (
         "claim", "quoted_text", "interpretation", "evidence_title", "evidence_domain", "evidence_source_date",
-        "standpoint_collection_id", "standpoint_override_tag", "resolution_timeframe")],
+        "standpoint_collection_id", "standpoint_override_tag")],
+    ("surrogate_timeframe", lambda p: p.update(node_type=PREDICTIVE, predicted_event=EVENT,
+                                               resolution_timeframe="soon \ud800")),
     ("surrogate_keyword", lambda p: p.update(recall_keywords=["good", "a \ud800"])),
     ("surrogate_id", lambda p: p.update(evidence_form="id", evidence_id="ev_\ud800", evidence_title="",
                                         evidence_domain="")),
@@ -1413,6 +1415,44 @@ def test_a_row_without_a_url_is_cited_by_its_id(armed, stored):
         reply = reply_of(send(env, o, p, "cell-no-url"))
     assert reply["evidence_id"] == ev
     assert json.loads(metadata_of(env.home, reply[ID_KEY]))["quote_verified"] is False
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("url", ["", "   "], ids=["empty", "blank"])
+def test_a_url_that_says_nothing_never_finds_a_row_without_one(armed, url):
+    """GREEN BECAUSE the url form needs a url before the look-up, as on the direct path. Wrong build: the check left to
+    the one for a new row, which never runs here: the call is written on a row it did not name."""
+    env, _, _ = armed
+    con = sqlite3.connect(env.home / "knowledge.db")
+    con.execute("UPDATE nodes SET source_url = ? WHERE id = ?", (url, evidence_id_of(env, URL_FOUND)))
+    con.commit()
+    con.close()
+    before, seq = store_rows(env.home), sequences(env.home)
+    with env.owner() as o:
+        answer = send(env, o, payload(evidence_url=url), "cell-says-nothing")
+    assert answer.get("reason") == "invalid_field", answer
+    nothing_written(env, before, seq)
+
+
+@requires_linux_owner
+def test_a_url_of_a_bad_form_is_not_told_as_a_row_that_is_gone(armed):
+    """GREEN BECAUSE the server ran the same check, so only two builds can differ here. Wrong build: the remedy of a
+    vanished row, which asks for the same call again and can never help."""
+    env, _, _ = armed
+    with env.owner() as o:
+        text = json.dumps(send(env, o, payload(evidence_url="conversation://x"), "cell-bad-form"))
+    assert "same build" in text and "no evidence row" not in text, text
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("node_type", [FACTUAL, PREDICTIVE])
+def test_a_timeframe_that_is_not_stored_is_not_judged(armed, node_type):
+    """GREEN BECAUSE the timeframe is written with a prediction only, and the direct path takes the call. Wrong build:
+    the surrogate check run on it for every call."""
+    env, _, _ = armed
+    with env.owner() as o:
+        reply = reply_of(send(env, o, payload(node_type=node_type, resolution_timeframe="soon \ud800"), "cell-frame"))
+    assert reply["status"] == "created" and "prediction_id" not in reply
 
 
 @pytest.mark.parametrize("summary", ["", "   ", "a summary", "  padded  ", "s" * 140, "s" * 141, "s" * 279])
