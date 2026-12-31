@@ -2070,7 +2070,8 @@ def _internal_read_note(line: str) -> None:
 def _lent_block(text: str, vector) -> dict:
     """The `vectors` block that lends the owner `vector` for `text`; it embeds nothing. None, or a vector the owner
     would refuse (`engramd_owner._decode_lent_vectors`: 384 finite float32 values, not all zero), gives the block of an
-    embedder that is down: the search then runs on keywords only, and the facts of the read are not lost with it."""
+    embedder that is down: the search then runs on keywords only, and the facts of the read are not lost with it.
+    `text` must be exactly the `claim` of the same request: the owner looks the vector up by that text."""
     block = {"model": core._get_embedding_config().get("model", core.DEFAULT_EMBEDDING_MODEL),
              "available": False, "texts": [], "data": []}
     if vector is not None:
