@@ -2667,6 +2667,16 @@ OBSERVATION_REFUSALS = frozenset({
     "evidence_vanished"})
 
 _OP_REMEDY = "nothing was written: put the MCP server and the owner on the same build and repeat the call"
+#: Refusals that two processes of one build meet too: the store or the owner's config is not what the server read.
+_OP_REMEDIES = {
+    "author_not_current": "nothing was written: name a current person node as standpoint_author_id, then repeat the "
+                          "call",
+    "config_unreadable": "nothing was written: repair config.json in the owner's ENGRAM home, then repeat the call",
+    "evidence_vanished": "nothing was written: repeat the call; if it is refused again, check the store with "
+                         "engram_diagnose",
+}
+_OP_ROW_GONE_REMEDY = ("nothing was written: the store has no evidence row for this url now; repeat the call, with a "
+                       "title for the evidence")
 #: The longest git sha the op takes: a name or an abbreviation is good, so no 40-hex rule, only a bound.
 GIT_SHA_MAX_CHARS = 256
 _HEX64 = re.compile(r"[0-9a-fA-F]{64}")
@@ -2682,7 +2692,7 @@ METADATA_KINDS = frozenset({"invalid JSON", "of type null", "of type bool", "of 
 
 
 def _op_refusal(reason: str, detail: str) -> "core.PreparedVectorRefused":
-    return core.PreparedVectorRefused(reason, detail, _OP_REMEDY)
+    return core.PreparedVectorRefused(reason, detail, _OP_REMEDIES.get(reason, _OP_REMEDY))
 
 
 def _op_text(value) -> bool:
@@ -2826,11 +2836,12 @@ def _op_fill(conn, params: dict, blocks: dict) -> dict:
             new, evidence_id, ev_url, raw_metadata = False, found["id"], found["source_url"] or "", raw["metadata"]
         else:
             if not params["evidence_title"].strip():
-                raise _op_refusal("invalid_field", "the payload is not the closed set of fields (wrong value: "
-                                                   "evidence_title)")
+                raise core.PreparedVectorRefused(
+                    "invalid_field", "the payload is not the closed set of fields (wrong value: evidence_title)",
+                    _OP_ROW_GONE_REMEDY)
             if blocks.get("evidence") is None:
                 raise core.PreparedVectorRefused(
-                    "no_block_for_role", "the call has no vector block for its evidence row", _OP_REMEDY)
+                    "no_block_for_role", "the call has no vector block for its evidence row", _OP_ROW_GONE_REMEDY)
             new, evidence_id, ev_url, raw_metadata = True, "", params["evidence_url"], None
     node_type = params["node_type"]
     fields = {name: params[name] for name in _OBSERVATION_WRITE_FIELDS if name in params}

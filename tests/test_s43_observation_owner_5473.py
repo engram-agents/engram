@@ -624,7 +624,11 @@ def test_a_url_found_by_the_read_and_gone_at_the_op_needs_its_block(armed):
     only = {"observation": blocks_for(env, p)["observation"]}
     with env.owner() as o:
         answer = send(env, o, p, "cell-gone", blocks=only)
+        untitled = send(env, o, {**p, "evidence_title": ""}, "cell-gone-untitled", blocks=only)
     assert answer["status"] == "rejected" and answer["reason"] == "no_block_for_role", answer
+    assert untitled["status"] == "rejected" and untitled["reason"] == "invalid_field", untitled
+    for refused in (answer, untitled):  # the store moved on: another build of either process would not help
+        assert "repeat the call" in refused["remedy"] and "same build" not in refused["remedy"], refused
     nothing_written(env, before, seq)
 
 
@@ -767,6 +771,7 @@ def test_the_author_is_checked_again_under_the_lock(armed, how, good):
         reason = {"retired": "author_not_current", "unknown_pn": "author_not_current",
                   "outside": "author_outside_form"}[how]
         assert answer["status"] == "rejected" and answer["reason"] == reason, answer
+        assert ("name a current person node" in answer["remedy"]) == (reason == "author_not_current"), answer
         assert "Some Name" not in json.dumps(answer)
         nothing_written(env, before, seq)
 
@@ -846,7 +851,16 @@ def test_an_unreadable_config_refuses_and_leaves_no_row_and_no_used_id(armed, da
     with env.owner() as o:
         answer = send(env, o, p, "cell-config", blocks=blocks)
     assert answer["status"] == "rejected" and answer["reason"] == "config_unreadable", answer
+    assert "repair config.json" in answer["remedy"] and "same build" not in answer["remedy"], answer
     nothing_written(env, before, seq)
+
+
+def test_only_a_refusal_of_the_form_sends_the_reader_to_the_builds():
+    """GREEN BECAUSE "the same build" is said where the two processes disagree about the form of the call, and
+    nowhere else. Wrong build: one remedy for every refusal of the op."""
+    import engram_observation as obs
+    said = {reason for reason in obs.OBSERVATION_REFUSALS if "same build" in obs._op_refusal(reason, "x").remedy}
+    assert said == {"invalid_field", "unexpected_prediction_block", "author_outside_form"}
 
 
 # --- lost answers and the digest --------------------------------------------------------------------------------
