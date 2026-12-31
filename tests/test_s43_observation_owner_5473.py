@@ -771,7 +771,8 @@ def test_the_author_is_checked_again_under_the_lock(armed, how, good):
         reason = {"retired": "author_not_current", "unknown_pn": "author_not_current",
                   "outside": "author_outside_form"}[how]
         assert answer["status"] == "rejected" and answer["reason"] == reason, answer
-        assert ("name a current person node" in answer["remedy"]) == (reason == "author_not_current"), answer
+        words = {"author_not_current": "name a current person node", "author_outside_form": "a stable id"}[reason]
+        assert words in answer["remedy"] and "same build" not in answer["remedy"], answer
         assert "Some Name" not in json.dumps(answer)
         nothing_written(env, before, seq)
 
@@ -859,8 +860,9 @@ def test_only_a_refusal_of_the_form_sends_the_reader_to_the_builds():
     """GREEN BECAUSE "the same build" is said where the two processes disagree about the form of the call, and
     nowhere else. Wrong build: one remedy for every refusal of the op."""
     import engram_observation as obs
-    said = {reason for reason in obs.OBSERVATION_REFUSALS if "same build" in obs._op_refusal(reason, "x").remedy}
-    assert said == {"invalid_field", "unexpected_prediction_block", "author_outside_form"}
+    every = obs.OBSERVATION_REFUSALS | {"invalid_blocks"}  # the op raises this one too; the word is the owner's
+    said = {reason for reason in every if "same build" in obs._op_refusal(reason, "x").remedy}
+    assert said == {"invalid_field", "unexpected_prediction_block", "invalid_blocks"}
 
 
 # --- lost answers and the digest --------------------------------------------------------------------------------

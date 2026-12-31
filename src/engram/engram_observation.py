@@ -2671,12 +2671,14 @@ _OP_REMEDY = "nothing was written: put the MCP server and the owner on the same 
 _OP_REMEDIES = {
     "author_not_current": "nothing was written: name a current person node as standpoint_author_id, then repeat the "
                           "call",
+    "author_outside_form": "nothing was written: give standpoint_author_id a stable id, not a display name, then "
+                           "repeat the call",
     "config_unreadable": "nothing was written: repair config.json in the owner's ENGRAM home, then repeat the call",
     "evidence_vanished": "nothing was written: repeat the call; if it is refused again, check the store with "
                          "engram_diagnose",
 }
-_OP_ROW_GONE_REMEDY = ("nothing was written: the store has no evidence row for this url now; repeat the call, with a "
-                       "title for the evidence")
+_OP_ROW_GONE_REMEDY = ("nothing was written: the store has no evidence row for this url now; repeat the call, and "
+                       "send a title for the evidence if it had none")
 #: The longest git sha the op takes: a name or an abbreviation is good, so no 40-hex rule, only a bound.
 GIT_SHA_MAX_CHARS = 256
 _HEX64 = re.compile(r"[0-9a-fA-F]{64}")
