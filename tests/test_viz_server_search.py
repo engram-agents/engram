@@ -207,6 +207,8 @@ class TestSearchNodesWholeAnswer(unittest.TestCase):
             node("ob_alike", "the contentXhash field, not content_hash", "2026-05-02T00:00:00Z"),
             node("ob_nostatus", "a node without status", "2026-05-01T00:00:00Z", status=None, confidence=None),
             node("gl_open", "a goal still open", "2026-05-01T00:00:00Z", type="goal", status="open"),
+            node("cj_refuted", "a guess found wrong", "2026-05-01T00:00:00Z", type="conjecture", status="refuted"),
+            node("qu_resolved", "a question now answered", "2026-05-01T00:00:00Z", type="question", status="resolved"),
             node("ob_sure", "dated claim, the older one", "2026-05-01T00:00:00Z", confidence=0.99),
             node("ob_unsure", "dated claim, the newer one", "2026-05-02T00:00:00Z", confidence=0.10),
             node("ob_capital", "Plain Words in the older claim", "2026-05-01T00:00:00Z"),
@@ -239,6 +241,8 @@ class TestSearchNodesWholeAnswer(unittest.TestCase):
 
     def test_only_a_retracted_status_hides_a_node(self):
         self.assertEqual(self._ids("goal still open"), ["gl_open"])
+        self.assertEqual(self._ids("guess found wrong"), ["cj_refuted"])
+        self.assertEqual(self._ids("question now answered"), ["qu_resolved"])
 
     def test_the_fourth_word_counts(self):
         self.assertEqual(self._ids("a node without status"), ["ob_nostatus"])
