@@ -3421,6 +3421,9 @@ def _resolve_impl(
             result["earlier_resolver_disagrees"] = earlier_disagree
             names = ", ".join(f"{d['resolving_node_id']} ({d['outcome']})" for d in earlier_disagree)
             decides = ("and is the latest, so it decides" if after["resolved_by"] == resolving_node_id else
+                       f"but a later live resolver, {res['unknown_outcome_resolver']}, has no recorded outcome, so "
+                       f"the status is kept ({resolution_status}) and resolved_by is left empty"
+                       if res["unknown_outcome_resolver"] else
                        "but another live resolver carries a later time than this call, so that one still "
                        f"decides (status: {resolution_status}, resolved_by: {after['resolved_by']})")
             result["earlier_resolver_disagrees_note"] = (

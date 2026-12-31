@@ -84,7 +84,7 @@ def _has_coverage(raw) -> bool:
         return False
     try:
         meta = json.loads(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return False
     return isinstance(meta, dict) and "coverage" in meta
 

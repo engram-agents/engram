@@ -1288,6 +1288,34 @@ def test_the_disagreement_note_names_the_one_that_decides_when_it_is_not_this_ca
     assert "so it decides" not in note and f"resolved_by: {a}" in note, note
 
 
+def test_the_disagreement_note_says_the_status_is_kept_when_the_latest_edge_has_no_known_outcome():
+    """GREEN BECAUSE the third state has its own sentence. Wrong build: `that one still decides (resolved_by:
+    None)`, though nothing decides there."""
+    rev, obs, derive, epi, core = _env()
+    cj = _conjecture(epi)
+    ob = _ob(obs)
+    a, b, c = (_dv(derive, core, ob, f"Resolver {n}.", 0.9) for n in ("one", "two", "three"))
+    _stated(core, a, cj, "supported", T1)
+    _stated(core, c, cj, None, "2999-01-01T00:00:00+00:00")
+    _set_state(core, cj, "supported", a)
+    r = _resolve(rev, cj, b, outcome="refuted")
+    note = r["earlier_resolver_disagrees_note"]
+    assert r["unknown_outcome_resolver"] == c and _state(core, cj) == ("supported", None)
+    assert "decides" not in note and "None" not in note and c in note and "status is kept (supported)" in note, note
+
+
+def test_the_report_reads_past_an_edge_whose_metadata_nests_too_deep():
+    """GREEN BECAUSE such an edge counts as one without coverage. Wrong build: `RecursionError` ends the report."""
+    rev, obs, derive, epi, core = _env()
+    q = _question(derive)
+    a, _ = _two_derivations(derive, core, obs)
+    _old_edge(core, q, a)
+    _sql(core, "UPDATE edges SET metadata = ? WHERE source_id = ? AND target_id = ?", ("[" * 200000, a, q))
+    db = str(Path(str(core.DB_PATH)).with_name("deep-copy-for-the-report.db"))
+    shutil.copyfile(str(core.DB_PATH), db)
+    assert _load_report().scan(db, threshold=THRESHOLD)["edges_without_coverage"] == 1
+
+
 def test_the_turned_prompt_says_nothing_of_a_last_call_for_a_question():
     """GREEN BECAUSE the prompt says what the rule did (it decided from the resolvers that are left), which is true
     for every kind."""
