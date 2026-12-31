@@ -340,6 +340,74 @@ def test_the_hash_and_the_sha_are_checked_for_shape_at_the_owner(armed, field, v
         nothing_written(env, before, seq)
 
 
+@requires_linux_owner
+@pytest.mark.parametrize("change,reason", [
+    ({"evidence_title": "x"}, "invalid_field"), ({"evidence_domain": "x"}, "invalid_field"),
+    ({"evidence_source_date": "2026-01-01"}, "invalid_field"), ({"evidence_id": ""}, "invalid_field"),
+    ({"evidence_id": "e" * 257}, "invalid_field"), ({"evidence_id": "e" * 256}, "changed_concurrently")],
+    ids=["title", "domain", "source_date", "no_id", "id_257", "id_256"])
+def test_the_id_form_takes_no_field_of_a_new_row_and_a_bounded_id(armed, change, reason):
+    """GREEN BECAUSE a call that cites a row by id says nothing about that row, and its id has a bound: the last case
+    is inside it, so it gets as far as the look-up. Wrong build: the fields dropped in silence, the id unbounded."""
+    env, before, seq = armed
+    p = {**by_id(env), **change}
+    with env.owner() as o:
+        answer = send(env, o, p, "cell-id-form", blocks=blocks_for(env, payload(), ("observation",)))
+    assert answer["status"] == "rejected" and answer["reason"] == reason, answer
+    nothing_written(env, before, seq)
+
+
+@requires_linux_owner
+def test_a_blank_title_makes_no_evidence_row(armed):
+    """GREEN BECAUSE a title of spaces is no title. Wrong build: only the empty text refused."""
+    env, before, seq = armed
+    p = payload(evidence_title=" \t ")
+    with env.owner() as o:
+        answer = send(env, o, p, "cell-blank-title")
+    assert answer["status"] == "rejected" and answer["reason"] == "invalid_field", answer
+    assert "evidence_title" in json.dumps(answer)
+    nothing_written(env, before, seq)
+
+
+@requires_linux_owner
+def test_the_confidence_follows_the_source_class(armed):
+    """GREEN BECAUSE the owner works the confidence out from the quote type AND the source class, as the direct path
+    does. Wrong build: the class left out, so the agent's own earlier words count as an outside source."""
+    env, _, _ = armed
+    seen = {}
+    with env.owner() as o:
+        for source_class in ("external", "introspective", "user_stated"):
+            p = payload(source_class=source_class, quote_type="hard_data", claim=f"{PLANT}-{source_class}")
+            reply = reply_of(send(env, o, p, f"cell-class-{source_class}"))
+            [(stored,)] = query(env.home, "SELECT confidence FROM nodes WHERE id = ?", (reply[ID_KEY],))
+            assert stored == reply["confidence"]
+            seen[source_class] = stored
+    assert seen["introspective"] == pytest.approx(seen["external"] * 0.95, abs=0.001)  # stored rounded
+    assert seen["user_stated"] == pytest.approx(0.85) and seen["external"] == pytest.approx(0.95)
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("url,verified", [("file:///tmp/obs-cell.txt", True), (URL_NEW, False),
+                                          ("https://example.com/?u=file://x", False)], ids=["file", "web", "file_inside"])
+def test_quote_verified_is_true_only_for_a_file(armed, url, verified):
+    """GREEN BECAUSE only a file source had its quote checked. Wrong build: every quote stored as verified."""
+    env, _, _ = armed
+    with env.owner() as o:
+        reply = reply_of(send(env, o, payload(evidence_url=url), "cell-verified"))
+    assert json.loads(metadata_of(env.home, reply[ID_KEY]))["quote_verified"] is verified
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("ran", ["keywords", "semantic", "none"])
+def test_every_search_that_did_not_run_in_full_is_told(armed, ran):
+    """GREEN BECAUSE the reply repeats the outcome for all three partial kinds. Wrong build: told only for `none`."""
+    env, _, _ = armed
+    outcome = {"ran": ran, "reason": sorted(env.core.SIMILAR_NOT_RUN_REASONS)[0]}
+    with env.owner() as o:
+        reply = reply_of(send(env, o, payload(similar_outcome=outcome), "cell-search"))
+    assert reply["similar_existing_incomplete"] == outcome
+
+
 # --- blocks by role ---------------------------------------------------------------------------------------------
 
 
@@ -364,6 +432,25 @@ def test_the_role_cases(armed):
     with env.owner() as o:
         reply = reply_of(send(env, o, found, "cell-r-unused", blocks={**blocks_for(env, found), "evidence": failing()}))
     assert reply["evidence_created"] is False and "evidence_embedding_failure" not in reply, reply
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("name,block", [
+    ("free_text_result", {"failure": {**failing()["failure"], "revive_result": f"{PLANT}-free text"}}),
+    ("time_that_is_none", {"failure": {**failing()["failure"], "revive_attempted_at": f"{PLANT}-no time"}}),
+    ("skipped_not_true", {"skipped": 1}), ("two_kinds", {**failing(), "skipped": True}), ("empty", {})],
+    ids=lambda v: v if isinstance(v, str) else "")
+@pytest.mark.parametrize("role", ["observation", "evidence"])
+def test_a_block_of_the_wrong_shape_is_refused_for_each_role(armed, name, block, role):
+    """GREEN BECAUSE every role's block goes through the owner's closed shape check before anything is stored: the
+    ledger holds no free text. Wrong build: only the core's looser check."""
+    env, before, seq = armed
+    p = payload()
+    with env.owner() as o:
+        answer = send(env, o, p, "cell-shape-block", blocks={**blocks_for(env, p), role: block})
+    assert answer["status"] == "rejected" and answer["reason"] == "invalid_blocks", answer
+    assert PLANT not in json.dumps(answer)
+    nothing_written(env, before, seq)
 
 
 @requires_linux_owner
@@ -575,6 +662,19 @@ def test_metadata_changed_between_the_read_and_the_op_succeeds_with_both_changes
     assert reply["status"] == "created"
     assert json.loads(metadata_of(env.home, found_id)) == {
         "added_since_the_read": 1, "evidence_type": "web_page", "original_url": "https://example.com/o"}
+
+
+@requires_linux_owner
+def test_metadata_of_a_row_cited_by_id_is_kept_too(armed):
+    """GREEN BECAUSE the id form reads the row's metadata under the lock as the url form does. Wrong build: read as
+    empty there, so the call is refused as changed, or the row's own keys are lost."""
+    env, _, _ = armed
+    found_id = evidence_id_of(env, URL_FOUND)
+    set_metadata(env.home, found_id, json.dumps({"kept": 1}))
+    with env.owner() as o:
+        reply = reply_of(send(env, o, by_id(env, evidence_type="web_page"), "cell-meta-id"))
+    assert reply["status"] == "created"
+    assert json.loads(metadata_of(env.home, found_id)) == {"kept": 1, "evidence_type": "web_page"}
 
 
 @requires_linux_owner
@@ -907,6 +1007,19 @@ def test_person_mentions_are_worked_out_again_from_the_claim_on_a_replay(armed):
     assert again["person_mentions"][0]["person_id"] == env.ids["person"]
     assert [m["person_name"] for m in again["person_mentions"]] == ["Zed Renamed"]
     assert store_rows(env.home) == after
+
+
+@requires_linux_owner
+def test_a_person_row_that_is_not_current_is_no_mention(armed):
+    """GREEN BECAUSE only current people are named. Wrong build: a superseded row suggested for an edge."""
+    env, _, _ = armed
+    set_metadata(env.home, env.ids["person"], json.dumps({"name": "Quill"}))
+    with env.owner() as o:
+        first = reply_of(send(env, o, payload(claim="Quill spoke first"), "cell-person-now"))
+        assert [m["person_name"] for m in first["person_mentions"]] == ["Quill"]
+        execute(env.home, "UPDATE nodes SET is_current = 0 WHERE id = ?", (env.ids["person"],))
+        later = reply_of(send(env, o, payload(claim="Quill spoke later"), "cell-person-old"))
+    assert "person_mentions" not in later
 
 
 @requires_linux_owner
