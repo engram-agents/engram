@@ -291,12 +291,12 @@ def test_l15_owner_down_holds_no_similar_key_and_nothing_is_read_or_written(env,
 def test_l15_an_unknown_outcome_holds_no_similar_key(env, monkeypatch):
     env.embedder(monkeypatch)
     with env.on() as o:
-        real = env.ec.write
-        answers = [_lost(env, o), _lost(env, o)]
-        _answers(env, monkeypatch, *answers)
+        plant_twin(env)
+        env.set_flag(True)
+        _answers(env, monkeypatch, _lost(env, o), _lost(env, o))
+        o.seen.clear()
         reply = no_similar_keys(env.call(LESSON, env.text(ls_plain)))
         assert LS_READ in served(o) and LESSON in served(o), served(o)
-        assert real is not None
     assert reply["status"] == "unavailable" and LS_ID not in reply, reply
     assert "claim text" in json.dumps(reply), reply
 
@@ -306,8 +306,10 @@ def test_l15_an_unverified_write_holds_no_similar_key(env, monkeypatch, verdict)
     env.embedder(monkeypatch)
     monkeypatch.setattr(env.eo.EngramdOwner, "_ledger_verdict", lambda self, *a, **k: verdict)
     with env.on() as o:
+        twin = plant_twin(env)
+        env.set_flag(True)
         reply = no_similar_keys(on_call(env, o, env.text(ls_plain)))
-    [(node_id, _claim, _emb)] = ls_nodes(env)
+    [node_id] = [row[0] for row in ls_nodes(env) if row[0] != twin]
     assert reply["status"] != "created" and reply[LS_ID] == node_id, reply
     assert CITE_SENTENCE in reply["error"], reply
 
@@ -315,12 +317,25 @@ def test_l15_an_unverified_write_holds_no_similar_key(env, monkeypatch, verdict)
 def test_l15_an_owner_refusal_of_the_write_holds_no_similar_key(env, monkeypatch):
     env.embedder(monkeypatch)
     real = env.core.prepare_write_embedding
-    monkeypatch.setattr(env.core, "prepare_write_embedding",
-                        lambda text, row_text=None: {**real(text, row_text), "text_sha256": sha("other")})
     with env.on() as o:
+        plant_twin(env)
+        env.set_flag(True)
+        monkeypatch.setattr(env.core, "prepare_write_embedding",
+                            lambda text, row_text=None: {**real(text, row_text), "text_sha256": sha("other")})
         store = store_rows(env.home)
         reply = no_similar_keys(on_call(env, o, env.text(ls_full)))
         assert reply["status"] == "rejected" and store_rows(env.home) == store, reply
+
+
+def test_l15_a_body_refusal_after_the_read_holds_no_similar_key(env, monkeypatch):
+    env.embedder(monkeypatch)
+    with env.on() as o:
+        plant_twin(env)
+        env.set_flag(True)
+        store = store_rows(env.home)
+        payload = {**ls_plain(env.ids), "incident_ids": "ob_9999"}
+        reply = no_similar_keys(on_call(env, o, json.dumps(payload)))
+        assert "not found" in reply["error"] and store_rows(env.home) == store, reply
 
 
 # --- L8, L9: what other texts reach -----------------------------------------------------------------------------
