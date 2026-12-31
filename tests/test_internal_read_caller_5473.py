@@ -5,6 +5,7 @@ refuse because its facts are missing. The read used here is `engram_add_observat
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import sqlite3
@@ -141,6 +142,35 @@ def test_the_lent_block_is_the_wire_form_the_owner_reads(fx):
 def test_the_lent_block_names_the_configured_model(fx, monkeypatch):
     monkeypatch.setattr(fx.core, "_get_embedding_config", lambda: {"model": "another-model"})
     assert fx.srv._lent_block(CLAIM, None)["model"] == "another-model"
+    monkeypatch.setattr(fx.core, "_get_embedding_config", lambda: {})
+    assert fx.srv._lent_block(CLAIM, None)["model"] == fx.core.DEFAULT_EMBEDDING_MODEL
+
+
+def test_an_array_and_a_vector_with_a_zero_in_it_are_lent(fx):
+    numpy = pytest.importorskip("numpy")
+    vector = [0.0] + [0.5] * 383
+    lent = fx.srv._lent_block(CLAIM, vector)
+    assert lent["available"] is True and lent["texts"] == [CLAIM]
+    assert fx.srv._lent_block(CLAIM, numpy.array(vector, dtype=numpy.float32)) == lent
+
+
+def test_a_vector_that_cannot_be_lent_is_one_line_on_stderr_without_the_text(fx, capfd):
+    """stdout is the channel of the MCP protocol: nothing may be printed there."""
+    assert fx.srv._lent_block(MARK, [1.0] * 3)["available"] is False
+    out, err = capfd.readouterr()
+    assert out == ""
+    assert err == "[engram internal-read] a vector cannot be lent (error); sending an unavailable block\n"
+
+
+def test_a_stderr_that_cannot_be_written_costs_nothing(fx, monkeypatch):
+    closed = io.StringIO()
+    closed.close()
+    params = request(fx)
+    with monkeypatch.context() as m:
+        m.setattr(sys, "stderr", closed)
+        block = fx.srv._lent_block(CLAIM, [1.0] * 3)
+        answer, failure = fx.srv._internal_read_via_owner(OP, params)
+    assert block["available"] is False and (answer, failure) == (None, ("owner_unavailable", "down"))
 
 
 # ------------------------------------------------------------------------------------------------ no answer
@@ -169,6 +199,12 @@ def test_a_ping_without_an_answer_sends_no_read(fx, monkeypatch):
         calls = answering(fx, monkeypatch, ping)
         failed(fx, word, cause)
         assert [method for method, _ in calls] == ["ping"]
+
+
+def test_a_reason_that_is_no_string_is_dropped(fx, monkeypatch):
+    for reason in (None, 7, ["down"]):
+        answering(fx, monkeypatch, fx.ec.Rejected(reason, "d", "r"))
+        failed(fx, "owner_refused", "")
 
 
 def test_both_reads_have_the_time_limit_of_a_tool_read(fx, monkeypatch):
@@ -277,21 +313,30 @@ def test_every_word_the_owner_may_say_is_accepted_and_other_keys_pass_through(fx
             assert fx.srv._internal_read_via_owner(OP, request(fx)) == (body, None)
 
 
+@pytest.mark.parametrize("error", [RuntimeError, OSError, KeyError])
 @pytest.mark.parametrize("at", ["ping", OP])
-def test_a_client_that_raises(fx, monkeypatch, capfd, at):
+def test_a_client_that_raises(fx, monkeypatch, capfd, at, error):
     def read(method, params, **k):
         if method == at:
-            raise RuntimeError(MARK)
+            raise error(MARK)
         return fx.ec.Ok({"store_path": str(fx.core.DB_PATH)})
 
     monkeypatch.setattr(fx.ec, "read", read)
-    failed(fx, "client_raised", "RuntimeError")
+    failed(fx, "client_raised", error.__name__)
     assert MARK not in capfd.readouterr().err
 
 
 def test_a_client_that_cannot_be_loaded(fx, monkeypatch):
     monkeypatch.setitem(sys.modules, "engramd_client", None)
     failed(fx, "client_unavailable", "ModuleNotFoundError")
+
+
+def test_a_client_that_fails_while_it_loads(fx, monkeypatch, tmp_path, capfd):
+    (tmp_path / "engramd_client.py").write_text(f"raise RuntimeError({MARK!r})\n")
+    monkeypatch.delitem(sys.modules, "engramd_client")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    failed(fx, "client_unavailable", "RuntimeError")
+    assert MARK not in capfd.readouterr().err
 
 
 def test_each_failure_is_one_line_on_stderr_without_a_value_of_the_request(fx, capfd):

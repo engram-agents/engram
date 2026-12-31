@@ -2061,6 +2061,15 @@ class InternalReadFailure(NamedTuple):
 LENT_VECTOR_DIM = 384  # the owner's own constant of this name; a cell keeps the two equal
 
 
+def _internal_read_note(line: str) -> None:
+    """One line on stderr. A stderr that cannot be written (closed, broken) must not cost the caller its answer."""
+    import sys as _sys
+    try:
+        print(f"[engram internal-read] {line}", file=_sys.stderr)
+    except Exception:
+        pass
+
+
 def _lent_block(text: str, vector) -> dict:
     """The `vectors` block that lends the owner `vector` for `text`; it embeds nothing. None, or a vector the owner
     would refuse (`engramd_owner._decode_lent_vectors`: 384 finite float32 values, not all zero), gives the block of an
@@ -2075,9 +2084,7 @@ def _lent_block(text: str, vector) -> dict:
             if not all(math.isfinite(x) for x in sent) or not any(sent):
                 raise ValueError
         except (struct.error, OverflowError, TypeError, ValueError) as exc:
-            import sys as _sys
-            print(f"[engram internal-read] a vector cannot be lent ({type(exc).__name__}); sending an "
-                  "unavailable block", file=_sys.stderr)
+            _internal_read_note(f"a vector cannot be lent ({type(exc).__name__}); sending an unavailable block")
         else:
             block.update(available=True, texts=[text], data=[base64.b64encode(raw).decode("ascii")])
     return block
@@ -2106,9 +2113,7 @@ def _internal_read_via_owner(method: str, params: dict) -> "tuple[dict | None, I
     does. No `Exception` leaves it, and it never reads the store itself."""
     answer, failure = _internal_read_exchange(method, params)
     if failure is not None:
-        import sys as _sys
-        print(f"[engram internal-read] {method}: {failure.word}" + (f" ({failure.cause})" if failure.cause else ""),
-              file=_sys.stderr)
+        _internal_read_note(f"{method}: {failure.word}" + (f" ({failure.cause})" if failure.cause else ""))
     return answer, failure
 
 
