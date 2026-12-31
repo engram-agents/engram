@@ -2857,6 +2857,7 @@ TOOL_WRITE_ALLOWS = {
     "engram_add_trust_signal": _NEW_NODE_NO_REWARD,
     "engram_report_feeling": _NEW_NODE_NO_REWARD,
     "engram_add_observation": _NEW_NODE_NO_REWARD + _NODE_METADATA,  # the evidence row's metadata gets its scope
+    "engram_add_lesson": _NEW_NODE_NO_REWARD,
     "engram_focus": _FOCUS + _RESTAMP,
     "engram_unfocus": _FOCUS,
     "engram_focus_save": _SAVE_SET + _SET_ACTIVE,

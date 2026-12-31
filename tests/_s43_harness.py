@@ -1970,3 +1970,217 @@ def fl_arm_marker(env, source: str = "post_compact", age: int = 2, raw: "bytes |
                            "cell": f"{source} é"}) + "\n").encode("utf-8")
     fl_marker(env).write_bytes(raw)
     return raw
+
+
+# --- step 6: `engram_add_lesson` --------------------------------------------------------------------------------
+# Additions only: nothing above this line changes meaning. It differs from the tools above: the server first asks the
+# owner for the similar lessons (`engram_add_lesson_read`) and puts the list into the reply itself, so nothing here
+# holds a similar key. Every expectation is written by hand.
+
+LESSON = "engram_add_lesson"  # owner method name = tool name
+LS_READ = "engram_add_lesson_read"
+LS_ID = "lesson_id"
+#: The reply keys the server adds from its own read; no other reply ever holds them.
+LS_SIMILAR_KEYS = ("similar_existing_lessons", "consolidation_hint", "similar_existing_incomplete")
+LS_HINT = ("Similar lesson(s) found. Consider superseding the existing lesson and linking all incidents to the new, "
+           "consolidated version. More incidents = more matching surface area.")
+LS_UNARMED = ("This lesson has no action-moment pattern (situation_pattern), so it will surface through recall or "
+              "the incident-match tripwire, not at the action moment when a matching command is about to run. Its "
+              "claim reads as command-shaped; add one with engram_update_lesson if you want it to fire at the "
+              "action moment. That is fine to skip if the lesson is meant to be recall-only.")
+LS_CLASSES = {"inductive_generalization": "inductive_corroboration", "abductive_best_explanation": "abductive",
+              "deductive_modus_ponens": "deductive"}
+
+
+def ls_plain(i) -> dict:
+    return {"claim": f"{PLANT}-lesson-claim read the output before judging", "incident_ids": i["o0"],
+            "scaffolding_nudge": f"{PLANT}-nudge read it first", "logical_chain": f"{PLANT}-chain it was skipped"}
+
+
+def ls_full(i) -> dict:
+    """Every field, with what the body normalises: incident ids stripped and deduplicated; context ids stripped and
+    kept in order with repeats (one names no node); the texts are NOT stripped."""
+    return {"claim": f"  {PLANT}-lesson-claim read the output before judging  ",
+            "incident_ids": f" {i['o0']} , {i['o3']}, {i['o0']}",
+            "scaffolding_nudge": f"  {PLANT}-nudge read it first  ",
+            "logical_chain": f"  {PLANT}-chain it was skipped twice\n",
+            "reasoning_type": "abductive_best_explanation",
+            "context_ids": f" {i['o5']} , {PLANT}-no-such-node ,{i['o6']}, {i['o5']}",
+            "situation_pattern": r"git\s+push\s+--force", "bypass_prose_check": False,
+            "prevention_type": "shadow", "tripwire_priority": "high",
+            "recall_summary": f"  {PLANT}-summary read first  ",
+            "recall_keywords": [f" {PLANT}-kw1 ", f"{PLANT}-kw2", f"{PLANT}-kw1", "  ", 7, "kw-é3"],
+            "generalized_by": f" {i['cornerstone']} , {i['lesson']},{i['cornerstone']}"}
+
+
+def ls_command(i) -> dict:
+    """A command-shaped claim with no pattern: the reply carries `unarmed_warning`."""
+    return {**ls_plain(i), "claim": f"{PLANT}-lesson-claim run `git status` before `git push`"}
+
+
+LS_PAYLOADS = [
+    ("plain", ls_plain),
+    ("full", ls_full),
+    ("command", ls_command),
+    ("overrun", lambda i: {**ls_plain(i), "recall_summary": "s" * 200}),
+    ("null_type", lambda i: {**ls_plain(i), "reasoning_type": None}),
+    ("empty_type", lambda i: {**ls_plain(i), "reasoning_type": ""}),
+    ("list_context", lambda i: {**ls_plain(i), "context_ids": [i["o6"], i["o5"]]}),
+    ("incident_not_current", lambda i: {**ls_plain(i), "incident_ids": i["o4"]}),
+]
+
+
+def _ls_csv(value) -> list:
+    value = ",".join(str(x) for x in value) if isinstance(value, list) else (value or "")
+    return [s.strip() for s in value.split(",") if s.strip()]
+
+
+def ls_summary(payload: dict) -> str:
+    value = payload.get("recall_summary")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def ls_text(payload: dict) -> str:
+    """The text today's row is embedded from: the claim as typed, the stored summary, the stored keywords."""
+    return cj_text(payload)
+
+
+def ls_reply(payload: dict, node_id: str) -> dict:
+    """Today's success reply, key for key in its order, without the keys of the similar search."""
+    rtype = payload.get("reasoning_type", "inductive_generalization")
+    reply = {"status": "created", LS_ID: node_id, "claim": payload["claim"], "reasoning_type": rtype,
+             "reasoning_class": LS_CLASSES.get(rtype, "unknown"),
+             "scaffolding_nudge": payload["scaffolding_nudge"],
+             "prevention_type": payload.get("prevention_type", "advisory"),
+             "tripwire_priority": payload.get("tripwire_priority", "normal"),
+             "incident_nodes": list(dict.fromkeys(_ls_csv(payload["incident_ids"]))),
+             "context_nodes": _ls_csv(payload.get("context_ids")), "importance_anchored": True}
+    if _ls_csv(payload.get("generalized_by")):
+        reply["generalized_by"] = list(dict.fromkeys(_ls_csv(payload["generalized_by"])))
+    if not payload.get("situation_pattern") and "`git status`" in payload["claim"]:
+        reply["unarmed_warning"] = LS_UNARMED
+    if len(ls_summary(payload)) > RECALL_TARGET:
+        reply[CJ_OVERRUN] = (f"recall_summary {len(ls_summary(payload))} chars > {RECALL_TARGET} target "
+                             "(soft-accepted, flagged needs_tightening)")
+    return reply
+
+
+def ls_edges(payload: dict, i: dict) -> list:
+    """What `edges_from` gives for the new lesson: its `about` edges. The other edges point AT the lesson."""
+    return sorted((c, "about") for c in set(_ls_csv(payload.get("context_ids"))) if c in set(i.values()))
+
+
+def ls_incoming(payload: dict) -> list:
+    return sorted([(s, "exemplifies") for s in set(_ls_csv(payload["incident_ids"]))]
+                  + [(p, "generalizes") for p in set(_ls_csv(payload.get("generalized_by")))])
+
+
+def edges_to(home, node_id) -> list:
+    return sorted(query(home, "SELECT source_id, relation FROM edges WHERE target_id = ?", (node_id,)))
+
+
+def _ls_mark_not_current(*keys):
+    def prepare(home, i):
+        for key in keys:
+            execute(home, "UPDATE nodes SET is_current = 0 WHERE id = ?", (i[key],))
+    return prepare
+
+
+def _ls(**changes):
+    return lambda i: {**ls_full(i), **{k: (v(i) if callable(v) else v) for k, v in changes.items()}}
+
+
+def _ls_without(key):
+    return lambda i: {k: v for k, v in ls_full(i).items() if k != key}
+
+
+#: (name, payload, a phrase of today's error, decided by the payload alone, prepare). The `order_` rows carry two
+#: faults, one row for each neighbouring pair of checks.
+LS_REFUSALS = [
+    ("claim_absent", _ls_without("claim"), "claim is required", True),
+    ("incidents_blank", _ls(incident_ids="  "), "incident_ids is required", True),
+    ("nudge_null", _ls(scaffolding_nudge=None), "scaffolding_nudge is required", True),
+    ("chain_empty", _ls(logical_chain=""), "logical_chain is required", True),
+    ("bad_reasoning_type", _ls(reasoning_type=f"{PLANT}-type"), "Invalid reasoning_type", True),
+    ("bad_prevention", _ls(prevention_type=None), "Invalid prevention_type", True),
+    ("bad_priority", _ls(tripwire_priority="low"), "Invalid tripwire_priority", True),
+    ("blocking", _ls(prevention_type="blocking"), "cannot be minted directly", True),
+    ("summary_too_long", _ls(recall_summary="s" * 280), "recall_summary is 280 chars", True),
+    ("bypass_string", _ls(bypass_prose_check="false"), "bypass_prose_check must be a JSON boolean", True),
+    ("bad_pattern", _ls(situation_pattern="("), "not a valid regex", True),
+    ("prose_pattern", _ls(situation_pattern="a b c d e f g h i j"), "looks like prose", True),
+    ("no_ids", _ls(incident_ids=" , ,"), "At least one incident observation ID", True),
+    ("missing", _ls(incident_ids=lambda i: f"{i['o0']},no-such-a,no-such-a"), "not found: no-such-a, no-such-a",
+     False),
+    ("wrong_type", _ls(incident_ids=lambda i: f"{i['person']},{i['person']}"), "must be claim-bearing", False),
+    ("parent_missing", _ls(generalized_by="no-such-parent"), "parent 'no-such-parent' not found", False),
+    ("parent_not_current", _ls(), "is not current", False, _ls_mark_not_current("cornerstone")),
+    ("parent_wrong_pair", _ls(generalized_by=lambda i: i["o1"]), "does not accept a", False),
+    ("order_claim_incidents", _ls(claim="", incident_ids=""), "claim is required", True),
+    ("order_incidents_nudge", _ls(incident_ids="", scaffolding_nudge=""), "incident_ids is required", True),
+    ("order_nudge_chain", _ls(scaffolding_nudge="", logical_chain=""), "scaffolding_nudge is required", True),
+    ("order_chain_type", _ls(logical_chain="", reasoning_type="x"), "logical_chain is required", True),
+    ("order_type_prevention", _ls(reasoning_type="x", prevention_type="x"), "Invalid reasoning_type", True),
+    ("order_prevention_priority", _ls(prevention_type="x", tripwire_priority="x"), "Invalid prevention_type", True),
+    ("order_priority_blocking", _ls(tripwire_priority="x", prevention_type="blocking"), "Invalid tripwire_priority",
+     True),
+    ("order_blocking_summary", _ls(prevention_type="blocking", recall_summary="s" * 280), "cannot be minted", True),
+    ("order_summary_bypass", _ls(recall_summary="s" * 280, bypass_prose_check="x"), "recall_summary is 280", True),
+    ("order_bypass_pattern", _ls(bypass_prose_check="x", situation_pattern="("), "bypass_prose_check must be", True),
+    ("order_pattern_ids", _ls(situation_pattern="(", incident_ids=","), "not a valid regex", True),
+    ("order_ids_parent", _ls(incident_ids=",", generalized_by="no-such-parent"), "At least one incident", True),
+    ("order_missing_wrong_type", _ls(incident_ids=lambda i: f"{i['person']},no-such-a"), "not found: no-such-a",
+     False),
+    ("order_wrong_type_parent", _ls(incident_ids=lambda i: i["person"], generalized_by="no-such-parent"),
+     "must be claim-bearing", False),
+    ("order_parents", _ls(generalized_by=lambda i: f"{i['o1']},no-such-parent"), "does not accept a", False),
+]
+LS_REFUSALS = [row if len(row) == 5 else (*row, _no_prepare) for row in LS_REFUSALS]
+
+
+def ls_block(env, payload: dict, **changes) -> dict:
+    """The params block of a good vector for `payload`, as the server computes it."""
+    text = ls_text(payload) if isinstance(payload.get("claim"), str) else ""
+    return {BLOCK_VECTOR: fake_vector(text), BLOCK_SHA: sha(text), BLOCK_EPOCH: env.epoch(), **changes}
+
+
+def ls_send(env, owner, payload: dict, rid: str, block: "dict | None" = None) -> dict:
+    """One `engram_add_lesson` request on the owner's socket, as the server would send it."""
+    block = ls_block(env, payload) if block is None else block
+    return wire(owner, LESSON, params(json.dumps(payload), block, rid), rid)
+
+
+def ls_nodes(env) -> list:
+    """(id, claim, embedding) of the lessons the call added: the template's own is left out."""
+    rows = query(env.home, "SELECT id, claim, embedding FROM nodes WHERE type = 'lesson' AND id != ? ORDER BY id",
+                 (env.ids["lesson"],))
+    return rows
+
+
+LS_ROW_SQL = ("SELECT type, claim, logical_chain, confidence, metadata, recall_summary, recall_keywords, "
+              "needs_tightening, summary_missing, importance_base FROM nodes WHERE id = ?")
+
+
+def ls_row(payload: dict) -> tuple:
+    rtype = payload.get("reasoning_type", "inductive_generalization")
+    meta = {"reasoning_type": rtype, "reasoning_class": LS_CLASSES.get(rtype, "unknown"),
+            "scaffolding_nudge": payload["scaffolding_nudge"],
+            "prevention_type": payload.get("prevention_type", "advisory"),
+            "tripwire_priority": payload.get("tripwire_priority", "normal")}
+    if payload.get("situation_pattern"):
+        meta["situation_pattern"] = payload["situation_pattern"]
+    summary, keywords = ls_summary(payload), cj_keywords(payload)
+    return ("lesson", payload["claim"], payload["logical_chain"], None, json.dumps(meta), summary or None,
+            json.dumps(keywords) if keywords else None, int(len(summary) > RECALL_TARGET), int(not summary), 2.0)
+
+
+def incident_index(home) -> dict:
+    path = home / "error_incidents.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def ls_marked(i) -> dict:
+    return {"claim": "SENTINEL-claim run `git status` first", "incident_ids": i["o0"],
+            "scaffolding_nudge": "SENTINEL-nudge", "logical_chain": "SENTINEL-chain",
+            "context_ids": f"SENTINEL-missing,{i['o5']}", "situation_pattern": "SENTINEL-pattern",
+            "recall_summary": "SENTINEL-summary"}

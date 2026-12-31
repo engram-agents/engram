@@ -1068,6 +1068,117 @@ SIMILAR_LESSON_SEARCH = types.MappingProxyType({
 })
 
 
+#: The two advisory texts of a lesson's reply. The owner path fills them in from here too.
+_CONSOLIDATION_HINT = (
+    "Similar lesson(s) found. Consider superseding the existing lesson "
+    "and linking all incidents to the new, consolidated version. "
+    "More incidents = more matching surface area."
+)
+_UNARMED_WARNING = (
+    "This lesson has no action-moment pattern "
+    "(situation_pattern), so it will surface through recall or "
+    "the incident-match tripwire, not at the action moment when "
+    "a matching command is about to run. Its "
+    "claim reads as command-shaped; add one with "
+    "engram_update_lesson if you want it to fire at the "
+    "action moment. That is fine to skip if the lesson is "
+    "meant to be recall-only."
+)
+
+
+def _lesson_ids(value) -> list:
+    """The ids an `incident_ids`, `context_ids` or `generalized_by` value names: a list or a comma string, blanks
+    left out, repeats kept. The body and the owner path's reply both use this."""
+    return [s.strip() for s in core._as_csv(value).split(",") if s.strip()]
+
+
+def _check_lesson_payload(
+    claim="", incident_ids="", scaffolding_nudge="", logical_chain="",
+    reasoning_type="inductive_generalization", situation_pattern="", bypass_prose_check=False,
+    prevention_type="advisory", tripwire_priority="normal", recall_summary="", recall_keywords=None,
+    **_other,
+) -> tuple:
+    """The checks of a new lesson that need only the payload, in the body's order: (refusal, None), or
+    (None, (ids, recall_summary, recall_keywords, needs_tightening, summary_missing, prose_bypass_exercised)).
+    A truthy value that is no string can raise here, as it always has in the body."""
+    if not claim or not claim.strip():
+        return json.dumps({"error": "claim is required and cannot be empty."}), None
+    if not incident_ids or not incident_ids.strip():
+        return json.dumps({"error": "incident_ids is required and cannot be empty."}), None
+    if not scaffolding_nudge or not scaffolding_nudge.strip():
+        return json.dumps({"error": "scaffolding_nudge is required and cannot be empty."}), None
+    if not logical_chain or not logical_chain.strip():
+        return json.dumps({"error": "logical_chain is required and cannot be empty."}), None
+    if reasoning_type and reasoning_type not in core.REASONING_TYPES:
+        return json.dumps({
+            "error": f"Invalid reasoning_type '{reasoning_type}'.",
+            "valid_types": sorted(core.REASONING_TYPES),
+        }), None
+    if prevention_type not in PREVENTION_TYPES:
+        return json.dumps({
+            "error": f"Invalid prevention_type '{prevention_type}'.",
+            "valid_types": sorted(PREVENTION_TYPES),
+        }), None
+    if tripwire_priority not in TRIPWIRE_PRIORITIES:
+        return json.dumps({
+            "error": f"Invalid tripwire_priority '{tripwire_priority}'.",
+            "valid_types": sorted(TRIPWIRE_PRIORITIES),
+        }), None
+    # #1944 — eligibility to block is earned, never declared at mint. A
+    # fresh lesson has zero fires and therefore zero measured precision;
+    # minting straight to "blocking" would deadlock the first agent who
+    # hits a false positive with no prior warning it could happen.
+    # Promotion is engram_update_lesson's job, after a real shadow window.
+    if prevention_type == "blocking":
+        return json.dumps({
+            "error": (
+                "A lesson cannot be minted directly as prevention_type="
+                "'blocking'. Mint as 'advisory' (default) or 'shadow', let "
+                "it run a real shadow window, then promote via "
+                "engram_update_lesson once a zero-false-positive window is "
+                "measured."
+            )
+        }), None
+
+    _recall_summary, _recall_keywords, _needs_tightening, _summary_missing, _recall_error = (
+        core._validate_recall_fields(recall_summary, recall_keywords)
+    )
+    if _recall_error:
+        return json.dumps({"error": _recall_error}), None
+
+    # Per the bool-string-truthy lesson: bool-string truthy trap at wrapper boundary. JSON-string
+    # "false" is truthy in Python; without this check, a bypass_prose_check: "false"
+    # payload would silently bypass the #1864 prose-shape guard.
+    # Same guard pattern as _derive_impl's use_stale/use_contested (engram_derive.py).
+    if not isinstance(bypass_prose_check, bool):
+        return json.dumps({
+            "error": (
+                f"bypass_prose_check must be a JSON boolean (true/false), got "
+                f"{type(bypass_prose_check).__name__}: {bypass_prose_check!r}. "
+                "Some MCP clients emit booleans as strings — make sure your "
+                "JSON encodes `true`/`false` not `\"true\"`/`\"false\"`."
+            )
+        }), None
+
+    # #1864 — situation_pattern must be a compilable, command-shape regex.
+    # Compile check runs BEFORE the prose-shape check regardless of
+    # bypass_prose_check: the bypass only overrides the prose gate, never
+    # lets a malformed regex through.
+    prose_bypass_exercised = False
+    if situation_pattern:
+        error, prose_bypass_exercised = _validate_situation_pattern(
+            situation_pattern, bypass_prose_check
+        )
+        if error is not None:
+            return json.dumps(error), None
+
+    ids = _lesson_ids(incident_ids)
+    if not ids:
+        return json.dumps({"error": "At least one incident observation ID is required."}), None
+    return None, (ids, _recall_summary, _recall_keywords, _needs_tightening, _summary_missing,
+                  prose_bypass_exercised)
+
+
 def _add_lesson_impl(
     claim: str = "",
     incident_ids: str = "",
@@ -1175,80 +1286,14 @@ def _add_lesson_impl(
         situation_pattern fails to compile as a regex, or looks like prose and
         bypass_prose_check is not set.
     """
-    if not claim or not claim.strip():
-        return json.dumps({"error": "claim is required and cannot be empty."})
-    if not incident_ids or not incident_ids.strip():
-        return json.dumps({"error": "incident_ids is required and cannot be empty."})
-    if not scaffolding_nudge or not scaffolding_nudge.strip():
-        return json.dumps({"error": "scaffolding_nudge is required and cannot be empty."})
-    if not logical_chain or not logical_chain.strip():
-        return json.dumps({"error": "logical_chain is required and cannot be empty."})
-    if reasoning_type and reasoning_type not in core.REASONING_TYPES:
-        return json.dumps({
-            "error": f"Invalid reasoning_type '{reasoning_type}'.",
-            "valid_types": sorted(core.REASONING_TYPES),
-        })
-    if prevention_type not in PREVENTION_TYPES:
-        return json.dumps({
-            "error": f"Invalid prevention_type '{prevention_type}'.",
-            "valid_types": sorted(PREVENTION_TYPES),
-        })
-    if tripwire_priority not in TRIPWIRE_PRIORITIES:
-        return json.dumps({
-            "error": f"Invalid tripwire_priority '{tripwire_priority}'.",
-            "valid_types": sorted(TRIPWIRE_PRIORITIES),
-        })
-    # #1944 — eligibility to block is earned, never declared at mint. A
-    # fresh lesson has zero fires and therefore zero measured precision;
-    # minting straight to "blocking" would deadlock the first agent who
-    # hits a false positive with no prior warning it could happen.
-    # Promotion is engram_update_lesson's job, after a real shadow window.
-    if prevention_type == "blocking":
-        return json.dumps({
-            "error": (
-                "A lesson cannot be minted directly as prevention_type="
-                "'blocking'. Mint as 'advisory' (default) or 'shadow', let "
-                "it run a real shadow window, then promote via "
-                "engram_update_lesson once a zero-false-positive window is "
-                "measured."
-            )
-        })
-
-    _recall_summary, _recall_keywords, _needs_tightening, _summary_missing, _recall_error = (
-        core._validate_recall_fields(recall_summary, recall_keywords)
-    )
-    if _recall_error:
-        return json.dumps({"error": _recall_error})
-
-    # Per the bool-string-truthy lesson: bool-string truthy trap at wrapper boundary. JSON-string
-    # "false" is truthy in Python; without this check, a bypass_prose_check: "false"
-    # payload would silently bypass the #1864 prose-shape guard.
-    # Same guard pattern as _derive_impl's use_stale/use_contested (engram_derive.py).
-    if not isinstance(bypass_prose_check, bool):
-        return json.dumps({
-            "error": (
-                f"bypass_prose_check must be a JSON boolean (true/false), got "
-                f"{type(bypass_prose_check).__name__}: {bypass_prose_check!r}. "
-                "Some MCP clients emit booleans as strings — make sure your "
-                "JSON encodes `true`/`false` not `\"true\"`/`\"false\"`."
-            )
-        })
-
-    # #1864 — situation_pattern must be a compilable, command-shape regex.
-    # Compile check runs BEFORE the prose-shape check regardless of
-    # bypass_prose_check: the bypass only overrides the prose gate, never
-    # lets a malformed regex through.
-    prose_bypass_exercised = False
-    if situation_pattern:
-        error, prose_bypass_exercised = _validate_situation_pattern(
-            situation_pattern, bypass_prose_check
-        )
-        if error is not None:
-            return json.dumps(error)
-
-    ids = [s.strip() for s in core._as_csv(incident_ids).split(",") if s.strip()]
-    if not ids:
-        return json.dumps({"error": "At least one incident observation ID is required."})
+    refusal, checked = _check_lesson_payload(
+        claim=claim, incident_ids=incident_ids, scaffolding_nudge=scaffolding_nudge, logical_chain=logical_chain,
+        reasoning_type=reasoning_type, situation_pattern=situation_pattern, bypass_prose_check=bypass_prose_check,
+        prevention_type=prevention_type, tripwire_priority=tripwire_priority, recall_summary=recall_summary,
+        recall_keywords=recall_keywords)
+    if refusal is not None:
+        return refusal
+    ids, _recall_summary, _recall_keywords, _needs_tightening, _summary_missing, prose_bypass_exercised = checked
 
     conn = core._get_db()
     try:
@@ -1280,9 +1325,7 @@ def _add_lesson_impl(
         # engram_cornerstone.py) — silently skipping an invalid parent here
         # would leave a lesson dangling out of its intended abstraction
         # hierarchy with no signal that happened.
-        generalized_by_ids = list(dict.fromkeys(
-            s.strip() for s in core._as_csv(generalized_by).split(",") if s.strip()
-        ))
+        generalized_by_ids = list(dict.fromkeys(_lesson_ids(generalized_by)))
         for pid in generalized_by_ids:
             prow = conn.execute(
                 "SELECT id, type, is_current FROM nodes WHERE id = ?", (pid,)
@@ -1320,15 +1363,20 @@ def _add_lesson_impl(
         # that floor has since been removed). Since #3058 it applies no
         # importance floor and reaches every current lesson, so an old
         # near-duplicate is found.
-        probe_vector = core._similarity_probe_vector(claim)
-        # Starts as "did not run", so a path that never fills it says so (#5473).
-        _similar_outcome = {"ran": "none", "reason": "search_failed"}
-        similar_lessons = core._similar_existing_matches(
-            conn, claim,
-            probe_vector=probe_vector,
-            outcome=_similar_outcome,
-            **SIMILAR_LESSON_SEARCH,
-        )
+        # Under an owner write (#2652) the server has already asked the owner's read for this list and puts it into
+        # the reply itself: nothing is searched here, and nothing is said of a search.
+        if core.in_owner_write():
+            similar_lessons, _similar_outcome = [], {"ran": "full", "reason": None}
+        else:
+            probe_vector = core._similarity_probe_vector(claim)
+            # Starts as "did not run", so a path that never fills it says so (#5473).
+            _similar_outcome = {"ran": "none", "reason": "search_failed"}
+            similar_lessons = core._similar_existing_matches(
+                conn, claim,
+                probe_vector=probe_vector,
+                outcome=_similar_outcome,
+                **SIMILAR_LESSON_SEARCH,
+            )
 
         # Lessons are non-claim-bearing (alpha#2252) — no confidence is
         # computed or stored. confidence/confidence_history are omitted from
@@ -1394,8 +1442,7 @@ def _add_lesson_impl(
             )
 
         # Create about edges for context (#2243: cites is observation->evidence only)
-        ctx = core._without_self_id(
-            [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()], node_id)
+        ctx = core._without_self_id(_lesson_ids(context_ids), node_id)
         for cid in ctx:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
             if exists:
@@ -1442,7 +1489,9 @@ def _add_lesson_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
@@ -1474,7 +1523,12 @@ def _add_lesson_impl(
             })
 
         # Update the incident index (best-effort, outside transaction)
-        _update_incident_index(node_id, claim, scaffolding_nudge, ids)
+        if core.in_owner_write():
+            # Both calls are deferred until after the owner's commit and carry no text of the lesson.
+            core._rebuild_incidents_cache()
+            core._rebuild_principle_triggers()
+        else:
+            _update_incident_index(node_id, claim, scaffolding_nudge, ids)
 
         result = {
             "status": "created",
@@ -1495,24 +1549,11 @@ def _add_lesson_impl(
         # #3209 — advisory only: a command-shaped lesson minted with no
         # situation_pattern has no action-moment arming. Never refuses.
         if not situation_pattern and _is_command_shaped(claim):
-            result["unarmed_warning"] = (
-                "This lesson has no action-moment pattern "
-                "(situation_pattern), so it will surface through recall or "
-                "the incident-match tripwire, not at the action moment when "
-                "a matching command is about to run. Its "
-                "claim reads as command-shaped; add one with "
-                "engram_update_lesson if you want it to fire at the "
-                "action moment. That is fine to skip if the lesson is "
-                "meant to be recall-only."
-            )
+            result["unarmed_warning"] = _UNARMED_WARNING
 
         if similar_lessons:
             result["similar_existing_lessons"] = core._strip_similar_block(similar_lessons)
-            result["consolidation_hint"] = (
-                "Similar lesson(s) found. Consider superseding the existing lesson "
-                "and linking all incidents to the new, consolidated version. "
-                "More incidents = more matching surface area."
-            )
+            result["consolidation_hint"] = _CONSOLIDATION_HINT
         # An empty similar_existing_lessons is only "nothing similar" when the search ran in full.
         if _similar_outcome["ran"] != "full":
             result["similar_existing_incomplete"] = {

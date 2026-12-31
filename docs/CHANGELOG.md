@@ -101,13 +101,16 @@ the user-facing changes; changes to tests and CI alone are not listed.
   `engram_goal_tension` its tension, `engram_add_conjecture` its conjecture, `engram_contradict` its contradiction,
   `engram_add_axiom` its axiom, `engram_add_definition` its definition, `engram_add_goal` its goal,
   `engram_derive` its derivation, `engram_add_trust_signal` its trust signal, `engram_add_person` its person,
-  `engram_add_cornerstone` its cornerstone, `engram_add_task` its task (with the parent task's scope) and
-  `engram_report_feeling` its feeling report inside the engramd owner, each in one transaction, recorded in the
-  owner's write ledger (thirteen tools of unit S-4.3 of #2652; the other node-creating tools are not moved yet). For
+  `engram_add_cornerstone` its cornerstone, `engram_add_task` its task (with the parent task's scope),
+  `engram_report_feeling` its feeling report and `engram_add_lesson` its lesson inside the engramd owner, each in one transaction, recorded in the
+  owner's write ledger (fourteen tools of unit S-4.3 of #2652; the other node-creating tools are not moved yet). For
   a feeling report the server reads the session, the operating-file commits and the nudge marker, and the owner
   checks the form of those values, not their truth; the server sends null for a session, turn or commit value of a
   form the owner refuses. The marker is taken only once the owner is reached, and put back
-  when the report was definitely not written. A refused `engram_derive` starts its unblock run from the server,
+  when the report was definitely not written. For a lesson the server first reads the similar lessons through the
+  owner and adds them to the reply of a created lesson; a read that is refused or fails does not stop the write, and
+  the reply says so in `similar_existing_incomplete`. The incident and trigger caches are rebuilt after the commit.
+  A refused `engram_derive` starts its unblock run from the server,
   as before. The server computes the vector before the call and the owner
   refuses one that is not of the node's text or not of the store's current embedding model; both refuse a vector
   with no cosine distance (all zero, or a norm beyond float32); only an embedding model

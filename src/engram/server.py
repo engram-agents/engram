@@ -6938,12 +6938,7 @@ def engram_goal_tension(payload_json: str) -> str:
 
 
 
-_ADD_LESSON_FIELDS = frozenset({
-    "claim", "incident_ids", "scaffolding_nudge", "logical_chain",
-    "reasoning_type", "context_ids", "situation_pattern", "bypass_prose_check",
-    "prevention_type", "tripwire_priority", "recall_summary", "recall_keywords",
-    "generalized_by",
-})
+_ADD_LESSON_FIELDS = _tool_writes._ADD_LESSON_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_lesson
@@ -7098,7 +7093,77 @@ def engram_add_lesson(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_LESSON_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _add_lesson_via_owner(params, payload_json)
     return _attach_walguard_banner(_add_lesson_impl(**params))
+
+
+#: The keys of a lesson's reply that the similar-lesson keys come before, as on the direct path (the last two are only
+#: ever added after them).
+_AFTER_SIMILAR_KEYS = ("embedding_failure", "recall_summary_overrun", "post_commit", "_walguard_warning")
+
+
+def _add_lesson_via_owner(params: dict, payload_json: str) -> str:
+    """Flag ON: ask the owner for the similar lessons, then ask it to write the lesson. A read that is refused or fails
+    never stops the write. The list stays in this process and is added only to a reply that says `created`."""
+    fields = _tool_writes.new_node_fields("engram_add_lesson", params)
+    if fields is None:
+        return _tool_write_via_owner("engram_add_lesson", payload_json)  # the owner refuses it
+    claim = fields["claim"]
+    epoch = None
+    try:
+        import engram_embedding_publish as publish
+        epoch = publish.current_epoch()  # before the vector, so a model changed in between is refused, not stored
+    except Exception as exc:  # the write then makes its own block, which reports it
+        logging.getLogger(__name__).warning("the embedding epoch could not be read (%s)", type(exc).__name__)
+    probe = core._similarity_probe_vector(claim)
+    answer, failure = _internal_read_via_owner(
+        "engram_add_lesson_read", {"claim": claim, "vectors": _lent_block(claim, probe)})
+    # Without recall fields the stored text is the claim: the write takes the probe vector, so nothing is embedded twice.
+    block = None
+    if epoch is not None and core._embedding_text_from_fields(**fields) == claim:
+        block = _probe_write_block(claim, probe, epoch)
+    reply = _tool_write_via_owner("engram_add_lesson", payload_json, block=block)
+    return _with_similar_lessons(reply, answer, failure)
+
+
+def _probe_write_block(text: str, vector, epoch) -> "dict | None":
+    """The write's vector block for `text` from the vector already made of it; None when it cannot be one, and the write
+    then makes its own."""
+    import engram_embedding_publish as publish
+
+    if not vector or core.prepared_vector_refusal(vector) is not None:
+        return None
+    try:
+        digest = publish.text_sha256(text)
+    except UnicodeEncodeError:
+        return None
+    return {"vector": vector, "text_sha256": digest,
+            "epoch": {"model": epoch.model, "dimension": epoch.dimension, "normalisation": epoch.normalisation}}
+
+
+def _with_similar_lessons(reply_text: str, answer: "dict | None", failure) -> str:
+    """`reply_text` with the keys of the similar-lesson search, where the direct path puts them. Any reply that is not
+    `created` is returned as it is."""
+    reply = json.loads(reply_text)
+    if reply.get("status") != "created":
+        return reply_text
+    if failure is not None:
+        late = failure.cause in ("deadline_exceeded", "timeout")
+        similar = {"ran": "none", "reason": "deadline" if late else "search_failed", "matches": []}
+    else:
+        similar = answer["similar"]
+    added: dict = {}
+    if similar["matches"]:
+        added["similar_existing_lessons"] = core._strip_agent_facing(core._strip_similar_block(similar["matches"]))
+        added["consolidation_hint"] = _epistemic_mod._CONSOLIDATION_HINT
+    if similar["ran"] != "full":
+        added["similar_existing_incomplete"] = {"ran": similar["ran"], "reason": similar["reason"]}
+    if not added:
+        return reply_text
+    items = list(reply.items())
+    at = next((n for n, (key, _) in enumerate(items) if key in _AFTER_SIMILAR_KEYS), len(items))
+    return json.dumps(dict(items[:at] + list(added.items()) + items[at:]))
 
 
 def _rebuild_incidents_cache(*args, **kwargs):
