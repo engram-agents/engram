@@ -218,11 +218,13 @@ def test_refused_purpose_does_not_reap_the_running_supervisor(tmp_path):
         while (time.monotonic() < deadline
                and len(list(tmp_path.glob("started-*"))) < 3):
             time.sleep(0.05)
-        subprocess.run(
+        assert len(list(tmp_path.glob("started-*"))) == 3
+        second = subprocess.run(
             _supervisor_argv(tmp_path, ["--purpose=bad value"]),
             capture_output=True, timeout=10,
             env=dict(os.environ, **_isolated_env(tmp_path, "C")),
         )
+        assert second.returncode == 2, second.stderr
         time.sleep(0.5)
         assert first.poll() is None
     finally:
