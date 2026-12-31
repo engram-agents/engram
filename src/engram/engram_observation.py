@@ -2722,7 +2722,7 @@ _OP_VALUE_CHECKS = {
     "evidence_id": _op_text, "evidence_url": _op_filled, "evidence_title": _op_text, "evidence_domain": _op_text,
     "evidence_source_date": _op_text,
     "node_type": lambda v: _op_in(v, _OP_NODE_TYPES),
-    "claim": lambda v: _op_filled(v) and "\x00" not in v,
+    "claim": lambda v: _op_filled(v) and not core._text_has_nul(v),
     "quoted_text": _op_filled, "interpretation": _op_filled,
     "quote_type": lambda v: _op_in(v, VALID_QUOTE_TYPES), "source_class": lambda v: _op_in(v, VALID_SOURCE_CLASSES),
     "git_sha": _git_sha_ok,
@@ -2736,7 +2736,7 @@ _OP_VALUE_CHECKS = {
     "evidence_type": lambda v: isinstance(v, str) and (v == "" or v in _OP_EVIDENCE_TYPES),
     "original_url": _op_text, "predicted_event": _op_text, "resolution_timeframe": _op_text,
     "similar_outcome": _search_outcome_ok,
-    "recall_summary": lambda v: isinstance(v, str) and "\x00" not in v,
+    "recall_summary": lambda v: isinstance(v, str) and not core._text_has_nul(v),
     "recall_keywords": lambda v: v is None or (isinstance(v, list) and all(isinstance(k, str) for k in v)),
 }
 
