@@ -2693,6 +2693,11 @@ _OP_REMEDIES = {
 }
 _OP_ROW_GONE_REMEDY = ("nothing was written: the store has no evidence row for this url now; repeat the call, and "
                        "send a title for the evidence if it had none")
+#: The server checks a url's form only when it finds no row of it, so a bad one gets here in two ways: an old row that
+#: went between the read and the write, or another build.
+_OP_URL_FORM_REMEDY = ("nothing was written: the store has no evidence row for this url and the url cannot make a new "
+                       "one; repeat the call with a resolvable url (https:// or file://); if this url is one, put the "
+                       "MCP server and the owner on the same build")
 #: The longest git sha the op takes: a name or an abbreviation is good, so no 40-hex rule, only a bound.
 GIT_SHA_MAX_CHARS = 256
 _HEX64 = re.compile(r"[0-9a-fA-F]{64}")
@@ -2910,9 +2915,9 @@ def _op_fill(conn, params: dict, blocks: dict) -> dict:
                     "invalid_field", "the payload is not the closed set of fields (wrong value: evidence_title)",
                     _OP_ROW_GONE_REMEDY)
             if _op_url_refused(params["evidence_url"]):
-                # the server ran the same check before it asked for a new row, so a repeat cannot pass
-                raise _op_refusal("invalid_field",
-                                  "the payload is not the closed set of fields (wrong value: evidence_url)")
+                raise core.PreparedVectorRefused(
+                    "invalid_field", "the payload is not the closed set of fields (wrong value: evidence_url)",
+                    _OP_URL_FORM_REMEDY)
             if blocks.get("evidence") is None:
                 raise core.PreparedVectorRefused(
                     "no_block_for_role", "the call has no vector block for its evidence row", _OP_ROW_GONE_REMEDY)

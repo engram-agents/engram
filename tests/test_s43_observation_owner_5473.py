@@ -1435,13 +1435,13 @@ def test_a_url_that_says_nothing_never_finds_a_row_without_one(armed, url):
 
 
 @requires_linux_owner
-def test_a_url_of_a_bad_form_is_not_told_as_a_row_that_is_gone(armed):
-    """GREEN BECAUSE the server ran the same check, so only two builds can differ here. Wrong build: the remedy of a
-    vanished row, which asks for the same call again and can never help."""
+def test_a_url_of_a_bad_form_is_told_with_both_of_its_causes(armed):
+    """GREEN BECAUSE the server judges the form only when it finds no row, so this is an old row that is gone, or
+    another build. Wrong build: the remedy of one of the two, which cannot help in the other case."""
     env, _, _ = armed
     with env.owner() as o:
         text = json.dumps(send(env, o, payload(evidence_url="conversation://x"), "cell-bad-form"))
-    assert "same build" in text and "no evidence row" not in text, text
+    assert all(part in text for part in ("no evidence row", "with a resolvable url", "same build")), text
 
 
 @requires_linux_owner
