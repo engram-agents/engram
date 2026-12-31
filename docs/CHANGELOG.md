@@ -270,6 +270,8 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- `monitor-supervisor.py` refuses a `--purpose` that its forum monitors would refuse (exit 2, nothing started),
+  instead of restarting them without end (addresses #5378).
 - Dream findings are routed by a structured `action` field with a `target_id`, no longer by the report category or
   by patterns over the suggestion text. A finding without a known `action`, or a write action without a
   `target_id`, goes to the log-only `unknown` bucket (#3536).

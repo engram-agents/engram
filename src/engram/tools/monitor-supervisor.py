@@ -130,6 +130,8 @@ not a single regular file (a FIFO, symlink, hard link, directory, socket ...):
 ONE stderr line names it, nothing was started, no child was spawned; the same
 meaning as the engramd owner's EXIT_PIDFILE_NOT_REGULAR. A pidfile or status
 file that is not a regular file is read as unknown and never blocks `--check`.
+Exit 2 (start, #5378): --purpose is empty or has a character outside
+[a-zA-Z0-9_-]: ONE stderr line, nothing was reaped or started.
 
 See --help for every override (script paths, pidfile/status-file locations,
 backoff/status-interval tuning, and the --*-cmd-json escape hatches the test
@@ -142,6 +144,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -1201,7 +1204,8 @@ def build_argparser() -> argparse.ArgumentParser:
     )
     p.add_argument("--purpose", default="collab-loop",
                     help="Forwarded as --purpose to both forum monitor "
-                         "scripts (default: collab-loop).")
+                         "scripts (default: collab-loop). One or more of "
+                         "[a-zA-Z0-9_-].")
     # umwelt bell defaults / overrides
     p.add_argument("--umwelt-agent", default=None)
     p.add_argument("--umwelt-world-url", default=None)
@@ -1242,11 +1246,27 @@ def build_argparser() -> argparse.ArgumentParser:
     return p
 
 
+# forum-updates-monitor.sh and forum-mention-monitor.sh, which receive --purpose
+# from here, refuse an empty value or other characters. This is the ASCII reading
+# of their rule and the stricter side: in some locales their shell pattern lets
+# through some non-ASCII characters that are refused here.
+_PURPOSE_RE = re.compile(r"[a-zA-Z0-9_-]+")
+EXIT_BAD_PURPOSE = 2
+
+
 def main(argv: list[str] | None = None) -> None:
     args = build_argparser().parse_args(argv)
 
     if args.check:
         sys.exit(run_check(args.pidfile, args.status_file, args.max_status_age))
+
+    # #5378: refuse before the reap, the pidfile and the children. A value the
+    # forum monitors refuse would leave both of them restarting forever.
+    if not _PURPOSE_RE.fullmatch(args.purpose):
+        print(f"monitor-supervisor: refusing to start: --purpose "
+              f"{ascii(args.purpose)} must be one or more of [a-zA-Z0-9_-]; "
+              f"nothing was started", file=sys.stderr, flush=True)
+        sys.exit(EXIT_BAD_PURPOSE)
 
     reap_stale_supervisor(args.pidfile)
     # R5: become our own process-group leader before spawning children -- but
