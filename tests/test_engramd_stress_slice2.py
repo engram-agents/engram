@@ -1182,8 +1182,8 @@ def _mutant_tree_files(tmp_path, name, edits_by_file):
 
 # mutant (c) of the fold's F4 is slice 2's M_C above. Mutant (d) is the new plausible-wrong owner: the holder file is
 # written BEFORE the flock is tried, so a loser overwrites the winner's holder line with its own pid.
-M_D = [("    fd = _open_db_setup_lock_dir(lock_path, policy.unusable)\n    deadline = time.monotonic() + policy.wait_s\n",
-        "    fd = _open_db_setup_lock_dir(lock_path, policy.unusable)\n"
+M_D = [("    fd = _open_db_setup_lock_dir(lock_path, policy.unusable, policy.acl_check)\n    deadline = time.monotonic() + policy.wait_s\n",
+        "    fd = _open_db_setup_lock_dir(lock_path, policy.unusable, policy.acl_check)\n"
         "    try:  # mutant d: the holder line is written before the flock is tried\n"
         "        _regular_io.write_pidfile(os.path.join(lock_path, SETUP_LOCK_HOLDER_NAME), policy.holder_payload)\n"
         "    except Exception:\n        pass\n"

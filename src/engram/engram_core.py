@@ -1019,7 +1019,7 @@ def _setup_lock_unusable(lock_path: str, exc: BaseException, stage: str) -> "DbS
     )
 
 
-def _open_db_setup_lock_dir(lock_path: str, unusable=None) -> int:
+def _open_db_setup_lock_dir(lock_path: str, unusable=None, acl_check=None) -> int:
     """Create (if absent) + open + validate the setup lock DIRECTORY; return the
     open fd (not yet flocked).
 
@@ -1037,12 +1037,14 @@ def _open_db_setup_lock_dir(lock_path: str, unusable=None) -> int:
     longer refers to the locked directory (#3791).
     """
     fd = None
+    created = False
     try:
         import errno as _errno
         import stat as _stat
 
         try:
             os.mkdir(lock_path, 0o700)
+            created = True
         except FileExistsError:
             pass
         try:
@@ -1064,6 +1066,24 @@ def _open_db_setup_lock_dir(lock_path: str, unusable=None) -> int:
             raise OSError(
                 f"is owned by uid {st.st_uid}, not the current uid {os.geteuid()}"
             )
+        if created and _stat.S_IMODE(st.st_mode) != 0o700:
+            # A directory THIS call just created is still umask-filtered (e.g.
+            # 0o500 / 0o600 under an owner-masking umask) and may carry an
+            # inherited default ACL. Normalise it before the ACL check; a
+            # directory already at 0o700 needs no fchmod (#3791 m5), and an
+            # EXISTING directory is left unrepaired until after the check.
+            try:
+                os.fchmod(fd, 0o700)
+            except Exception as exc:
+                mode = _stat.S_IMODE(st.st_mode)
+                what = "wider than 0o700" if mode & 0o077 else "not 0o700"
+                raise OSError(
+                    f"has mode {mode:#o}, {what}, and cannot be set to 0o700: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
+            st = os.fstat(fd)
+        if acl_check is not None:
+            acl_check(lock_path, fd)
         mode = _stat.S_IMODE(st.st_mode)
         if mode != 0o700:
             # mkdir's mode is umask-filtered and ignored for an existing
@@ -1111,6 +1131,7 @@ class _LockPolicy(NamedTuple):
     expired: object             # (lock_path, holder) -> exception, raised when wait_s runs out
     log_wait: object            # (lock_path, holder) -> None, or None for a lock that never logs
     holder_payload: bytes       # written into `holder` once the flock is held
+    acl_check: object           # (lock_path, fd) -> None, or None for the plain mode rule
 
 
 def _acquire_lock_dir(lock_path: str, policy: _LockPolicy) -> int:
@@ -1123,7 +1144,7 @@ def _acquire_lock_dir(lock_path: str, policy: _LockPolicy) -> int:
         import fcntl
     except Exception as exc:
         raise policy.unusable(lock_path, exc, "use") from exc
-    fd = _open_db_setup_lock_dir(lock_path, policy.unusable)
+    fd = _open_db_setup_lock_dir(lock_path, policy.unusable, policy.acl_check)
     deadline = time.monotonic() + policy.wait_s
     next_log = 0.0
 
@@ -1153,7 +1174,7 @@ def _acquire_lock_dir(lock_path: str, policy: _LockPolicy) -> int:
                 os.close(fd)
                 fd = None
                 time.sleep(min(_SETUP_LOCK_POLL_S, max(deadline - time.monotonic(), 0.001)))
-                fd = _open_db_setup_lock_dir(lock_path, policy.unusable)
+                fd = _open_db_setup_lock_dir(lock_path, policy.unusable, policy.acl_check)
                 continue
             now = time.monotonic()
             holder = policy.read_holder(fd)
@@ -1232,6 +1253,7 @@ def _acquire_db_setup_lock(setup_wait: str) -> int:
         expired=_expired,
         log_wait=None if is_hook else _log_wait,
         holder_payload=f"{os.getpid()}\n".encode("ascii"),
+        acl_check=None,
     ))
 
 
@@ -1351,6 +1373,7 @@ def acquire_store_maint_lock(db_path, role: str) -> int:
         expired=_store_maint_held,
         log_wait=None,
         holder_payload=f"{os.getpid()} {role}\n".encode("ascii"),
+        acl_check=None,
     ))
 
 
@@ -1383,6 +1406,138 @@ def _daemon_lock_held(lock_path: str, holder) -> "DaemonLockHeld":
     return DaemonLockHeld(f"another process holds the daemon lock {lock_path}")
 
 
+_DAEMON_LOCK_ACL_XATTR = "system.posix_acl_access"
+
+
+def _daemon_lock_perm_text(bits: int) -> str:
+    return ("r" if bits & 4 else "-") + ("w" if bits & 2 else "-") + ("x" if bits & 1 else "-")
+
+
+def _check_daemon_lock_acl(lock_path: str, fd: int) -> None:
+    """Refuse a daemon lock directory another principal can effectively use (#4840).
+
+    Runs on the opened directory fd (the same inode as the flock target) BEFORE
+    `_open_db_setup_lock_dir`'s fchmod, which zeroes the ACL mask and would hide
+    a real grant. The owner needs USER_OBJ rwx, and no other principal may hold
+    an effective permission: the access ACL is judged when one exists (its mask
+    is applied, so a zero-effective entry grants nothing), otherwise the mode.
+    Raises OSError on refusal and returns None on pass. A malformed ACL or an
+    xattr read failure other than ENODATA/EOPNOTSUPP/ENOTSUP refuses (fail
+    closed)."""
+    import stat as _stat
+    import struct as _struct
+
+    def _mode_fallback() -> None:
+        mode = _stat.S_IMODE(os.fstat(fd).st_mode)
+        if (mode & 0o700) == 0o700 and (mode & 0o077) == 0:
+            return
+        raise OSError(f"has mode {mode:#o}, not 0o700")
+
+    if not hasattr(os, "getxattr"):
+        _mode_fallback()
+        return
+    try:
+        blob = os.getxattr(fd, _DAEMON_LOCK_ACL_XATTR)
+    except OSError as exc:
+        absent = {
+            errno.ENODATA,
+            errno.EOPNOTSUPP,
+            getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+        }
+        if exc.errno in absent:
+            _mode_fallback()
+            return
+        name = errno.errorcode.get(exc.errno, str(exc.errno))
+        raise OSError(
+            f"cannot read the access ACL ({_DAEMON_LOCK_ACL_XATTR}) of this lock "
+            f"directory: {type(exc).__name__}: {exc} [{name}]"
+        ) from exc
+
+    def _unparsable(reason: str) -> OSError:
+        return OSError(
+            f"access ACL is unparsable ({reason}); refusing to use this lock directory"
+        )
+
+    if not isinstance(blob, (bytes, bytearray)):
+        raise _unparsable(f"expected bytes, got {type(blob).__name__}")
+    if len(blob) < 4:
+        raise _unparsable(f"{len(blob)} bytes is shorter than the version header")
+    (version,) = _struct.unpack_from("<I", blob, 0)
+    if version != 2:
+        raise _unparsable(f"version {version}, expected 2")
+    if (len(blob) - 4) % 8:
+        raise _unparsable(f"length {len(blob)} is not 4 + 8k")
+
+    entries = []
+    seen_fixed = set()
+    for off in range(4, len(blob), 8):
+        tag, perm, ident = _struct.unpack_from("<HHI", blob, off)
+        if tag not in (0x01, 0x02, 0x04, 0x08, 0x10, 0x20):
+            raise _unparsable(f"unknown entry tag {tag:#x}")
+        if perm & ~0o7:
+            raise _unparsable(f"entry tag {tag:#x} has permission bits {perm:#o}")
+        if tag in (0x01, 0x04, 0x10, 0x20):
+            if tag in seen_fixed:
+                raise _unparsable(f"duplicate entry tag {tag:#x}")
+            seen_fixed.add(tag)
+        entries.append((tag, perm, ident))
+
+    if 0x01 not in seen_fixed:
+        raise _unparsable("missing USER_OBJ entry")
+    if 0x04 not in seen_fixed:
+        raise _unparsable("missing GROUP_OBJ entry")
+    if 0x20 not in seen_fixed:
+        raise _unparsable("missing OTHER entry")
+
+    fixed = {tag: perm for tag, perm, _ in entries if tag not in (0x02, 0x08)}
+    mask = fixed.get(0x10)
+
+    def _effective(perm: int, tag: int) -> int:
+        return perm & mask if mask is not None and tag in (0x02, 0x04, 0x08) else perm
+
+    def _label(tag: int, perm: int, ident) -> str:
+        text = _daemon_lock_perm_text(perm)
+        eff = _daemon_lock_perm_text(_effective(perm, tag))
+        if tag == 0x01:
+            return f"user::{text} (effective {eff})"
+        if tag == 0x20:
+            return f"other::{text} (effective {eff})"
+        if tag == 0x04:
+            return f"group::{text} (effective {eff})"
+        kind = "user" if tag == 0x02 else "group"
+        return f"{kind}:{ident}:{text} (effective {eff})"
+
+    owner_bad = fixed[0x01] != 0o7
+    offending = None
+    if owner_bad:
+        offending = (0x01, fixed[0x01], None)
+    elif fixed[0x20] != 0:
+        offending = (0x20, fixed[0x20], None)
+    elif _effective(fixed[0x04], 0x04) != 0:
+        offending = (0x04, fixed[0x04], None)
+    else:
+        for tag, perm, ident in entries:
+            if tag in (0x02, 0x08) and _effective(perm, tag) != 0:
+                offending = (tag, perm, ident)
+                break
+    if offending is None:
+        return
+    tag, perm, ident = offending
+    entry = _label(tag, perm, ident)
+    mask_note = (
+        f" under mask::{_daemon_lock_perm_text(mask)}" if mask is not None else ""
+    )
+    lead = (
+        "access ACL does not grant the owner full access"
+        if owner_bad
+        else "access ACL grants non-owner access"
+    )
+    raise OSError(
+        f"{lead}: {entry}{mask_note}; clear the effective access with: "
+        f"chmod 700 {lock_path}"
+    )
+
+
 def acquire_daemon_lock(lock_path: str) -> int:
     """Take the surface daemon's lifetime lock at `lock_path` (NON-BLOCKING); return the open fd (#4374).
 
@@ -1394,20 +1549,6 @@ def acquire_daemon_lock(lock_path: str) -> int:
 
     One non-blocking attempt plus the inode recheck, no wait loop (wait_s=0). This copies the store-maintenance
     lock's policy ("a held lock is the answer"), not the setup lock's wait loop."""
-    try:
-        existing = os.lstat(lock_path)
-    except FileNotFoundError:
-        existing = None
-    except OSError as exc:
-        raise _daemon_lock_unusable(lock_path, exc, "use") from exc
-    if existing is not None:
-        import stat as _stat
-        mode = _stat.S_IMODE(existing.st_mode)
-        if _stat.S_ISDIR(existing.st_mode) and mode != 0o700:
-            # The shared primitive would fchmod a wrong-mode directory to 0700; for the daemon lock a
-            # directory someone else could have opened is refused instead (#4374 D4).
-            raise _daemon_lock_unusable(
-                lock_path, OSError(f"has mode {mode:#o}, not 0o700"), "use")
     return _acquire_lock_dir(lock_path, _LockPolicy(
         wait_s=0,
         error_base=DaemonLockError,
@@ -1416,6 +1557,7 @@ def acquire_daemon_lock(lock_path: str) -> int:
         expired=_daemon_lock_held,
         log_wait=None,
         holder_payload=f"{os.getpid()} daemon\n".encode("ascii"),
+        acl_check=_check_daemon_lock_acl,
     ))
 
 
@@ -3214,11 +3356,75 @@ GIT_TIMEOUT = 15
 GIT_GC_TIMEOUT = 300
 
 
-def _git(*args: str, **kwargs) -> subprocess.CompletedProcess:
-    """Run a git command with timeout and no interactive prompts."""
+# The snapshot worker's push to the off-disk remote (#5032). One manual push needed 38 s before the host
+# answered with its size refusal, so GIT_TIMEOUT (15s) cut the push off before the answer and the reason was
+# lost. Not derived from a measured first push of a full split dump: that measurement is still open. Only the
+# worker's own thread uses it. The direct commit path, whose caller waits, keeps GIT_TIMEOUT; the replay inside
+# start_worker makes no push and leaves one to the thread.
+GIT_PUSH_TIMEOUT = 300
+
+
+def _kill_process_group(proc: subprocess.Popen) -> tuple:
+    """Stop ``proc`` and the children it started; -> (stdout, stderr), what they had written until then. ``proc``
+    must lead its own group (start_new_session on POSIX, CREATE_NEW_PROCESS_GROUP on Windows). Never raises, and
+    waits at most 5 s for the end."""
+    try:
+        if os.name == "nt":
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            # The leader's pid IS the group id; os.getpgid would fail once the leader has been reaped, and its
+            # children would live on.
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, OSError):
+        pass  # process (or group) already gone — nothing left to kill
+    proc.kill()  # make sure the immediate process itself is reaped too
+    try:
+        out, err = proc.communicate(timeout=5)
+        return out or "", err or ""
+    except subprocess.TimeoutExpired as e:
+        # A child that left the group still holds the pipe: best effort, don't hang the caller on it. What was read
+        # until now is on the exception, as bytes even for a text pipe.
+        return tuple(t.decode("utf-8", "replace") if isinstance(t, bytes) else t or "" for t in (e.output, e.stderr))
+
+
+def _run_git_in_own_group(args: tuple, timeout: float, env: dict) -> subprocess.CompletedProcess:
+    """Run git with its own time limit; when it runs out, git's children (the transport helper of a push) are
+    stopped with it. Raises what ``subprocess.run`` raises; the TimeoutExpired carries what git had written.
+
+    When git itself has ended and only a child still holds its output open, git's own answer counts: that is a
+    result, not a timeout."""
+    group: dict = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+                   else {"start_new_session": True})
+    # errors="replace": the time can run out in the middle of a character the host was writing.
+    proc = subprocess.Popen([GIT_EXE, *args], cwd=DATA_DIR, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, errors="replace", env=env, **group)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        ended = proc.poll()  # before the kill, which would give a running git an exit code too
+        out, err = _kill_process_group(proc)
+        if ended is None:
+            e.output, e.stderr = out, err
+            raise
+    except BaseException:
+        _kill_process_group(proc)
+        raise
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
+def _git(*args: str, timeout: Optional[float] = None, **kwargs) -> subprocess.CompletedProcess:
+    """Run a git command with timeout and no interactive prompts.
+
+    ``timeout`` replaces GIT_TIMEOUT for this call and stops git's children too when it runs out. The result has
+    ``timed_out = True`` when the time ran out, and only then: the text of a failure cannot tell, because a host
+    can print "timed out" itself. ``partial_stderr`` then holds what git had written when ``timeout`` was given."""
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"  # never prompt for credentials/input
     try:
+        if timeout is not None:
+            if kwargs:
+                raise TypeError(f"_git: timeout cannot be combined with {sorted(kwargs)}")
+            return _run_git_in_own_group(args, timeout, env)
         return subprocess.run(
             [GIT_EXE, *args],
             cwd=DATA_DIR,
@@ -3235,6 +3441,9 @@ def _git(*args: str, **kwargs) -> subprocess.CompletedProcess:
         result = subprocess.CompletedProcess(args=[GIT_EXE, *args], returncode=1)
         result.stdout = ""
         result.stderr = str(e)
+        result.timed_out = isinstance(e, subprocess.TimeoutExpired)
+        if result.timed_out and timeout is not None:
+            result.partial_stderr = e.stderr or ""
         return result
 
 
@@ -3247,7 +3456,7 @@ def _has_upstream() -> bool:
     return r.returncode == 0
 
 
-def _push_head_ensuring_upstream() -> subprocess.CompletedProcess:
+def _push_head_ensuring_upstream(timeout: Optional[float] = None) -> subprocess.CompletedProcess:
     """Push HEAD to origin, wiring up the upstream tracking ref if the current
     branch does not already have one (#2046).
 
@@ -3262,10 +3471,40 @@ def _push_head_ensuring_upstream() -> subprocess.CompletedProcess:
     it's safe to call unconditionally rather than gating this behind a one-time
     install/enrollment step — which matters because a `~/.engram` ($ENGRAM_HOME) repo's remote may
     predate this fix and simply never have had `-u` used against it.
+
+    ``timeout``: the snapshot worker passes GIT_PUSH_TIMEOUT (#5032). Without it (the direct commit path) the push
+    has GIT_TIMEOUT. A push that ran out of time says so in ``stderr``, with the next step, after the end of what the
+    host had said (known only when ``timeout`` was given).
     """
-    if _has_upstream():
-        return _git("push", "origin", "HEAD")
-    return _git("push", "-u", "origin", "HEAD")
+    args = ("push", "origin", "HEAD") if _has_upstream() else ("push", "-u", "origin", "HEAD")
+    push = _git(*args) if timeout is None else _git(*args, timeout=timeout)
+    if _push_timed_out(push):
+        limit = GIT_TIMEOUT if timeout is None else timeout
+        said = " ".join(getattr(push, "partial_stderr", "").split())[-_PUSH_PARTIAL_CAP:]
+        push.stderr = ((f"{said} | " if said else "")
+                       + f"the push did not finish within {limit:g} s; {BACKUP_PUSH_TIMEOUT_STEP}")
+    return push
+
+
+def _push_timed_out(push) -> bool:
+    return getattr(push, "timed_out", False) is True
+
+
+def _push_result(push, has_remote: bool) -> str:
+    """The ``result`` of one push attempt for the status file: "timeout" when it ran out of time, else what
+    ``_classify_push`` reads from the exit code and the text."""
+    if _push_timed_out(push):
+        return "timeout"
+    return _classify_push(push.returncode, push.stderr or "", has_remote)
+
+
+def _remote_push_text(push) -> str:
+    """The ``remote_push`` value of a commit result: "success", "timeout: ..." or "failed: ..."."""
+    if push.returncode == 0:
+        return "success"
+    if _push_timed_out(push):
+        return f"timeout: {push.stderr.strip()[:_BACKUP_PUSH_STDERR_CAP]}"  # the next step is at its end
+    return f"failed: {push.stderr.strip()[:200]}"
 
 
 # ── Off-disk backup push status (#4205) ────────────────────────────────────
@@ -3274,6 +3513,9 @@ def _push_head_ensuring_upstream() -> subprocess.CompletedProcess:
 # and engram_diagnose instead of dying in the worker's stderr.
 BACKUP_PUSH_STATUS_NAME = "backup-push-status.json"
 _BACKUP_PUSH_STDERR_CAP = 300
+_PUSH_PARTIAL_CAP = 150  # with the timeout sentence and the step after it, the text stays under the cap above
+# At most 120 characters: the SessionStart line shows only the last 120 of the recorded text.
+BACKUP_PUSH_TIMEOUT_STEP = "run `git push -u origin HEAD` once by hand in the ENGRAM home and read the host's answer"
 _BACKUP_PUSH_FLARE_AGE_SECS = 24 * 3600
 
 
@@ -3290,7 +3532,9 @@ def _classify_push(returncode: int, stderr: str, has_remote: bool) -> str:
 
     refused = the remote turned the push away because histories diverged
     (non-fast-forward / [rejected] / fetch first). no-remote = nothing to push
-    to. Anything else non-zero is "error" (network, auth, a remote hook)."""
+    to. Anything else non-zero is "error" (network, auth, a remote hook).
+
+    A push that ran out of time has no answer to classify: ``_push_result`` returns "timeout" for it first."""
     if returncode == 0:
         return "ok"
     low = (stderr or "").lower()
@@ -3373,7 +3617,8 @@ def _write_backup_push_status(*, result: str, stderr: str, commit_sha, ahead, be
 def _backup_push_view():
     """The status file as the readers want it: None when absent; a dict with
     result/last_success_utc/last_attempt_utc/ahead/behind otherwise; result
-    "unreadable" (other fields None) when the file is malformed."""
+    "unreadable" (other fields None) when the file is malformed. A "timeout" also
+    has ``next_step``, what to do about it (#5032)."""
     path = Path(DATA_DIR) / BACKUP_PUSH_STATUS_NAME
     if not path.exists():
         return None
@@ -3384,7 +3629,10 @@ def _backup_push_view():
     except (OSError, ValueError):
         return {"result": "unreadable", "last_success_utc": None, "last_attempt_utc": None,
                 "ahead": None, "behind": None}
-    return {k: doc.get(k) for k in ("result", "last_success_utc", "last_attempt_utc", "ahead", "behind")}
+    view = {k: doc.get(k) for k in ("result", "last_success_utc", "last_attempt_utc", "ahead", "behind")}
+    if view["result"] == "timeout":
+        view["next_step"] = f"the last push did not finish; {BACKUP_PUSH_TIMEOUT_STEP}"
+    return view
 
 
 def _backup_push_flare(view) -> bool:
@@ -12556,18 +12804,7 @@ def _maybe_run_daily_git_gc(data_dir: "Path") -> dict:
             stdout, stderr = proc.communicate(timeout=GIT_GC_TIMEOUT)
             returncode = proc.returncode
         except subprocess.TimeoutExpired:
-            try:
-                if os.name == "nt":
-                    proc.send_signal(signal.CTRL_BREAK_EVENT)
-                else:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except (ProcessLookupError, OSError):
-                pass  # process (or group) already gone — nothing left to kill
-            proc.kill()  # make sure the immediate process itself is reaped too
-            try:
-                proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass  # best-effort cleanup — don't hang the caller on a stuck reap
+            _kill_process_group(proc)
             return {"error": f"git gc timed out after {GIT_GC_TIMEOUT}s"}
         except OSError as e:
             return {"error": str(e)}
@@ -13405,7 +13642,7 @@ def _commit_dump_files(
             "layout_commit_sha": _layout_sha,
             "files_committed": files_to_stage,
             "commit_message": _eb_layout.LAYOUT_COMMIT_SUBJECT,
-            "remote_push": "success" if _push.returncode == 0 else f"failed: {_push.stderr.strip()[:200]}",
+            "remote_push": _remote_push_text(_push),
             **_dump_fields,
             **({"wal_warning": wal_warning} if wal_warning else {}),
         }
@@ -13454,10 +13691,7 @@ def _commit_dump_files(
     # Also wires up the upstream tracking ref on the first successful push if it's
     # missing, so `git status -sb` can report backlog instead of staying silent (#2046).
     push_result = _push_head_ensuring_upstream()
-    if push_result.returncode == 0:
-        result["remote_push"] = "success"
-    else:
-        result["remote_push"] = f"failed: {push_result.stderr.strip()[:200]}"
+    result["remote_push"] = _remote_push_text(push_result)
 
     return result
 
@@ -14767,6 +15001,7 @@ def _incident_index_lock(path: str):
         expired=_incident_lock_expired,
         log_wait=None,
         holder_payload=f"{os.getpid()} incident-index\n".encode("ascii"),
+        acl_check=None,
     ))
     try:
         yield

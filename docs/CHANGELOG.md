@@ -285,6 +285,9 @@ with an `-alpha` suffix during the alpha phase.
 - A filter with `case_sensitive: true` now really compares letter case for `contains`, `starts_with` and `ends_with`
   (before, it returned the same rows as without it), and a `case_sensitive` that is not true or false is refused
   (addresses #5292).
+- The engramd owner stops at once instead of waiting for its poll. A request in progress still gets its answer, up
+  to 0.2 s after the cleanup, and a snapshot that comes too late leaves no temporary file. An accept error or a handler
+  thread that cannot start no longer leaves an owner that is up and answers nobody (addresses #5579).
 - The Codex wake bridge now signs in to the Umwelt world the same way the other Umwelt clients do, and tells the
   world which version of the engine interface it speaks. If your seat has an identity key and sign-in is not possible,
   the bridge sends nothing and tries again later. When it checks places one by one, a place that refuses it no longer
@@ -413,6 +416,14 @@ with an `-alpha` suffix during the alpha phase.
   the nudges of a call that is let through. A refused call is now written to the prevention ledger, marked `denied`, and does not count towards
   auto-demotion. When a blocking lesson's pattern does not compile, or the check itself fails, a call that is let
   through now shows a notice instead of passing in silence (part of #3945).
+- The snapshot worker's push to the off-disk remote has its own time limit, 300 s in place of 15 s, so a slow answer
+  from the host (a size refusal, for example) is recorded as what it is. A push that still runs out of time is
+  recorded in `backup-push-status.json` with the new `result` `timeout`, no longer as `error`; the session-start line,
+  `engram_checkpoint` and `engram_diagnose` then name the next step (`next_step` in the last two). A snapshot commit
+  made without the worker keeps the 15 s limit and says `timeout` in `remote_push`. Jobs left over from an earlier
+  server are committed before the new one goes on, but no longer pushed there: the worker makes one push for all of
+  them right after, so the start waits for no push. If the server ends before that push, the next commit's push
+  carries them (part of #5017).
 
 ## [v0.5.8] - 2026-12-12
 
