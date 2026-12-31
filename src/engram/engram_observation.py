@@ -2773,9 +2773,9 @@ def _encodable(value) -> bool:
     return True
 
 
-#: The free text the store is given as it is: a column, the look-up by id, and the keywords (their
-#: column holds JSON, but the write fails all the same). The other fields have a closed form or are
-#: inside JSON only (`original_url`); `resolution_timeframe` is judged with its prediction.
+#: The free text a lone surrogate is refused in: the columns that hold it as it is, the look-up by id, and the
+#: keywords. The direct path stores such a keyword (its column holds JSON); the op does not. The other fields have a
+#: closed form or are inside JSON only (`original_url`); `resolution_timeframe` is judged with its prediction.
 _OP_STORE_TEXT = ("evidence_id", "recall_keywords", "evidence_url", "evidence_title", "evidence_domain",
                   "evidence_source_date", "claim", "quoted_text", "interpretation", "standpoint_author_id",
                   "standpoint_collection_id", "standpoint_override_tag", "recall_summary", "predicted_event")
