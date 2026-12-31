@@ -2046,7 +2046,7 @@ INTERNAL_READ_FAILURES = frozenset({
     "client_raised",         # the owner client raised instead of answering
     "owner_unavailable",     # no answer: owner down, unreachable, or too slow; `cause` has the client's reason
     "owner_store_mismatch",  # the owner serves another store, or does not name its store; the read was not sent
-    "owner_refused",         # the owner answered with a refusal; `cause` has the owner's reason
+    "owner_refused",         # refused by the owner, or by its client before the send (`request_too_large`); `cause` says why
     "answer_unusable",       # an answer of another shape than the read promises
 })
 
@@ -2058,20 +2058,28 @@ class InternalReadFailure(NamedTuple):
     cause: str = ""
 
 
+LENT_VECTOR_DIM = 384  # the owner's own constant of this name; a cell keeps the two equal
+
+
 def _lent_block(text: str, vector) -> dict:
-    """The `vectors` block that lends the owner `vector` for `text`; it embeds nothing. None, an empty vector, or one
-    that cannot be packed gives the block of an embedder that is down, so the search runs on keywords only."""
+    """The `vectors` block that lends the owner `vector` for `text`; it embeds nothing. None, or a vector the owner
+    would refuse (`engramd_owner._decode_lent_vectors`: 384 finite float32 values, not all zero), gives the block of an
+    embedder that is down: the search then runs on keywords only, and the facts of the read are not lost with it."""
     block = {"model": core._get_embedding_config().get("model", core.DEFAULT_EMBEDDING_MODEL),
              "available": False, "texts": [], "data": []}
-    if vector:
+    if vector is not None:
+        wire = f"<{LENT_VECTOR_DIM}f"
         try:
-            data = base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")
-        except (struct.error, OverflowError, TypeError) as exc:
+            raw = struct.pack(wire, *vector)
+            sent = struct.unpack(wire, raw)  # judged as float32: a tiny value can become zero on the way
+            if not all(math.isfinite(x) for x in sent) or not any(sent):
+                raise ValueError
+        except (struct.error, OverflowError, TypeError, ValueError) as exc:
             import sys as _sys
-            print(f"[engram internal-read] a vector could not be packed ({type(exc).__name__}); sending an "
+            print(f"[engram internal-read] a vector cannot be lent ({type(exc).__name__}); sending an "
                   "unavailable block", file=_sys.stderr)
         else:
-            block.update(available=True, texts=[text], data=[data])
+            block.update(available=True, texts=[text], data=[base64.b64encode(raw).decode("ascii")])
     return block
 
 

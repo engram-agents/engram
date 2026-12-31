@@ -6,6 +6,8 @@ refuse because its facts are missing. The read used here is `engram_add_observat
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
 import sys
 import threading
 
@@ -34,13 +36,18 @@ def fx():
 def opens(fx, monkeypatch):
     """Opens of the store by this server on the calling thread while the caller runs. Every cell ends with none."""
     seen, active = [], []
-    real_db, real_call = fx.core._get_db, fx.srv._internal_read_via_owner
+    real_db, real_connect, real_call = fx.core._get_db, sqlite3.connect, fx.srv._internal_read_via_owner
     me = threading.get_ident()
 
     def counting(*a, **k):
         if active and threading.get_ident() == me:
             seen.append(1)
         return real_db(*a, **k)
+
+    def connect(*a, **k):
+        if active and threading.get_ident() == me:
+            seen.append(1)
+        return real_connect(*a, **k)
 
     def call(method, params):
         active.append(1)
@@ -50,6 +57,7 @@ def opens(fx, monkeypatch):
             active.pop()
 
     monkeypatch.setattr(fx.core, "_get_db", counting)
+    monkeypatch.setattr(sqlite3, "connect", connect)
     monkeypatch.setattr(fx.srv, "_internal_read_via_owner", call)
     yield seen
     assert seen == [], "the caller opened the store itself"
@@ -110,7 +118,10 @@ def test_a_search_that_fails_alone_is_an_answer_with_its_facts(fx, monkeypatch):
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("vector", [None, [], ["x"] * 384, [1e300] * 384], ids=["none", "empty", "text", "too_big"])
+@pytest.mark.parametrize("vector", [
+    None, [], ["x"] * 384, [1e300] * 384, 5, [1.0] * 3, [1.0] * 385, [0.0] * 384, [1e-60] * 384,
+    [float("nan")] + [1.0] * 383, [float("inf")] + [1.0] * 383,
+], ids=["none", "empty", "text", "too_big", "no_list", "short", "long", "zeros", "zeros_as_float32", "nan", "inf"])
 def test_without_a_usable_vector_the_search_runs_on_keywords(fx, vector):
     with fx.owner():
         answer, failure = fx.srv._internal_read_via_owner(OP, request(fx, vector=vector))
@@ -123,6 +134,13 @@ def test_the_lent_block_is_the_wire_form_the_owner_reads(fx):
     assert fx.srv._lent_block(CLAIM, standin(CLAIM)) == fx.vectors(CLAIM)
     assert fx.srv._lent_block(CLAIM, None) == {
         "model": fx.model_name(), "available": False, "texts": [], "data": []}
+    import engramd_owner
+    assert fx.srv.LENT_VECTOR_DIM == engramd_owner.LENT_VECTOR_DIM
+
+
+def test_the_lent_block_names_the_configured_model(fx, monkeypatch):
+    monkeypatch.setattr(fx.core, "_get_embedding_config", lambda: {"model": "another-model"})
+    assert fx.srv._lent_block(CLAIM, None)["model"] == "another-model"
 
 
 # ------------------------------------------------------------------------------------------------ no answer
@@ -130,6 +148,56 @@ def test_the_lent_block_is_the_wire_form_the_owner_reads(fx):
 
 def test_no_owner(fx):
     failed(fx, "owner_unavailable", "down")
+
+
+def answering(fx, monkeypatch, ping, then=None):
+    """The client answers the ping with `ping`. -> the calls it got, as (method, timeout)."""
+    calls = []
+
+    def read(method, params, *, timeout=None, socket_path=None):
+        calls.append((method, timeout))
+        return ping if method == "ping" else then
+
+    monkeypatch.setattr(fx.ec, "read", read)
+    return calls
+
+
+def test_a_ping_without_an_answer_sends_no_read(fx, monkeypatch):
+    slow = fx.ec.Unavailable("/s", 1.0, ["a"], ["b"], reason="timeout")
+    for ping, word, cause in ((slow, "owner_unavailable", "timeout"),
+                              (fx.ec.Rejected("busy", "d", "r"), "owner_refused", "busy")):
+        calls = answering(fx, monkeypatch, ping)
+        failed(fx, word, cause)
+        assert [method for method, _ in calls] == ["ping"]
+
+
+def test_both_reads_have_the_time_limit_of_a_tool_read(fx, monkeypatch):
+    calls = answering(fx, monkeypatch, fx.ec.Ok({"store_path": str(fx.core.DB_PATH)}),
+                      fx.ec.Ok(json.dumps({"similar": GOOD})))
+    assert fx.srv._internal_read_via_owner(OP, request(fx)) == ({"similar": GOOD}, None)
+    assert calls == [("ping", fx.srv.TOOL_READ_OWNER_TIMEOUT_S), (OP, fx.srv.TOOL_READ_OWNER_TIMEOUT_S)]
+
+
+def test_a_store_that_cannot_be_compared_is_not_sent_the_read(fx, monkeypatch, capfd):
+    calls = answering(fx, monkeypatch, fx.ec.Ok({"store_path": f"/{MARK}"}))
+    params = request(fx)
+
+    def no_look(path, **k):
+        raise PermissionError(13, "no", path)
+
+    with monkeypatch.context() as m:
+        m.setattr(os.path, "realpath", no_look)
+        answer, failure = fx.srv._internal_read_via_owner(OP, params)
+    assert (answer, failure) == (None, ("owner_store_mismatch", "uncomparable"))
+    assert [method for method, _ in calls] == ["ping"] and MARK not in capfd.readouterr().err
+
+
+def test_a_request_the_client_refuses_to_send(fx, monkeypatch):
+    """The client refuses it itself, so the word is the same as for a refusal by the owner."""
+    real = fx.ec.read
+    monkeypatch.setattr(fx.ec, "read", lambda method, params, **k: fx.ec.Ok({"store_path": str(fx.core.DB_PATH)})
+                        if method == "ping" else real(method, params, **k))
+    failed(fx, "owner_refused", "request_too_large", params=request(fx, claim="x" * 600_000))
 
 
 @requires_linux_owner
@@ -156,10 +224,12 @@ def test_an_owner_that_does_not_know_the_read(fx):
 
 
 @requires_linux_owner
-def test_a_reason_that_is_not_a_code_is_dropped(fx, capfd):
+@pytest.mark.parametrize("reason", [f"no: {MARK}", f"/home/{MARK}", f"{MARK}-1", f"{MARK}\n", MARK * 5],
+                         ids=["text", "path", "dash", "newline", "long"])
+def test_a_reason_that_is_not_a_code_is_dropped(fx, capfd, reason):
     with fx.owner() as o:
         o._methods[OP] = lambda params, deadline: {
-            "status": "rejected", "reason": f"no: {MARK}", "detail": MARK, "remedy": MARK}
+            "status": "rejected", "reason": reason, "detail": MARK, "remedy": MARK}
         failed(fx, "owner_refused", "")
     assert MARK not in capfd.readouterr().err
 
