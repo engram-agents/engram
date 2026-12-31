@@ -108,6 +108,7 @@ def get_auth_header(world_url, agent_id, session, *, cache=False):
 
 def urlopen_with_cert_fallback(req, timeout):
     _event("open")
+    _event("timeout-%s" % timeout)
     if urlsplit(req.full_url).hostname != "127.0.0.1":
         raise urllib.error.URLError("fake opener: loopback only")
     return urllib.request.urlopen(req, timeout=timeout)
@@ -349,6 +350,30 @@ def test_c5_control_all_places_readable(seat):
     assert not seat.log_lines("umwelt poll failed")
 
 
+def test_c5_each_place_is_read_from_its_own_cursor(seat):
+    """Read from the start, a place would bring back messages that were delivered long ago."""
+    seat.world.status["agent"] = 404
+    wanted = dict(zip(PLACES, (1, 2, 3)))
+    seat.seed_state(wanted)
+    seat.cycle()
+    assert {p["place"]: p.get("since") for path, _, p in seat.world.requests
+            if path == "/umwelt/crossings_here"} == wanted
+
+
+def test_c5_a_world_that_never_answers_cannot_hold_the_bridge(seat):
+    seat.world.status["agent"] = 404
+    seat.cycle()
+    assert seat.events("open") == seat.events("timeout-10") == len(seat.world.requests) > 1
+
+
+def test_c5_the_same_limit_without_the_client_package(bench):
+    wake = bench.load()
+    limits, real = [], wake.urllib.request.urlopen
+    bench.mp.setattr(wake.urllib.request, "urlopen", lambda req, timeout=None: limits.append(timeout) or real(req, timeout=5))
+    bench.cycle()
+    assert limits == [10] * len(bench.world.requests) and limits
+
+
 def test_c7_two_cycles_one_login(seat):
     seat.cycle()
     seat.cycle()
@@ -540,6 +565,16 @@ def test_c23_another_agent_gets_its_own_login(seat):
     assert [h.get("authorization") for _, h, _ in seat.world.requests] == ["Bearer tok-1", "Bearer tok-2"]
 
 
+def test_c23_another_agent_does_not_wait_for_the_failed_login_of_the_first(seat):
+    seat.ctl(fail=True)
+    seat.cycle()
+    assert seat.world.requests == []
+    seat.ctl()
+    seat.config.write_text(json.dumps({"agent": "clio", "world_url": seat.world.url}))
+    seat.cycle()
+    assert [p["agent"] for _, _, p in seat.world.requests] == ["clio"]
+
+
 def test_c23_another_world_gets_its_own_login(seat):
     """A token must never travel to a different world after a config change."""
     seat.cycle()
@@ -691,7 +726,7 @@ def test_c15_a_poll_without_a_key_ends_the_delay(bench, monkeypatch):
         import_module=lambda name: attempts.append(name) or real_import(name)))
     bench.cycle()
     clock[0] += 5
-    bench.cycle()  # the second failure: the next delay is 15 s, then 45 s
+    bench.cycle()  # the second failure: the delay is now 15 s; a third failure would make it 45 s
     key.unlink()
     clock[0] += 15
     bench.world.status["agent"] = 500
