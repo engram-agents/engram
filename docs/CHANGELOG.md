@@ -102,8 +102,9 @@ the user-facing changes; changes to tests and CI alone are not listed.
   `engram_add_axiom` its axiom, `engram_add_definition` its definition, `engram_add_goal` its goal,
   `engram_derive` its derivation, `engram_add_trust_signal` its trust signal, `engram_add_person` its person,
   `engram_add_cornerstone` its cornerstone, `engram_add_task` its task (with the parent task's scope),
-  `engram_report_feeling` its feeling report and `engram_add_lesson` its lesson inside the engramd owner, each in one transaction, recorded in the
-  owner's write ledger (fourteen tools of unit S-4.3 of #2652; the other node-creating tools are not moved yet). For
+  `engram_report_feeling` its feeling report and `engram_add_lesson` its lesson inside the engramd owner, each in one
+  transaction, recorded in the owner's write ledger (fourteen tools of unit S-4.3 of #2652; the other node-creating
+  tools are not moved yet). For
   a feeling report the server reads the session, the operating-file commits and the nudge marker, and the owner
   checks the form of those values, not their truth; the server sends null for a session, turn or commit value of a
   form the owner refuses. The marker is taken only once the owner is reached, and put back

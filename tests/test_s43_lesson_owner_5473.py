@@ -594,7 +594,7 @@ def _damaged_replay(env, payload, change) -> None:
         after = store_rows(env.home)
         replay = ls_send(env, o, p, "cell-damaged")
     assert replay["status"] == "rejected" and replay["reason"] == "committed_reply_unbuildable", replay
-    assert replay["commit"] == "committed" and "SENTINEL-" not in json.dumps(replay), replay
+    assert replay["commit"] == "committed" and "SENTINEL" not in json.dumps(replay), replay
     assert len(ls_nodes(env)) == 1 and store_rows(env.home) == after
 
 
