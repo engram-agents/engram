@@ -202,6 +202,7 @@ def test_engram_resolve_bumps_both_target_and_derivation():
     resolve_result = json.loads(server.engram_resolve(payload_json=json.dumps({
         "target_id": qu_id,
         "resolving_node_id": dv_id,
+        "coverage": "full",
     })))
     assert "error" not in resolve_result, f"engram_resolve failed: {resolve_result}"
     assert resolve_result["status"] == "resolution_created"

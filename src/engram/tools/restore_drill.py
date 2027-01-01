@@ -72,11 +72,12 @@ file with no previous commit has an UNKNOWN earlier bound, never an invented one
 repo, the file's mtime (``mtime-fallback``, the weakest source).
 
 Known gaps (writers of the audited columns that leave NO ``edit_history`` row, see ``NO_AUDIT_WRITERS``, named by
-function): ``engram_core._backfill_resolved_by`` (startup, NULL -> resolver), the ``engram_revision._resolve_impl``
-self-heal (re-points ``resolved_by`` on a repeat resolve call), ``engram_core._run_db_one_time_setup`` (startup,
-person ``trust_tier`` NULL -> 'unknown') and ``engram_core._backfill_source_type`` (startup, evidence ``source_type``).
-A change they made is not told apart from corruption, so it fails; the columns are NOT classified mutable to absorb
-it, and the failure names these writers as possible causes. Failure text never prints graph content: a write-once or
+function): ``engram_core._run_db_one_time_setup`` (startup, person ``trust_tier`` NULL -> 'unknown') and
+``engram_core._backfill_source_type`` (startup, evidence ``source_type``). Since #1824 and #5562 the resolution writers
+leave none: ``engram_core._backfill_resolved_by`` and the ``engram_revision._resolve_impl`` self-heal go through
+``engram_core._recompute_resolution_target``, which logs a ``resolution_recomputed`` row for every change it makes
+(``_resolve_impl`` itself logs a ``resolved`` row). A change a gap writer made is not told apart from corruption, so it
+fails; the columns are NOT classified mutable to absorb it, and the failure names these writers as possible causes. Failure text never prints graph content: a write-once or
 unknown metadata key and ``quoted_text`` are named with the value's type and length only.
 
 The drill never creates, modifies or deletes a file in the live home. The live database is opened
@@ -345,18 +346,26 @@ def _fail(report: DrillReport, message: str) -> None:
 #                       AUDIT ROW: yes, action 'superseded' (3850)                                      FORWARD
 #   engram_cornerstone.py outgrow  (515)         is_current 1 -> 0, superseded_by NULL -> new id
 #                       AUDIT ROW: yes, action 'superseded' (527)                                       FORWARD
-#   engram_core.py      _backfill_resolved_by (4013)  resolved_by NULL -> resolver, run at startup
-#                       AUDIT ROW: NO. A KNOWN GAP (see NO_AUDIT_WRITERS).                              FORWARD
-#   engram_core.py      _recompute_resolution_target (4124/4128), run by retract / supersede / the startup
-#                       reconciler: status -> 'open' with resolved_by -> NULL when no live resolver remains (BACKWARD),
-#                       resolved_by A -> B and status resolved <-> partially_resolved (SIDEWAYS)
-#                       AUDIT ROW: yes, action 'resolution_recomputed' (4130); retract also writes 'reopened' (4692)
-#   engram_revision.py  _resolve_impl (3284): status open/partially_resolved -> resolved / partially_resolved / a
-#                       prediction outcome, last writer wins between outcomes; resolved_by NULL -> X or A -> B
-#                       AUDIT ROW: yes, action 'resolved' (3287)                                  FORWARD and SIDEWAYS
-#   engram_revision.py  _resolve_impl self-heal (3223): resolved_by re-pointed to the best live resolver on a repeat
-#                       resolve call
-#                       AUDIT ROW: NO. A KNOWN GAP (see NO_AUDIT_WRITERS).                                SIDEWAYS
+#   engram_core.py      _backfill_resolved_by, run at startup: resolved_by NULL -> resolver, through
+#                       _recompute_resolution_target (a node whose latest conjecture/prediction resolver has no
+#                       recorded outcome is left alone: its pointer stays empty)
+#                       AUDIT ROW: yes, action 'resolution_recomputed' (cause backfill_resolved_by)     FORWARD
+#   engram_core.py      _recompute_resolution_target, run by engram_resolve (no_op self-heal) / retract / supersede /
+#                       the startup reconciler / _backfill_resolved_by: status -> 'open' with resolved_by -> NULL when
+#                       no live resolver remains (BACKWARD); resolved_by A -> B and status resolved <->
+#                       partially_resolved (SIDEWAYS); a conjecture's or prediction's outcome follows the LATEST live
+#                       resolver (refuted -> supported when the later verdict is taken away, SIDEWAYS); resolved_by
+#                       value -> NULL with the status KEPT when that latest resolver has no recorded outcome (named
+#                       transition below, bound to this row alone)
+#                       AUDIT ROW: yes, action 'resolution_recomputed'; retract also writes 'reopened'
+#   engram_revision.py  _resolve_impl: status open/partially_resolved -> resolved / partially_resolved (a question by
+#                       its coverage) or a prediction/conjecture outcome (the latest stated verdict decides, a repeat
+#                       call renews its time); resolved_by NULL -> X or A -> B
+#                       AUDIT ROW: yes, action 'resolved' (with resolving_node_id, coverage or outcome)
+#                                                                                                 FORWARD and SIDEWAYS
+#   engram_revision.py  _resolve_impl self-heal: resolved_by re-pointed on a repeat resolve call, through
+#                       _recompute_resolution_target
+#                       AUDIT ROW: yes, action 'resolution_recomputed' (cause resolve_noop_self_heal)    SIDEWAYS
 #   engram_tasks.py     engram_update_task (543): task status planned/active/done/blocked, any order
 #                       AUDIT ROW: yes, action 'status_<old>_to_<new>' (563)                              SIDEWAYS
 #   tools/surgical.py   field_patch (820): `status` is on its allowlist, arbitrary old -> new (so is quoted_text)
@@ -366,11 +375,7 @@ def _fail(report: DrillReport, message: str) -> None:
 # So "one way" holds for retraction and supersession, and does NOT hold for the resolution family or task status:
 # those moves are named below, keyed by the (restored, live) value pair, with the code path as the reason.
 
-_RESOLUTION_NO_AUDIT_WRITERS = (
-    "engram_core._backfill_resolved_by: sets resolved_by NULL -> resolver at startup and writes no edit_history row",
-    "engram_revision._resolve_impl self-heal: re-points resolved_by on a repeat resolve call and writes no "
-    "edit_history row",
-)
+_RESOLUTION_NO_AUDIT_WRITERS = ()  # #1824: backfill and the resolve self-heal now go through the logging recompute
 NO_AUDIT_WRITERS = _RESOLUTION_NO_AUDIT_WRITERS + (
     "engram_core._run_db_one_time_setup: sets nodes.trust_tier NULL -> 'unknown' for person nodes at startup and "
     "writes no edit_history row",
@@ -386,7 +391,8 @@ def _names(writers) -> str:
 # appended to a resolved_by (or resolve-path status) failure that has no audit row behind it, so "corruption" is not
 # the only explanation a reader is left with
 _NO_AUDIT_HINT = (f" (possible causes, writers that leave no audit row: {_names(_RESOLUTION_NO_AUDIT_WRITERS)}; "
-                  "this change is not told apart from corruption, and the column is not classified mutable to absorb it)")
+                  "this change is not told apart from corruption, and the column is not classified mutable to absorb "
+                  "it)") if _RESOLUTION_NO_AUDIT_WRITERS else ""
 
 _RESOLUTION_STATUSES = ("open", "partially_resolved", "resolved", "confirmed", "partially_confirmed", "refuted",
                         "partially_refuted", "supported", "inconclusive")
@@ -407,6 +413,17 @@ for _a in _TASK_STATUSES:
         if _a != _b:
             _STATUS_TRANSITIONS[(_a, _b)] = (_KIND_TASK, "task status in any order: engram_tasks.engram_update_task")
 del _a, _b
+# #5562: one outcome to another is a recompute handing the verdict back to the latest live resolver (a retract, a
+# supersede or the start-up pass), as well as a later resolve call; the reason names that path.
+_OUTCOME_WORDS = ("confirmed", "partially_confirmed", "refuted", "partially_refuted", "supported", "inconclusive")
+for _a in _OUTCOME_WORDS:
+    for _b in _OUTCOME_WORDS:
+        if _a != _b:
+            _STATUS_TRANSITIONS[(_a, _b)] = (_KIND_RESOLUTION,
+                "a conjecture's or prediction's outcome follows the latest live resolver: "
+                "engram_core._recompute_resolution_target (taking the later verdict away gives back the earlier "
+                "one) and engram_revision._resolve_impl (a later call states another outcome)")
+del _a, _b
 _FIELD_PATCH_REASON = "operator repair: tools.surgical.field_patch (`status` is on its allowlist)"
 
 # resolved_by is a node id, so its rules are keyed by the SHAPE of the (restored, live) pair, each with a condition
@@ -418,6 +435,11 @@ _RESOLVED_BY_RULES = {
                              "engram_revision._resolve_impl self-heal: re-pointed to the best live resolver"),
     "NULL -> value": ("any live status", "engram_revision._resolve_impl, engram_core._recompute_resolution_target "
                       "and engram_core._backfill_resolved_by: a resolver is recorded"),
+    # #5562: the status is the same on both sides and only the pointer is emptied. Bound to its
+    # 'resolution_recomputed' row alone (a 'resolved' or 'reopened' row does not explain it).
+    "value -> NULL (status kept)": ("the status is a conjecture or prediction outcome, the same restored and live", "engram_core._recompute_resolution_target: the latest live resolver of a "
+                                    "conjecture or prediction has an unknown outcome (no outcome on its edge, no "
+                                    "'resolved' row), so the status is kept and resolved_by left empty"),
 }
 
 # counters, per column, in DrillReport.lifecycle
@@ -519,7 +541,7 @@ def _edit_stamp(ctx: _Ctx, node_id, actions: tuple = (), globs: tuple = (), fiel
         if field is not None:
             try:
                 d = json.loads(details)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 continue
             if not isinstance(d, dict) or d.get("field") != field:
                 continue
@@ -618,14 +640,17 @@ def _check_superseded_by(ctx, report, node_id, rv, lv) -> list:
     return _not_a_transition(report, "superseded_by", desc, why)
 
 
-def _check_resolved_by(ctx, report, node_id, rv, lv, live_status) -> list:
+def _check_resolved_by(ctx, report, node_id, rv, lv, live_status, restored_status=None) -> list:
     if rv == lv:
         return []
     desc = f"restored {rv!r}, live {lv!r}"
+    only_recompute = False
     if rv is None:
         shape, ok = "NULL -> value", True
     elif lv is None:
         shape, ok = "value -> NULL", live_status == "open"
+        if not ok and live_status in _OUTCOME_WORDS and live_status == restored_status:
+            shape, ok, only_recompute = "value -> NULL (status kept)", True, True
     else:
         shape, ok = "value -> other value", live_status in _RESOLUTION_STATUSES
     cond, reason = _RESOLVED_BY_RULES[shape]
@@ -633,9 +658,13 @@ def _check_resolved_by(ctx, report, node_id, rv, lv, live_status) -> list:
         return _not_a_transition(report, "resolved_by", desc,
                                  f"backward or changed, and not the named transition ({shape}: allowed only when "
                                  f"{cond}; live status is {live_status!r})")
-    stamp = _edit_stamp(ctx, node_id, _KIND_ACTIONS[_KIND_RESOLUTION][0])
-    out = _explain(ctx, report, node_id, "resolved_by", stamp, desc, "a 'resolved' / 'resolution_recomputed' / "
-                   "'reopened' edit_history row", hint=_NO_AUDIT_HINT)
+    if only_recompute:
+        stamp = _edit_stamp(ctx, node_id, ("resolution_recomputed",))
+        record = "a 'resolution_recomputed' edit_history row (this transition is bound to it alone)"
+    else:
+        stamp = _edit_stamp(ctx, node_id, _KIND_ACTIONS[_KIND_RESOLUTION][0])
+        record = "a 'resolved' / 'resolution_recomputed' / 'reopened' edit_history row"
+    out = _explain(ctx, report, node_id, "resolved_by", stamp, desc, record, hint=_NO_AUDIT_HINT)
     if not out and shape != "NULL -> value":
         _note_transition(report, f"resolved_by: {shape}", reason)
     return out
@@ -741,7 +770,7 @@ def _parse_metadata(raw):
         return {}, None
     try:
         value = json.loads(raw)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         return {}, f"not valid JSON ({exc})"
     if not isinstance(value, dict):
         return {}, f"valid JSON but not an object ({type(value).__name__})"
@@ -1229,7 +1258,8 @@ def _check_node_row(ctx: _Ctx, report: DrillReport, node_id, r: dict, l: dict) -
     if "superseded_by" in r:
         out += _check_superseded_by(ctx, report, node_id, r["superseded_by"], l["superseded_by"])
     if "resolved_by" in r:
-        out += _check_resolved_by(ctx, report, node_id, r["resolved_by"], l["resolved_by"], live_status)
+        out += _check_resolved_by(ctx, report, node_id, r["resolved_by"], l["resolved_by"], live_status,
+                                  r.get("status"))
     if "quoted_text" in r:
         out += _check_quoted_text(ctx, report, node_id, r["quoted_text"], l["quoted_text"])
     for (t, c) in AUDIT_GATED_COLUMNS:

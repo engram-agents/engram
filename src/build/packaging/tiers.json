@@ -709,6 +709,10 @@
       "tier": "convenience"
     },
     {
+      "path": "tools/question_coverage_report.py",
+      "tier": "convenience"
+    },
+    {
       "path": "tools/quote_quality_survey.py",
       "tier": "convenience"
     },

@@ -219,7 +219,7 @@ class EmbedEnv(Env):
             if summary:
                 self._sql("UPDATE nodes SET recall_summary=? WHERE id=?", (summary, did))
         resolver = self._sql("SELECT id FROM nodes WHERE claim=?", (RESOLVER[0],))[0][0]
-        self.tool("engram_resolve", target_id=self.questions["target"], resolving_node_id=resolver)
+        self.tool("engram_resolve", target_id=self.questions["target"], resolving_node_id=resolver, coverage="full")
         # a second open question with the same claim as one above: the text list must not repeat it
         self.add_question(Q_GARNET[0])
 

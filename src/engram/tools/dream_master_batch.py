@@ -24,7 +24,10 @@ Bucket names match the dream-master's action categories:
   edge_wiring         — engram_add_edge calls (Category 7 missing-edge suggestions)
   task_closures       — engram_update_task calls (Category 8 stale-task-ref closures)
   coverage_gaps       — Category 9 cornerstone auto-load surface gaps (human-action items)
-  adjudicate          — findings the dream-master judges itself; the bucket walk skips them
+  adjudicate          — findings the dream-master judges itself; the bucket walk skips them.
+                        Also a ``resolve`` finding on a question (``qu_``) with no ``coverage``
+                        ("full" or "partial") or an unknown one: never wired, never dropped,
+                        listed for the awake seat with ``_adjudicate_reason`` in words (#1824)
   no_action           — findings that recommend nothing
   unknown             — findings the router cannot read; logged, never executed
 
@@ -118,6 +121,27 @@ _OTHER_TARGET_ACTIONS = frozenset({"wire_edge", "register_incident"})
 
 _EDGE_RELATIONS = ("instantiates", "serves")
 
+# #1824: engram_resolve on a QUESTION needs `coverage`, stated by the helper that found the finding. The
+# master passes it on and NEVER infers it: a question finding without it is not wired, it is listed for the
+# awake seat (the adjudicate bucket), with the reason in words.
+_COVERAGE_VALUES = ("full", "partial")
+
+
+def _coverage_problem(finding: dict) -> "str | None":
+    """Why a `resolve` finding on a question (a ``qu_`` target) cannot be wired, or None when it can.
+
+    Only a question needs coverage: a ``ct_`` or ``cj_`` finding returns None whatever it carries."""
+    target = finding.get("target_id")
+    if not isinstance(target, str) or not target.startswith("qu_"):
+        return None
+    coverage = finding.get("coverage")
+    if isinstance(coverage, str) and coverage in _COVERAGE_VALUES:
+        return None
+    shown = "no coverage" if "coverage" not in finding else f"coverage {coverage!r}"
+    return (f"resolve on question {target} carries {shown}; engram_resolve needs coverage 'full' (the resolver "
+            f"settles the whole question) or 'partial' (it answers a part and a rest stays open), stated by the "
+            f"helper that found it and never inferred by the master. Not wired: for the awake seat to decide.")
+
 
 def _is_blank(value: Any) -> bool:
     return not isinstance(value, str) or not value.strip()
@@ -162,6 +186,7 @@ def bucket_findings(fairy_reports: list[dict]) -> dict[str, list[dict]]:
                   "node_snapshot": dict,        # pre-packed inspection state
                   "action": str,                # decides the bucket (ACTION_TO_BUCKET)
                   "target_id": str,             # required for every write action
+                  "coverage": str,              # resolve on a qu_ target only: "full" or "partial"
                   "relation": str,              # wire_edge only: instantiates or serves
                   "suggestion": str,            # human-readable text; routes nothing
                   "rationale": str,             # human-readable audit trail
@@ -178,7 +203,9 @@ def bucket_findings(fairy_reports: list[dict]) -> dict[str, list[dict]]:
         ``fairy_report.get("fairy_id")`` or ``fairy_report.get("category")``),
         an added ``_bucket`` key for traceability, and an added
         ``_routed_via`` key (``"action"`` or ``"unknown"``). An unknown finding
-        also carries ``_unknown_reason`` (see the module docstring). Original finding dicts are not
+        also carries ``_unknown_reason`` (see the module docstring); a question
+        ``resolve`` finding sent to ``adjudicate`` for want of coverage carries
+        ``_adjudicate_reason``. Original finding dicts are not
         mutated; copies are used.
     """
     buckets: dict[str, list[dict]] = {name: [] for name in ALL_BUCKET_NAMES}
@@ -194,14 +221,22 @@ def bucket_findings(fairy_reports: list[dict]) -> dict[str, list[dict]]:
                 continue
 
             bucket, unknown_reason = _route_finding(finding)
+            adjudicate_reason = None
+            if bucket == BUCKET_RESOLUTIONS:
+                adjudicate_reason = _coverage_problem(finding)
+                if adjudicate_reason is not None:
+                    bucket = BUCKET_ADJUDICATE
 
             enriched = dict(finding)
             enriched["_source_fairy"] = fairy_label
             enriched["_bucket"] = bucket
             enriched["_routed_via"] = "action" if unknown_reason is None else "unknown"
             enriched.pop("_unknown_reason", None)
+            enriched.pop("_adjudicate_reason", None)
             if unknown_reason is not None:
                 enriched["_unknown_reason"] = unknown_reason
+            if adjudicate_reason is not None:
+                enriched["_adjudicate_reason"] = adjudicate_reason
             buckets[bucket].append(enriched)
 
     return buckets
