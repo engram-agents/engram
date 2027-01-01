@@ -670,6 +670,12 @@ def _assert_collision_warning_and_child_ran(rig, proc, seat="sol"):
     assert rig.child_argv() == [b"q"]
 
 
+needs_proc_comm = pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="tools/agentctl (Linux only) reads a pid's name from /proc/<pid>/comm; this platform has no /proc")
+
+
+@needs_proc_comm
 def test_c1_live_claude_in_the_scope_refuses_with_exit_3(rig):
     p = _spawn_named(rig, "claude")
     try:
@@ -742,6 +748,7 @@ def test_c5_dead_pid_then_plain_sleep_warns_without_crashing(rig):
         p.wait()
 
 
+@needs_proc_comm
 def test_c5b_dead_pid_then_live_claude_still_refuses(rig):
     dead = subprocess.Popen(["true"])
     dead.wait()
