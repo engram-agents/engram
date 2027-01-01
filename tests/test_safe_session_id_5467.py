@@ -49,6 +49,7 @@ SAFE = {
     "max-length": "y" * 128,
     "punctuation": "a.b-c_d",
     "inner-dots": "a..b",
+    "mixed-case": "AbC-9_Z",
 }
 
 
