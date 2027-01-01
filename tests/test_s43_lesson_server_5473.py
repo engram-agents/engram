@@ -16,8 +16,8 @@ import pytest
 from _owner_platform import requires_linux_owner
 from _s41_harness import (ABSENT, OpenSpy, cache_bytes, execute, ledger_rows, normalised, query, served, store_rows)
 from _s43_harness import (BLOCK_SHA, CITE_SENTENCE, FLAG_KEY, LESSON, LS_HINT, LS_ID, LS_PAYLOADS, LS_READ,
-                          LS_REFUSALS, LS_SIMILAR_KEYS, PARAM_BLOCK, PLANT, env, incident_index, ls_full, ls_marked,
-                          ls_nodes, ls_plain, ls_text, sha, vec_rows)
+                          LS_REFUSALS, LS_SIMILAR_KEYS, NO_DISTANCE_VECTORS, PARAM_BLOCK, PLANT, env, fake_vector,
+                          incident_index, ls_full, ls_marked, ls_nodes, ls_plain, ls_text, sha, vec_rows)
 from test_s43_ask_server_5473 import _answers, _lost
 
 __all__ = ["env"]
@@ -541,3 +541,57 @@ def test_a_lost_ack_is_resent_unchanged_and_creates_one_node(env, monkeypatch):
     assert normalised(reply, home) == normalised(off, off_home)
     assert store_rows(home) == off_store and len(texts(fake)) == 2
     assert len(ledger_rows(home, LESSON)) == 1
+
+
+# -- the vector made for the search, when the write takes it over (three cells by Aleph, from the read of PR 5622)
+
+
+def test_a_failed_read_of_the_epoch_still_creates_the_lesson_with_its_vector(env, monkeypatch):
+    """Wrong build: the epoch's exception leaves the tool, and the lesson is not written."""
+    env.embedder(monkeypatch)
+    with env.on() as o:
+        env.epoch()
+        publish = sys.modules["engram_embedding_publish"]
+        real, calls = publish.current_epoch, []
+
+        def first_fails():
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("config")
+            return real()
+
+        monkeypatch.setattr(publish, "current_epoch", first_fails)
+        reply = json.loads(on_call(env, o, env.text(ls_plain)))
+        [(_id, _claim, stored)] = ls_nodes(env)
+    assert reply["status"] == "created" and "embedding_failure" not in reply and stored is not None, reply
+
+
+def test_a_probe_vector_the_store_cannot_hold_is_not_sent_with_the_write(env, monkeypatch):
+    """The embedder gives one bad vector, then good ones. Wrong build: the bad one goes with the write."""
+    made = []
+
+    def vector(text):
+        made.append(text)
+        return NO_DISTANCE_VECTORS["zero"] if len(made) == 1 else fake_vector(text)
+
+    env.embedder(monkeypatch, vector=vector)
+    with env.on() as o:
+        reply = json.loads(on_call(env, o, env.text(ls_plain)))
+        rows = ls_nodes(env)
+    assert reply["status"] == "created" and rows[0][2] is not None, reply
+
+
+def test_a_model_changed_while_the_probe_is_made_is_refused_and_nothing_is_stored(env, monkeypatch):
+    """Wrong build: the epoch is read after the vector, so the old model's vector is stored under the new name."""
+    def vector(text):
+        path = env.home / "config.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["embedding"] = {"model": "another/model"}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        return fake_vector(text)
+
+    env.embedder(monkeypatch, vector=vector)
+    with env.on() as o:
+        reply = json.loads(on_call(env, o, env.text(ls_plain)))
+        rows = ls_nodes(env)
+    assert reply["status"] == "rejected" and rows == [], (reply, [r[0] for r in rows])
