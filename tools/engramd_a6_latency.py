@@ -1114,7 +1114,7 @@ def _bind_tripwire(home: Path, exclusion: bool, hook_path: Path, cleanups: List[
         mod = fn.prepare()
         real_build = mod.build_exclusion_resolver
 
-        def spy_build(*a, _real=real_build, _built=built, **k):  # (U8 adds a read_conn= argument)
+        def spy_build(*a, _real=real_build, _built=built, **k):
             resolver = _real(*a, **k)
             _built.append(resolver is not None)
             return resolver

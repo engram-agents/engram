@@ -523,17 +523,19 @@ def test_c1_surface_drops_in_context_ids(monkeypatch):
 
 
 def test_c1_a_node_filed_since_the_start_is_not_dropped_for_its_age(monkeypatch, tmp_path):
-    """Nothing says that this mind made it or saw it (#5418)."""
+    """Nothing says that this mind made it or saw it (#5418). The third node was shown: it is dropped,
+    so the exclusion did run."""
     _marker()
     _cfg(enabled=True)
-    resp = _surface_response(tops=_ids(1), others=_ids(2))
+    _seed_record(_ids(3))
+    resp = _surface_response(tops=_ids(1), others=_ids(2, 3))
     for e in resp["top_claims"] + resp["matched_meta"]:
         if e["id"] == _ids(1)[0]:
             e["created_at"] = "2026-10-09T05:00:00+00:00"   # after STARTED
             e["created_minutes_ago"] = 100000               # keep the echo guard out
     sm = _load_surface("c1b")
     out, _ = _run_surface(sm, monkeypatch, resp)
-    assert _ids(1)[0] in _surface_ids(out) and _ids(2)[0] in _surface_ids(out)
+    assert set(_surface_ids(out)) == set(_ids(1, 2))
 
 
 def test_c1_tool_drops_in_context_ids(monkeypatch):

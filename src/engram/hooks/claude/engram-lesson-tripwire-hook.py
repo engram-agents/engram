@@ -270,11 +270,11 @@ def _owner_conn():
 
 
 def _focused_read_conn():
-    """(build, conn) for the in-context resolver's one store read, `_hooklib._focused_ids`
-    (#3710, U8). Flag OFF: (True, None), the direct path as before. Flag ON: (True, the
+    """(build, conn) for the one store read of the route ledger's resolver, `_hooklib._focused_ids`
+    (#3710, U8); the live exclusion does not read the store (#5418). Flag OFF: (True, None), the direct path as before. Flag ON: (True, the
     fire's owner connection). Flag ON but the client cannot be imported: the failure is
-    recorded (one loud notice) and (False, None): the caller builds NO resolver (drops
-    nothing), because the alternative is a direct open on a flag-ON fire."""
+    recorded (one loud notice) and (False, None): the caller writes no ledger
+    line, because the alternative is a direct open on a flag-ON fire."""
     if not _owner_active():
         return True, None
     try:
