@@ -11,7 +11,7 @@ Written BEFORE the implementation (contract-first). The contract, by cell group:
   C3  the guard set is read from the policy document (guard_set(repo_root)):
       anchor missing or no test paths -> exit 4; any named path absent from the
       tree -> every missing path named, exit 3; the real document's guard tests
-      are exactly the 73 pinned here.
+      are exactly the 71 pinned here.
   C4  no changed files -> exit 5, the guard set is not printed as a selection.
   C5  a non-full selection equal to the whole tests/ universe -> exit 6; the
       full-suite triggers stop with exit 7 (E1-E5 at the end of this file).
@@ -47,7 +47,7 @@ _spec = importlib.util.spec_from_file_location("run_touched_tests_4358b", str(RU
 _runner = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_runner)
 
-# The 73 guard tests of PR-MERGE-POLICY "Owner merge" item 4 (21 when this contract was
+# The 71 guard tests of PR-MERGE-POLICY "Owner merge" item 4 (21 when this contract was
 # written; tests/test_hook_injection_bounds.py was added with its own cell in
 # tests/test_policy_guard_list_4487.py, and the 31 whole-tree enumerators of the 2026-11-18 census with a
 # table-driven cell there; tests/test_service_manager_guard_roots_3519.py was added with this
@@ -114,7 +114,6 @@ GUARD_TESTS = {
     "tests/test_build_runner_census_5076.py",
     # added by the 2027-01-01 count
     "tests/test_2652_row33_call_sites_5099.py",
-    "tests/test_agent_specs_report_relative_path_5134.py",
     "tests/test_claude_block_pure_4444.py",
     "tests/test_copied_store.py",
     "tests/test_limit_anchor_only_5501.py",
@@ -127,7 +126,6 @@ GUARD_TESTS = {
     "tests/test_source_scan_cells.py",
     "tests/test_state_guard_5368.py",
     "tests/test_tier2_default_single_source_3058.py",
-    "tests/test_tools_dir_not_first_4471.py",
     "tests/test_viz_registry_pages_5100s4.py",
 }
 
@@ -293,7 +291,7 @@ def test_c3_the_hand_copied_constant_is_gone():
 def test_c3_real_document_guard_tests_are_exactly_the_pinned_ones():
     tests, tools = _runner.guard_set(str(REPO_ROOT))
     assert set(tests) == GUARD_TESTS
-    assert len(tests) == len(set(tests)) == 73
+    assert len(tests) == len(set(tests)) == 71
     assert "tools/scan-leaks.py" in tools and "tools/test_id_set_check.py" in tools
     assert all(t.startswith("tools/") for t in tools)
 

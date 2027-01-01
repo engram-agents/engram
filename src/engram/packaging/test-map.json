@@ -1463,6 +1463,7 @@
       "path_prefix_or_glob": "src/engram/agents/",
       "test_globs": [
         "tests/test_agent_specs_no_user_name_placeholder.py",
+        "tests/test_agent_specs_report_relative_path_5134.py",
         "tests/test_dream_master_tools_list_4323.py",
         "tests/test_spec_python_interpreter_4313.py"
       ],
@@ -1501,6 +1502,7 @@
     {
       "path_prefix_or_glob": "src/engram/skills/",
       "test_globs": [
+        "tests/test_agent_specs_report_relative_path_5134.py",
         "tests/test_loop_marker_set_4025.py",
         "tests/test_spec_python_interpreter_4313.py"
       ],
@@ -1534,7 +1536,8 @@
         "tests/test_2652_exclusive_maintenance_completeness_3882.py",
         "tests/test_engramd_batch_a_acceptance.py",
         "tests/test_first_session_forum_hint_3563.py",
-        "tests/test_stray_master_ref_check.py"
+        "tests/test_stray_master_ref_check.py",
+        "tests/test_tools_dir_not_first_4471.py"
       ],
       "note": "census 2026-11-18: narrow-directory enumerators of this directory; a new or edited file in it must select them"
     },
@@ -1566,11 +1569,11 @@
       "note": "census 2026-11-18: narrow-directory enumerators of this directory; a new or edited file in it must select them"
     },
     {
-      "path_prefix_or_glob": "src/engram/*.json",
+      "path_prefix_or_glob": "src/*.json",
       "test_globs": [
         "tests/test_baton_hook.py"
       ],
-      "note": "2027-01-01 count: test_baton_hook.py reads every .json under src/engram/ (at any depth; the star crosses slashes) for a registration of the baton hook"
+      "note": "2027-01-01 count: test_baton_hook.py reads every .json under src/ (at any depth; the star crosses slashes) for a registration of the baton hook"
     },
     {
       "path_prefix_or_glob": "src/engram/hooks/*.json",

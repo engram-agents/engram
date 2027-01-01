@@ -529,11 +529,11 @@ seat can run it and any other seat can check that it ran.
      `tests/test_retire_runtime_keys_4255s2.py`, `tests/test_sleep_skill_cohort_boundary.py`,
      `tests/test_ws3_telemetry_resolver.py`.
    - `tests/` itself: `tests/test_full_length_hashes_resolve.py`.
-   **Whole-tree enumerators added by the 2027-01-01 count.** Fifteen test files had joined the
+   **Whole-tree enumerators added by the 2027-01-01 count.** Thirteen test files had joined the
    repository, or had been missed, since that census; they list shipped files and assert something
    about all of them, and the selector did not pick them for a file they only scan. Confirmed by
    recording the files and directories each one opens and the `git ls-files` / `git grep` calls it
-   starts. Run alone, in order, on one Mac at `15d4993b` they took 156 s in all; the three longest
+   starts. Run alone, in order, on one Mac at `15d4993b` they took 154 s in all; the three longest
    were `tests/test_run_touched_tests_forum_graph_5546.py` (37 s),
    `tests/test_operator_readonly_341.py` (29 s) and `tests/test_local_claude_md_profile.py` (15 s).
    By what they scan:
@@ -542,10 +542,10 @@ seat can run it and any other seat can check that it ran.
      `tests/test_resolution_rule_1824.py`, `tests/test_run_touched_tests_forum_graph_5546.py`,
      `tests/test_viz_registry_pages_5100s4.py`.
    - `src/engram/`: `tests/test_2652_row33_call_sites_5099.py`,
-     `tests/test_agent_specs_report_relative_path_5134.py`, `tests/test_claude_block_pure_4444.py`,
+     `tests/test_claude_block_pure_4444.py`,
      `tests/test_limit_anchor_only_5501.py`, `tests/test_prepared_roles_5473.py`,
      `tests/test_snapshot_narrow_5100.py`, `tests/test_state_guard_5368.py`,
-     `tests/test_tier2_default_single_source_3058.py`, `tests/test_tools_dir_not_first_4471.py`.
+     `tests/test_tier2_default_single_source_3058.py`.
    - `tests/` itself: `tests/test_copied_store.py`.
    One more, `tests/test_source_scan_cells.py` (about 1 s), holds three scanning cells that used to
    sit in slow files (the push budget, embedding reads and lesson-override gate tests, 88, 42 and
