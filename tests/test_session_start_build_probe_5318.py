@@ -27,6 +27,8 @@ from pathlib import Path
 
 import pytest
 
+from _vec_probe_ok import pin_vec_probe_in_tree
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC = REPO_ROOT / "src" / "engram"
 HOOK_NAME = "engram-session-start-hook.py"
@@ -98,6 +100,7 @@ def built(tmp_path_factory):
         shutil.copy(p, root / p.name)
     (root / "tools").mkdir()
     shutil.copy(SRC / "tools" / "engramd-owner-home-key.sh", root / "tools")
+    pin_vec_probe_in_tree(root)  # #3142
     return root
 
 

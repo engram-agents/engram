@@ -56,6 +56,7 @@ import pytest
 from _fake_owner import FakeOwner, registered_sql
 from _owner_platform import requires_linux_owner
 from _pinned_ref import show_at_ref
+from _vec_probe_ok import CHILD_PRELOAD, pin_vec_probe
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _SRC_ENGRAM = str(REPO_ROOT / "src" / "engram")
@@ -270,6 +271,7 @@ def quiet(mod):
 def load_ss(home: Path, monkeypatch, path: Path = _HOOK_PATH, hermetic: bool = True):
     monkeypatch.setenv("ENGRAM_HOME", str(home))
     monkeypatch.setenv("HOME", str(home / "userhome"))
+    pin_vec_probe(monkeypatch)  # #3142
     for var in ("ENGRAM_RUNTIME_DIR", "CLAUDE_PLUGIN_ROOT", "ENGRAM_SESSION_ROLE"):
         monkeypatch.delenv(var, raising=False)
     (home / "userhome").mkdir(exist_ok=True)
@@ -644,7 +646,7 @@ json.dump({"rc": rc, "stdout": o, "stderr": e, "elapsed": elapsed, "opens": open
 def run_hook_subprocess(hook_path: Path, home: Path, tmp: Path, *, source="startup", stub_calibration=True,
                         spy_read=False, runtime_dir=None, module_attrs=None, timeout=90) -> dict:
     runner = tmp / "runner3735.py"
-    runner.write_text(RUNNER)
+    runner.write_text(CHILD_PRELOAD + RUNNER)  # #3142
     scen = tmp / "scen3735.json"
     scen.write_text(json.dumps({
         "home": str(home), "stdin": stdin_for(home, source), "stub_calibration": stub_calibration,

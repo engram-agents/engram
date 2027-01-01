@@ -763,6 +763,7 @@
   "hooks/claude/engram-utility-credit-mention-stop.py:main",
   "hooks/claude/engram-utility-credit-mention-stop.py:write_telemetry_record",
   "hooks/claude/engram-session-start-hook.py:_check_json1",
+  "hooks/claude/engram-session-start-hook.py:_check_vec",
   "hooks/claude/_session_probe.py:tree_dir",
   "hooks/claude/_session_probe.py:_valid_version",
   "hooks/claude/_session_probe.py:tree_schema_version",
