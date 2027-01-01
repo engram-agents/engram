@@ -29,7 +29,7 @@ import time
 import uuid as _uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional, Union
+from typing import NamedTuple, Optional, Union
 from urllib.parse import urlparse
 
 from fastmcp import FastMCP
@@ -2032,6 +2032,118 @@ def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) 
     return _tool_read_rejected(
         tool, "owner_answer_unusable", f"the owner client answered a {type(answer).__name__}",
         f"report this; set engramd.{flag_key} to false in $ENGRAM_HOME/config.json to read directly")
+
+
+# ---- The owner's own reads (#5473), asked for by a write tool of this server ----
+
+# Every way `_internal_read_via_owner` can fail: each means that NO usable answer arrived. A reply whose similar search
+# alone failed is an answer, not a failure: its `similar` says so itself.
+INTERNAL_READ_FAILURES = frozenset({
+    "client_unavailable",    # the owner client could not be loaded in this server
+    "client_raised",         # the owner client raised instead of answering
+    "owner_unavailable",     # no answer: owner down, unreachable, or too slow; `cause` has the client's reason
+    "owner_store_mismatch",  # the owner serves another store, or does not name its store; the read was not sent
+    "owner_refused",         # refused by the owner, or by its client before the send (`request_too_large`); `cause` says why
+    "answer_unusable",       # an answer of another shape than the read promises
+})
+
+
+class InternalReadFailure(NamedTuple):
+    """`word` is one of INTERNAL_READ_FAILURES. `cause` is a short code (the client's or owner's reason, an exception
+    type, a store verdict) or "": never a text, a path or a value of the request."""
+    word: str
+    cause: str = ""
+
+
+LENT_VECTOR_DIM = 384  # the owner's own constant of this name; a cell keeps the two equal
+
+
+def _internal_read_note(line: str) -> None:
+    """One line on stderr. A stderr that cannot be written (closed, broken) must not cost the caller its answer."""
+    import sys as _sys
+    try:
+        print(f"[engram internal-read] {line}", file=_sys.stderr)
+    except Exception:
+        pass
+
+
+def _lent_block(text: str, vector) -> dict:
+    """The `vectors` block that lends the owner `vector` for `text`; it embeds nothing. None, or a vector the owner
+    would refuse (`engramd_owner._decode_lent_vectors`: 384 finite float32 values, not all zero), gives the block of an
+    embedder that is down: the search then runs on keywords only, and the facts of the read are not lost with it."""
+    block = {"model": core._get_embedding_config().get("model", core.DEFAULT_EMBEDDING_MODEL),
+             "available": False, "texts": [], "data": []}
+    if vector is not None:
+        wire = f"<{LENT_VECTOR_DIM}f"
+        try:
+            raw = struct.pack(wire, *vector)
+            sent = struct.unpack(wire, raw)  # judged as float32: a tiny value can become zero on the way
+            if not all(math.isfinite(x) for x in sent) or not any(sent):
+                raise ValueError
+        except (struct.error, OverflowError, TypeError, ValueError) as exc:
+            _internal_read_note(f"a vector cannot be lent ({type(exc).__name__}); sending an unavailable block")
+        else:
+            block.update(available=True, texts=[text], data=[base64.b64encode(raw).decode("ascii")])
+    return block
+
+
+def _similar_part_ok(similar) -> bool:
+    """True when `similar` has exactly the promised shape: ran, reason (None only for `full`) and a list of dicts."""
+    if not isinstance(similar, dict) or set(similar) != {"ran", "reason", "matches"}:
+        return False
+    ran, reason, matches = similar["ran"], similar["reason"], similar["matches"]
+    if not isinstance(matches, list) or not all(isinstance(m, dict) for m in matches):
+        return False
+    if ran == "full":
+        return reason is None
+    return ran in ("keywords", "semantic", "none") and isinstance(reason, str) and (
+        reason in core.SIMILAR_NOT_RUN_REASONS or reason in core.SIMILAR_READ_ONLY_REASONS)
+
+
+def _internal_read_via_owner(method: str, params: dict) -> "tuple[dict | None, InternalReadFailure | None]":
+    """Ask the owner for one of its own reads (`engramd_owner.INTERNAL_READ_METHODS`) and return
+    ``(answer, failure)``, exactly one of them None.
+
+    It reports and does not decide: whether a failure stops the write is the calling tool's own rule. `method` and
+    `params` (complete, the `vectors` block included) come from that tool; this function embeds nothing, and checks
+    only the `similar` part that every such read has. It checks the owner's store first, as `_tool_read_via_owner`
+    does. No `Exception` leaves it, and it never reads the store itself."""
+    answer, failure = _internal_read_exchange(method, params)
+    if failure is not None:
+        _internal_read_note(f"{method}: {failure.word}" + (f" ({failure.cause})" if failure.cause else ""))
+    return answer, failure
+
+
+def _internal_read_exchange(method: str, params: dict) -> "tuple[dict | None, InternalReadFailure | None]":
+    def failed(word: str, cause="") -> tuple:
+        code = cause if isinstance(cause, str) and re.fullmatch(r"[A-Za-z0-9_]{1,64}", cause) else ""
+        return None, InternalReadFailure(word, code)
+
+    try:
+        import engramd_client as ec
+    except Exception as exc:
+        return failed("client_unavailable", type(exc).__name__)
+    try:
+        sock = ec.socket_path_for_home(Path(core.DATA_DIR))
+        reply = ec.read("ping", {}, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+        if isinstance(reply, ec.Ok):
+            verdict, _ = core._owner_store_identity(reply.result)
+            if verdict != "same":
+                return failed("owner_store_mismatch", verdict)
+            reply = ec.read(method, params, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+    except Exception as exc:  # `ec.read` does not raise by contract; belt
+        return failed("client_raised", type(exc).__name__)
+    if isinstance(reply, ec.Unavailable):
+        return failed("owner_unavailable", reply.reason)
+    if isinstance(reply, ec.Rejected):
+        return failed("owner_refused", reply.reason)
+    try:
+        answer = json.loads(reply.result) if isinstance(reply, ec.Ok) and isinstance(reply.result, str) else None
+    except (ValueError, RecursionError):
+        answer = None
+    if not isinstance(answer, dict) or not _similar_part_ok(answer.get("similar")):
+        return failed("answer_unusable")
+    return answer, None
 
 
 # ---- The in-place-update and edge tools (#5437) and the focus tools (#5449), in the owner ----
