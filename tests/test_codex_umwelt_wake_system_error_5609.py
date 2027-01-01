@@ -437,6 +437,23 @@ def test_a_turn_that_failed_while_the_bridge_was_down_is_not_counted_as_delivere
     assert len(seat.codex.started) == 2
 
 
+def test_after_such_a_failure_a_newer_session_gets_the_messages_in_the_next_cycle(seat):
+    seat.state["queue"] = [_event("9")]
+    saved = {}
+    seat.cycle(after_inflight_persist=lambda state, _batch: saved.update(copy.deepcopy(state)))
+    seat.state = saved
+    seat.codex.fail("thread-1")
+    seat.codex.add_thread("thread-2")
+    seat.session("thread-2", "2026-12-31T10:00:00+00:00")
+
+    # The saved batch keeps its own thread for the cycle that finds the failure.
+    result = seat.cycle()
+    assert (result.status, result.thread_id) == ("waiting_after_error", "thread-1")
+    result = seat.cycle()
+    assert (result.status, result.thread_id) == ("delivered", "thread-2")
+    assert [thread for thread, _ in seat.codex.started] == ["thread-1", "thread-2"]
+
+
 def test_a_running_turn_found_after_a_restart_keeps_its_messages_if_it_fails(seat):
     seat.state["queue"] = [_event("9")]
     saved = {}
@@ -517,6 +534,19 @@ def test_status_and_log_name_the_state(seat, tmp_path, monkeypatch):
     assert log.count("system error") == 1, "the change of state is logged once, not each cycle"
     assert "usageLimitExceeded" in log and "next try at 2027-01-15T08:01:00+00:00" in log
     assert "must not be shown" not in log
+
+
+def test_the_log_names_a_next_try_inside_the_limit(seat):
+    # The cycle shortens a longer wait, so only the line written at the failure can show a missing limit.
+    seat.codex.person_types("thread-1", fails=True)
+    seat.state["queue"] = [_event("9")]
+    seat.cycle()
+    seat.state["error_wait"]["failures"] = 8
+    seat.now += 60
+    assert seat.cycle().status == "delivered"
+    seat.codex.fail("thread-1")
+    seat.cycle()
+    assert f"failure 9, next try at {wake.utc_text(seat.now + 1800)}" in seat.log()
 
 
 def test_the_end_of_the_wait_is_logged(seat):
