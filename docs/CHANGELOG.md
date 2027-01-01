@@ -287,6 +287,9 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- A `session_id` becomes part of a file name only if it is 1 to 128 ASCII letters, digits, `.`, `_` or `-` and
+  starts with a letter or digit. For any other id the log writer writes nothing and says so in one stderr line, and
+  the session start hook writes no session file (addresses #5467).
 - `monitor-supervisor.py` refuses a `--purpose` that its forum monitors would refuse (exit 2, nothing started),
   instead of restarting them without end (addresses #5378).
 - Dream findings are routed by a structured `action` field with a `target_id`, no longer by the report category or

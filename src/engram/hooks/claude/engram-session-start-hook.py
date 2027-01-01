@@ -2985,6 +2985,17 @@ _MARKER_RE = re.compile(
 _FAIRY_CWD_RE = re.compile(r'(^|[/\\])\.claude[/\\]worktrees[/\\]agent-')
 
 
+def _session_id_names_a_file(session_id) -> bool:
+    """May `session_id` be part of a path under sessions/ (#5467)? Asked before each write."""
+    try:
+        from engram_log_emitter import is_safe_session_id
+    except Exception:
+        # No runtime module: the hook stays fail-soft and keeps writing, but never a path.
+        return isinstance(session_id, str) and not session_id.startswith(".") and not any(
+            c in session_id for c in "/\\\0")
+    return is_safe_session_id(session_id)
+
+
 def prune_stale_session_markers(current_session_id: str | None) -> None:
     """Delete session marker files older than 7 days from SESSIONS_DIR.
 
@@ -3117,7 +3128,7 @@ def write_marker(hook_input: dict) -> dict | None:
     """
     session_id = hook_input.get("session_id")
     transcript_path = hook_input.get("transcript_path")
-    if not session_id or not transcript_path:
+    if not session_id or not transcript_path or not _session_id_names_a_file(session_id):
         return None
     # CWD-based fairy auto-detection: if the spawner didn't set ENGRAM_SESSION_ROLE,
     # check whether we're running inside a Claude Code worktree (a reliable proxy for
@@ -3243,6 +3254,8 @@ def _persist_injected_through(engram_home: str, session_id: str, new_injected_th
     the cheap tier of SessionStart, same discipline as every other block
     there.
     """
+    if not _session_id_names_a_file(session_id):
+        return
     try:
         marker_path = os.path.join(engram_home, "sessions", f"{session_id}.json")
         with open_regular_text(marker_path) as f:
@@ -3314,7 +3327,7 @@ def piece_c_git_log(session_id: str | None) -> str:
         blocks.append(f"  {label}:\n" + "\n".join(f"    {l}" for l in lines))
     if not blocks:
         return ""
-    if not session_id:
+    if not session_id or not _session_id_names_a_file(session_id):
         # Escape valve: no stable id to name the sidecar file after — degrade
         # to no Piece C content rather than a pointer to a file we never wrote.
         return ""
