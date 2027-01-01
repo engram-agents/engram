@@ -499,6 +499,7 @@
   "hooks/claude/engram-session-start-hook.py:_resolve_tool_capability_index_path",
   "hooks/claude/engram-session-start-hook.py:tool_capability_index_block",
   "hooks/claude/engram-session-start-hook.py:tool_capability_short_block",
+  "hooks/claude/engram-session-start-hook.py:_session_id_names_a_file",
   "hooks/claude/engram-session-start-hook.py:prune_stale_session_markers",
   "hooks/claude/engram-session-start-hook.py:write_marker",
   "hooks/claude/engram-session-start-hook.py:_persist_injected_through",
