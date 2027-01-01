@@ -3251,7 +3251,7 @@ def test_5618_only_the_exact_rc_name_shape_is_a_soak_name(tmp_path, shims, name)
 
 @pytest.mark.parametrize(
     "raw",
-    [RC_TAG, f"{RC_TAG},v0.5.9", f"v0.5.8,{RC_TAG}", f" {RC_TAG} ,, v0.5.9 ,", f"{RC_TAG},v0.5.9-rc"],
+    [RC_TAG, f"{RC_TAG},v0.5.9", f"v0.5.8,{RC_TAG}", f" {RC_TAG} ,, v0.5.9 ,", f"{RC_TAG},v0.5.9-rc", f"{RC_TAG},v0.5.9-rc2-hotfix"],
 )
 def test_5618_select_takes_the_one_rc_name_when_there_is_no_deploy_name(make_seat, raw):
     assert make_seat().ns["select_deploy_tag"](raw) == RC_TAG
