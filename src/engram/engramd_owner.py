@@ -407,7 +407,7 @@ EMBEDDING_READ_METHODS = frozenset({"engram_surface", "engram_query", "engram_qu
 # MEASURED_LIGHT, and no index required. `engram_add_observation_read` answers the three facts an observation write needs
 # (the author check, the evidence row, the similar observations) in one request.
 # `engram_add_lesson_read` answers the similar lessons only (step 6). Each name has its own parameters here and its own
-# check in `_INTERNAL_READ_CHECKS`; the value is what the body is given, in its order.
+# check in `_internal_read_param_refusal`; the value is what the body is given, in its order.
 INTERNAL_READ_ARGS = {
     "engram_add_observation_read": ("claim", "author_id", "evidence"),
     "engram_add_lesson_read": ("claim",),
@@ -2121,11 +2121,14 @@ def _add_lesson_read_param_refusal(name: str, params) -> "dict | None":
                          'send {"claim": <non-empty string>, "vectors": {...}}')
 
 
-# The parameter check of each internal read, by name. A name without one is a KeyError, never another read's check.
-_INTERNAL_READ_CHECKS = {
-    "engram_add_observation_read": _add_observation_read_param_refusal,
-    "engram_add_lesson_read": _add_lesson_read_param_refusal,
-}
+def _internal_read_param_refusal(name: str, params) -> "dict | None":
+    """The parameter check of the internal read `name`; None = valid. Plain branches and no table, so the telemetry
+    gate can follow the call. A name without a check is a KeyError, never another read's check."""
+    if name == "engram_add_observation_read":
+        return _add_observation_read_param_refusal(name, params)
+    if name == "engram_add_lesson_read":
+        return _add_lesson_read_param_refusal(name, params)
+    raise KeyError(name)
 
 
 def _embedding_read_param_refusal(name: str, params) -> "dict | None":
@@ -9057,7 +9060,7 @@ class EngramdOwner:
         displacement self-check in `_dispatch` guards it.
 
         The methods of INTERNAL_READ_METHODS (#5473) come through here too and are not tools: their own params are
-        validated first (`_INTERNAL_READ_CHECKS`, by name, then the `vectors` block and its one-text rule), they
+        validated first (`_internal_read_param_refusal`, by name, then the `vectors` block and its one-text rule), they
         always run on `heavy`, with no index required, and their body gets a window for the deadline of its own search.
 
         `tool_timing` stays server-side: the wrapper in `server` times the whole call, this hop included.
@@ -9066,7 +9069,7 @@ class EngramdOwner:
         reach only the vectors lent to them."""
         internal = name in INTERNAL_READ_METHODS  # #5473: an owner read that is not a tool; params are its own
         embeds = internal or name in EMBEDDING_READ_METHODS
-        refusal = (_INTERNAL_READ_CHECKS[name](name, params) if internal
+        refusal = (_internal_read_param_refusal(name, params) if internal
                    else _embedding_read_param_refusal(name, params) if embeds
                    else _tool_read_param_refusal(name, TOOL_READ_METHODS[name], params))
         if refusal is not None:

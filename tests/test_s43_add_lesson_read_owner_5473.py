@@ -145,8 +145,12 @@ def test_the_vectors_must_be_of_the_claim(fx):
 
 def test_every_internal_read_has_its_own_check_and_its_own_arguments(fx):
     eo = fx.eo
-    assert set(eo._INTERNAL_READ_CHECKS) == set(eo.INTERNAL_READ_ARGS) == eo.INTERNAL_READ_METHODS
-    assert len(set(eo._INTERNAL_READ_CHECKS.values())) == len(eo.INTERNAL_READ_METHODS)
+    assert set(eo.INTERNAL_READ_ARGS) == eo.INTERNAL_READ_METHODS
+    for name, keys in eo.INTERNAL_READ_ARGS.items():  # each check names its own keys as missing, and no other
+        detail = eo._internal_read_param_refusal(name, {})["detail"]
+        assert detail.endswith(f"(missing: {', '.join((*keys, 'vectors'))})"), detail
+    with pytest.raises(KeyError):
+        eo._internal_read_param_refusal("engram_no_such_read", {})
     with pytest.raises(KeyError):
         fx.tool_reads().run_internal_body("engram_a_third_read", ("x",), None, 1)
 
