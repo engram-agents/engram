@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import subprocess
 
 import pytest
@@ -94,6 +95,24 @@ def chain(*setups):
     return run
 
 
+def sql(*statements):
+    def setup(env):
+        conn = sqlite3.connect(str(env.home / "knowledge.db"))
+        try:
+            for text, args in statements:
+                assert conn.execute(text, args).rowcount >= 1, text
+            conn.commit()
+        finally:
+            conn.close()
+    return setup
+
+
+def second_row_of_s41(env):
+    env.srv._add_evidence_impl(url="https://twin.example.org/p", title="Twin")
+    sql(("UPDATE nodes SET source_url = ? WHERE type = 'evidence' AND source_url = ?",
+         (S41, "https://twin.example.org/p")))(env)
+
+
 def same(env, monkeypatch, payload, **kw):
     """Run `payload` OFF and ON on two copies of one store. Asserts: the owner was asked in the fixed order, equal
     replies (key order and all) and equal stores. Returns (off, on) as dicts."""
@@ -116,6 +135,11 @@ _SIX = lambda env: [  # noqa: E731  every grade: same-source duplicate, same-sou
     match(8, 0.97, OTHER_EV), match(9, 0.5, OTHER_EV), match(10, 0.46, OTHER_EV), match(11, 0.47, OTHER_EV),
     match(12, 0.44, OTHER_EV), match(13, 0.43, OTHER_EV)]
 _PRED = dict(is_predictive=True, predicted_event=EVENT, resolution_timeframe="by june")
+
+def old_prediction(env):
+    env.call(TOOL, json.dumps(tool_payload(url="https://older.example.org/p", title="Older",
+                                           claim="An earlier claim about the pool.", **_PRED)))
+
 
 C1 = [
     ("url_new", lambda env: tool_payload(), {}),
@@ -162,6 +186,12 @@ C1 = [
     ("similar_incomplete_with_list", lambda env: tool_payload(url=S41),
      dict(plant=Plant(_SIX, "semantic", "keyword_search_failed"))),
     ("similar_real_search", lambda env: tool_payload(), dict(setup=twin)),
+    ("url_with_two_rows", lambda env: tool_payload(url=S41), dict(setup=second_row_of_s41)),
+    ("metadata_same_value", lambda env: tool_payload(url=S41, evidence_type="pdf"),
+     dict(setup=meta(json.dumps({"evidence_type": "pdf"})))),
+    ("predictive_old_one_not_current", lambda env: tool_payload(claim="Another claim about the pool.", **_PRED),
+     dict(setup=chain(old_prediction, sql((
+         "UPDATE nodes SET is_current = 0 WHERE type = 'prediction' AND predicted_event = ?", (EVENT,)))))),
 ]
 
 
@@ -177,6 +207,17 @@ def test_c1_the_same_answer_and_the_same_rows_on_and_off(env, monkeypatch, name,
         assert on["similar_existing"] and on["observation_id"] not in [m["id"] for m in on["similar_existing"]], on
     if name == "mentions":
         assert on["person_mentions"], on
+    # A rule both paths share is not seen by comparing them: these forms say the answer itself.
+    if name == "url_with_two_rows":
+        newest = query(env.home, "SELECT id FROM nodes WHERE type = 'evidence' AND source_url = ? "
+                                 "ORDER BY created_at DESC, rowid DESC", (S41,))
+        assert len(newest) == 2 and on["evidence_id"] == newest[0][0], on
+    if name == "metadata_same_value":
+        assert "evidence_type_conflict" not in on, on
+    if name == "predictive_old_one_not_current":
+        states = query(env.home, "SELECT is_current FROM nodes WHERE type = 'prediction' AND predicted_event = ? "
+                                 "ORDER BY is_current", (EVENT,))
+        assert [r[0] for r in states] == [0, 1], states
     if name.startswith("emb_") and name not in ("emb_none",):
         assert any(k.endswith("embedding_failure") for k in on), on
 
@@ -244,6 +285,14 @@ def test_c1e_the_outcome_of_the_search_goes_to_the_owner_as_the_read_gave_it(env
         _on, _home, _fake, seen = run_on(env, m, json.dumps(tool_payload()), plant=plant)
     sent = json.loads(dict(seen.calls)[TOOL]["payload_json"])
     assert sent["similar_outcome"] == {"ran": "keywords", "reason": "no_query_vector"}, sent["similar_outcome"]
+
+
+def test_c1g_the_contradiction_alert_is_the_same_with_polarity_on(env, monkeypatch):
+    """Wrong build: the alert asked with other matches, or only on the direct path."""
+    monkeypatch.delenv("ENGRAM_NO_POLARITY", raising=False)
+    monkeypatch.setattr(env.core._nli_classifier, "score_batch", lambda pairs, model: [0.99] * len(pairs))
+    off, on = same(env, monkeypatch, tool_payload(), setup=config(polarity={"enabled": True}), plant=Plant(_SIX))
+    assert "POLARITY_ALERT" in json.dumps(off) and "POLARITY_ALERT" in json.dumps(on)
 
 
 @pytest.mark.parametrize("changes", [{}, dict(quote_type="bogus"), dict(standpoint_author_id=GHOST_PN)],
@@ -880,6 +929,23 @@ def test_c13_a_row_added_between_the_read_and_the_write_is_reused_and_the_hints_
     [hit] = reply["similar_existing"]
     assert hit["severity"] == "distinct_from_same_source", hit
     assert count(env.home, "evidence") == count(env.template, "evidence") + 1
+
+
+def test_c13b_a_prediction_added_between_the_read_and_the_write_is_linked_not_made_again(env, monkeypatch):
+    """Wrong build: a second prediction row for one event."""
+    with on_arm(env, monkeypatch) as (o, _fake):
+        real = env.srv._internal_read_via_owner
+
+        def racing(method, params):
+            out = real(method, params)
+            env.srv._add_observation_impl(**tool_payload(url="https://older.example.org/p", title="Older",
+                                                         claim="A racing claim.", **_PRED))
+            return out
+
+        monkeypatch.setattr(env.srv, "_internal_read_via_owner", racing)
+        reply = json.loads(env.call(TOOL, json.dumps(tool_payload(**_PRED))))
+    assert reply["status"] == "created", reply
+    assert count(env.home, "prediction") == count(env.template, "prediction") + 1
 
 
 # --- 14. the direct path closes what it opens ------------------------------------------------------------------------------------
