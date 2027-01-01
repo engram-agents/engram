@@ -32,6 +32,15 @@ with an `-alpha` suffix during the alpha phase.
   "To humans" bullet as missing and prints only the bullet's unchanged first line; the new text is the sentence
   under that line, merged by hand.
 
+### Fixed
+
+- The Codex wake bridge (`codex-umwelt-wake.py`) no longer stops at a thread that Codex marked `systemError`, for
+  example after a usage limit. It starts a turn there after a delay that grows from 1 to 30 minutes, puts the
+  messages of a wake turn that failed back in the queue, does not pass over a newer thread in error for an older idle
+  one (only a new child-completion notice still goes to its own thread first), and names the state in `status`
+  (`waiting_after_error`) and in its log. Messages whose start a thread refused are no longer tied to that thread. It
+  acts only while a message is queued (addresses #5609).
+
 ## [v0.5.9] - 2027-01-01
 
 A patch release. The changes merged on `dev` since v0.5.8 ship with it. Read
