@@ -15,6 +15,7 @@ Cells:
   (d) corpus: over the 40 merged PRs of the census, the union differs from the
       old first-match selection only where predicted, and the directory rows add
       exactly what the census says they add.
+  (f) the rows of the 2027-01-01 count: a new file in each place selects the test that scans it.
 
 Stdlib + pytest only; the runner is loaded by file path.
 """
@@ -37,6 +38,8 @@ NARROW_PATH = REPO / "tests" / "fixtures" / "narrow_enumerators_census_2026-11-1
 CORPUS_PATH = REPO / "tests" / "fixtures" / "pr_corpus_2026-11-18.json"
 
 CENSUS_NOTE_PREFIX = "census 2026-11-18:"
+#: Rows a later count added. They postdate the corpus, so cells (d) measure without their effect; cells (f) hold them.
+LATER_COUNT_NOTE_PREFIX = "2027-01-01 count:"
 BOUNDS = "tests/test_hook_injection_bounds.py"
 
 
@@ -229,10 +232,16 @@ def test_d1_union_equals_first_match_on_the_corpus_except_the_two_hook_prs():
         r.get("note", "").startswith(CENSUS_NOTE_PREFIX) for r in REAL_MAP["mappings"]
     )
     # The src/build/ row (#5076) postdates the 2026-11-18 corpus and adds tests on purpose
-    # for the corpus PRs that touch src/build/; this cell measures the union change alone.
+    # for the corpus PRs that touch src/build/; the rows of the 2027-01-01 count do the same for
+    # other directories. This cell measures the union change alone.
     base = {
         **base,
-        "mappings": [r for r in base["mappings"] if r.get("path_prefix_or_glob") != "src/build/"],
+        "mappings": [
+            r
+            for r in base["mappings"]
+            if r.get("path_prefix_or_glob") != "src/build/"
+            and not r.get("note", "").startswith(LATER_COUNT_NOTE_PREFIX)
+        ],
     }
     differing: dict[int, set[str]] = {}
     for pr in CORPUS:
@@ -316,3 +325,34 @@ def test_e3_every_test_the_build_row_names_is_a_real_file():
     bad = [g for g in globs if not (REPO / g).is_file()]
     assert not bad, f"the src/build/ row names files that do not exist: {bad}"
     assert BUILD_RUNNER in globs
+
+
+# ---------------------------------------------------------------------------
+# (f) the rows of the 2027-01-01 count, on the real map
+# ---------------------------------------------------------------------------
+
+#: (a path that need not exist, the test that scans the place it would be in)
+LATER_COUNT_SELECTS = [
+    ("src/engram/agents/claude/zz-new-agent.md", "tests/test_agent_specs_report_relative_path_5134.py"),
+    ("src/engram/skills/zz-new-skill/SKILL.md", "tests/test_agent_specs_report_relative_path_5134.py"),
+    ("src/engram/tools/zz_new_tool.py", "tests/test_tools_dir_not_first_4471.py"),
+    ("src/engram/viz/static/zz_new.js", "tests/test_viz_html_sinks_5100s4r5.py"),
+    ("src/engram/viz/templates/zz_new.html", "tests/test_viz_html_sinks_5100s4r5.py"),
+    ("src/zz_new/deeper/zz_new.json", "tests/test_baton_hook.py"),
+    ("src/engram/hooks/zz_new/hooks.json", "tests/test_seat_stamp_hook_4766.py"),
+    ("tools/engram-selfreload/hooks/zz_new.ts", "tests/test_selfreload_check_4327.py"),
+]
+
+
+@pytest.mark.parametrize("path,test", LATER_COUNT_SELECTS, ids=[p for p, _ in LATER_COUNT_SELECTS])
+def test_f_a_new_file_selects_the_test_that_scans_its_directory(path, test):
+    # Mutation: delete the row, or narrow its pattern to one level -> red.
+    sel, full = rtt._resolve_convention_map(path, REAL_MAP, str(REPO))
+    assert not full
+    assert test in sel, (path, sorted(sel))
+
+
+def test_f_every_row_of_the_count_is_covered_by_a_cell_above():
+    rows = [r for r in REAL_MAP["mappings"] if r.get("note", "").startswith(LATER_COUNT_NOTE_PREFIX)]
+    assert len(rows) == len(LATER_COUNT_SELECTS)
+    assert sorted(t for r in rows for t in r["test_globs"]) == sorted(t for _, t in LATER_COUNT_SELECTS)
