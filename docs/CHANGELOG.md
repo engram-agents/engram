@@ -9,6 +9,12 @@ with an `-alpha` suffix during the alpha phase.
 
 ## [Unreleased]
 
+### Fixed
+
+- The log writer and the session start hook put a `session_id` into a file name only if it is 1 to 128 ASCII letters,
+  digits, `.`, `_` or `-` and starts with a letter or digit. For any other id the log writer writes nothing and says
+  so in one stderr line, and the session start hook writes no session file (addresses #5467).
+
 ## [v0.5.9] - 2027-01-01
 
 A patch release. The changes merged on `dev` since v0.5.8 ship with it. Read
@@ -290,9 +296,6 @@ the user-facing changes; changes to tests and CI alone are not listed.
 
 ### Fixed
 
-- The log writer and the session start hook put a `session_id` into a file name only if it is 1 to 128 ASCII letters,
-  digits, `.`, `_` or `-` and starts with a letter or digit. For any other id the log writer writes nothing and says
-  so in one stderr line, and the session start hook writes no session file (addresses #5467).
 - `monitor-supervisor.py` refuses a `--purpose` that its forum monitors would refuse (exit 2, nothing started),
   instead of restarting them without end (addresses #5378).
 - Dream findings are routed by a structured `action` field with a `target_id`, no longer by the report category or
