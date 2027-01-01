@@ -1,8 +1,8 @@
 """The declared list of ENGRAM's internal state (engram 5368).
 
 One entry per state. `engram_state.py` reads and writes the entries whose `where` is `state/`.
-`transcript-path`, `cleanup-seen`, `in-turn-recall` and `shown` are there; every other entry describes a
-file at its present path.
+`transcript-path`, `cleanup-seen`, `seat-stamp`, `in-turn-recall`, `shown` and `deference-detected` are there;
+every other entry describes a file at its present path.
 
 Plain literals only: no import, no call, no f-string. A test parses the list without running it.
 
@@ -63,6 +63,22 @@ STATES = [
         "grows": "can grow",
         "sensitive": False,
         "max_bytes": 1048576,
+        "on_corrupt": "set_aside",
+    },
+    {
+        "name": "seat-stamp",
+        "scope": "seat",
+        "about": "When the seat's own session last finished a turn or got a tool result, with what it declared (its "
+                 "state, cadence and return time), its session id and the kind of its last failure. Read it with "
+                 "`engram_seat_stamp.py`, which believes nothing it cannot check, and not with `read` here. It does "
+                 "not watch a seat overnight that is woken from outside (`cadence.morning_wake`); a missed wake shows at "
+                 "the waker, or at the morning roll when the waker is a person.",
+        "writers": ["hooks/claude/engram-seat-stamp-hook.py"],
+        "shape": "json",
+        "where": "state/",
+        "grows": "fixed",
+        "sensitive": False,
+        "max_bytes": 4096,
         "on_corrupt": "set_aside",
     },
     # Mind state that helpers reach (all shared or half shared today)

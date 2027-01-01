@@ -378,6 +378,11 @@
       "note": "engram#5368: the one module that reads and writes ENGRAM's internal state under <data dir>/state/, as engram_state_list.py declares it. Stdlib plus engram_config_io and engram_state_list at import; engram_home_resolver and engram_core are imported inside the calls that need them. The SessionStart state hook (engram-state-start-hook.py) imports it. Essential because hooks, the server and tools are to import it."
     },
     {
+      "path": "engram_seat_stamp.py",
+      "tier": "essential",
+      "note": "engram#4766: the rules, the strict reader and the writer of the seat's local stamp (when its own session last finished a turn or got a tool result). Stdlib-only at import; engram_loop_marker, engram_config_io and engram_state are imported inside the write. Essential because hooks/claude/engram-seat-stamp-hook.py imports it."
+    },
+    {
       "path": "engram_state_list.py",
       "tier": "essential",
       "note": "engram#5368: the declared list of ENGRAM's internal state, plain literals only. Essential because engram_state.py imports it (a hard dependency)."
@@ -1277,6 +1282,13 @@
       "path": "hooks/claude/engram-stale-tree-pull-hook.py",
       "tier": "essential",
       "dest": "hooks/engram-stale-tree-pull-hook.py"
+    },
+    {
+      "path": "hooks/claude/engram-seat-stamp-hook.py",
+      "tier": "essential",
+      "dest": "hooks/engram-seat-stamp-hook.py",
+      "targets": ["claude-code"],
+      "note": "engram#4766: refreshes the seat's local stamp. Claude Code only: the hook knows a seat's session by variables that Claude Code sets, and Codex has no event named PostToolUseFailure or StopFailure in our list of its events. Without the file the build drops the four registrations too."
     },
     {
       "path": "hooks/claude/engram-state-start-hook.py",

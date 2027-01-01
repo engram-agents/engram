@@ -137,6 +137,12 @@ with an `-alpha` suffix during the alpha phase.
   No other state has moved (part of #5368).
 - The engramd owner's `ping` reply may carry `build_stamp` and `build_commit`, the build it was started from, and the
   build records `build_commit` in its manifest (part of #5318). Nothing compares them at session start yet.
+- A local sign that the seat still works: in Claude Code, `engram-seat-stamp-hook.py` runs after each finished turn, tool
+  result and failed turn, and keeps `state/seat/seat-stamp.json` fresh for the interactive terminal session. A seat with
+  no loop can declare its next wake as `cadence.morning_wake` in `config.json`: `{"cron": "2 8 * * *"}`, or
+  `{"woken_by": "outside"}` when something outside the session wakes it. The stamp does not watch a seat of the second
+  form overnight; a missed wake shows at the waker, or at the morning roll when the waker is a person.
+  `python3 engram_seat_stamp.py DATA_DIR` reads it and says `fresh` or `STALE` with the reason (part of #4766).
 
 ### Changed
 

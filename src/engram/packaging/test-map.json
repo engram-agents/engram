@@ -243,6 +243,14 @@
       "note": "engram#5368: test_loop_marker_readers_5368.py runs the readers of the loop marker as processes, so the layer-1 AST import graph does not see that it covers this file."
     },
     {
+      "path_prefix_or_glob": "hooks/claude/engram-seat-stamp-hook.py",
+      "test_globs": [
+        "tests/test_seat_stamp_hook_4766.py",
+        "tests/test_seat_stamp_registered_4766.py"
+      ],
+      "note": "engram#4766: refreshes the seat's local stamp. Its tests run it as a process (hyphenated filename), so it is invisible to the layer-1 AST import graph."
+    },
+    {
       "path_prefix_or_glob": "hooks/claude/engram-state-start-hook.py",
       "test_globs": [
         "tests/test_state_start_hook_5368.py",
@@ -1578,7 +1586,8 @@
         "tests/test_engramd_a6_session_start_3747.py",
         "tests/test_engramd_stage_profile_3678.py",
         "tests/test_prev_release_hooks_gate.py",
-        "tests/test_retired_multi_agent_axis_4255.py"
+        "tests/test_retired_multi_agent_axis_4255.py",
+        "tests/test_seat_stamp_registered_4766.py"
       ],
       "note": "#5076: tests that run the build (as a subprocess, or by calling it in-process) are invisible to layers 1 and 3 for a change under src/build/: PR #5071 changed src/build/engine/build.py and the #4255 build test, which runs the build, went red on dev. The list is a floor, not a census: a new test that runs the build adds itself here. Tests that build through tools/engramd_a6_latency.py's build_installed_layout count too."
     }

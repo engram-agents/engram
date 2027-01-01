@@ -980,6 +980,7 @@ class TestClaudeCodeOutput:
         valid_events = {
             "SessionStart", "UserPromptSubmit", "PreToolUse",
             "PostToolUse", "PostCompact", "Stop",
+            "PostToolUseFailure", "StopFailure",
         }
         path = os.path.join(cc_bundle, "hooks", "hooks.json")
         assert os.path.isfile(path), "hooks/hooks.json not found in claude-code bundle"

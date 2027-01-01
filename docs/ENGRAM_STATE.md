@@ -3,13 +3,13 @@
 This file is generated from `src/engram/engram_state_list.py` by `engram_state.py --readme`.
 Do not edit it by hand.
 
-Five hooks use the state module. At session start the main mind's transcript record is written and then
+Six registered hooks use the state module. At session start the main mind's transcript record is written and then
 cleanup runs. The in-turn recall hook keeps the memory of each mind (`in-turn-recall`) there. That hook
 and the prompt hook keep the ids of the nodes that each mind was shown (`shown`). Both write that mind's
 transcript record first. The deference detector's two hooks keep the note of each main mind
-(`deference-detected`) there; its Stop hook writes the transcript record first. Those four states and the
-note of cleanup's looks (`cleanup-seen`) are the only ones under `state/`; no other state has moved
-(engram 5368).
+(`deference-detected`) there; its Stop hook writes the transcript record first. The seat stamp's hook
+keeps the seat's sign of life (`seat-stamp`). Those five states and the note of cleanup's looks (`cleanup-seen`)
+are the only ones under `state/`; no other state has moved (engram 5368).
 
 ## The question
 
@@ -405,6 +405,15 @@ What cleanup noted of the session folders it found due, as {"seen": {<session id
 - Written by: `hooks/claude/engram-state-start-hook.py`
 - Shape: `json`; grows: can grow; can hold words from the work: no
 - Limit: 1048576 bytes; on compaction: keep; when corrupt: set_aside
+
+#### `seat-stamp`
+
+When the seat's own session last finished a turn or got a tool result, with what it declared (its state, cadence and return time), its session id and the kind of its last failure. Read it with `engram_seat_stamp.py`, which believes nothing it cannot check, and not with `read` here. It does not watch a seat overnight that is woken from outside (`cadence.morning_wake`); a missed wake shows at the waker, or at the morning roll when the waker is a person.
+
+- Where: `state/`
+- Written by: `hooks/claude/engram-seat-stamp-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+- Limit: 4096 bytes; on compaction: keep; when corrupt: set_aside
 
 #### `deference-cooldown-at`
 

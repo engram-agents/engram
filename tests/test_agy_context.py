@@ -812,6 +812,7 @@ LEFT_OUT = {
     "engram-stale-tree-pull-hook.py": "pulls developer clones; no part of memory",
     "engram-loop-owner-start-hook.py": "loop mode uses Claude Code's tools",
     "engram-loop-arm-stop-hook.py": "loop mode uses Claude Code's tools",
+    "engram-seat-stamp-hook.py": "knows a seat's session by variables that Claude Code sets",
     "engram-supervisor-liveness-stop.py": "watches a monitor of Claude Code's tools",
     "engram-model-gate-prompt.py": "reads Claude Code's transcript; would stay silent",
     "engram-user-identity-hook.py": "next slice; the session text says the speaker is not switched",
