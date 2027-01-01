@@ -396,8 +396,9 @@ def _pattern_open_question_answerable(
                 for m in matches[1:]
             ],
             "suggested_action": (
-                f"Inspect {best['id']} and consider engram_resolve({q_id}, "
-                f"claim=..., supporting_ids='{best['id']}', ...) if it answers the question."
+                f"Inspect {best['id']} and, if it answers the question, wire it with "
+                f"engram_resolve(target_id='{q_id}', resolving_node_id='{best['id']}', "
+                f"coverage='full' if it settles the whole question or 'partial' if it answers only a part)."
             ),
         })
 
@@ -1011,7 +1012,8 @@ def _pattern_recent_resolution_echo(
                 },
                 "suggested_action": (
                     f"Inspect resolver {resolver_id} and consider whether the "
-                    f"same logical chain applies: engram_resolve({m['id']}, ...)."
+                    f"same logical chain applies: engram_resolve(target_id='{m['id']}', "
+                    f"resolving_node_id='<the resolver>', coverage='full' or 'partial')."
                 ),
             })
 

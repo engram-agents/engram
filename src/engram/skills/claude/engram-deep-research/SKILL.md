@@ -84,7 +84,7 @@ When a finding opens a new sub-question:
 When multiple observations support a conclusion:
 - Create a derivation with explicit `logical_chain` and `reasoning_type`
 - Link to all supporting observations
-- If the derivation resolves a question, use `engram_resolve` instead
+- If the derivation resolves a question, use `engram_resolve` instead, and state `coverage` (`full` if it settles the whole question, `partial` if it answers only a part)
 
 ### 3f. Tool friction check (each sub-question)
 After completing each sub-question cycle, briefly reflect: Did any ENGRAM tool use feel awkward? Did you wish a tool existed for something specific? Did any tool signature or return value seem incomplete or misleading? Record friction points as observations or questions in ENGRAM linked to the self-improvement goal. Tool friction noticed during deep focused work is the highest-quality signal — capture it before the specificity fades.

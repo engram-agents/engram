@@ -88,6 +88,7 @@ def test_two_step_workflow_resolves_question():
     server = fresh_server()
     q_id, _, dv_id = _seed_strong_resolution(server)
     r = json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": dv_id,
     })))
@@ -103,6 +104,7 @@ def test_resolve_flips_target_status_to_resolved():
     server = fresh_server()
     q_id, _, dv_id = _seed_strong_resolution(server)
     json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": dv_id,
     })))
@@ -119,6 +121,7 @@ def test_resolve_writes_resolved_by_column():
     server = fresh_server()
     q_id, _, dv_id = _seed_strong_resolution(server)
     json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": dv_id,
     })))
@@ -148,6 +151,7 @@ def test_resolved_by_points_at_strongest_not_latest():
     q_id, _, strong_dv_id = _seed_strong_resolution(server)
 
     json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": strong_dv_id,
     })))
@@ -167,6 +171,7 @@ def test_resolved_by_points_at_strongest_not_latest():
         "reasoning_type": "inductive_statistical",
     })))
     json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": weak_dv["derivation_id"],
     })))
@@ -313,11 +318,13 @@ def test_duplicate_resolve_returns_no_op():
     server = fresh_server()
     q_id, _, dv_id = _seed_strong_resolution(server)
     r1 = json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": dv_id,
     })))
     assert r1.get("status") == "resolution_created"
     r2 = json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": dv_id,
     })))
@@ -340,6 +347,7 @@ def test_weaker_later_resolver_cannot_downgrade_status():
     q_id, _, strong_dv_id = _seed_strong_resolution(server)
 
     json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": strong_dv_id,
     })))
@@ -361,6 +369,7 @@ def test_weaker_later_resolver_cannot_downgrade_status():
     })))
 
     r = json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": weak_dv["derivation_id"],
     })))
@@ -444,6 +453,7 @@ def test_impl_callable_with_kwargs():
     r = json.loads(server._resolve_impl(
         target_id=q_id,
         resolving_node_id=dv_id,
+        coverage="full",
     ))
     assert r.get("status") == "resolution_created", r
 
@@ -488,6 +498,7 @@ def test_threshold_gate_partial_resolution_includes_discipline_hint():
     q_id, weak_dv_id = _seed_weak_resolution(server)
 
     r = json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": weak_dv_id,
     })))
@@ -513,6 +524,7 @@ def test_strong_resolution_does_not_include_discipline_hint():
     q_id, _, strong_dv_id = _seed_strong_resolution(server)
 
     r = json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": strong_dv_id,
     })))
@@ -596,6 +608,7 @@ def test_retract_last_resolver_clears_resolved_by():
 
     # Resolve the question.
     r = json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": dv_id,
     })))
@@ -675,12 +688,14 @@ def test_retract_one_of_two_resolvers_updates_resolved_by():
     # the opposite order, resolved_by is already dv_weak_id before retraction
     # and the else-branch is a no-op — the test passes even without the fix.
     r1 = json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": dv_weak_id,
     })))
     assert r1.get("status") == "resolution_created", r1
 
     r2 = json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": dv_strong_id,
     })))
@@ -779,6 +794,7 @@ def test_resolve_retracted_target_rejected_no_successor():
     assert ret.get("status") in ("retracted", "retraction_recorded"), ret
 
     res = json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q2_id,
         "resolving_node_id": dv_id,
     })))
@@ -858,6 +874,7 @@ def test_resolve_flags_needs_tightening_when_summary_exists():
     conn.close()
 
     r = json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": dv_id,
     })))
@@ -899,6 +916,7 @@ def test_resolve_no_needs_tightening_flag_when_summary_absent():
     assert row["recall_summary"] is None, "fixture question must start with no recall_summary"
 
     r = json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": dv_id,
     })))
@@ -935,6 +953,7 @@ def test_resolve_idempotent_no_op_does_not_touch_needs_tightening():
     conn.close()
 
     first = json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": dv_id,
     })))
@@ -947,6 +966,7 @@ def test_resolve_idempotent_no_op_does_not_touch_needs_tightening():
     conn.close()
 
     second = json.loads(server.engram_resolve(payload_json=json.dumps({
+        "coverage": "full",
         "target_id": q_id,
         "resolving_node_id": dv_id,
     })))

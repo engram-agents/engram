@@ -98,8 +98,9 @@ VALID_ERROR_TYPES = {
 VALID_INITIATION_TYPES = frozenset({"user_prompted", "gate_prompted", "unprompted"})
 
 RESOLVABLE_TYPES = {"question", "contradiction", "prediction", "conjecture", "goal_tension"}
-VALID_PREDICTION_OUTCOMES = {"confirmed", "partially_confirmed", "refuted", "partially_refuted"}
-VALID_CONJECTURE_OUTCOMES = {"supported", "refuted", "inconclusive"}
+# One definition of the outcome words, in core (the resolution rule reads them from edge metadata, #5562).
+VALID_PREDICTION_OUTCOMES = set(core.PREDICTION_OUTCOMES)
+VALID_CONJECTURE_OUTCOMES = set(core.CONJECTURE_OUTCOMES)
 
 # #2613: the retraction replacement contract. A closed set, deliberately with
 # no free-text sibling (docs/internal/2613-retraction-replacement-contract.md §4) — the
@@ -2908,7 +2909,7 @@ def _bears_on_replacement_of(conn, node_id):
     return walk(node_id, 0)
 
 
-def _bears_on_resolve_fields(conn, question_row, resolution_status=None) -> dict:
+def _bears_on_resolve_fields(conn, question_row, resolution_status) -> dict:
     """The `bears_on` surfacing for an engram_resolve return (#3615, #3625).
 
     When ``question_row`` is a question with >=1 ``bears_on`` edge, returns
@@ -2932,9 +2933,9 @@ def _bears_on_resolve_fields(conn, question_row, resolution_status=None) -> dict
     ``bears_on`` edge, so the response shape of every other resolve is
     unchanged. Read-only: it touches no status, edge or confidence.
 
-    ``resolution_status`` is the outcome of THIS resolve (``resolved`` or
-    ``partially_resolved``); the prompt wording depends on it. ``None`` (the
-    idempotent no_op path) uses the question's stored status.
+    ``resolution_status`` is the question's status AFTER this call (``resolved`` or
+    ``partially_resolved``); the prompt wording depends on it. ``question_row`` was read
+    before the call wrote or repaired anything, so its own status is never used.
     """
     if question_row["type"] != "question":
         return {}
@@ -2946,8 +2947,6 @@ def _bears_on_resolve_fields(conn, question_row, resolution_status=None) -> dict
     ).fetchall()
     if not rows:
         return {}
-    if resolution_status is None:
-        resolution_status = question_row["status"]
     partial = resolution_status == "partially_resolved"
 
     live: list = []
@@ -3025,10 +3024,67 @@ def _bears_on_resolve_fields(conn, question_row, resolution_status=None) -> dict
     return out
 
 
+def _wire_call(target_id: str, resolver_id: str, verdict: dict, target_type: str) -> str:
+    """The exact engram_resolve call that would wire `resolver_id` to the target, worded with the verdict the
+    resolver it replaces had on that edge (#5562). A value the old edge never stored is shown as a placeholder
+    naming the choices, never guessed."""
+    payload = {"target_id": target_id, "resolving_node_id": resolver_id}
+    if target_type == "question":
+        payload["coverage"] = verdict.get("coverage") or "<full or partial>"
+    elif target_type == "prediction":
+        payload["prediction_outcome"] = verdict.get("outcome") or "<confirmed, partially_confirmed, partially_refuted or refuted>"
+    elif target_type == "conjecture":
+        payload["prediction_outcome"] = verdict.get("outcome") or "<supported, refuted or inconclusive>"
+    return "engram_resolve(" + json.dumps(payload) + ")"
+
+
+def _turned_and_unknown(conn, results: list, removed_id: str, successor_id: str = "") -> tuple:
+    """From the recompute results of a retract or supersede: the entries for a stored verdict or status that was
+    TURNED around (`resolution_turned`) and those naming a conjecture or prediction whose latest live resolver has
+    no recorded outcome (`resolution_unknown_outcome`). A supersede (successor_id) also gets the successor and the
+    call that would wire it."""
+    turned, unknown = [], []
+    for res in results:
+        t = core._resolution_turned(res)
+        if t:
+            if successor_id:
+                t["successor"] = successor_id
+                t["wire_call"] = _wire_call(
+                    res["id"], successor_id,
+                    core._resolver_edge_verdict(conn, res["id"], removed_id), res["type"])
+            turned.append(t)
+        if res.get("unknown_outcome_resolver"):
+            unknown.append({"target_id": res["id"], "resolving_node_id": res["unknown_outcome_resolver"]})
+    return turned, unknown
+
+
+def _unknown_prompt(conn, unknown: list, removed_id: str) -> str:
+    """Where a kept status may come from: nothing that is left states one, so the word may be the removed node's."""
+    lines = []
+    for u in unknown:
+        node = conn.execute("SELECT type, status FROM nodes WHERE id = ?", (u["target_id"],)).fetchone()
+        lines.append(f"{u['target_id']}: '{node['status']}' (to state it again: "
+                     f"{_wire_call(u['target_id'], u['resolving_node_id'], {}, node['type'])})")
+    return (f"The latest live resolver that is left has no recorded outcome, so the status is kept and resolved_by "
+            f"is empty; that status may be the verdict of {removed_id}, which was just removed. " + "; ".join(lines))
+
+
+def _turned_prompt(turned: list, removed_id: str, successor_id: str = "") -> str:
+    lines = [f"{t['target_id']}: {t['status_before']} -> {t['status_after']}, decided now by "
+             f"{t['decided_by']}" for t in turned]
+    text = (f"Taking {removed_id} away turned the verdict of: " + "; ".join(lines)
+            + ". The rule decided this from the live resolvers that are left. ")
+    if successor_id:
+        text += (f"If {successor_id} says what {removed_id} said, wire it with the call in each entry "
+                 f"(wire_call); nothing was carried to it.")
+    return text
+
+
 def _resolve_impl(
     target_id: str = "",
     resolving_node_id: str = "",
     prediction_outcome: str = "",
+    coverage=None,
 ) -> str:
     """Internal implementation — see engram_resolve MCP tool for the public
     payload schema. Kept callable with named kwargs for in-server callers.
@@ -3039,13 +3095,28 @@ def _resolve_impl(
       - Validates resolving_node is claim-bearing (observation, derivation,
         theory, axiom, conjecture) and current.
       - For predictions/conjectures: prediction_outcome required.
-      - Inserts the resolves edge from resolving_node_id → target_id.
-      - Computes target.status from MAX(confidence) across all current,
-        non-retracted, non-superseded resolves of the target. This prevents
-        regression (a low-confidence later resolve cannot downgrade a
-        target previously resolved by a high-confidence resolver).
-      - Idempotent on duplicate (resolving_node_id, target_id, 'resolves')
-        — returns no_op without re-writing.
+      - For questions: coverage ("full" or "partial") required (#1824); a
+        missing or other value is refused, nothing written. coverage on another
+        kind, and prediction_outcome on a question, contradiction or goal
+        tension, are refused too, naming the argument that belongs.
+      - Writes the resolves edge resolver -> target with its verdict merged
+        into edges.metadata (coverage / outcome, and stated_at, the time of this
+        call) without touching any other key; metadata that is not a JSON object
+        is refused, nothing written.
+      - The target's status and resolved_by are NOT computed here: they come
+        from core._recompute_resolution_target, the one rule (#1824, #5562).
+        Question: 'resolved' iff a live full-coverage resolver reaches the
+        threshold, else 'partially_resolved'; conjecture/prediction: the latest
+        live resolver's outcome; contradiction/goal tension: the highest
+        confidence. A resolver without a confidence counts as 0.0 there.
+      - An edge that already exists is UPDATED when the call states something
+        new (a different or missing coverage; a conjecture/prediction whose
+        outcome differs, or whose edge does not decide), reply status
+        'resolution_updated', no second utility reward; otherwise no_op. A
+        no_op still repairs a stored status or pointer that does not follow
+        from the live resolvers, and its message says so.
+      - The edge, its metadata, the status, the pointer, the history row and
+        the utility reward are one transaction.
       - Flags target.needs_tightening=1 when a real status change occurs and
         the target already carries a recall_summary (#1777, #1952 PR3): a
         summary authored while the node was open ("Open: ...") goes stale the
@@ -3070,7 +3141,11 @@ def _resolve_impl(
     Args:
         target_id: The node ID to resolve.
         resolving_node_id: A claim-bearing node that resolves the target.
-        prediction_outcome: Required for predictions/conjectures.
+        prediction_outcome: Required for predictions/conjectures; refused on
+            any other kind.
+        coverage: "full" or "partial", required for a question (does the
+            resolver settle the whole question, or answer a part of it); refused
+            on any other kind.
 
     Returns:
         JSON with the wired edge, target's new status, and the resolving
@@ -3160,7 +3235,9 @@ def _resolve_impl(
                          f"Use the current canonical replacement instead.",
             })
 
-        if target["type"] == "prediction":
+        ttype = target["type"]
+        categorical = ttype in ("prediction", "conjecture")
+        if ttype == "prediction":
             if not prediction_outcome:
                 return json.dumps({
                     "error": "Predictions require prediction_outcome: "
@@ -3171,7 +3248,7 @@ def _resolve_impl(
                     "error": f"Invalid prediction_outcome '{prediction_outcome}'. "
                              f"Must be one of: {', '.join(sorted(VALID_PREDICTION_OUTCOMES))}",
                 })
-        if target["type"] == "conjecture":
+        if ttype == "conjecture":
             if not prediction_outcome:
                 return json.dumps({
                     "error": "Conjectures require prediction_outcome: "
@@ -3182,125 +3259,220 @@ def _resolve_impl(
                     "error": f"Invalid conjecture outcome '{prediction_outcome}'. "
                              f"Must be one of: {', '.join(sorted(VALID_CONJECTURE_OUTCOMES))}",
                 })
-
-        # Idempotency: if this (resolver, target, 'resolves') edge already
-        # exists, don't append a duplicate. Returning early also prevents
-        # double utility-reward and double _log_edit for repeat calls.
-        existing_edge = conn.execute(
-            "SELECT id FROM edges WHERE source_id = ? AND target_id = ? AND relation = 'resolves'",
-            (resolving_node_id, target_id),
-        ).fetchone()
-        if existing_edge:
-            # Self-heal: if resolved_by is NULL or non-live (pre-#759 state or any prior
-            # gap), compute and write it now. This makes re-calling engram_resolve
-            # on an already-resolved contradiction idempotent AND corrective.
-            # Skipped when it already names a live resolver.
-            current_resolved_by = conn.execute(
-                "SELECT resolved_by FROM nodes WHERE id = ?", (target_id,)
-            ).fetchone()
-            # #3586: also re-point a resolved_by that names a NON-live node
-            # (superseded / retracted / non-current) while a live resolver
-            # exists. Pointer only; status is untouched, as before.
-            rb = current_resolved_by["resolved_by"] if current_resolved_by else None
-            if current_resolved_by and not core._is_live_node(conn, rb):
-                best = core._best_resolver_for(conn, target_id)
-                if best is not None:
-                    conn.execute(
-                        "UPDATE nodes SET resolved_by = ? WHERE id = ?",
-                        (best["id"], target_id),
-                    )
-                    conn.commit()
-            return json.dumps({
-                "status": "no_op",
-                "message": (
-                    f"Edge ({resolving_node_id} → {target_id}, resolves) already exists. "
-                    f"Target status: {target['status']}."
-                ),
-                "target_id": target_id,
-                "resolving_node_id": resolving_node_id,
-                "target_status": target["status"],
-                # #3615: a retry keeps the bears_on prompt (empty dict when n/a).
-                **_bears_on_best_effort(_bears_on_resolve_fields, conn, target),
-            })
+        # #1824: coverage belongs to a question and to nothing else; a value that
+        # is silently ignored is the fault this change is about, so a value on
+        # the wrong kind is refused, and says which argument the kind takes.
+        if ttype == "question":
+            if not (isinstance(coverage, str) and coverage in core.COVERAGE_VALUES):
+                shown = "missing" if coverage is None else f"{coverage!r}"
+                return json.dumps({
+                    "error": f"A question needs the argument 'coverage' ({shown} given): 'full' if "
+                             f"'{resolving_node_id}' settles the whole question, 'partial' if it "
+                             f"answers only a part of it and a rest stays open. Exactly 'full' or "
+                             f"'partial' (lower case, a string). Nothing was written.",
+                })
+            if prediction_outcome:
+                return json.dumps({
+                    "error": "'prediction_outcome' belongs to a prediction or a conjecture; a question "
+                             "takes 'coverage' ('full' or 'partial'). Nothing was written.",
+                })
+        else:
+            if coverage is not None:
+                belongs = ("'prediction_outcome'" if categorical else
+                           "neither 'coverage' nor 'prediction_outcome' (only target_id and resolving_node_id)")
+                return json.dumps({
+                    "error": f"'coverage' belongs to a question; a {ttype} takes {belongs}. "
+                             f"Nothing was written.",
+                })
+            if prediction_outcome and not categorical:
+                return json.dumps({
+                    "error": f"'prediction_outcome' belongs to a prediction or a conjecture; a {ttype} takes "
+                             f"neither 'coverage' nor 'prediction_outcome' (only target_id and "
+                             f"resolving_node_id). Nothing was written.",
+                })
 
         confidence = resolver["confidence"] if resolver["confidence"] is not None else 1.0
         config = core._config_io.read_config_json(core.CONFIG_PATH)
         threshold = config.get("resolution_confidence_threshold", core.DEFAULT_RESOLUTION_THRESHOLD)
-
+        verdict_key = "coverage" if ttype == "question" else ("outcome" if categorical else None)
+        verdict = coverage if ttype == "question" else (prediction_outcome if categorical else None)
         now = core._now()
-        conn.execute(
-            "INSERT INTO edges (source_id, target_id, relation, created_at) VALUES (?, ?, 'resolves', ?)",
-            (resolving_node_id, target_id, now),
-        )
 
-        # Compute status from MAX(confidence) across all current, non-retracted
-        # resolvers (including the one we just wired). This prevents regression:
-        # a later weak resolver cannot downgrade a target previously resolved
-        # by a stronger one. For predictions/conjectures the categorical
-        # outcome (prediction_outcome) wins last-writer regardless — the
-        # outcome IS the status, no confidence projection.
-        if target["type"] == "prediction":
-            resolution_status = prediction_outcome
-            best_resolver_id = resolving_node_id  # latest-wired for categorical outcomes
-        elif target["type"] == "conjecture":
-            resolution_status = prediction_outcome
-            best_resolver_id = resolving_node_id  # latest-wired for categorical outcomes
-        else:
-            # Fetch the argmax-confidence current resolver (ORDER BY desc, LIMIT 1) so
-            # that resolved_by always points at the strongest resolver, not the latest-wired
-            # one. Uses the shared core._best_resolver_for helper (same query as the no_op
-            # self-heal and _backfill_resolved_by paths).
-            best_row = core._best_resolver_for(conn, target_id)
-            max_conf = best_row["confidence"] if best_row and best_row["confidence"] is not None else confidence
-            best_resolver_id = best_row["id"] if best_row else resolving_node_id
-            if max_conf >= threshold:
-                resolution_status = "resolved"
+        existing_edge = conn.execute(
+            "SELECT id, created_at, metadata FROM edges WHERE source_id = ? AND target_id = ? "
+            "AND relation = 'resolves'",
+            (resolving_node_id, target_id),
+        ).fetchone()
+
+        # Edge metadata is a JSON text column other writers use: merge into it,
+        # never overwrite; text that is not a JSON object is refused, nothing
+        # written (checked before any write).
+        meta, meta_err = core._edge_metadata_for_write(existing_edge["metadata"] if existing_edge else None)
+        if meta_err:
+            return json.dumps({
+                "error": f"Edge ({resolving_node_id} -> {target_id}, resolves): {meta_err}.",
+            })
+
+        before_node = conn.execute(
+            "SELECT status, resolved_by FROM nodes WHERE id = ?", (target_id,)).fetchone()
+        earlier_disagree = []
+
+        if existing_edge:
+            if verdict_key is None:
+                same_verdict = True
+            elif ttype == "question":
+                same_verdict = meta.get("coverage") == verdict  # a missing value is never "the same"
             else:
-                resolution_status = "partially_resolved"
+                stored = core._edge_outcome_and_time(
+                    conn, ttype, target_id,
+                    {"edge_id": existing_edge["id"], "resolver": resolving_node_id,
+                     "created_at": existing_edge["created_at"], "meta": meta})[0]
+                decided = core._decide_resolution(
+                    conn, {"id": target_id, "type": ttype, "status": before_node["status"]}, threshold)
+                # a repeat call is a no-op only when the SAME outcome is stored AND this
+                # edge already decides (pointer and status both name it).
+                same_verdict = (stored == verdict and decided["resolved_by"] == resolving_node_id
+                                and decided["status"] == verdict)
+            if same_verdict:
+                # Self-heal: the edge says what this call says, so only the node can
+                # be wrong. The one rule repairs it whatever is stored there: a
+                # pointer that is NULL, names a non-live node (#3586), or names a
+                # LIVE one that does not decide (the old code left these, #5562),
+                # or a status its resolvers no longer give. It writes nothing when
+                # the state is right.
+                healed = core._recompute_resolution_target(
+                    conn, target_id, threshold,
+                    cause=f"resolve_noop_self_heal:{resolving_node_id}")
+                repaired = healed["action"] != "unchanged"
+                if repaired:
+                    conn.commit()
+                state_now = conn.execute(
+                    "SELECT status FROM nodes WHERE id = ?", (target_id,)).fetchone()
+                return json.dumps({
+                    "status": "no_op",
+                    "message": (
+                        f"Edge ({resolving_node_id} → {target_id}, resolves) already exists"
+                        + (f" with {verdict_key} '{verdict}'" if verdict_key else "")
+                        + f". Target status: {state_now['status']}."
+                        + (f" The target's stored state did not follow from its live resolvers and was repaired: "
+                           f"{healed['before_status']} (resolved_by: {healed['before_resolved_by'] or 'empty'}) -> "
+                           f"{healed['after_status']} (resolved_by: {healed['after_resolved_by'] or 'empty'})."
+                           if repaired else "")
+                    ),
+                    "target_id": target_id,
+                    "resolving_node_id": resolving_node_id,
+                    "target_status": state_now["status"],
+                    # #3615: a retry keeps the bears_on prompt (empty dict when n/a).
+                    **_bears_on_best_effort(
+                        _bears_on_resolve_fields, conn, target, state_now["status"]),
+                })
 
-        # #1777: a status flip makes any existing recall_summary potentially
-        # stale (it may have been authored while the node was still open —
-        # "Open: ..." — and nothing re-derives it here). Flag needs_tightening
-        # so the batch-summary fairy's reviewer-of-outliers cohort picks it up
-        # next sleep cycle. Only meaningful when a summary actually exists;
-        # a target with recall_summary IS NULL is already correctly tracked
-        # via summary_missing and needs no additional flag.
-        target_needs_tightening = 1 if target["recall_summary"] else 0
-        conn.execute(
-            "UPDATE nodes SET status = ?, resolved_by = ?, needs_tightening = ? WHERE id = ?",
-            (resolution_status, best_resolver_id, target_needs_tightening, target_id),
-        )
-        core._log_edit(conn, "resolved", target_id, target["type"],
-                  {"resolved_by": best_resolver_id, "resolution_status": resolution_status})
-
-        core._utility_reward(conn, [target_id, resolving_node_id], action="resolve")
-        conn.commit()
+        # ---- the write: one transaction (edge, metadata, status, pointer, history, reward)
+        try:
+            if verdict_key is not None:
+                meta[verdict_key] = verdict
+                meta["stated_at"] = now
+            meta_text = json.dumps(meta) if meta else None
+            if existing_edge:
+                conn.execute("UPDATE edges SET metadata = ? WHERE id = ?",
+                             (meta_text, existing_edge["id"]))
+            else:
+                conn.execute(
+                    "INSERT INTO edges (source_id, target_id, relation, created_at, metadata) "
+                    "VALUES (?, ?, 'resolves', ?, ?)",
+                    (resolving_node_id, target_id, now, meta_text),
+                )
+            res = core._recompute_resolution_target(
+                conn, target_id, threshold, cause=f"resolve:{resolving_node_id}", log=False)
+            after = conn.execute(
+                "SELECT status, resolved_by FROM nodes WHERE id = ?", (target_id,)).fetchone()
+            resolution_status = after["status"]
+            details = {"resolved_by": after["resolved_by"], "resolution_status": resolution_status,
+                       "resolving_node_id": resolving_node_id}
+            if verdict_key is not None:
+                details[verdict_key] = verdict
+            if existing_edge:
+                details["updated"] = True
+            if res["unknown_outcome_resolver"]:
+                details["unknown_outcome_resolver"] = res["unknown_outcome_resolver"]
+            core._log_edit(conn, "resolved", target_id, ttype, details, strict=True)
+            if not existing_edge:
+                core._utility_reward(conn, [target_id, resolving_node_id], action="resolve")
+            if categorical:
+                # Other live resolvers that gave another outcome than this call.
+                for e in core._live_resolver_edges(conn, target_id):
+                    if e["resolver"] == resolving_node_id:
+                        continue
+                    other = core._edge_outcome_and_time(conn, ttype, target_id, e)[0]
+                    if other is not None and other != verdict:
+                        earlier_disagree.append({"resolving_node_id": e["resolver"], "outcome": other})
+            conn.commit()
+        except Exception as exc:
+            if core.in_owner_write():
+                raise  # the owner rolls the whole write back
+            conn.rollback()
+            return json.dumps({
+                "error": f"engram_resolve failed ({type(exc).__name__}) and rolled back: no edge, "
+                         f"metadata, status, pointer, history row or reward was written.",
+            })
 
         result = {
-            "status": "resolution_created",
+            "status": "resolution_updated" if existing_edge else "resolution_created",
             "target_id": target_id,
-            "target_type": target["type"],
+            "target_type": ttype,
             "resolving_node_id": resolving_node_id,
             "resolving_node_type": resolver["type"],
             "confidence": confidence,
             "resolution_status": resolution_status,
         }
-        # Safety: predictions and conjectures cannot reach this branch with
-        # resolution_status == "partially_resolved". Their status is set from
-        # prediction_outcome (lines above), which is validated against
-        # VALID_PREDICTION_OUTCOMES / VALID_CONJECTURE_OUTCOMES — neither set
-        # contains "partially_resolved". The discipline_hint is threshold-gate
-        # specific and only applies to question/contradiction/goal_tension types
-        # that use the MAX(confidence) >= threshold path (the else branch above).
-        if resolution_status == "partially_resolved":
+        if verdict_key is not None:
+            result[verdict_key] = verdict
+        if existing_edge:
+            result["message"] = (
+                f"Edge ({resolving_node_id} → {target_id}, resolves) already existed; its "
+                f"{verdict_key} is now '{verdict}' (and its time renewed). Target status: "
+                f"{resolution_status}.")
+        if res["unknown_outcome_resolver"]:
+            result["unknown_outcome_resolver"] = res["unknown_outcome_resolver"]
             result["note"] = (
-                f"No current resolver of '{target_id}' reaches the resolution "
-                f"threshold {threshold:.2f}. The {target['type']} remains "
-                f"partially resolved. To strengthen, compose a derivation "
-                f"via engram_derive that cites high-confidence root nodes, "
-                f"then call engram_resolve again to wire it."
-            )
-            result["discipline_hint"] = _THRESHOLD_GATE_DISCIPLINE_HINT
+                f"The latest live resolver of '{target_id}', '{res['unknown_outcome_resolver']}', has no "
+                f"recorded outcome, so its status is kept and resolved_by left empty. Call engram_resolve "
+                f"with that resolver and a prediction_outcome to state it.")
+        if earlier_disagree:
+            result["earlier_resolver_disagrees"] = earlier_disagree
+            names = ", ".join(f"{d['resolving_node_id']} ({d['outcome']})" for d in earlier_disagree)
+            decides = ("and is the latest, so it decides" if after["resolved_by"] == resolving_node_id else
+                       f"but a later live resolver, {res['unknown_outcome_resolver']}, has no recorded outcome, so "
+                       f"the status is kept ({resolution_status}) and resolved_by is left empty"
+                       if res["unknown_outcome_resolver"] else
+                       "but another live resolver carries a later time than this call, so that one still "
+                       f"decides (status: {resolution_status}, resolved_by: {after['resolved_by']})")
+            result["earlier_resolver_disagrees_note"] = (
+                f"Another live resolver gave another outcome: {names}; this call says "
+                f"'{verdict}' {decides}. If the other resolver is wrong, "
+                f"engram_retract or engram_supersede it; if both claims still stand, register the "
+                f"conflict with engram_contradict.")
+        # Safety: predictions and conjectures cannot reach this branch with
+        # resolution_status "partially_resolved" (their status is an outcome
+        # word). The discipline_hint is threshold-gate specific.
+        if resolution_status == "partially_resolved":
+            if ttype == "question":
+                result["note"] = (
+                    f"No live resolver of '{target_id}' with coverage 'full' reaches the resolution "
+                    f"threshold {threshold:.2f}. The question remains partially resolved"
+                    + (" (this resolver answers a part of it)" if verdict == "partial" else "")
+                    + ". To settle it, compose a derivation via engram_derive that cites "
+                    f"high-confidence root nodes and answers the whole question, then call "
+                    f"engram_resolve with coverage 'full'.")
+            else:
+                result["note"] = (
+                    f"No current resolver of '{target_id}' reaches the resolution "
+                    f"threshold {threshold:.2f}. The {ttype} remains "
+                    f"partially resolved. To strengthen, compose a derivation "
+                    f"via engram_derive that cites high-confidence root nodes, "
+                    f"then call engram_resolve again to wire it.")
+            if not (ttype == "question" and verdict == "partial"):
+                result["discipline_hint"] = _THRESHOLD_GATE_DISCIPLINE_HINT
 
         # #3615: name the question's bears_on targets (read-only; absent keys
         # when the target is not a question or has no bears_on edges).
@@ -3629,12 +3801,15 @@ def _supersede_impl(
             core._config_io.read_config_json(core.CONFIG_PATH).get(
                 "resolution_confidence_threshold", core.DEFAULT_RESOLUTION_THRESHOLD)
             if _resolved_edges else core.DEFAULT_RESOLUTION_THRESHOLD)
+        _all_results = []
         for _re in _resolved_edges:
             _res = core._recompute_resolution_target(
                 conn, _re["target_id"], sup_threshold,
                 cause=f"supersede:{old_node_id}->{new_node_id}")
+            _all_results.append(_res)
             if _res["action"] != "unchanged":
                 resolution_targets.append(_res)
+        sup_turned, sup_unknown = _turned_and_unknown(conn, _all_results, old_node_id, new_node_id)
 
         # Person-supersede: migrate incoming `about` edges to the new node.
         # When superseding a person node, any observation (or other node)
@@ -3891,6 +4066,12 @@ def _supersede_impl(
             "stale_contradictions": stale_contradictions,
             "stale_contradiction_count": len(stale_contradictions),
         }
+        if sup_turned:
+            result["resolution_turned"] = sup_turned
+            result["resolution_turned_prompt"] = _turned_prompt(sup_turned, old_node_id, new_node_id)
+        if sup_unknown:
+            result["resolution_unknown_outcome"] = sup_unknown
+            result["resolution_unknown_prompt"] = _unknown_prompt(conn, sup_unknown, old_node_id)
         if resolution_targets:
             result["resolution_targets"] = resolution_targets
             _tids = ", ".join(t["id"] for t in resolution_targets)
@@ -4417,10 +4598,12 @@ def _retract_impl(
         # exactly as the old inline `n.id != ?` did. One shared recompute
         # (#3586): reopen when no live resolver remains, else re-point
         # resolved_by (+ threshold status; categorical keeps its status).
+        _retract_results = []
         for re in resolution_edges:
             tid = re["target_id"]
             res = core._recompute_resolution_target(
                 conn, tid, retract_threshold, cause=f"retract:{node_id}")
+            _retract_results.append(res)
             if res["action"] == "reopened":
                 reopened_targets.append({
                     "id": tid,
@@ -4763,6 +4946,13 @@ def _retract_impl(
         if reopened_targets:
             result["reopened_targets"] = reopened_targets
             result["reopened_count"] = len(reopened_targets)
+        _ret_turned, _ret_unknown = _turned_and_unknown(conn, _retract_results, node_id)
+        if _ret_turned:
+            result["resolution_turned"] = _ret_turned
+            result["resolution_turned_prompt"] = _turned_prompt(_ret_turned, node_id)
+        if _ret_unknown:
+            result["resolution_unknown_outcome"] = _ret_unknown
+            result["resolution_unknown_prompt"] = _unknown_prompt(conn, _ret_unknown, node_id)
         if retracted_predictions:
             result["retracted_predictions"] = retracted_predictions
             result["retracted_predictions_count"] = len(retracted_predictions)

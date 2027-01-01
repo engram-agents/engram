@@ -108,6 +108,7 @@ def get_auth_header(world_url, agent_id, session, *, cache=False):
 
 def urlopen_with_cert_fallback(req, timeout):
     _event("open")
+    _event("timeout-%s" % timeout)
     if urlsplit(req.full_url).hostname != "127.0.0.1":
         raise urllib.error.URLError("fake opener: loopback only")
     return urllib.request.urlopen(req, timeout=timeout)
@@ -133,6 +134,7 @@ class World:
     def __init__(self):
         self.requests: list[tuple[str, dict, dict | None]] = []
         self.status: dict[str, object] = {"agent": 200}
+        self.places = list(PLACES)
         self.positions = {place: 9 for place in PLACES}
         self.reject_tokens: set[str] | str = set()
         self.crossings: list[dict] = []
@@ -166,7 +168,7 @@ class World:
         if token and (self.reject_tokens == "all" or token in self.reject_tokens):
             return 401, {"error": "bad token"}
         if path == "/umwelt/places":
-            return 200, {"places": [{"id": place} for place in PLACES]}
+            return 200, {"places": [{"id": place} for place in self.places]}
         if path == "/umwelt/crossings_for_agent":
             code = self.status["agent"]
             since = payload.get("since") or 0
@@ -294,6 +296,8 @@ def test_c1_token_and_engine_header_on_every_request(seat):
     for path, headers, _ in seat.world.requests:
         assert headers.get("authorization") == "Bearer tok-1", path
         assert headers.get("x-umwelt-client-api") == "7", path
+        if path != "/umwelt/places":
+            assert headers.get("content-type") == "application/json", path
     assert seat.world.requests[0][2] == {"viewer": "mira", "agent": "mira"}
     assert seat.events("open") == len(seat.world.requests)
 
@@ -344,6 +348,30 @@ def test_c5_control_all_places_readable(seat):
     assert seat.state()["cursors"] == {place: 9 for place in PLACES}
     assert status["mode"] == "idle"
     assert not seat.log_lines("umwelt poll failed")
+
+
+def test_c5_each_place_is_read_from_its_own_cursor(seat):
+    """Read from the start, a place would bring back messages that were delivered long ago."""
+    seat.world.status["agent"] = 404
+    wanted = dict(zip(PLACES, (1, 2, 3)))
+    seat.seed_state(wanted)
+    seat.cycle()
+    assert {p["place"]: p.get("since") for path, _, p in seat.world.requests
+            if path == "/umwelt/crossings_here"} == wanted
+
+
+def test_c5_a_world_that_never_answers_cannot_hold_the_bridge(seat):
+    seat.world.status["agent"] = 404
+    seat.cycle()
+    assert seat.events("open") == seat.events("timeout-10") == len(seat.world.requests) > 1
+
+
+def test_c5_the_same_limit_without_the_client_package(bench):
+    wake = bench.load()
+    limits, real = [], wake.urllib.request.urlopen
+    bench.mp.setattr(wake.urllib.request, "urlopen", lambda req, timeout=None: limits.append(timeout) or real(req, timeout=5))
+    bench.cycle()
+    assert limits == [10] * len(bench.world.requests) and limits
 
 
 def test_c7_two_cycles_one_login(seat):
@@ -472,6 +500,38 @@ def test_c21_a_sweep_with_every_place_refused_is_not_healthy(seat, seeded):
     assert not seat.log_lines("umwelt poll failed")
 
 
+def test_c21_a_sweep_that_reads_only_new_places_is_healthy(seat):
+    """A first read only sets the cursor. It is a read all the same."""
+    seat.seed_state({})
+    seat.world.status["agent"] = 404
+    status = seat.cycle()
+    assert (status["mode"], status["detail"]) == ("idle", None)
+    assert seat.state()["cursors"] == {place: 9 for place in PLACES}
+
+
+@pytest.mark.parametrize("seeded", [True, False])
+def test_c21_a_world_without_places_is_healthy(seat, seeded):
+    seat.world.places = []
+    seat.world.status["agent"] = 404
+    if seeded:
+        seat.seed_state({})
+    status = seat.cycle()
+    assert (status["mode"], status["detail"]) == ("idle", None)
+    assert seat.state()["seeded"] is True
+    assert seat.world.paths() == ["/umwelt/crossings_for_agent", "/umwelt/places"]
+
+
+def test_c21_a_sweep_with_every_place_refused_is_still_the_fallback(seat):
+    """The mark makes the returning agent-wide stream compare with the place cursors."""
+    seat.seed_state({**{place: 9 for place in PLACES}, "_agent_seq": 9})
+    state = seat.state()
+    state["umwelt_coverage"] = "agent-wide"
+    seat.wake.atomic_write_json(seat.paths.state_path, state)
+    seat.world.status.update(agent=404, **{place: 403 for place in PLACES})
+    seat.cycle()
+    assert seat.state()["umwelt_coverage"] == "per-place-fallback"
+
+
 def test_c22_a_refused_place_does_not_bring_old_messages_back(seat):
     """place_b is refused in a later sweep: what the agent-wide stream delivered stays delivered."""
     seat.seed_state({**{place: 100 for place in PLACES}, "_agent_seq": 500})
@@ -503,6 +563,16 @@ def test_c23_another_agent_gets_its_own_login(seat):
     seat.config.write_text(json.dumps({"agent": "clio", "world_url": seat.world.url}))
     seat.cycle()
     assert [h.get("authorization") for _, h, _ in seat.world.requests] == ["Bearer tok-1", "Bearer tok-2"]
+
+
+def test_c23_another_agent_does_not_wait_for_the_failed_login_of_the_first(seat):
+    seat.ctl(fail=True)
+    seat.cycle()
+    assert seat.world.requests == []
+    seat.ctl()
+    seat.config.write_text(json.dumps({"agent": "clio", "world_url": seat.world.url}))
+    seat.cycle()
+    assert [p["agent"] for _, _, p in seat.world.requests] == ["clio"]
 
 
 def test_c23_another_world_gets_its_own_login(seat):
@@ -643,6 +713,33 @@ def test_c15_key_present_and_no_client_auth_sends_nothing(bench, monkeypatch, fr
     assert len(bench.world.requests) == 1
 
 
+def test_c15_a_poll_without_a_key_ends_the_delay(bench, monkeypatch):
+    """No key, no login to wait for. The world is down, so no accepted read resets the delay."""
+    write_package(bench.package, client_auth=BROKEN_CLIENT_AUTH)
+    key = put_key(bench, monkeypatch, from_env=False)
+    clock = [1000.0]
+    wake = bench.load()
+    bench.mp.setattr(wake, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    attempts = []
+    real_import = wake.importlib.import_module
+    bench.mp.setattr(wake, "importlib", types.SimpleNamespace(
+        import_module=lambda name: attempts.append(name) or real_import(name)))
+    bench.cycle()
+    clock[0] += 5
+    bench.cycle()  # the second failure: the delay is now 15 s; a third failure would make it 45 s
+    key.unlink()
+    clock[0] += 15
+    bench.world.status["agent"] = 500
+    bench.cycle()
+    assert len(bench.world.requests) == 1
+    key.write_text("FAKE")
+    bench.cycle()
+    tried = attempts.count("umwelt.client_auth")
+    clock[0] += 5
+    bench.cycle()
+    assert attempts.count("umwelt.client_auth") == tried + 1, "the delay did not restart at 5s"
+
+
 def test_c15b_no_key_and_no_client_auth_goes_out_declared(bench):
     write_package(bench.package, client_auth=BROKEN_CLIENT_AUTH)
     for _ in range(3):
@@ -754,10 +851,19 @@ def test_c17_the_package_beside_the_config_comes_first(seat, beside_config, expe
     assert seat.world.requests[0][1].get("x-umwelt-client-api") == expected
 
 
-def test_c16_a_token_that_cannot_be_a_header_is_not_sent_or_logged(seat):
-    seat.ctl(suffix="\nsecret-tail")
+@pytest.mark.parametrize("line_break", ["\n", "\r", "\r\n"])
+def test_c16_a_token_that_cannot_be_a_header_is_not_sent_or_logged(seat, line_break):
+    clock = [1000.0]
+    wake = seat.load()
+    seat.mp.setattr(wake, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    seat.ctl(suffix=line_break + "secret-tail")
     status = seat.cycle()
     assert seat.world.requests == []
-    assert "poll failed" in status["detail"]
+    assert "authentication unavailable (ValueError)" in status["detail"]
     assert "secret-tail" not in seat.log_path.read_text()
     assert "secret-tail" not in seat.paths.status_path.read_text()
+    # The bad token is not kept: after the delay a new login gets a good one.
+    seat.ctl()
+    clock[0] += 5
+    assert seat.cycle()["mode"] == "idle"
+    assert seat.events("login") == 2

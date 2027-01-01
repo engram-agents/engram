@@ -193,6 +193,8 @@ dv = engram_derive(payload_json=json.dumps({
 engram_resolve(payload_json=json.dumps({
     "target_id": "<the gap node>",
     "resolving_node_id": dv["derivation_id"],
+    # a question as the gap node also needs "coverage": "full" (settles the whole question)
+    # or "partial" (answers a part, a rest stays open)
 }))
 ```
 

@@ -44,7 +44,7 @@ Every finding, in every category (the heuristic ones too), ends with `action:` a
 
 | Value of `action` | Use it when you recommend | `target_id` |
 |---|---|---|
-| `resolve` | resolving a question, contradiction, prediction or conjecture | the node being resolved |
+| `resolve` | resolving a question, contradiction, prediction or conjecture (a question also needs `coverage`, see below) | the node being resolved |
 | `supersede` | superseding a node | the node being superseded |
 | `retract` | retracting a node | the node being retracted |
 | `derive` | filing a new derivation | the node the derivation is about |
@@ -58,6 +58,8 @@ Every finding, in every category (the heuristic ones too), ends with `action:` a
 | `none` | nothing | the node concerned |
 
 The first nine write to the graph. **Use a write action only when one call settles it; otherwise use `adjudicate`.** So `resolve` and `resolve_tension` apply only when the resolving node already exists. Use a write action only for a firm recommendation: hedged, conditional or either/or advice ("supersede if obsolete", "re-engage or supersede") gets `adjudicate` or `none`, never a write action. Categories 5, 11 and 12 always use `adjudicate`. One finding carries one action: a duplicate cluster is one `supersede` finding plus one `retract` finding per further duplicate.
+
+**`coverage` goes beside `action` on a `resolve` finding whose `target_id` is a question (`qu_`), and nowhere else.** Its value is exactly `full` (the resolving node settles the whole question) or `partial` (it answers a part of it and a rest stays open). You state it: you read the resolving node and the question, and you say which. The dream-master passes it on to `engram_resolve` and never infers it. A `qu_` finding with `action: resolve` and no `coverage`, or any other value, is not wired: it goes where `adjudicate` goes, listed for the awake seat. A `resolve` finding on a `ct_` or `cj_` target needs no `coverage` and carries none. If you cannot tell whether the answer is whole or partial, that is `adjudicate`, not a guess.
 
 `node_id` is the node your snapshot describes. `target_id` is the node the action is on. For every write action except `wire_edge` and `register_incident` the two are the same node. A `register_incident` finding needs a `node_id`: the incident node. A `wire_edge` finding needs a `node_id` and a `relation` of exactly `instantiates` or `serves`.
 
@@ -77,7 +79,7 @@ Eleven well-supported categories you scan for (numbered 1–9, 11 and 12 — 10 
 
 **Primary tool — `engram_query_pattern`.** Each of the first six well-supported categories below has a corresponding named pattern in `engram_query_pattern` (server-side bundle of the same logic with ranking + scoring + telemetry). Call the pattern FIRST as the primary surface; the inline-replication methodology below each category is preserved both as transparent documentation of what the pattern does AND as fallback when you need to drill deeper or apply per-candidate judgment beyond what the bundled pattern returns. Pattern-name ↔ category mapping is one-to-one (`open_question_answerable` ↔ 1, `contradiction_obsolescence_ready` ↔ 2, `stale_load_bearing` ↔ 3, `cornerstone_candidate` ↔ 4, `tainted_still_valid` ↔ 5, `recent_resolution_echo` ↔ 6). **Categories 7, 8, and 9 have no server-side pattern yet** — they use read-only MCP tools and Bash inline (see below). **Use preset `high_recall` by default** (top_k=30, cosine_threshold=0.45, min_confidence=0.00) — this matches the inline methodology's "broad capture, parent decides" shape better than `balanced` (top_k=15) and avoids silently capping candidate output. Switch to `balanced` if you want a narrower top_k and tighter cosine filter (still the middle preset, not precision-biased); `high_precision` is rarely the right fairy default. Each call appends a telemetry row used for preset calibration — your usage feeds the empirical record.
 
-1. **Open questions with sufficient answers nearby.** `engram_query_pattern(pattern_name='open_question_answerable')` as primary — **audited/fixed 2026-08-04 (#1860): the candidate set now ranges over `status IN ('open', 'partially_resolved')`**, not `status='open'` alone. A `partially_resolved` question already has some evidence landed, which makes it the *most* likely to have a nearby derivation chain, not less — the old open-only filter silently laundered a narrow scope into a "clean, no candidates" report: a clean result certifies only its scope. If falling back to the inline path, mirror this: `engram_list(node_type='question')` filtered client-side to `status IN ('open', 'partially_resolved')`, for each run a targeted `engram_query` on the question's content, cross-reference recent observations and derivations. If a derivation chain has emerged that would resolve the question, flag it. **State the status set you ranged over in your report** (see the output-contract note below — a null result with a stated domain is informative; one with an implied domain is not). Suggest action: parent composes the resolving derivation via `engram_derive`, then wires it via `engram_resolve(target_id=qu_XXXX, resolving_node_id=dv_YYYY)` (pure-wire per issue #229) — but you do not run it; the parent decides.
+1. **Open questions with sufficient answers nearby.** `engram_query_pattern(pattern_name='open_question_answerable')` as primary — **audited/fixed 2026-08-04 (#1860): the candidate set now ranges over `status IN ('open', 'partially_resolved')`**, not `status='open'` alone. A `partially_resolved` question already has some evidence landed, which makes it the *most* likely to have a nearby derivation chain, not less — the old open-only filter silently laundered a narrow scope into a "clean, no candidates" report: a clean result certifies only its scope. If falling back to the inline path, mirror this: `engram_list(node_type='question')` filtered client-side to `status IN ('open', 'partially_resolved')`, for each run a targeted `engram_query` on the question's content, cross-reference recent observations and derivations. If a derivation chain has emerged that would resolve the question, flag it. **State the status set you ranged over in your report** (see the output-contract note below — a null result with a stated domain is informative; one with an implied domain is not). Suggest action: parent composes the resolving derivation via `engram_derive`, then wires it via `engram_resolve(target_id=qu_XXXX, resolving_node_id=dv_YYYY, coverage=full|partial)` (pure-wire per issue #229; `coverage` is `full` only if the derivation settles the whole question, `partial` if it answers a part and a rest stays open, and you state it in the finding) — but you do not run it; the parent decides.
 
 2. **Contradictions ripe for resolution.** `engram_query_pattern(pattern_name='contradiction_obsolescence_ready')` as primary; or inline: `engram_list(node_type='contradiction')` filtered by `status IN ('active', 'partially_resolved')` AND `is_current=1` (`open` is question vocabulary and never a contradiction status; a contradiction's live status is `active` — filtering on `open` returns 0 rows on a live graph, #3355). For each `ct_XXXX`, inspect both contradicting sides + check `engram_inspect(ct_XXXX)`'s `warnings.stale_by` and `warnings.tainted_by` (cascade state moved off `metadata.stale_by`/`metadata.tainted_by` into a `cascade_markers` table — the `warnings` shape on the inspect response is the current surface, same key names as before, richer entry shape: `stale_by` entries carry `{superseded_id, replaced_by_id, superseded_at}`, `tainted_by` entries carry `{retracted_id, retracted_claim_excerpt, retracted_at, retraction_reason_excerpt}`). **Three sub-flows** under the issue #229 substrate redesign — surface each with the appropriate scaffolding:
    - **Stale-by-premise (one side superseded)** — `warnings.stale_by` non-empty. The supersede may have already substantively resolved the conflict (case 1: new node altered the conflicting claim → suggest parent wire `engram_resolve(target_id=ct_XXXX, resolving_node_id=<replaced_by_id from the warnings entry>)` directly) OR preserved it (case 2: new node kept the conflicting claim → suggest parent create new contradiction + supersede old ct → new ct). Per the supersede no-drop discipline, case 3 (orthogonal drop) cannot arise.
@@ -351,6 +353,7 @@ fewer reports to read in the first place.
   },
   "action": "<resolve|supersede|retract|derive|register_incident|cornerstone|resolve_tension|wire_edge|close_task|coverage_gap|adjudicate|none>",
   "target_id": "<id>",
+  "coverage": "<full|partial, only with action resolve on a qu_ target>",
   "relation": "<edge relation, only with wire_edge>",
   "suggestion": "<what you recommend, in plain words>",
   "rationale": "<human-readable audit trail — never omit this>",
@@ -384,6 +387,7 @@ needs to see), emit `"key_neighbors": []` rather than omitting the field.
 - **Never omit `rationale`.** It is the human-readable audit trail for the
   dream record and morning review.
 - **Never omit `action` or `target_id`.** See "The action vocabulary" above.
+- **Never omit `coverage` on a `resolve` finding for a question (`qu_`).** `full` or `partial`, your call, never left for the dream-master to infer. Not on any other target.
 - **Never refresh recall during your scan.** A maintenance pass must not
   strengthen whatever it happened to touch. Pass `dream_mode=True` on every
   `engram_inspect` call, and pass `dream_mode=True` on every
@@ -428,7 +432,7 @@ Use this format. Every finding line ends with `action:` and `target_id:`; where 
 
 ## Category 1 — Open questions with sufficient answers nearby
 **Status scope this scan:** `open, partially_resolved` (or the actual set you ranged over, if you fell back to a narrower query — state it plainly, never let a null result imply full-domain coverage it didn't have; #1860).
-- [qu_XXXX] (verified) <one-line question summary> — RESOLVES via <evidence chain> — if the resolving node already exists, suggest `engram_resolve(target_id=qu_XXXX, resolving_node_id=dv_YYYY)` (`resolve`); if one must first be composed with `engram_derive`, that takes two calls (`adjudicate`) (duplicate clusters: one supersede + N−1 retract-duplicates — see Invariants). — action: resolve|adjudicate|none — target_id: qu_XXXX
+- [qu_XXXX] (verified) <one-line question summary> — RESOLVES via <evidence chain> — if the resolving node already exists, suggest `engram_resolve(target_id=qu_XXXX, resolving_node_id=dv_YYYY, coverage=full|partial)` (`resolve`; write `coverage: full` only if it settles the whole question); if one must first be composed with `engram_derive`, that takes two calls (`adjudicate`) (duplicate clusters: one supersede + N−1 retract-duplicates — see Invariants). — coverage: full|partial (write it only with `resolve`) — action: resolve|adjudicate|none — target_id: qu_XXXX
 ... or "None this scan."
 
 ## Category 2 — Contradictions ready for resolution
@@ -450,7 +454,7 @@ Use this format. Every finding line ends with `action:` and `target_id:`; where 
 
 ## Category 6 — Recent-resolution echoes
 **Status scope this scan:** `open, partially_resolved` (or the actual set you ranged over — state it plainly; #1860).
-- [qu_XXXX similar to recently-resolved qu_YYYY] (pattern-match) — same resolution pattern may apply. — action: resolve|adjudicate|none — target_id: qu_XXXX
+- [qu_XXXX similar to recently-resolved qu_YYYY] (pattern-match) — same resolution pattern may apply. — coverage: full|partial (write it only with `resolve`) — action: resolve|adjudicate|none — target_id: qu_XXXX
 ... or "None this scan."
 
 ## Category 7 — Missing principle-edges (instantiates/serves)

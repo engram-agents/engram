@@ -26,6 +26,7 @@ from pathlib import Path
 
 import pytest
 
+from _vec_probe_ok import pin_vec_probe_in_tree
 from tools.engine import build as engine
 
 REPO = Path(__file__).resolve().parents[1]
@@ -880,12 +881,15 @@ def _build(out: str, tier: str = "convenience", target: str = "antigravity") -> 
 @pytest.fixture(scope="module")
 def built(tmp_path_factory):
     base = tmp_path_factory.mktemp("agy-context")
-    return {
+    bundles = {
         "convenience": _build(str(base / "convenience")),
         "essential": _build(str(base / "essential"), tier="essential"),
         "claude-code": _build(str(base / "cc"), target="claude-code"),
         "codex": _build(str(base / "codex"), target="codex"),
     }
+    for root in bundles.values():
+        pin_vec_probe_in_tree(root)  # #3142: the session text must not depend on the host Python
+    return bundles
 
 
 def _seat(tmp_path: Path) -> dict:

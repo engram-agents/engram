@@ -1507,7 +1507,7 @@ def test_open_question_answerable_admits_partially_resolved_question(monkeypatch
     conn.execute("UPDATE nodes SET confidence=0.35 WHERE id=?", (partial_obs,))
     conn.commit()
     conn.close()
-    rev._resolve_impl(target_id=q_id, resolving_node_id=partial_obs)
+    rev._resolve_impl(target_id=q_id, resolving_node_id=partial_obs, coverage="partial")
 
     conn = core._get_db()
     status_row = conn.execute("SELECT status FROM nodes WHERE id=?", (q_id,)).fetchone()
@@ -1598,7 +1598,7 @@ def test_recent_resolution_echo_admits_partially_resolved_question(monkeypatch):
     resolver_obs = _add_observation(
         obs, "category three correctly exempts seed axioms via the basis string check"
     )
-    rev._resolve_impl(target_id=resolved_q_id, resolving_node_id=resolver_obs)
+    rev._resolve_impl(target_id=resolved_q_id, resolving_node_id=resolver_obs, coverage="full")
 
     # A DIFFERENT, still-open-ish question, semantically close to the
     # resolution above, but only partially_resolved.
@@ -1614,7 +1614,7 @@ def test_recent_resolution_echo_admits_partially_resolved_question(monkeypatch):
     conn.execute("UPDATE nodes SET confidence=0.35 WHERE id=?", (partial_obs,))
     conn.commit()
     conn.close()
-    rev._resolve_impl(target_id=echo_q_id, resolving_node_id=partial_obs)
+    rev._resolve_impl(target_id=echo_q_id, resolving_node_id=partial_obs, coverage="partial")
 
     conn = core._get_db()
     status_row = conn.execute("SELECT status FROM nodes WHERE id=?", (echo_q_id,)).fetchone()
@@ -1651,7 +1651,7 @@ def test_recent_resolution_echo_still_admits_open_question(monkeypatch):
     resolver_obs = _add_observation(
         obs, "the surface daemon correctly reaps stray file handles on restart"
     )
-    rev._resolve_impl(target_id=resolved_q_id, resolving_node_id=resolver_obs)
+    rev._resolve_impl(target_id=resolved_q_id, resolving_node_id=resolver_obs, coverage="full")
 
     # A different, plain OPEN question (never resolved at all) that's
     # semantically close to the resolution above.

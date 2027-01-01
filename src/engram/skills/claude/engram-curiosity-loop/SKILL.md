@@ -84,7 +84,7 @@ State the thread clearly at the start of each iteration: "This iteration I'm inv
 
 After gathering evidence:
 - **Derive** conclusions that connect multiple observations (`engram_derive`)
-- **Resolve** questions if the evidence is sufficient (`engram_resolve`)
+- **Resolve** questions if the evidence is sufficient (`engram_resolve`, with `coverage`: `full` only if the answer settles the whole question, `partial` if it answers a part and a rest stays open; a partial answer leaves the question `partially_resolved`, which is the honest state)
 - **Contradict** existing nodes if new evidence conflicts (`engram_contradict`)
 - **Raise new questions** — every answer should reveal at least one new unknown (`engram_ask`)
 - **Define terms** — when you encounter or coin domain-specific terminology, register it via `engram_add_definition`. Define concepts, not implementations: "drowsiness = how close the agent is to compaction" not "drowsiness = JSONL file size ratio." The implementation can change; the concept is durable.
