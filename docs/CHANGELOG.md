@@ -137,6 +137,10 @@ with an `-alpha` suffix during the alpha phase.
   No other state has moved (part of #5368).
 - The engramd owner's `ping` reply may carry `build_stamp` and `build_commit`, the build it was started from, and the
   build records `build_commit` in its manifest (part of #5318). Nothing compares them at session start yet.
+- A local sign that the seat still works, not switched on yet: `engram-seat-stamp-hook.py` would keep
+  `state/seat/seat-stamp.json` fresh after each finished turn and tool result of the interactive terminal session.
+  No hook list names it, so nothing writes the file. `python3 engram_seat_stamp.py DATA_DIR` reads it and says
+  `fresh` or `STALE` with the reason (part of #4766).
 
 ### Changed
 

@@ -218,12 +218,12 @@ def test_list_is_literals_only():
 
 
 def test_real_list_is_well_formed_and_only_these_are_under_state():
-    """`transcript-path` and `cleanup-seen` are new states; the recall memory, the shown record and the
+    """`transcript-path`, `cleanup-seen` and `seat-stamp` are new states; the recall memory, the shown record and the
     deference note moved here and start empty."""
     states = _literal_list()
     assert check_list(states, engram_state.REBUILDERS) == []
     assert [e["name"] for e in states if e["where"] == "state/"] == [
-        "transcript-path", "cleanup-seen", "in-turn-recall", "shown", "deference-detected"]
+        "transcript-path", "cleanup-seen", "seat-stamp", "in-turn-recall", "shown", "deference-detected"]
     entry = next(e for e in states if e["name"] == "in-turn-recall")
     assert (entry["scope"], entry["shape"], entry["grows"], entry["sensitive"], entry["on_compact"]) == (
         "mind", "json", "trimmed", True, "keep")
