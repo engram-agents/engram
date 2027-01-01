@@ -2,9 +2,9 @@
 //   C6  update and reload run the content check first and refuse unless it exits 0
 //   (C17, the reconnect record gate, is gone: the step is `replace` since #5326; see replace.test.ts)
 import { expect, test } from 'claude-code/testing'
-import { continuationText } from './selfreload.ts'
-import { GATE_GREEN, GATE_TAGGED, REFUSAL_TAGGED_NOT_GREEN } from './fixture.ts'
-import { ANNOTATION_DIGEST, COMPLETE, DIGEST, EH, PASS, PASS_GREEN, PASS_TAGGED, REF, ROWS, SESSION, START, callStep, resultText, rig, rows, seedRow, seedUpdateOk } from './kit.ts'
+import { STATE_LABEL, continuationText } from './selfreload.ts'
+import { GATE_GREEN, GATE_SOAK, GATE_TAGGED, REFUSAL_TAGGED_NOT_GREEN } from './fixture.ts'
+import { ANNOTATION_DIGEST, COMPLETE, DIGEST, EH, PASS, PASS_GREEN, PASS_SOAK, PASS_TAGGED, REF, ROWS, SESSION, START, callStep, resultText, rig, rows, seedRow, seedUpdateOk } from './kit.ts'
 
 const ON = { options: { enabled: true } }
 const REFUSE = { exitCode: 1, stderr: 'selfreload_check: refused: no pinned key fingerprint is set: update and reload are refused' }
@@ -228,6 +228,12 @@ const BAD_ANSWERS: [string, ReturnType<typeof stdoutOf>][] = [
   ['tagged with a tester that is not a name', stdoutOf([...BASE_LINES, 'state=tagged', 'tester=sol; rm -rf'])],
   ['tagged with a tester that is too long', stdoutOf([...BASE_LINES, 'state=tagged', `tester=${'s'.repeat(65)}`])],
   ['green with a tester line', stdoutOf([...BASE_LINES, 'state=green', 'tester=sol'])],
+  ['soak with a tester line', stdoutOf([...BASE_LINES, 'state=soak', 'tester=seat-one'])],
+  ['soak with an empty tester line', stdoutOf([...BASE_LINES, 'state=soak', 'tester='])],
+  ['a soak state in another case', stdoutOf([...BASE_LINES, 'state=Soak'])],
+  ['a soak state with trailing text', stdoutOf([...BASE_LINES, 'state=soak green'])],
+  ['a soak line and a green line', stdoutOf([...BASE_LINES, 'state=soak', 'state=green'])],
+  ['the soak label instead of the state word', stdoutOf([...BASE_LINES, 'state=soak (candidate)'])],
   ['no annotation digest', stdoutOf([`ref=${REF}`, `digest=${DIGEST}`, SIGNER_LINE, 'state=green'])],
   ['a short annotation digest', stdoutOf([`ref=${REF}`, `digest=${DIGEST}`, `annotation_digest=${'c'.repeat(63)}`, SIGNER_LINE, 'state=green'])],
   ['an upper-case annotation digest', stdoutOf([`ref=${REF}`, `digest=${DIGEST}`, `annotation_digest=${'C'.repeat(64)}`, SIGNER_LINE, 'state=green'])],
@@ -500,3 +506,59 @@ test('R5 a turn that completes while the slot is reserved but not ready neither 
   expect(seen.commandCalls.length).toBe(1)
 })
 
+
+// ---------------------------------------------------------------- #5618: the soak state (a signed release candidate)
+
+const SOAK_LABEL = 'soak (candidate)'
+
+test('5618 the three states and their labels are exactly these; no label stands for two states', ON, async () => {
+  expect(STATE_LABEL).toEqual({ tagged: TAGGED_LABEL, green: 'green', soak: SOAK_LABEL })
+})
+
+test('5618 V the mod parses the helper fixture for the SOAK state into exactly these row fields', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: { exitCode: 0, stdout: GATE_SOAK } })
+  await $.session.start(START)
+  expect((await callStep($, 'update')).deny).toBeUndefined()
+  await $.turn.complete(COMPLETE)
+  const row = rows(seen).at(-1)!
+  expect([row.ref, row.digest, row.annotation_digest, row.state, row.tester, row.signer]).toEqual([SAMPLE_REF, SAMPLE_DIGEST, SAMPLE_DIGEST, SOAK_LABEL, null, 'holder-a'])
+})
+
+test('5618 a soak step is never recorded or reported as green', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: PASS_SOAK })
+  seedUpdateOk(seen)
+  await $.session.start(START)
+  expect((await callStep($, 'reload')).deny).toBeUndefined()
+  await $.turn.complete(COMPLETE)
+  const row = rows(seen).at(-1)!
+  expect(row.state).toBe(SOAK_LABEL)
+  expect(JSON.stringify(row)).not.toContain('green')
+  const status = resultText(await callStep($, 'status'))
+  expect(JSON.parse(status).last[0].state).toBe(SOAK_LABEL)
+  expect(status).not.toContain('green')
+})
+
+test('5618 a green step is never recorded as soak', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: PASS_GREEN })
+  await $.session.start(START)
+  await callStep($, 'update')
+  await $.turn.complete(COMPLETE)
+  expect(rows(seen).at(-1)!.state).toBe('green')
+  expect(JSON.stringify(rows(seen).at(-1))).not.toContain('soak')
+})
+
+test('5618 a soak answer with a tester line is refused with its own words', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: stdoutOf([...BASE_LINES, 'state=soak', 'tester=seat-one']) })
+  await $.session.start(START)
+  const r = await callStep($, 'update')
+  expect(r.deny).toBe('selfreload_step: refused: the content check passed a soak release with a tester line')
+  expect(rows(seen)[0]!.state).toBeNull()
+})
+
+test('5618 the run-time check can see a different state than the request-time one: the row holds the run-time state', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: [PASS_GREEN, PASS_SOAK] })
+  await $.session.start(START)
+  await callStep($, 'update')
+  await $.turn.complete(COMPLETE)
+  expect(rows(seen).at(-1)!.state).toBe(SOAK_LABEL)
+})

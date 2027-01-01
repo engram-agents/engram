@@ -4,4 +4,5 @@
 // Each line is `export const NAME = "<one JSON string>"`.
 export const GATE_TAGGED = "ref=abababababababababababababababababababab\ndigest=0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\nannotation_digest=0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\nstate=tagged\ntester=sol\nsigner=holder-a\n"
 export const GATE_GREEN = "ref=abababababababababababababababababababab\ndigest=0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\nannotation_digest=0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\nstate=green\nsigner=holder-a\n"
+export const GATE_SOAK = "ref=abababababababababababababababababababab\ndigest=0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\nannotation_digest=0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\nstate=soak\nsigner=holder-a\n"
 export const REFUSAL_TAGGED_NOT_GREEN = "selfreload_check: refused: tagged, not green: this release is only taken by the seat its tag annotation names as tester\n"
