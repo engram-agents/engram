@@ -22,6 +22,16 @@ with an `-alpha` suffix during the alpha phase.
   or the store's current model, and a call whose evidence row, author or turn it cannot confirm, each by its own
   word [part of #5473].
 
+### Changed
+
+- The CLAUDE.md template's line on writing for humans ("short sentences, plain words, answer first") gains one
+  sentence: plain words are for the prose and are no reason to rename things. A term the reader already knows, or one
+  the project itself uses in its code and documents, keeps its name; a term that is not common knowledge with the
+  reader (an internal code name, an acronym, an invented nickname for a process, a rule or a stage) gets a quick
+  definition at its first use in each message or document. At the next upgrade the live template check reports the
+  "To humans" bullet as missing and prints only the bullet's unchanged first line; the new text is the sentence
+  under that line, merged by hand.
+
 ## [v0.5.9] - 2027-01-01
 
 A patch release. The changes merged on `dev` since v0.5.8 ship with it. Read
