@@ -53,6 +53,9 @@ NEEDS_OWNER = {"engram_cascade_start_unblock", "engram_cascade_end_unblock"}
 #: In the owner's read registry, but the server's own tool runs it in the server process whatever the flags say.
 #: Its owner path is compared on the owner's socket.
 SERVER_RUNS_ITSELF = {"engram_query"}
+#: The owner has the op, but the server does not send the call to it yet (#5473). The server part takes the tool out:
+#: from then on the owner IS asked, and the comparison goes red for a name left here.
+NOT_SENT_YET = {"engram_add_observation"}
 LINE = "Alpha fixture sentence number {n} says the count is {n}."
 
 
@@ -381,11 +384,11 @@ def _compare(env, tools: list, value, *, owner: bool = False) -> list:
         if why is not None:
             failures.append(f"{tool}: the payload WITHOUT the key did not succeed: {why}")
             continue
-        if owner and asked == (tool in SERVER_RUNS_ITSELF):
+        if owner and asked == (tool in SERVER_RUNS_ITSELF | NOT_SENT_YET):
             failures.append(f"{tool}: the owner was {'' if asked else 'not '}asked to run it")
             continue
         keyed, _why, asked = _one_arm(env, tool, {KEY: value}, owner=owner)
-        if owner and asked == (tool in SERVER_RUNS_ITSELF):
+        if owner and asked == (tool in SERVER_RUNS_ITSELF | NOT_SENT_YET):
             failures.append(f"{tool}: the owner was {'' if asked else 'not '}asked to run it (with the key)")
         if keyed != plain:
             at = next((n for n, (a, b) in enumerate(zip(plain, keyed)) if a != b), min(len(plain), len(keyed)))

@@ -900,13 +900,21 @@ class _RealJob:
         return int(m.group(1)) if m else -1
 
 
-def _wait_pid(job: _RealJob, timeout: float) -> int:
+def _is_own_daemon(pid: int) -> bool:
+    """True once `pid` is this user's stand-in daemon.  launchd names a pid while the process is still its
+    own root-owned helper (xpcproxy), and a user may not signal that one (#5616)."""
+    out = subprocess.run(["ps", "-ww", "-o", "uid=,command=", "-p", str(pid)],
+                         capture_output=True, encoding="utf-8").stdout.split(None, 1)
+    return len(out) == 2 and out[0] == str(UID) and "engram-surface-daemon.py" in out[1]
+
+
+def _wait_own_daemon(job: _RealJob, timeout: float, not_pid: int = 0) -> int:
     end = time.time() + timeout
     while time.time() < end:
         pid = job.main_pid()
-        if pid:
+        if pid and pid != not_pid and _is_own_daemon(pid):
             return pid
-        time.sleep(0.5)
+        time.sleep(0.2)
     return 0
 
 
@@ -915,16 +923,11 @@ def test_Sb_home_present_sigkill_is_restarted(tmp_path):
     job = _RealJob(tmp_path)
     try:
         job.install()
-        pid = _wait_pid(job, 20)
-        assert pid, "the keyed job never started"
+        pid = _wait_own_daemon(job, 20)
+        assert pid, "the keyed job never started its daemon"
         os.kill(pid, signal.SIGKILL)
-        end, new = time.time() + 30, 0
-        while time.time() < end:
-            new = job.main_pid()
-            if new and new != pid:
-                break
-            time.sleep(0.5)
-        assert new and new != pid, "supervision weakened: a SIGKILLed daemon was not restarted"
+        new = _wait_own_daemon(job, 30, not_pid=pid)
+        assert new, "supervision weakened: a SIGKILLed daemon was not restarted"
     finally:
         job.remove()
 
