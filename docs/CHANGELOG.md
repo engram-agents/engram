@@ -21,6 +21,9 @@ the user-facing changes; changes to tests and CI alone are not listed.
   after the usual pre-migration backup. An engramd owner of this version does not start on an older store unless
   `engramd.setup_via_owner` is on, in which case it runs that setup itself. That refusal now names the step that
   migrates the store and the owner restart for the detected install shape, or says `shape unknown` (part of #5318).
+- Three things you may notice after the first start. `engram_resolve` on a question now needs `coverage`. The first
+  start can change the status of an old conjecture or prediction whose answer was retracted or superseded. And
+  `backup_ok` now reads false when git is absent or switched off. Details are under "Changed".
 
 ### Added
 
@@ -133,16 +136,17 @@ the user-facing changes; changes to tests and CI alone are not listed.
   against forging. It grows by one line per node and is not pruned in this version. The claude-code and codex bundles
   get neither file.
 - The build engine can produce an Antigravity bundle with `--target antigravity` [part of #3074]. The bundle carries
-  the skills, the memory server config and the hook scripts; no agents ship, and the one hook wired is the model
-  record above. It is built and
+  the skills, the memory server config and the hook scripts; no agents ship, and the hooks wired are the ones in
+  the two entries above. It is built and
   tested by the build tests, and has not yet been run inside Antigravity. The installer does not offer it yet.
 - A declared list of ENGRAM's internal state and one module that reads and writes it (`engram_state_list.py`,
-  `engram_state.py`, described in `docs/ENGRAM_STATE.md`). One hook uses it, in the Claude Code and Codex
-  builds: at each session start a main session records its transcript's path under `state/minds/<session id>/`
-  in the ENGRAM home and then removes the state folders of long-quiet sessions; transcripts are never touched.
-  No other state has moved (part of #5368).
+  `engram_state.py`, described in `docs/ENGRAM_STATE.md`). In the Claude Code and Codex builds, at each session
+  start one hook has a main session record its transcript's path under `state/minds/<session id>/`
+  in the ENGRAM home and then removes the state folders of long-quiet sessions; transcripts are never touched
+  (part of #5368).
 - The engramd owner's `ping` reply may carry `build_stamp` and `build_commit`, the build it was started from, and the
-  build records `build_commit` in its manifest (part of #5318). Nothing compares them at session start yet.
+  build records `build_commit` in its manifest (part of #5318). Session start now says when the running owner or the
+  store is behind the installed version.
 - A local sign that the seat still works, not switched on yet: `engram-seat-stamp-hook.py` would keep
   `state/seat/seat-stamp.json` fresh after each finished turn and tool result of the interactive terminal session.
   No hook list names it, so nothing writes the file. `python3 engram_seat_stamp.py DATA_DIR` reads it and says
@@ -157,7 +161,7 @@ the user-facing changes; changes to tests and CI alone are not listed.
   descriptions did not change, and with the setting off each tool runs as before. `engram_query_pattern`,
   `engram_surface`, `engram_sign` and `engram_cascade_frontier` are not part of this change. Three more read tools stay
   on the server: `engram_scan_emergence` (a pure-Python loop that the owner's statement deadline cannot stop; its
-  loop is bounded on dev now, and the tool joins the owner route in its own unit, tracked in #5323),
+  loop is bounded now, and the tool joins the owner route in its own unit, tracked in #5323),
   `engram_embedding_cluster` (it now uses the one-pass similarity matrix, and joins the owner route in a later unit) and
   `engram_diagnose` (it is not a pure store read: it starts a `git ls-files` subprocess when the data home is a git repository, and reads inputs of the calling process; issue 5297). Because the setting name
   ends in `_via_owner`, the SessionStart owner launcher starts an owner when it is on.
@@ -165,10 +169,6 @@ the user-facing changes; changes to tests and CI alone are not listed.
   a one-line card in auto-recall with their pronouns and relation, whether or not the search matched their node
   (#5287). Matching ignores case, so a name that is also a word ("sol") is matched too. At most 4 cards per prompt. A person with a card is no longer also
   listed among the specials, unless they have special moments: then the entry stays, so the moment still shows.
-- `tools/model_switch_read.py draw` takes `--window FROM TO COUNT`: it draws COUNT of your own nodes created from
-  FROM to TO (`YYYY-MM-DD`, both days included, judged in UTC) as one stratum, instead of the six strata. It refuses,
-  and writes nothing, if the window holds fewer than COUNT candidates, and it cannot be combined with
-  `--allow-short`. Without the option the draw selects the same nodes as before.
 
 ### Changed
 
@@ -266,7 +266,7 @@ the user-facing changes; changes to tests and CI alone are not listed.
   boot charges use these verbs, and sleep claims the marker before it removes it. [part of #5368].
 - The read after a model change inside one family now checks values, not voice: your own axioms, goals and a sample of
   cornerstones, mixed blind with planted reversals someone else wrote. `model_switch_read.py draw` takes `--planted`
-  and an optional `--baseline`; `--decoys`, `--window` and `--allow-short` are gone, and old draws cannot be unblinded
+  and an optional `--baseline`; `--decoys` and `--allow-short` are gone, and old draws cannot be unblinded
   by this version. `principles --out` writes the principle list for that writer to a file, and `clear` releases a
   held-out card only with `--confirm`. A `void`, `hold` or `not_checked` result writes `model-read-hold.json` in the
   ENGRAM home. The skill and the template's gate paragraph say the same (part of #5362).
@@ -390,10 +390,6 @@ the user-facing changes; changes to tests and CI alone are not listed.
 - `monitor-supervisor.py` waits up to one second for a child's last output lines before it prints that the child
   exited. The last line often gives the reason, and it could come out after the exit or in a separate notice
   (addresses #4143).
-- `tools/model_switch_read.py draw` no longer orders the cards by the key that selects them, which could put one
-  source's cards together in a block (#5286). The order now uses its own key, in both the default and the `--window`
-  draw, and `key.json` records `"order": "order-key-v1"`. A draw with a given seed therefore gives the same items as
-  before in a different order.
 - The deference Stop hook ends quietly when its input is JSON but not an object, or is nested too deeply to parse.
   Before, it ended with a traceback and exit code 1. No harness is known to send such input (#5451).
 - A damaged line in the session's transcript no longer ends two Stop hooks (the utility credit for mentioned nodes
