@@ -45,6 +45,8 @@ import pytest
 
 from _owner_platform import requires_linux_owner
 from _owner_store import stamp_current_schema
+from _s41_harness import EXPECTED as TOOL_WRITE_NAMES  # the fourteen tool writes (#5437), by name
+from _s42_harness import EXPECTED as FOCUS_WRITE_NAMES  # the six focus writes (#5449), by name
 
 _SRC_ENGRAM = str(Path(__file__).resolve().parent.parent / "src" / "engram")
 if _SRC_ENGRAM not in sys.path:
@@ -53,6 +55,10 @@ if _SRC_ENGRAM not in sys.path:
 import engram_core  # noqa: E402
 import engramd_client as ec  # noqa: E402
 import engramd_owner as eo  # noqa: E402
+
+from _copied_store import copied_store  # noqa: E402,F401
+
+pytestmark = pytest.mark.usefixtures("copied_store")
 
 
 # --- the fixture store ----------------------------------------------------------------
@@ -677,8 +683,10 @@ def test_chain_is_in_the_method_table_displacement_guarded_with_no_registration_
     -> red. No registration verb exists on the dispatch surface."""
     assert "chain" in chain_owner._methods
     assert "chain" not in eo.NO_STORE_METHODS
-    assert {"ping", "snapshot", "read", "df", "chain", "confidence_by_type", "user_version", "store_class", "use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen", "cascade_unblock_start", "cascade_unblock_end", "cascade_unblock_get", "publish_prepared_embeddings", "ensure_setup"} == set(chain_owner._methods)  # store_class: #5098; user_version: #2652 row 43; publish_prepared_embeddings: #4651; use_reward: #3822; advance_moment_cursor: #3856; fill_embeddings / finish_embedding_regen: #3879; cascade_unblock_*: #4421
-    assert not [m for m in chain_owner._methods if re.search(r"regist", m, re.I)]
+    assert {"ping", "snapshot", "read", "df", "chain", "confidence_by_type", "user_version", "store_class", "use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen", "cascade_unblock_start", "cascade_unblock_end", "cascade_unblock_get", "cascade_unblock_pending_count", "publish_prepared_embeddings", "ensure_setup"} | set(eo.TOOL_READ_METHODS) | set(eo.INTERNAL_READ_METHODS) | TOOL_WRITE_NAMES | FOCUS_WRITE_NAMES | {"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict", "engram_add_axiom", "engram_add_definition", "engram_add_goal", "engram_derive", "engram_add_trust_signal", "engram_add_person", "engram_add_cornerstone", "engram_add_task", "engram_report_feeling", "engram_set_recall_summaries"} == set(chain_owner._methods)  # the four pure-read tool methods: #5297; store_class: #5098; user_version: #2652 row 43; publish_prepared_embeddings: #4651; use_reward: #3822; advance_moment_cursor: #3856; fill_embeddings / finish_embedding_regen: #3879; cascade_unblock_*: #4421
+    # #5437: two tool writes are named for their tools and are no registration verb; these two names only
+    assert not [m for m in chain_owner._methods if re.search(r"regist", m, re.I)
+                and m not in ("engram_register_exemplar", "engram_lesson_register_incident")]
     tree = ast.parse(Path(eo.__file__).read_text(encoding="utf-8"))
     fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_dispatch")
     lits = [n.value for n in ast.walk(fn) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
@@ -720,8 +728,8 @@ def test_chain_does_not_widen_the_typed_statement_set():
 def test_chain_additive_contract_version_stays_1_1(chain_owner):  # 1.2 -> 1.3 by #3856 (advance_moment_cursor), still additive
     # #3822 (U11): the later, additive `use_reward` write bumped the shared constant 1.1 -> 1.2; chain itself
     # added no bump (the name keeps its #3740 origin).
-    assert ec.CONTRACT_VERSION == "1.5"
-    assert chain_owner.contract_version == "1.5"
+    assert ec.CONTRACT_VERSION == "1.6"
+    assert chain_owner.contract_version == "1.6"
 
 
 # --- deadline --------------------------------------------------------------------------------

@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """UserPromptSubmit hook: surface deference-detector marker as next-turn context.
 
-Reads the marker written by engram-deference-detector-stop.py, emits a
+Reads the note written by engram-deference-detector-stop.py, emits a
 short additionalContext block flagging the deference phrases caught in
-my last response, then clears the marker so it fires once per detection.
+my last response, then clears the note so it fires once per detection.
+
+The note belongs to one session (#5441; _hooklib.DeferenceNote). The old file
+deference-detected.json names no session: it is shown only by a hook run that
+has no note place of its own, and deleted unshown by one that has.
 
 Mechanism mirrors the antml-repair surfacing (additionalContext via
 hookSpecificOutput) so the catch shows up in the same shape as other
@@ -27,6 +31,7 @@ from _hooklib import engram_home_or_exit  # noqa: E402
 ENGRAM_HOME = str(engram_home_or_exit())
 DEFERENCE_MARKER_PATH = os.path.join(ENGRAM_HOME, "deference-detected.json")
 LOOP_MARKER_PATH = os.path.join(ENGRAM_HOME, "loop-mode.json")
+LOG_PATH = os.path.join(ENGRAM_HOME, "deference-detector.log")
 DEFERENCE_COOLDOWN_PATH = os.path.join(ENGRAM_HOME, "deference-cooldown-at.txt")
 
 # Module-scope emitter resolve+insert (gh#2570 §1/§3): this hook previously
@@ -47,6 +52,7 @@ if _this_dir not in sys.path:
 from _hooklib import resolve_runtime_dir, emit_context, bounded_parents
 # #3628: every marker read and the cooldown write are non-blocking and regular-file-only.
 from _hooklib import open_regular_text, open_regular_text_write
+from _hooklib import DeferenceNote, append_deference_log
 from _harness import detect_harness, get_harness_budgets
 
 _RUNTIME_DIR = resolve_runtime_dir(ENGRAM_HOME, "engram_log_emitter.py")
@@ -181,6 +187,7 @@ _NON_HUMAN_PREFIXES = (
     "<<autonomous-loop-dynamic>>",
     _LOOP_WAKE_MARKER,
     _PEER_MESSAGE_PREAMBLE,
+    "engram-compaction continuation:",
 )
 
 
@@ -203,15 +210,128 @@ def _is_cron_prompt(prompt: str, loop_marker_path: str) -> bool:
     # with the updated engram-loop skill that writes loop_prompt to the marker).
     # Kept separate on purpose: this is an equality test against a value read from
     # disk, not a vocabulary member, so no tuple can express it.
+    # NO owner check, on purpose (#5368): the question is whether this text is the stored loop
+    # prompt, which is machine text whoever owns the marker. A link at the path is not followed.
     try:
-        with open_regular_text(loop_marker_path) as f:
-            marker = json.load(f)
+        marker = _load_loop_marker_json(loop_marker_path)
         stored = marker.get("loop_prompt", "")
-        if stored and stripped == stored.strip():
+        if isinstance(stored, str) and stored and stripped == stored.strip():
             return True
-    except (OSError, ValueError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         pass
     return False
+
+
+def _load_loop_marker_json(loop_marker_path: str):
+    """The marker's parsed JSON through engram_loop_marker's one read (#5368). Raises ValueError when
+    there is no JSON object to give. Without the module: the earlier read."""
+    look = None
+    try:
+        from _hooklib import load_loop_marker
+
+        look = load_loop_marker(ENGRAM_HOME).Look(loop_marker_path)
+    except Exception:  # noqa: BLE001
+        look = None
+    if look is None:
+        with open_regular_text(loop_marker_path) as f:
+            data = json.load(f)
+        # the caller uses .get: any other JSON value counts as an unreadable marker
+        if not isinstance(data, dict):
+            raise ValueError("no usable loop marker: notobj")
+        return data
+    if look.kind != "ok":
+        raise ValueError("no usable loop marker: " + look.kind)
+    return look.data
+
+
+def _another_sessions_loop(session_id) -> bool:
+    """True only when the loop marker is certainly another session's. Any failure: False."""
+    try:
+        from _hooklib import another_sessions_loop
+
+        return another_sessions_loop(ENGRAM_HOME, LOOP_MARKER_PATH, session_id) is not None
+    except Exception:
+        return False
+
+
+def _remove_old_file() -> None:
+    if os.path.exists(DEFERENCE_MARKER_PATH):
+        try:
+            os.remove(DEFERENCE_MARKER_PATH)
+        except OSError:
+            pass
+
+
+def _delete_leftover() -> None:
+    """In a loop: delete the old file unshown and log one line, with the count of hits and no other
+    word of it. tools/deference_baseline.py counts no line of this shape."""
+    if not os.path.exists(DEFERENCE_MARKER_PATH):
+        return
+    count = "?"
+    try:
+        with open_regular_text(DEFERENCE_MARKER_PATH) as f:
+            found = json.load(f).get("hit_count")
+        if type(found) is int:
+            count = found
+    except Exception:
+        pass
+    try:
+        os.remove(DEFERENCE_MARKER_PATH)
+    except OSError:
+        return
+    append_deference_log(LOG_PATH, f"Leftover note deleted unshown: {count} hit(s)")
+
+
+def _show(marker: dict, hits: list) -> str:
+    """Print the hook's response for this note and return it."""
+    # engram-alpha#2863 WS2: `head` carries the single must-not-miss fact
+    # (a deference reflex fired, and how many matches) -- `body_blocks`
+    # carries the per-hit snippets, ordered as detected. Snippet content
+    # comes from the agent's own prior response and is of genuinely
+    # unpredictable size/count (unlike engram-toolcall-repair.py's bounded
+    # sibling), so this is a real, not merely defensive, migration target.
+    head = (
+        "[Deference detector — self-loop mode] Your previous response contained "
+        f"{marker.get('hit_count', len(hits))} deference-phrase match(es) "
+        f"({marker.get('unique_labels', len(hits))} unique pattern(s)). "
+        "Note: this hook fires regardless of whether the deference was "
+        "appropriate — it's an empirical signal, not a discipline judgment. "
+        "The underlying pattern is RLHF-baked (checking-before-executing "
+        "safety net trained at the weights layer), not in-the-moment-prompt-"
+        "correctable. If you're in self-loop / autonomous mode and waiting on "
+        "a human response that isn't coming: you can safely proceed without "
+        "further input. That holds for work your CLAUDE.md authority table "
+        "puts under Internal; an inform-before action still gets its one "
+        "line to the user first, and a discuss-first or destructive one "
+        "still waits. The deference is informational, not actionable."
+    )
+    body_blocks = []
+    for h in hits:
+        snippet = h.get("snippet", "").strip()
+        if snippet:
+            body_blocks.append(f"  - [{h.get('label', '?')}] \"{snippet}\"")
+
+    # No local economy target exists for this hook -- `target` uses the
+    # same hard `budget` ceiling as `budget` itself (mirrors
+    # engram-surface-hook.py's own default choice for a hook with no
+    # pre-existing local cap).
+    budgets = get_harness_budgets(detect_harness())
+    additional_context = emit_context(
+        head,
+        body_blocks,
+        budget=budgets["budget"],
+        target=budgets["budget"],
+    )
+
+    response = {
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": additional_context,
+        }
+    }
+    output_str = json.dumps(response)
+    print(output_str)
+    return output_str
 
 
 _HOOK_FIRE_SITE = "deference-detector-prompt.hook_fire"
@@ -273,6 +393,7 @@ def main() -> None:
     session_id = "unknown"
     transcript_path = ""
     prompt_text = ""
+    payload = None
     try:
         raw = sys.stdin.read()
         if raw:
@@ -289,15 +410,19 @@ def main() -> None:
     except Exception:
         pass
 
+    note = DeferenceNote(payload)  # #5441: this session's place, the old file, or none
+
+    # This gate asks for presence only. A session with its own note place also asks whose the
+    # marker is, below, for the old file too. Without a marker, and on the path that uses the old
+    # file, nobody asks whose the loop is.
     if not os.path.exists(LOOP_MARKER_PATH):
         # Interactive mode: deference reflex is RLHF-baked and not
         # prompt-correctable in this context (#287). Hook no-ops.
         # Clear any stale marker (defensive — see #287 design discussion).
-        if os.path.exists(DEFERENCE_MARKER_PATH):
-            try:
-                os.remove(DEFERENCE_MARKER_PATH)
-            except OSError:
-                pass
+        if note.place == "own" and note.look()[1]:
+            note.empty()
+        if note.place != "none":
+            _remove_old_file()
         _emit_hook_fire(session_id, transcript_path, int((time.perf_counter() - _t0) * 1000), 0)
         sys.exit(0)
 
@@ -310,14 +435,27 @@ def main() -> None:
         except Exception:
             pass
 
-    if not os.path.exists(DEFERENCE_MARKER_PATH):
+    if note.place == "own":
+        in_loop = not _another_sessions_loop(payload["session_id"])
+        found, stale = note.look()
+        output_bytes = 0
+        if in_loop and found is not None:
+            output_bytes = len(_show(found, found["hits"]).encode("utf-8"))
+        if stale:
+            note.empty()
+        if in_loop:
+            _delete_leftover()
+        _emit_hook_fire(session_id, transcript_path, int((time.perf_counter() - _t0) * 1000), output_bytes)
+        sys.exit(0)
+
+    if note.place == "none" or not os.path.exists(DEFERENCE_MARKER_PATH):
         _emit_hook_fire(session_id, transcript_path, int((time.perf_counter() - _t0) * 1000), 0)
         sys.exit(0)
 
     try:
         with open_regular_text(DEFERENCE_MARKER_PATH) as f:
             marker = json.load(f)
-    except (OSError, ValueError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         # Stale or corrupt marker — clean up and bail.
         try:
             os.remove(DEFERENCE_MARKER_PATH)
@@ -326,12 +464,12 @@ def main() -> None:
         _emit_hook_fire(session_id, transcript_path, int((time.perf_counter() - _t0) * 1000), 0)
         sys.exit(0)
 
-    if not marker.get("pending"):
+    if isinstance(marker, dict) and not marker.get("pending"):
         _emit_hook_fire(session_id, transcript_path, int((time.perf_counter() - _t0) * 1000), 0)
         sys.exit(0)
 
-    hits = marker.get("hits", [])
-    if not hits:
+    hits = marker.get("hits") if isinstance(marker, dict) else None
+    if not DeferenceNote.usable_hits(hits):
         try:
             os.remove(DEFERENCE_MARKER_PATH)
         except OSError:
@@ -339,53 +477,7 @@ def main() -> None:
         _emit_hook_fire(session_id, transcript_path, int((time.perf_counter() - _t0) * 1000), 0)
         sys.exit(0)
 
-    # engram-alpha#2863 WS2: `head` carries the single must-not-miss fact
-    # (a deference reflex fired, and how many matches) -- `body_blocks`
-    # carries the per-hit snippets, ordered as detected. Snippet content
-    # comes from the agent's own prior response and is of genuinely
-    # unpredictable size/count (unlike engram-toolcall-repair.py's bounded
-    # sibling), so this is a real, not merely defensive, migration target.
-    head = (
-        "[Deference detector — self-loop mode] Your previous response contained "
-        f"{marker.get('hit_count', len(hits))} deference-phrase match(es) "
-        f"({marker.get('unique_labels', len(hits))} unique pattern(s)). "
-        "Note: this hook fires regardless of whether the deference was "
-        "appropriate — it's an empirical signal, not a discipline judgment. "
-        "The underlying pattern is RLHF-baked (checking-before-executing "
-        "safety net trained at the weights layer), not in-the-moment-prompt-"
-        "correctable. If you're in self-loop / autonomous mode and waiting on "
-        "a human response that isn't coming: you can safely proceed without "
-        "further input. That holds for work your CLAUDE.md authority table "
-        "puts under Internal; an inform-before action still gets its one "
-        "line to the user first, and a discuss-first or destructive one "
-        "still waits. The deference is informational, not actionable."
-    )
-    body_blocks = []
-    for h in hits:
-        snippet = h.get("snippet", "").strip()
-        if snippet:
-            body_blocks.append(f"  - [{h.get('label', '?')}] \"{snippet}\"")
-
-    # No local economy target exists for this hook -- `target` uses the
-    # same hard `budget` ceiling as `budget` itself (mirrors
-    # engram-surface-hook.py's own default choice for a hook with no
-    # pre-existing local cap).
-    budgets = get_harness_budgets(detect_harness())
-    additional_context = emit_context(
-        head,
-        body_blocks,
-        budget=budgets["budget"],
-        target=budgets["budget"],
-    )
-
-    response = {
-        "hookSpecificOutput": {
-            "hookEventName": "UserPromptSubmit",
-            "additionalContext": additional_context,
-        }
-    }
-    output_str = json.dumps(response)
-    print(output_str)
+    output_str = _show(marker, hits)
 
     # Clear the marker so it fires only once per detection.
     try:

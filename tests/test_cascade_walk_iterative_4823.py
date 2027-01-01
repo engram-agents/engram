@@ -224,7 +224,7 @@ def test_cell_b2_rung_11_completes_on_a_deep_chain(store, capsys):
     rb._set_version(core, rb.RUNG - 1)
     core._db_setup_done_paths.clear()
     capsys.readouterr()
-    assert rb._ladder(core) == rb.RUNG, capsys.readouterr().err
+    assert rb._ladder(core) == core.LATEST_SCHEMA_VERSION, capsys.readouterr().err
     assert set(rb._retract_marked(core, root)) == set(levels)
 
 

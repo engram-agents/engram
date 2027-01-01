@@ -10,6 +10,8 @@ MVP tools: ingestion (add_evidence, add_observation),
 query (query, get_subgraph), version control (checkpoint, diff).
 """
 
+import base64
+import contextlib
 import functools
 import hashlib
 import json
@@ -19,6 +21,7 @@ import os
 import re
 import socket
 import sqlite3
+import struct
 import subprocess
 import textwrap
 import threading
@@ -311,9 +314,6 @@ def _backfill_edit_history(*args, **kwargs):
 def _backfill_resolved_by(*args, **kwargs):
     return core._backfill_resolved_by(*args, **kwargs)
 
-def _best_resolver_for(*args, **kwargs):
-    return core._best_resolver_for(*args, **kwargs)
-
 def _walguard_startup_clear(*args, **kwargs):
     return core._walguard_startup_clear(*args, **kwargs)
 
@@ -396,9 +396,6 @@ def _compute_importance(*args, **kwargs):
 
 def _importance_base_for_node(*args, **kwargs):
     return core._importance_base_for_node(*args, **kwargs)
-
-def _get_tier_threshold(*args, **kwargs):
-    return core._get_tier_threshold(*args, **kwargs)
 
 def _node_to_dict(*args, **kwargs):
     return core._node_to_dict(*args, **kwargs)
@@ -578,6 +575,18 @@ import engram_stats as _stats_mod
 import engram_query as _query_mod
 # ---- end #872 wave-8 family imports ----------------------------------
 
+# ---- #5297 (S-3a), #5438 (S-3b) of #2652: the tool bodies the engramd owner can run ----------------
+# The bodies live in engram_tool_reads.py (it must NOT import this module: the engramd owner runs them). The decorated
+# wrappers below keep their name, signature and docstring. `_parse_payload` and the constants `_LIST_FIELDS`,
+# `_SURFACE_FIELDS` and `_QUERY_FIELDS` are defined there and imported back (as aliases, at the places they
+# were defined before), so every bare name here keeps resolving.
+import engram_tool_reads as _tool_reads
+from engram_tool_reads import _parse_payload  # noqa: F401  (every other tool in this file uses it)
+# The bodies of the fourteen in-place-update and edge tools (#5437): each wrapper below calls `_tool_write`.
+import engram_tool_writes as _tool_writes
+import engramd_ledger as _ledger  # which tool ops carry a vector block (VECTOR_WRITE_OPS)
+# ---- end #5297 tool-read imports -------------------------------------------------------------------
+
 # ---- #872 wave-9 family imports --------------------------------------
 # Module names collide with @mcp.tool function names engram_add_observation
 # and engram_add_observation_batch — mandatory alias convention.
@@ -712,9 +721,6 @@ def _percentile(*args, **kwargs):
 # Impls + helpers moved to engram_query.py (family C).
 # Compat forwarders preserve bare-name call sites throughout server.py
 # (tests accessing server._search_nodes, server._build_tiered_results, etc.).
-def _get_min_queryable_importance(*args, **kwargs):
-    return _query_mod._get_min_queryable_importance(*args, **kwargs)
-
 def _refresh_recall(*args, **kwargs):
     return _query_mod._refresh_recall(*args, **kwargs)
 
@@ -995,7 +1001,6 @@ NXDOMAIN_ERRNOS = _observation_mod.NXDOMAIN_ERRNOS
 
 
 
-# _get_min_queryable_importance moved to engram_query.py (family C, #872 wave 8)
 # _refresh_recall moved to engram_query.py (family C, #872 wave 8)
 
 
@@ -1661,34 +1666,987 @@ mcp.tool = _timing_mcp_tool
 # ---------------------------------------------------------------------------
 # payload_json parsing helper (#1683)
 # ---------------------------------------------------------------------------
-def _parse_payload(payload_json):
-    """Parse a tool's payload_json string into a dict.
+# `_parse_payload` and the `_LIST_FIELDS` constant of the four moved tools live in engram_tool_reads.py
+# (imported back near the top of this file, #5297): the moved bodies use them and the owner must not
+# import this module.
 
-    Returns (params, None) on success, or (None, <error-envelope-json-str>) on
-    failure. Catches TypeError (non-str payload) alongside JSONDecodeError so a
-    non-string payload returns the standard error envelope instead of an uncaught
-    exception (issue #1683). Error strings are byte-identical to the prior inline
-    blocks — this is behavior-preserving except that TypeError is now caught.
 
-    alpha#1944 — pops "override_lesson" before returning, if present. It is a
-    reserved field: engram-lesson-tripwire-hook.py's PreToolUse deny gate reads
-    it directly off the RAW tool_input (before the server ever sees the call)
-    to let a single overridden call through a "blocking" lesson. By the time
-    _parse_payload runs, the hook has already made its allow/deny decision —
-    the field has done its job and would otherwise fail every tool's own
-    unknown-field check (each tool's allowlist has no reason to know this
-    name). Stripped here, centrally, rather than added to every tool's
-    allowlist: one choke point instead of a per-tool list nobody keeps
-    current. No-op for the vast majority of calls, which never carry it.
-    """
+# ---------------------------------------------------------------------------
+# Tools run here, or in the engramd owner (#5297, S-3a; #5438, S-3b of #2652)
+# ---------------------------------------------------------------------------
+# engram_stats, engram_list_focused, engram_focus_sets and engram_list.
+# Their bodies are in engram_tool_reads.py; each wrapper below calls `_tool_read`. engram_scan_emergence,
+# engram_embedding_cluster and engram_diagnose are NOT among them: each stays here. The first two compute pairwise
+# cosine similarity in Python or numpy, which the owner's statement deadline cannot stop (scan_emergence: issue 5323;
+# embedding_cluster now uses the one-pass similarity matrix and has not joined yet); diagnose would hold the single
+# tool-read lock for its whole run (issue 5325).
+#
+#   * Flag `engramd.tool_reads_via_owner` OFF (the default; NOT in DEFAULT_ON): the body runs in this process, exactly
+#     as before the move.
+#   * Flag ON: BEFORE any tool op, the owner's ping is checked for store identity (`core._owner_store_identity`, the one
+#     shared helper: `realpath` on both sides). Then ONE owner call runs the bare body on the owner's own read
+#     connection. The wire result is the body's return string, returned unchanged. An owner that cannot be reached or
+#     does not answer in time is `unavailable` (with agent and human guidance); an owner that answers and refuses, or
+#     serves another store, is `rejected`. NEVER a direct read, NEVER a fallback: flag OFF is the only opt-out.
+#   * `tool_timing` stays on THIS side: the timing wrapper of the decorated tool measures the whole call, owner hop
+#     included. The schema bootstrap of that wrapper (`_ensure_schema_bootstrap`) is NOT moved: it is the one named
+#     exception to "this process opens knowledge.db zero times", and it runs at most once per store path.
+TOOL_READ_FLAG_KEY = "tool_reads_via_owner"
+# #5438 (S-3b): the same route for `engram_surface` and `engram_query_pattern`, whose bodies embed text. Flag ON: the
+# ping and the store identity check come first, then this process computes the vectors (it has the model; the owner does
+# not) and lends them: with the ONE tool op for surface, and for query_pattern on the next call after the owner names the
+# texts (`_pattern_read_exchange`). Independent of the flag above; same refusal forms, naming this flag.
+EMBEDDING_READ_FLAG_KEY = "embedding_reads_via_owner"
+# What EACH owner call may take: the identity ping, then one tool op, or for engram_query_pattern up to three of them.
+# So a flag-ON tool call can wait twice this long in the worst case, and a query_pattern call four times (plus the time
+# this process takes to embed, which this does not bound). A JUDGEMENT, not a measurement: it must exceed the
+# owner's own request deadline (engramd_owner.DEFAULT_REQUEST_DEADLINE, 5 s), so that the owner's typed answer
+# (deadline_exceeded, a refusal) arrives before this side gives up and reports an outage. A cell pins the inequality.
+TOOL_READ_OWNER_TIMEOUT_S = 8.0
+
+
+def _tool_read_flag_off_step(flag_key: str) -> str:
+    return (f"To go back to the direct-read path meanwhile, set engramd.{flag_key} to false in "
+            "$ENGRAM_HOME/config.json.")
+
+
+_TOOL_READ_NEVER_DIRECT_STEP = (
+    "Do NOT read knowledge.db directly to work around this; tell the human what is shown here."
+)
+
+
+def _tool_reads_flag_on() -> bool:
+    """True iff `engramd.tool_reads_via_owner` is ON for this home's config. The ONE reader of the key, through the
+    shared resolver (`engramd_owner_flags.flag_on`): only the JSON boolean `true` is ON, an unwritten key is OFF
+    (the key is not in DEFAULT_ON), and a config that cannot be used turns it OFF. A resolver that cannot be loaded
+    reads as OFF, but not silently."""
     try:
-        params = json.loads(payload_json)
-    except (json.JSONDecodeError, TypeError) as e:
-        return None, json.dumps({"error": f"Invalid JSON in payload_json: {e}"})
-    if not isinstance(params, dict):
-        return None, json.dumps({"error": "payload_json must be a JSON object"})
-    params.pop("override_lesson", None)
-    return params, None
+        import engramd_owner_flags
+        return engramd_owner_flags.flag_on(TOOL_READ_FLAG_KEY, core.CONFIG_PATH) is True
+    except (Exception, SystemExit) as exc:
+        import sys as _sys
+        print(f"[engram tool-reads] engramd.{TOOL_READ_FLAG_KEY}: flag resolver unavailable "
+              f"({type(exc).__name__}); reading as OFF", file=_sys.stderr)
+        return False
+
+
+def _embedding_reads_flag_on() -> bool:
+    """True iff `engramd.embedding_reads_via_owner` is ON for this home's config; the ONE reader of that key, with the
+    rules of `_tool_reads_flag_on`."""
+    try:
+        import engramd_owner_flags
+        return engramd_owner_flags.flag_on(EMBEDDING_READ_FLAG_KEY, core.CONFIG_PATH) is True
+    except (Exception, SystemExit) as exc:
+        import sys as _sys
+        print(f"[engram tool-reads] engramd.{EMBEDDING_READ_FLAG_KEY}: flag resolver unavailable "
+              f"({type(exc).__name__}); reading as OFF", file=_sys.stderr)
+        return False
+
+
+def _surface_vectors(payload_json: str, no_vector: list | None = None) -> dict:
+    """The `vectors` block of an `engram_surface` owner request: the vector of the ONE text the body will ask the
+    embedder for (`embed_query` if given, else `query`), if it will ask at all. A payload the body would refuse embeds
+    nothing (the owner's body then answers it). An embedder that is down, or that answers no vector for a non-empty
+    text, sends `available: false` with empty lists. In that last case, if the payload also asked for semantic search,
+    `no_vector` (if given) gets an entry: the owner sees only an unavailable embedder, so this process must say that the
+    search failed (#5453)."""
+    model = core._get_embedding_config().get("model", core.DEFAULT_EMBEDDING_MODEL)
+    available = core._embedder.is_available()
+    texts, data = [], []
+    params, err = _parse_payload(payload_json)
+    if (available and not err and not set(params) - _SURFACE_FIELDS and isinstance(params.get("query"), str)
+            and isinstance(params.get("embed_query"), (str, type(None)))
+            and (params.get("semantic", True) or params.get("include_query_embedding", False))):
+        text = params["query"] if params.get("embed_query") is None else params["embed_query"]
+        if text:
+            try:
+                vector = core._embedder.embed(text, model)
+            except Exception as exc:  # the direct body swallows it too
+                import sys as _sys
+                print(f"[engram tool-reads] engram_surface: embedding failed ({type(exc).__name__}); "
+                      "sending an unavailable block", file=_sys.stderr)
+                vector = None
+            if vector:
+                texts = [text]
+                data = [base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")]
+            else:
+                available = False
+                if no_vector is not None and params.get("semantic", True):
+                    no_vector.append(True)
+    return {"model": model, "available": available, "texts": texts, "data": data}
+
+
+class _VectorsNotPrepared(Exception):
+    """Preparing a request's vectors failed in this process. The arguments are the original error's type NAME and
+    whether the owner had already been asked for this tool's answer."""
+
+
+class EmbedderReturnedNothing(Exception):
+    """`embed_batch` answered None for texts the owner named."""
+
+
+@contextlib.contextmanager
+def _preparing_vectors(owner_asked: bool = False):
+    """Any `Exception` raised inside the block leaves it as `_VectorsNotPrepared`, without the original's text (which
+    may hold a query text). One stderr line names the error's type and the innermost frame it was raised in."""
+    try:
+        yield
+    except Exception as exc:
+        name = type(exc).__name__
+        where = ""
+        try:
+            tb = exc.__traceback__
+            while tb.tb_next is not None:
+                tb = tb.tb_next
+            code = tb.tb_frame.f_code
+            where = f" at {os.path.basename(code.co_filename)}:{tb.tb_lineno} in {code.co_name}"
+        except Exception:
+            pass  # the type name alone
+        try:
+            import sys as _sys
+            print(f"[engram tool-reads] preparing the vectors failed: {name}{where}", file=_sys.stderr)
+        except Exception:
+            pass  # a stderr that cannot be written must not replace the error being raised
+        raise _VectorsNotPrepared(name, owner_asked) from None
+
+
+def _surface_read(payload_json: str) -> str:
+    """Run `engram_surface`: in this process (flag OFF), or in the owner on a lent vector (flag ON)."""
+    if not _embedding_reads_flag_on():
+        return _tool_reads.engram_surface(payload_json)
+    no_vector: list = []
+    reply = _tool_read_via_owner(
+        "engram_surface",
+        lambda: {"payload_json": payload_json, "vectors": _surface_vectors(payload_json, no_vector)},
+        EMBEDDING_READ_FLAG_KEY)
+    return _with_failed_search_note(reply) if no_vector else reply
+
+
+def _with_failed_search_note(reply: str) -> str:
+    """Add `semantic_search` (#5453) to the body's surface reply (it has `match_count`). Anything else, a typed
+    refusal or an error envelope included, is returned unchanged."""
+    try:
+        parsed = json.loads(reply)
+    except ValueError:
+        return reply
+    if not isinstance(parsed, dict) or "match_count" not in parsed:
+        return reply
+    parsed["semantic_search"] = core.SEMANTIC_SEARCH_FAILED_NOTE
+    return json.dumps(parsed)
+
+
+# engram_query_pattern on the owner: how many tool calls one agent call may make, and how many texts one reply may name.
+_PATTERN_MAX_CALLS = 3
+_PATTERN_MAX_TEXTS = 200
+
+
+def _pattern_read_exchange(ec, sock, payload_json: str):
+    """The tool calls of one `engram_query_pattern` call, after the identity check. The first lends nothing; while the
+    owner answers `needs_vectors`, the new texts are embedded and every vector obtained so far is sent again. Returns
+    the owner client's last answer, or a refusal string made here."""
+    tool = "engram_query_pattern"
+    with _preparing_vectors():
+        model = core._get_embedding_config().get("model", core.DEFAULT_EMBEDDING_MODEL)
+        available = core._embedder.is_available()
+    lent: dict = {}  # text -> its vector as sent
+    calls = 0
+    while True:
+        block = {"model": model, "available": available, "texts": list(lent), "data": list(lent.values())}
+        answer = ec.read(tool, {"payload_json": payload_json, "vectors": block},
+                         timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+        calls += 1
+        if not isinstance(answer, ec.NeedsVectors):
+            return answer
+        texts = answer.texts
+        if not (isinstance(texts, list) and len(texts) <= _PATTERN_MAX_TEXTS and all(isinstance(t, str) for t in texts)):
+            return _tool_read_rejected(
+                tool, "invalid_texts", f"the owner did not name a list of at most {_PATTERN_MAX_TEXTS} strings",
+                "report this; set engramd.embedding_reads_via_owner to false in $ENGRAM_HOME/config.json meanwhile")
+        if calls >= _PATTERN_MAX_CALLS:
+            return _tool_read_rejected(
+                tool, "vectors_unstable",
+                f"the owner still asked for vectors after {calls} calls; the texts keep changing", "retry the call")
+        new = [t for t in dict.fromkeys(texts) if t not in lent]
+        if not available or not new:
+            continue
+        # A failure here is a refusal: an answer without these vectors would read as "no such nodes".
+        with _preparing_vectors(owner_asked=True):
+            vectors = core._embedder.embed_batch(new, model)
+            if vectors is None:
+                raise EmbedderReturnedNothing
+            if len(vectors) != len(new):
+                return _tool_read_rejected(
+                    tool, "vector_count_mismatch",
+                    f"the embedder returned {len(vectors)} vectors for {len(new)} texts",
+                    "report this; set engramd.embedding_reads_via_owner to false in $ENGRAM_HOME/config.json "
+                    "meanwhile")
+            for text, vector in zip(new, vectors):
+                lent[text] = base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")
+
+
+def _query_pattern_read(payload_json: str) -> str:
+    """Run `engram_query_pattern`: in this process (flag OFF), or in the owner on lent vectors (flag ON). The usage
+    event of an owner-answered call is emitted here, once: the emitter runs only in this process."""
+    if not _embedding_reads_flag_on():
+        return _tool_reads.engram_query_pattern(payload_json)
+    reply = _tool_read_via_owner("engram_query_pattern", {"payload_json": payload_json}, EMBEDDING_READ_FLAG_KEY)
+    try:
+        answered = json.loads(reply)
+        if "error" not in answered:
+            _query_mod._emit_pattern_usage_event(
+                answered["pattern_name"], answered["preset"], answered["total_matches"])
+    except (ValueError, TypeError, KeyError):
+        pass  # not the body's reply shape: nothing to count, and the reply still goes to the agent
+    return reply
+
+
+def _tool_read(tool: str, *args) -> str:
+    """Run one of the four tool bodies: in this process (flag OFF), or in the owner (flag ON)."""
+    if not _tool_reads_flag_on():
+        return _tool_reads.run_body(tool, *args)
+    return _tool_read_via_owner(tool, {"payload_json": args[0]} if args else {})
+
+
+def _tool_read_unavailable(tool: str, reason: str, detail: str, agent_steps, human_steps, socket_path: str = "",
+                           flag_key: str = TOOL_READ_FLAG_KEY, headline: str = "") -> str:
+    """The `unavailable` reply: there is no answer. `agent_steps` is what the agent can try itself, `human_steps` what
+    only the user can do (both lists of strings, from the client's own `Unavailable` or the caller, plus the two lines
+    every refusal of this transport carries). `headline` says what happened when the owner was not the one that failed
+    to answer; empty, the reply says the owner did not answer."""
+    return json.dumps({
+        "status": "unavailable",
+        "tool": tool,
+        "reason": reason,
+        "error": (f"[ENGRAM UNAVAILABLE: {headline or f'the engramd owner did not answer {tool}'}. "
+                  f"engramd.{flag_key} is ON, so this server never reads the store directly.]"),
+        "detail": detail,
+        "socket_path": socket_path,
+        "agent_steps": list(agent_steps) + [_TOOL_READ_NEVER_DIRECT_STEP],
+        "human_steps": list(human_steps) + [_tool_read_flag_off_step(flag_key)],
+    })
+
+
+def _tool_read_rejected(tool: str, reason: str, detail: str, remedy: str) -> str:
+    """The `rejected` reply: the request was refused, by the owner or by the client before sending it, or the owner is
+    not the owner of this store or answered something unusable."""
+    return json.dumps({
+        "status": "rejected",
+        "tool": tool,
+        "reason": reason,
+        "error": (f"[ENGRAM: the request for {tool} to the engramd owner was REFUSED (reason: {reason}); there is no "
+                  f"answer and the store was not read directly.]"),
+        "detail": detail,
+        "remedy": remedy,
+    })
+
+
+def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) -> str:
+    """Flag ON: ask the owner for `tool`. Order: (1) the ping, whose `store_path` must be this process's store
+    (`core._owner_store_identity`; an owner that serves another store, or names none, is `rejected` naming both
+    paths, and no tool op is sent); (2) ONE tool op, or for `engram_query_pattern` the up to three of
+    `_pattern_read_exchange`; (3) its answer must be the body's return string. Every failure
+    is a typed reply, never an exception and never a direct read. `params` is the wire params, or a zero-argument
+    callable that builds them, called only after the identity check passed (so nothing is embedded before it).
+    `flag_key` is the flag the replies name."""
+    try:
+        import engramd_client as ec
+    except Exception as exc:  # a build without the client reads as an owner that cannot be reached, never a crash
+        return _tool_read_unavailable(
+            tool, "client_unavailable", f"engramd_client could not be loaded ({type(exc).__name__})",
+            ["Do not retry in a loop: the owner client itself failed to load."],
+            ["This is an install problem: reinstall the plugin and report the Detail line."], flag_key=flag_key,
+            headline=(f"the engramd owner's client could not be loaded in this server, so {tool} was not asked for "
+                      "and nothing was read"),
+        )
+    try:
+        sock = ec.socket_path_for_home(Path(core.DATA_DIR))
+        pinged = ec.read("ping", {}, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+        if isinstance(pinged, ec.Ok):
+            verdict, why = core._owner_store_identity(pinged.result)
+            if verdict != "same":
+                this_store = str(core.DB_PATH)
+                sentence = {
+                    "different": f"the owner on this home's socket serves another store {why}",
+                    "unnamed": ("the owner's ping did not name the store it serves (no string `store_path`); the read "
+                                f"cannot be tied to this process's store ({this_store})"),
+                    "uncomparable": f"the owner's store path and this process's store ({this_store}) could not be compared ({why})",
+                }[verdict]
+                return _tool_read_rejected(
+                    tool, "owner_store_mismatch", sentence,
+                    "start the owner of THIS home (a second owner on the same host must not answer for this store), "
+                    f"or set engramd.{flag_key} to false in $ENGRAM_HOME/config.json")
+            with _preparing_vectors():
+                params = params() if callable(params) else params
+            if tool == "engram_query_pattern":
+                answer = _pattern_read_exchange(ec, sock, params["payload_json"])
+            else:
+                answer = ec.read(tool, params, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+        else:
+            answer = pinged
+    except _VectorsNotPrepared as exc:
+        type_name, owner_asked = exc.args
+        went = "the owner had asked for them, and no further request was sent" if owner_asked else \
+            "the owner was not asked"
+        return _tool_read_unavailable(
+            tool, "vectors_not_prepared",
+            f"preparing the vectors for this request failed in this server process ({type_name}); {went}",
+            ["Do not retry in a loop: the failure is in this server, not in the owner."],
+            ["Report the Detail line and the '[engram tool-reads]' line in the MCP server's stderr."],
+            flag_key=flag_key,
+            headline=(f"the vectors for {tool} could not be prepared in this server, so "
+                      f"{'there is no answer' if owner_asked else 'nothing was read'}"),
+        )
+    except Exception as exc:  # `ec.read` does not raise by contract; belt
+        return _tool_read_unavailable(
+            tool, "client_raised", f"the owner client raised {type(exc).__name__}",
+            ["Do not retry in a loop: the client raised rather than reporting the owner down."],
+            ["This is a client-side bug: report the Detail line."], flag_key=flag_key,
+            headline=f"the engramd owner's client failed in this server during {tool}, so there is no answer",
+        )
+    if isinstance(answer, str):  # a refusal the exchange made in this process
+        return answer
+    if isinstance(answer, ec.Ok):
+        if isinstance(answer.result, str):
+            return answer.result
+        return _tool_read_rejected(
+            tool, "owner_answer_malformed",
+            f"the owner answered a {type(answer.result).__name__}, not the tool's reply string",
+            f"report this; set engramd.{flag_key} to false in $ENGRAM_HOME/config.json to read directly")
+    if isinstance(answer, ec.Unavailable):
+        return _tool_read_unavailable(
+            tool, answer.reason or "unavailable", answer.detail or "", answer.agent_steps, answer.human_steps,
+            str(answer.socket_path or ""), flag_key=flag_key)
+    if isinstance(answer, ec.Rejected):
+        remedy = answer.remedy
+        if answer.reason == "unknown_operation":
+            remedy = (f"the running owner predates this tool read: restart the owner on the current build, or set "
+                      f"engramd.{flag_key} to false in $ENGRAM_HOME/config.json")
+        elif tool == "engram_query_pattern" and answer.reason == "request_too_large":
+            remedy = ("no argument of this tool makes the request smaller: the texts come from the store; set "
+                      f"engramd.{flag_key} to false in $ENGRAM_HOME/config.json to run it in the server process")
+        elif tool == "engram_query_pattern" and answer.reason == "deadline_exceeded":
+            remedy = ("the call did not finish inside the owner's deadline: this pattern is slow on this store, or it "
+                      f"waited behind another read. Retry once; if it is refused again, set engramd.{flag_key} to "
+                      "false in $ENGRAM_HOME/config.json to run it in the server process")
+        return _tool_read_rejected(tool, answer.reason, answer.detail, remedy)
+    return _tool_read_rejected(
+        tool, "owner_answer_unusable", f"the owner client answered a {type(answer).__name__}",
+        f"report this; set engramd.{flag_key} to false in $ENGRAM_HOME/config.json to read directly")
+
+
+# ---- The in-place-update and edge tools (#5437) and the focus tools (#5449), in the owner ----
+
+TOOL_WRITE_FLAG_KEY = "updates_via_owner"
+FOCUS_WRITE_FLAG_KEY = "focus_via_owner"
+CREATE_WRITE_FLAG_KEY = "creates_via_owner"
+SUMMARIES_WRITE_FLAG_KEY = _tool_writes.SUMMARIES_FLAG_KEY
+_TOOL_WRITE_NEVER_DIRECT_STEP = "Do NOT write knowledge.db directly to work around this; tell the human what is shown here."
+
+
+def _tool_write_flag_key(tool: str) -> str:
+    """The `engramd` key that moves `tool` into the owner."""
+    if tool in _tool_writes.CREATE_WRITES:
+        return CREATE_WRITE_FLAG_KEY
+    if tool == _ledger.SUMMARIES_WRITE_OP:
+        return SUMMARIES_WRITE_FLAG_KEY
+    return FOCUS_WRITE_FLAG_KEY if tool in _tool_writes.FOCUS_WRITES else TOOL_WRITE_FLAG_KEY
+
+
+def _tool_writes_flag_on(key: str) -> bool:
+    """True iff `engramd.<key>` is ON for this home's config, read through the shared resolver: only the
+    JSON boolean `true` is ON, an unwritten key is OFF (the key is not in DEFAULT_ON). A resolver that cannot be
+    loaded reads as OFF, but not silently."""
+    try:
+        import engramd_owner_flags
+        return engramd_owner_flags.flag_on(key, core.CONFIG_PATH) is True
+    except (Exception, SystemExit) as exc:
+        import sys as _sys
+        print(f"[engram tool-writes] engramd.{key}: flag resolver unavailable "
+              f"({type(exc).__name__}); reading as OFF", file=_sys.stderr)
+        return False
+
+
+def _tool_write(tool: str, payload_json: str) -> str:
+    """Run one of the fourteen or the six focus tool bodies: in this process (the tool's flag OFF), or in the owner
+    (flag ON)."""
+    if not _tool_writes_flag_on(_tool_write_flag_key(tool)):
+        return _tool_writes.run_body(tool, payload_json, _attach_walguard_banner)
+    return _tool_write_via_owner(tool, payload_json)
+
+
+_TOOL_WRITE_UNKNOWN_STEP = "Read the current state back before repeating the call: the first send may have committed."
+#: The clauses in an owner's `detail` that speak of one attempt as having written nothing.
+_TOOL_WRITE_NOTHING_CLAUSES = re.compile(
+    r"\s*(?:[;,.]\s*)?\b(?:(?:so|and) )?(?:this request wrote nothing|nothing (?:was|has been) (?:written|committed|changed|bound)"
+    r"|(?:(?:the (?:whole )?op|it) )?was rolled back)", re.IGNORECASE)
+
+
+def _tool_write_unknown_step(tool: str) -> str:
+    """What to do when the outcome is not known. A create has no id to read back, so it names a search."""
+    return _tool_writes.search_step(tool) if tool in _tool_writes.CREATE_WRITES else _TOOL_WRITE_UNKNOWN_STEP
+
+
+def _create_embedding_block(tool: str, payload_json: str) -> tuple:
+    """(block, None) or (None, <the refusal reply>): the vector a create carries to the owner, computed here, where
+    the embedder is, from the text the node will hold. Opens no store."""
+    params, _ = _parse_payload(payload_json)
+    fields = _tool_writes.new_node_fields(tool, params or {})
+    if fields is None:
+        return {"skipped": True}, None  # the body refuses this call; nothing to embed
+    # The keywords are stored as escaped JSON, so the row holds them even when their text cannot be encoded.
+    block = core.prepare_write_embedding(
+        core._embedding_text_from_fields(**fields),
+        row_text=core._embedding_text_from_fields(**{**fields, "recall_keywords": None}))
+    if "vector" in block:
+        reason = core.prepared_vector_refusal(block["vector"])
+        if reason is not None:
+            return None, _tool_write_rejected(
+                tool, reason, "this server's embedder gave a vector the store cannot hold",
+                "check the embedding model in $ENGRAM_HOME/config.json, then repeat the call")
+    return block, None
+
+
+def _feeling_server_facts(payload_json: str, taken: dict) -> tuple:
+    """(params to add now, None), or ({}, the client's `late_params`): the `server_facts` block of a feeling report,
+    what only this process knows. The fingerprint is read here, before the connect (no git process runs while the
+    connection is open). The callable runs once the connection is open: it takes the nudge marker and notes in
+    `taken` the marker's bytes and the block, so a resend sends the same one and a definite refusal can put the
+    marker back."""
+    params, _ = _parse_payload(payload_json)
+    empty = {"nudge_source": "voluntary", **dict.fromkeys(_tasks_mod._FINGERPRINT_KEYS)}
+    if _tool_writes.new_node_fields("engram_report_feeling", params or {}) is None:
+        # the body refuses this call: no marker is taken and no git is read
+        return {"server_facts": empty}, None
+    fingerprint = _tasks_mod._capture_feeling_context()
+    for key, value in fingerprint.items():
+        if not _tool_writes.server_facts_ok({**empty, key: value}):
+            # Every field is best-effort, and the owner would refuse the whole report for this one. The direct path
+            # stores such a value as it is; here it is sent as unknown.
+            fingerprint[key] = None
+            logging.getLogger(__name__).warning("the feeling report's %s has a form the owner refuses; sent as null",
+                                                key)
+
+    def take() -> dict:
+        source, taken["raw"] = core._take_feeling_nudge()
+        taken["params"] = {"server_facts": {"nudge_source": source or "voluntary", **fingerprint}}
+        return taken["params"]
+
+    return {}, take
+
+
+def _tool_write_fact(answer, resent: bool) -> str:
+    """"written", "not_written" or "unknown" for the answer to a tool write, from the client's result objects, never
+    from a reply's text: the one base fact under the outcome words below and under the feeling marker's put-back. After
+    a resend nothing is definitely "not written": the first send may have committed."""
+    import engramd_client as ec
+
+    if isinstance(answer, ec.Ok):
+        result = answer.result
+        if not (isinstance(result, dict) and isinstance(result.get("reply"), str) and "verdict" in result):
+            return "unknown"
+        if result["verdict"] is not None:
+            return "written"
+        return "unknown" if resent else "not_written"  # the body's own refusal
+    if isinstance(answer, ec.Rejected):
+        if answer.commit in ("committed", "committed_unverified"):
+            return "written"
+        if answer.commit is None and not resent and answer.reason != "internal_error":
+            return "not_written"
+    return "unknown"
+
+
+def _tool_write_unavailable(tool: str, reason: str, detail: str, agent_steps, human_steps, socket_path: str = "",
+                            resent: bool = False) -> str:
+    """The `unavailable` reply: the owner could not be reached or did not answer in time. `resent`: the call went out
+    twice, so the first send may have committed, and the client's own "retry" steps are not given to the agent."""
+    unknown = " The outcome is unknown: the first send may have committed." if resent else ""
+    if resent:
+        agent_steps = [_tool_write_unknown_step(tool)]
+    then = (_tool_write_unknown_step(tool) if resent and tool in _tool_writes.CREATE_WRITES
+            else "Read the current state back before repeating the call.")
+    return json.dumps({
+        "status": "unavailable",
+        "tool": tool,
+        "reason": reason,
+        "error": (f"[ENGRAM UNAVAILABLE: the engramd owner did not answer {tool}.{unknown} This server did not write "
+                  f"the store itself (engramd.{_tool_write_flag_key(tool)} is ON). {then}]"),
+        "detail": detail,
+        "socket_path": socket_path,
+        "agent_steps": list(agent_steps) + [_TOOL_WRITE_NEVER_DIRECT_STEP],
+        "human_steps": list(human_steps) + [
+            f"To run these tools in the server process meanwhile, set engramd.{_tool_write_flag_key(tool)} to "
+            "false in $ENGRAM_HOME/config.json."],
+    })
+
+
+def _tool_write_rejected(tool: str, reason: str, detail: str, remedy: str, committed: bool = False) -> str:
+    """The `rejected` reply: the owner was reached and refused (or is not the owner of this store)."""
+    what = ("the write is already committed" if committed else "nothing was written")
+    return json.dumps({
+        "status": "rejected",
+        "tool": tool,
+        "reason": reason,
+        "error": (f"[ENGRAM: the engramd owner REFUSED {tool} (reason: {reason}); {what} and the store was not "
+                  f"written directly.]"),
+        "detail": detail,
+        "remedy": remedy,
+    })
+
+
+def _tool_write_unknown(tool: str, reason: str, what: str, detail: str, who: str = "the write",
+                        remedy_prefix: str = "") -> str:
+    """The `rejected` reply when the write was sent and the answer does not say what was done: the outcome is unknown.
+    An owner's `detail` loses the clauses that say one attempt wrote nothing."""
+    return json.dumps({
+        "status": "rejected",
+        "tool": tool,
+        "reason": reason,
+        "error": (f"[ENGRAM: {what} (reason: {reason}). The outcome is unknown: {who} may have committed. This server "
+                  "did not write the store directly.]"),
+        "detail": _TOOL_WRITE_NOTHING_CLAUSES.sub("", str(detail)),
+        "remedy": remedy_prefix + (_tool_write_unknown_step(tool) if tool in _tool_writes.CREATE_WRITES else
+                                   f"Read the current state back before repeating the call: {who} may have committed."),
+    })
+
+
+#: The closed words a write through the owner ends in, for a caller that loops over writes and must know what each one
+#: was: the entry is in the store (`written`); committed and not read back (`unverified`); refused, nothing written
+#: (`refused`); nothing was sent or it surely did not arrive (`unavailable`); the owner cannot serve this tool here at
+#: all (`not_served`); sent, and nothing says what was done (`unknown`).
+WRITE_OUTCOMES = ("written", "unverified", "refused", "unavailable", "not_served", "unknown")
+#: The `Unavailable` reasons the client gives before it has sent anything: the request never reached the owner.
+_UNAVAILABLE_NOT_REACHED = frozenset({"down", "permission", "path_too_long", "local", "busy", "busy_or_stuck"})
+
+
+def _done(outcome, word, text, reason=None):
+    """The one way out of `_tool_write_via_owner`: it sets the caller's `outcome` (a dict, or None for a caller that
+    wants none) to the closed `word` and the closed `reason` that goes with it, and returns the text unchanged. `word`
+    may be the (word, reason) pair a placing function gives."""
+    if isinstance(word, tuple):
+        word, reason = word
+    if outcome is not None:
+        outcome["word"], outcome["reason"] = word, reason
+    return text
+
+
+def _place_ok(answer, resent: bool) -> tuple:
+    """(word, reason) of an ok answer: `written` only for an ack that has a reply and says `durable`; `refused` for the
+    body's own refusal, which the owner answers with a null verdict (nothing was written), and `unknown` for the same
+    answer to a resend (the first send may have committed); a committed write that was not read back, or an ack that
+    the owner does not build (no usable reply, no verdict key), is `unverified`."""
+    if _tool_write_fact(answer, resent) == "not_written":
+        return "refused", None
+    result = answer.result
+    if not isinstance(result, dict) or not isinstance(result.get("reply"), str):
+        return "unverified", None
+    if "verdict" in result and result["verdict"] is None:  # not "not_written" above, so the call went out twice
+        return "unknown", None
+    return ("written" if result.get("verdict") == "durable" else "unverified"), None
+
+
+def _place_unavailable(answer, sent: bool, resent: bool) -> tuple:
+    """(word, reason) of an `Unavailable`: nothing was sent, or it surely did not arrive, is `unavailable`; a resend, or
+    a reason that may mean the first send arrived, leaves the outcome `unknown`."""
+    if resent or (sent and answer.reason not in _UNAVAILABLE_NOT_REACHED):
+        return "unknown", None
+    return "unavailable", None
+
+
+def _place_rejected(answer, sent: bool, resent: bool) -> tuple:
+    """(word, reason) of a `Rejected`: the base fact first, then the closed reasons of the summaries tool place what
+    was not written. A reason that cannot be placed is `unknown` if something was sent and `unavailable` if not:
+    never `written`."""
+    fact, reason = _tool_write_fact(answer, resent), answer.reason
+    if fact == "written":
+        return "unverified", None
+    if fact == "not_written" and reason in _recall_summaries_mod.NOT_SERVED_REASONS:
+        return "not_served", reason
+    if fact == "not_written" and reason in _recall_summaries_mod.REFUSED_REASONS:
+        return "refused", reason
+    return ("unknown" if sent else "unavailable"), None
+
+
+def _place_raised(sent: bool) -> tuple:
+    """(word, reason) when the client raised: before the send nothing arrived; after it nobody knows."""
+    return ("unknown" if sent else "unavailable"), None
+
+
+def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None, outcome: dict | None = None,
+                          block: dict | None = None) -> str:
+    """Flag ON: ask the owner to run `tool`. Order: (1) the ping, whose `store_path` must be this process's store;
+    (2) ONE tool op with a fresh request_id, sent once more with the SAME id when its ack was lost (the owner's
+    ledger replays a write that had committed). Every failure is a typed reply, never an exception, and this process
+    never opens the store. A resend that is refused or unanswered leaves the first send's outcome unknown, and the
+    reply says so. A caller that passes `acks` gets `(result, resent)` appended when the owner answered ok. A caller
+    that passes `outcome` gets `word` and `reason` set on every way out of this function (the text is the same either
+    way). `block`: the vector block for a tool in `_ledger.VECTOR_WRITE_OPS`, when the caller made it from text of its
+    own; without it the block is made from the payload as a create's."""
+    try:
+        import engramd_client as ec
+    except Exception as exc:
+        return _done(outcome, "unavailable", _tool_write_unavailable(
+            tool, "client_unavailable", f"engramd_client could not be loaded ({type(exc).__name__})",
+            ["Do not retry in a loop: the owner client itself failed to load."],
+            ["This is an install problem: reinstall the plugin and report the Detail line."],
+        ))
+    sent = resent = False
+    taken: dict = {}  # what a `late_params` callable took
+    try:
+        sock = ec.socket_path_for_home(Path(core.DATA_DIR))
+        answer = ec.read("ping", {}, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+        if isinstance(answer, ec.Ok):
+            verdict, why = core._owner_store_identity(answer.result)
+            if verdict != "same":
+                this_store = str(core.DB_PATH)
+                sentence = {
+                    "different": f"the owner on this home's socket serves another store {why}",
+                    "unnamed": ("the owner's ping did not name the store it serves (no string `store_path`); the write "
+                                f"cannot be tied to this process's store ({this_store})"),
+                    "uncomparable": f"the owner's store path and this process's store ({this_store}) could not be compared ({why})",
+                }[verdict]
+                return _done(outcome, "not_served", _tool_write_rejected(
+                    tool, "owner_store_mismatch", sentence,
+                    "start the owner of THIS home (a second owner on the same host must not answer for this store), "
+                    f"or set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json"),
+                    "owner_store_mismatch")
+            request_id = str(_uuid.uuid4())
+            params = {"payload_json": payload_json, "request_id": request_id}
+            late: dict = {}  # the `late_params` keyword, for a tool that has one
+            if tool in _ledger.VECTOR_WRITE_OPS:
+                if block is not None:
+                    params["embedding"] = block
+                else:
+                    try:
+                        params["embedding"], refusal = _create_embedding_block(tool, payload_json)
+                        if tool in _ledger.FACT_WRITE_OPS and refusal is None:
+                            now, take = _feeling_server_facts(payload_json, taken)
+                            params.update(now)
+                            if take is not None:
+                                late = {"late_params": take}
+                    except Exception as exc:  # nothing has been sent yet
+                        return _done(outcome, "refused", _tool_write_rejected(
+                            tool, "vector_not_prepared",
+                            f"preparing the vector failed in this server process ({type(exc).__name__})",
+                            "see the MCP server's stderr; reconnect it with /mcp, then repeat the call"),
+                            "vector_not_prepared")
+                    if refusal is not None:
+                        return _done(outcome, "refused", refusal, "invalid_vector")
+            sent = True
+            answer = ec.write(tool, params, request_id=request_id, timeout=TOOL_READ_OWNER_TIMEOUT_S,
+                              socket_path=sock, **late)
+            params = {**params, **taken.get("params", {})}
+            # A callable that never ran means nothing was sent: there is no block to send again and nothing to learn.
+            if (isinstance(answer, ec.Unavailable) and answer.reason in ("timeout", "protocol")
+                    and (not late or "params" in taken)):
+                resent = True
+                answer = ec.write(tool, params, request_id=request_id, timeout=TOOL_READ_OWNER_TIMEOUT_S,
+                                  socket_path=sock)
+    except Exception as exc:  # the client does not raise by contract; belt
+        return _done(outcome, _place_raised(sent), _tool_write_unavailable(
+            tool, "client_raised", f"the owner client raised {type(exc).__name__}",
+            ["Do not retry in a loop: the client raised rather than reporting the owner down."],
+            ["This is a client-side bug: report the Detail line."],
+        ))
+    if taken.get("raw") is not None and _tool_write_fact(answer, resent) == "not_written":
+        core._put_back_feeling_nudge(taken["raw"])
+    if isinstance(answer, ec.Ok):
+        if acks is not None:
+            acks.append((answer.result, resent))
+        return _done(outcome, _place_ok(answer, resent), _tool_write_reply(tool, payload_json, answer.result))
+    if isinstance(answer, ec.Unavailable):
+        return _done(outcome, _place_unavailable(answer, sent, resent), _tool_write_unavailable(
+            tool, answer.reason or "unavailable", answer.detail or "", answer.agent_steps, answer.human_steps,
+            str(answer.socket_path or ""), resent=resent))
+    if isinstance(answer, ec.Rejected):
+        if answer.commit == "committed_unverified":
+            params, _ = _parse_payload(payload_json)
+            return _done(outcome, _place_rejected(answer, sent, resent), _attach_walguard_banner(json.dumps(
+                _tool_writes.failure_reply(tool, params or {}, None, core.DURABILITY_INDETERMINATE))))
+        if resent and answer.commit != "committed":  # before the body's own text, which says it was rolled back
+            return _done(outcome, _place_rejected(answer, sent, resent), _tool_write_unknown(
+                tool, answer.reason, f"the reply to {tool} was lost and the resend was refused",
+                f"the resend's answer: {answer.detail}", who="the first send"))
+        # The owner's catch-all carries no `commit`, whether it failed before the commit or after it.
+        if sent and answer.reason == "internal_error" and answer.commit != "committed":
+            return _done(outcome, _place_rejected(answer, sent, resent), _tool_write_unknown(
+                tool, answer.reason, f"the engramd owner failed while handling {tool}", answer.detail))
+        if answer.reason == "tool_body_rolled_back":  # engramd_owner.TOOL_BODY_ROLLED_BACK
+            return _done(outcome, _place_rejected(answer, sent, resent), _attach_walguard_banner(answer.detail))
+        remedy = answer.remedy
+        if answer.reason == "unknown_operation":
+            remedy = (f"the running owner predates this tool write: restart the owner on the current build, or set "
+                      f"engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json")
+        elif answer.commit == "committed" and tool in _tool_writes.CREATE_WRITES:
+            remedy = _tool_write_unknown_step(tool)  # committed, and no id can be given
+        return _done(outcome, _place_rejected(answer, sent, resent), _tool_write_rejected(
+            tool, answer.reason, answer.detail, remedy, committed=answer.commit == "committed"))
+    detail = f"the owner client answered a {type(answer).__name__}"
+    remedy = f"report this; set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json"
+    if sent:
+        return _done(outcome, "unknown", _tool_write_unknown(
+            tool, "owner_answer_unusable", f"the answer to {tool} could not be used", detail,
+            remedy_prefix=remedy + ". "))
+    return _done(outcome, "unavailable", _tool_write_rejected(tool, "owner_answer_unusable", detail, remedy))
+
+
+#: The most distinct node ids one read of the recall-summaries tool asks for.
+SUMMARIES_READ_CHUNK = 50
+
+
+def _summaries_node_rows(reader, ids: list) -> dict:
+    """The one read of the recall-summaries tool's owner arm: `{id: row}` for each of `ids` that is a node, the row being
+    (id, is_current, type, claim, source_title, predicted_event). A registered template: the ids go in as ONE bound
+    JSON list, never formatted into the text. It reports what is there and refuses nothing; an id with no row is
+    absent from the answer. `reader` is a read-only connection over the owner (`OwnerReadConnection`)."""
+    rows = reader.execute(
+        "SELECT id, is_current, type, claim, source_title, predicted_event FROM nodes "
+        "WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),)).fetchall()
+    return {row[0]: row for row in rows}
+
+
+def _summaries_read_rows(ec, sock, ids: list) -> tuple:
+    """(rows, None) for `ids`, at most `SUMMARIES_READ_CHUNK` distinct ones, read through the owner; or (None, reason)
+    with the closed reason that stops the batch: `unregistered_template` or `unknown_operation` when the running owner
+    does not know the read, `unavailable` for any other way it could not answer. Nothing is written by a read, so a
+    failure here is never an unknown outcome."""
+    try:
+        reader = ec.OwnerReadConnection(TOOL_READ_OWNER_TIMEOUT_S, TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+        try:
+            rows = _summaries_node_rows(reader, ids)
+        finally:
+            reader.close()
+    except ec.OwnerReadError as exc:
+        result = exc.result
+        if exc.kind == "rejected" and getattr(result, "reason", None) in ("unregistered_template", "unknown_operation"):
+            return None, result.reason
+        return None, "unavailable"
+    except Exception:  # noqa: BLE001 -- nothing was sent that writes
+        return None, "unavailable"
+    if not all(isinstance(r, tuple) and len(r) == 6 and isinstance(r[0], str) for r in rows.values()):
+        return None, "unavailable"
+    return rows, None
+
+
+def _summaries_owner_serves_store(ec, sock) -> "str | None":
+    """None when the owner on this home's socket serves this process's store; else the closed reason that stops the
+    batch before anything is read or written."""
+    try:
+        answer = ec.read("ping", {}, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+        if isinstance(answer, ec.Ok):
+            verdict, _why = core._owner_store_identity(answer.result)
+            return None if verdict == "same" else "owner_store_mismatch"
+        if isinstance(answer, ec.Rejected):
+            word, reason = _place_rejected(answer, False, False)
+            return reason if word == "not_served" else "unavailable"
+    except Exception:  # noqa: BLE001 -- nothing was sent that writes
+        pass
+    return "unavailable"
+
+
+def _summaries_entry_block(row: tuple, entry: dict) -> tuple:
+    """(block, None) or (None, reason): the vector block of ONE entry, made here, where the embedder is, from the text
+    the row will hold: the node's fields as read, with the NEW summary and keywords. Opens no store. The keywords go in
+    as the stored JSON string, as the one text rule takes them; the text a row can hold is all of it but the
+    keywords, which the row keeps escaped."""
+    fields = {"node_type": row[2], "claim": row[3], "recall_summary": entry["recall_summary"],
+              "recall_keywords": json.dumps(entry["recall_keywords"]), "source_title": row[4],
+              "predicted_event": row[5]}
+    try:
+        block = core.prepare_write_embedding(
+            core._embedding_text_from_fields(**fields),
+            row_text=core._embedding_text_from_fields(**{**fields, "recall_keywords": None}))
+        if "vector" in block:
+            reason = core.prepared_vector_refusal(block["vector"])
+            if reason is not None:
+                return None, reason
+    except Exception:  # noqa: BLE001 -- nothing has been sent yet
+        return None, "vector_not_prepared"
+    return block, None
+
+
+def _summaries_item(node_id: str, acks: list) -> "dict | None":
+    """The `ok` item of a written entry, from the owner's own ack: `refreshed`, or `pending` with a reason of the
+    closed set. None when the ack holds no usable reply: the write is then committed without one."""
+    import engram_embedding_publish as publish
+    try:
+        body = json.loads(acks[-1][0]["reply"])
+        refresh = body["embedding_refresh"]
+        if body["status"] != "ok" or body["node_id"] != node_id:
+            return None
+        if refresh == "refreshed":
+            return {"node_id": node_id, "embedding_refresh": "refreshed"}
+        if refresh == "pending" and body.get("embedding_refresh_reason") in publish.REFRESH_PENDING_REASONS:
+            return {"node_id": node_id, "embedding_refresh": "pending",
+                    "embedding_refresh_reason": body["embedding_refresh_reason"]}
+    except (IndexError, KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def _summaries_apply_via_owner(entries: list) -> tuple:
+    """Flag ON: apply the valid entries through the owner, and open no store here. Returns (ok, errors, debt, warnings)
+    as `engram_recall_summaries._apply_in_process` does. In call order: the owner must serve this process's store; then,
+    per chunk of at most `SUMMARIES_READ_CHUNK` distinct ids, ONE read of the nodes; then, per entry, its vector made from
+    its own text just before ONE write with a request id of its own. A missing or superseded node is answered here, in
+    today's words, with no write. What each write came to is one of `WRITE_OUTCOMES`: `written` goes into `ok`;
+    `unverified` is an error, is never sent again, and puts its node into `needs_reembed`; `refused` with a known
+    reason is that entry's own error and the batch goes on; `unavailable`, `not_served`, `unknown` and a `refused` without
+    one stop it: that entry says why and what to do, each entry after it says `not attempted`. So one row of `ok` or
+    `errors` stands for each entry."""
+    rs = _recall_summaries_mod
+    ok, errors, debt = [], [], {}
+    ids = [entry["node_id"].strip() for entry in entries]
+
+    def stop(at: int, reason: str) -> tuple:
+        errors.append(rs.stop_row(ids[at], reason))
+        errors.extend(rs.stop_row(i, "not_attempted") for i in ids[at + 1:])
+        return ok, errors, debt, []
+
+    if not entries:
+        return ok, errors, debt, []
+    try:
+        import engramd_client as ec
+        sock = ec.socket_path_for_home(Path(core.DATA_DIR))
+    except Exception:  # noqa: BLE001 -- nothing has been sent
+        return stop(0, "unavailable")
+    unserved = _summaries_owner_serves_store(ec, sock)
+    if unserved is not None:
+        return stop(0, unserved)
+    start = 0
+    while start < len(entries):
+        chunk = {}
+        end = start
+        while end < len(entries) and (ids[end] in chunk or len(chunk) < SUMMARIES_READ_CHUNK):
+            chunk[ids[end]] = True
+            end += 1
+        rows, why = _summaries_read_rows(ec, sock, list(chunk))
+        if why is not None:
+            return stop(start, why)
+        for at in range(start, end):
+            node_id, entry, row = ids[at], entries[at], rows.get(ids[at])
+            if row is None or row[1] != 1:
+                errors.append(rs.refusal_row(node_id, "not_found" if row is None else "not_current"))
+                continue
+            block, refused = _summaries_entry_block(row, entry)
+            if refused is not None:
+                errors.append(rs.refusal_row(node_id, refused))
+                continue
+            payload = json.dumps({"summaries": [{"node_id": node_id, "recall_summary": entry["recall_summary"],
+                                                 "recall_keywords": entry["recall_keywords"]}]})
+            outcome, acks = {}, []
+            try:
+                _tool_write_via_owner(_ledger.SUMMARIES_WRITE_OP, payload, acks, outcome, block)
+            except Exception:  # noqa: BLE001 -- what was sent is not known unless the function said
+                outcome.setdefault("word", "unknown")
+            word, reason = outcome.get("word"), outcome.get("reason")
+            if word == "written":
+                item = _summaries_item(node_id, acks)
+                if item is not None:
+                    ok.append(item)
+                    debt[node_id] = item["embedding_refresh"] == "pending"
+                    continue
+                word = "unverified"  # committed, and no usable reply to say how
+            if word == "unverified":
+                errors.append(rs.stop_row(node_id, "unverified"))
+                debt[node_id] = True
+            elif word == "refused" and reason in rs.REFUSED_REASONS:
+                errors.append(rs.refusal_row(node_id, reason))
+            elif word == "not_served" and reason in rs.NOT_SERVED_REASONS:
+                return stop(at, reason)
+            elif word == "unavailable":
+                return stop(at, "unavailable")
+            else:  # `unknown`, and any word or reason this loop cannot place
+                return stop(at, "outcome_unknown")
+        start = end
+    return ok, errors, debt, []
+
+
+def _emit_contradict_event_for_owner_write(payload_json: str, result, resent: bool) -> None:
+    """The tool event of a contradiction the owner created: the owner's body emits none. Once per agent call that
+    ends in `created`; not for a write that did not read back, and not when the owner answers `duplicate` to a call
+    sent only once. The request id is new for every call, so a `duplicate` after our own resend is our own first
+    send, which emitted nothing. Never raises: the write has committed."""
+    if not isinstance(result, dict) or result.get("verdict") not in (None, "durable"):
+        return
+    if result.get("duplicate") and not resent:
+        return
+    try:
+        reply = json.loads(result["reply"])
+        if reply.get("status") != "created":
+            return  # a refusal
+        params, _ = _parse_payload(payload_json)
+        node_id_a, node_id_b, node_id = params["node_id_a"], params["node_id_b"], reply["contradiction_id"]
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return  # an answer with no usable reply: `_tool_write_reply` reports it
+    _derive_mod._emit_contradict_event(node_id_a, node_id_b, node_id)
+
+
+def _remaining_pending_via_owner(run: dict) -> "int | None":
+    """The pending count of an active unblock run, asked of the owner; None when it cannot be had."""
+    try:
+        import engramd_client as ec
+        answer = ec.read("cascade_unblock_pending_count", {"targets": list(run["targets"])},
+                         timeout=TOOL_READ_OWNER_TIMEOUT_S,
+                         socket_path=ec.socket_path_for_home(Path(core.DATA_DIR)))
+        if isinstance(answer, ec.Ok):
+            count = answer.result.get("remaining_pending")
+            return count if type(count) is int else None
+    except Exception as exc:  # the line says the count is unavailable; the refusal stands
+        logging.getLogger(__name__).warning("the pending count could not be asked (%s)", type(exc).__name__)
+    return None
+
+
+def _guide_refused_derive(reply: str, targets: list) -> str:
+    """The unblock step of a derive the owner refused, run here: the session is this process's."""
+    block = _derive_mod._with_unblock_guidance(
+        json.loads(reply),
+        lambda refusal: _revision_mod._derive_refusal_guidance(refusal, targets, _remaining_pending_via_owner))
+    return json.dumps(block)
+
+
+def _emit_derive_event_for_owner_write(payload_json: str, result, resent: bool) -> None:
+    """The tool event of a derive the owner answered, created or blocked: the owner's body emits none. Once per agent
+    call; not for a write that did not read back, and not when the owner answers `duplicate` to a call sent only once
+    (see `_emit_contradict_event_for_owner_write`). Never raises."""
+    if not isinstance(result, dict) or result.get("verdict") not in (None, "durable"):
+        return
+    if result.get("duplicate") and not resent:
+        return
+    try:
+        reply = json.loads(result["reply"])
+        status = reply.get("status")
+        params, _ = _parse_payload(payload_json)
+        fields = {
+            "supporting_ids_count": len(_derive_mod._derive_ids(params.get("supporting_ids", ""))),
+            "reasoning_type": _derive_mod._derive_reasoning_type(
+                params.get("reasoning_type", ""), params.get("derivation_mode", "chain")),
+        }
+        if status == "created":
+            event = ("created", {**fields, "warnings": reply.get("structure_warnings") or [],
+                                 "node_id": reply["derivation_id"]})
+        elif str(status).startswith("blocked_"):
+            event = ("blocked", {**fields, "result_status": status})
+        else:
+            return  # another refusal
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return  # an answer with no usable reply: `_tool_write_reply` reports it
+    _derive_mod._emit_derive_events([event])
+
+
+def _tool_write_reply(tool: str, payload_json: str, result) -> str:
+    """The agent's reply from the owner's ack `{reply, banner, duplicate, verdict}`. A write that committed but did
+    not read back as durable answers with the failure shape, never a success reply."""
+    if not isinstance(result, dict) or not isinstance(result.get("reply"), str):
+        return _tool_write_unknown(
+            tool, "owner_answer_malformed", f"the engramd owner answered ok to {tool} with no reply string",
+            "the owner's ack carries no reply string", remedy_prefix="report this. ")
+    reply = result["reply"]
+    if tool == "engram_derive" and result.get("unblock_targets"):
+        reply = _guide_refused_derive(reply, result["unblock_targets"])
+    if result.get("verdict") not in (None, "durable"):
+        params, _ = _parse_payload(payload_json)
+        reply = json.dumps(_tool_writes.failure_reply(tool, params or {}, json.loads(reply), result["verdict"]))
+    return _attach_walguard_banner(reply) if result.get("banner") else reply
 
 
 # ---- Ingestion tools ----
@@ -1769,6 +2727,7 @@ _ADD_OBSERVATION_FIELDS = frozenset({
     "standpoint_author_id", "standpoint_collection_id", "standpoint_override_tag",
     "standpoint_lineage", "standpoint_architecture",
     "fs_class",
+    "lifetime",
     "source_repo",
     "repo_path",
     "session_id",
@@ -1893,6 +2852,7 @@ def engram_add_observation(payload_json: str) -> str:
             standpoint_lineage (str, optional): Training lineage of the source claim's producer, format "provider:family" (e.g. "anthropic:opus"). The most load-bearing bias axis for AI-agent premises; format-validated, rejected with a redirecting error if malformed. Marks the EVIDENCE SOURCE that produced the claim, not who authored this node — you always author your own nodes, including your interpretation; lineage differs only when you're citing another agent's or a human's evidence.
             standpoint_architecture (str, optional): Cognitive architecture of the source's producer. Enum: transformer | vision-spatial | embodied-sensorimotor | graph-neural | human | other. Tracks architectural (not just training) diversity — Class A calibration exposure. Use "human" for human sources, "transformer" for other LLMs, omit for self-observations when explicit tracking is not desired.
             fs_class (str, optional): Falsification-sensitivity class — "re-executable" (Class 1: claim can be re-tested by re-running the measurement) or "frozen" (Class 2: claim records a past event that cannot be re-executed). Omit or pass null to let the Phase-1 proxy (derived from quote_type) apply. When provided, takes priority over the proxy and the FALSIFICATION line drops the "(proxy:quote_type)" label. When the class is ambiguous (e.g. a re-readable file that records past state), omit and let the proxy apply — hesitation is the correct signal to omit.
+            lifetime (str, optional, always provide when you can): how long the claim is worth showing. Read the claim only and stop at the first yes. LASTING: any part says, as still true beyond one change or one piece of our work, how something works, a rule, decision or preference in force with no end named, a finding of a measurement or study, a fact about the world outside our work, or a moment between people, kept for its own sake. STATE: how things stand until the next step or a named end outdates it; also a rule with a named end, and what a change that is not merged does. LOG: everything else, something in our own work that happened and is over; also what one merged change does, and any change's tests and reviews, however many numbers they carry. In doubt between LASTING and the others, LASTING. Never refused when missing; another value refuses this observation. Full list in the engram-observe skill.
             source_repo (str, optional): Absolute path to an alternative git repository to use for git operations. When omitted, the git repo is auto-detected from the file:// URL's directory. Use this for cross-repo citations where the cited file lives outside the target repo (e.g. a plugin file deployed to $ENGRAM_HOME (default ~/.engram/) that is committed in the plugin source tree ~/engram-alpha/).
             repo_path (str, optional): Relative path within source_repo where the committed copy of the cited file lives (e.g. "src/engram/server.py"). Required when source_repo is provided and the cited file:// URL path is outside source_repo — used for git status and cat-file checks instead of the auto-derived path. Without repo_path, the path is derived from the file URL relative to the source_repo root, which fails when the file lives outside source_repo. Example: cite file:///home/user/.engram/marketplace/plugins/engram/server.py (a $ENGRAM_HOME) with source_repo="/home/user/engram-alpha" and repo_path="src/engram/server.py".
             recall_summary (str, optional, always provide when you can): Compress your interpretation/claim into a ≤140-char recall-scent string shown to agents on future recall — don't start from a blank line. Omitting it clean-accepts but is flagged summary_missing (distinct from needs_tightening — a fail-loud-surface flag for the backfill sweep, not an error); a provided summary over 140 chars is soft-accepted (flagged needs_tightening for later cleanup), and the response carries recall_summary_overrun with the length; an excessively long summary is hard-rejected with no node created.
@@ -2090,6 +3050,7 @@ def engram_add_observation_batch(payload_json: str) -> str:
                 re-running the measurement, or "frozen" for Class 2 claims recording a
                 past event that cannot be re-executed; omit to let the Phase-1 proxy from
                 quote_type apply — hesitation is the correct signal to omit),
+                lifetime (always provide when you can — how long the claim is worth showing. Read the claim only and stop at the first yes. LASTING: any part says, as still true beyond one change or one piece of our work, how something works, a rule, decision or preference in force with no end named, a finding of a measurement or study, a fact about the world outside our work, or a moment between people, kept for its own sake. STATE: how things stand until the next step or a named end outdates it; also a rule with a named end, and what a change that is not merged does. LOG: everything else, something in our own work that happened and is over; also what one merged change does, and any change's tests and reviews, however many numbers they carry. In doubt between LASTING and the others, LASTING. Never refused when missing; another value refuses that item only. Full list in the engram-observe skill),
                 recall_summary (always provide when you can — ≤140-char recall-scent
                 string compressing this item's interpretation/claim; omission clean-accepts
                 but is flagged summary_missing (distinct from needs_tightening — a
@@ -2156,9 +3117,7 @@ def engram_add_observation_batch(payload_json: str) -> str:
 #
 # semantic=False is the fast keyword-only path — useful in latency-sensitive
 # hooks. Default semantic=True for full recall quality.
-_SURFACE_FIELDS = frozenset({
-    "query", "top_k", "semantic", "embed_query", "include_query_embedding",
-})
+_SURFACE_FIELDS = _tool_reads._SURFACE_FIELDS  # defined in engram_tool_reads.py (#5438)
 
 
 @mcp.tool(
@@ -2204,27 +3163,14 @@ def engram_surface(payload_json: str) -> str:
     Returns:
         JSON with compact summary: type counts, special nodes, top claims,
         age range, stale/tainted counts, and matched node IDs for follow-up.
+        `semantic_search` is present, with or without matches, only when the
+        semantic search failed and only keywords were searched.
         On payload-parsing failure, returns {"error": "..."}.
 
     See _surface_impl for full semantics — kept callable with named kwargs for
     in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _SURFACE_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_SURFACE_FIELDS)}"
-        })
-    if "query" not in params:
-        return json.dumps({"error": "payload_json must include required field 'query'"})
-    result_dict = json.loads(_surface_impl(**params))
-    banner = _walguard_degraded_banner()
-    if banner:
-        result_dict["_walguard_warning"] = banner
-    return json.dumps(result_dict)
+    return _surface_read(payload_json)
 
 
 
@@ -2394,10 +3340,7 @@ def engram_inspect(payload_json: str) -> str:
 
 
 # Set of legitimate field names for the engram_query payload.
-_QUERY_FIELDS = frozenset({
-    "query", "types", "min_confidence", "include_superseded",
-    "top_k", "return_debug", "summary_top_k", "refresh_recall",
-})
+_QUERY_FIELDS = _tool_reads._QUERY_FIELDS  # defined in engram_tool_reads.py (#5438)
 
 
 # DESIGN INTENT — engram_query
@@ -2449,8 +3392,7 @@ def engram_query(payload_json: str) -> str:
     when you just want ambient relevance hints without refreshing recall.
 
     Searches every current node (superseded, retracted and evidence nodes stay
-    excluded); a result below the auto-surface importance floor carries
-    below_tier_floor: true.
+    excluded).
 
     Args:
         payload_json: JSON object (as a string) with these fields:
@@ -2491,6 +3433,8 @@ def engram_query(payload_json: str) -> str:
             Per-result debug entries include: id, match_type, bm25_raw, relevance_normalized,
             similarity, composite_score, utility_score, importance_score, importance_base,
             confidence, surprise_score, recall_turn, util_amp, imp_amp, imp_norm_factor.
+        Both shapes carry a top-level `semantic_search` only when the semantic
+            search failed and only keywords were searched.
         On payload-parsing failure, returns {"error": "..."}.
 
     See _query_impl for full semantics — kept callable with named kwargs for
@@ -2499,18 +3443,7 @@ def engram_query(payload_json: str) -> str:
     # alpha #2574 WS5: `reached` -- see engram_add_observation above for the
     # full rationale.
     write_telemetry_record(manifest_id="server.py:engram_query", event_type="engram.telemetry.reached", fields={})
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _QUERY_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_QUERY_FIELDS)}"
-        })
-    if "query" not in params:
-        return json.dumps({"error": "payload_json must include required field 'query'"})
-    return _query_impl(**params)
+    return _tool_reads.engram_query(payload_json)
 
 
 # DESIGN INTENT — engram_get_subgraph
@@ -3216,20 +4149,7 @@ def engram_checkpoint(payload_json: str) -> str:
 
     Returns:
         JSON with previous_turn (unchanged from current_turn since no
-        advance), changes summary, graph stats, and memory tiers.
-        `diagnostic_snapshot.recall_set_continuity` carries the Recall-Set
-        Continuity metric (v1, #1630) — Jaccard similarity of the tier2
-        (searchable, which strictly contains tier1) node-ID set against the
-        prior checkpoint's snapshot: {jaccard, set_size, prior_snapshot_turn,
-        prior_checkpoint_mode} plus a `reason` key when jaccard is null (no
-        prior checkpoint to compare, or the prior snapshot predates this
-        metric). Computed at EVERY diagnostic_history checkpoint — both
-        engram_checkpoint (formerly engram_nap) and engram_advance_turn (sleep) — per the metric
-        designer's call: the sleep boundary is the most meaningful
-        measurement point (consolidation reshaping), so excluding it would
-        blind the metric to its own primary use case. NOT computed by
-        ad-hoc engram_diagnose() calls — see _compute_recall_set_continuity
-        docstring.
+        advance), changes summary, graph stats, and memory counts.
         `warm_briefing` (#2997, anchor fixed in #3014) surfaces when the
         engram-nap skill's Step 5b (warm-briefing "From this session" sync)
         was NOT performed since the last nap/sleep checkpoint — that step
@@ -3302,39 +4222,11 @@ def engram_checkpoint(payload_json: str) -> str:
         diag_metrics = json.loads(engram_diagnose())
         conn2 = core._get_db()
         try:
-            # Recall-Set Continuity (v1, #1630): Jaccard similarity of the
-            # tier1+tier2 (searchable) node-ID set between consecutive
-            # diagnostic_history checkpoints (nap AND sleep — see
-            # _compute_recall_set_continuity docstring for the cadence
-            # decision). Computed HERE (nap wrapper), not inside
-            # engram_diagnose()/_diagnose_impl — engram_diagnose is its own
-            # directly-callable MCP tool (not checkpoint-only), so injecting
-            # the up-to-tier2_max_nodes ID list into _diagnose_impl's own
-            # return value would bloat every ad-hoc engram_diagnose() call.
-            # Must run BEFORE the INSERT below so it reads the prior row,
-            # not the row it's about to add.
-            recall_continuity = core._compute_recall_set_continuity(conn2, mode)
-            diag_metrics["recall_set_continuity"] = recall_continuity
-            conn2.execute(
-                """INSERT INTO diagnostic_history (timestamp, turn, checkpoint_mode, metrics)
-                   VALUES (?, ?, ?, ?)""",
-                (now_str, new_turn, mode, json.dumps(diag_metrics)),
-            )
+            core._add_history_row(conn2, now_str, new_turn, mode, diag_metrics)
             conn2.commit()
             result_dict["diagnostic_snapshot"] = {
                 "stored": True,
                 "health_score": diag_metrics.get("health_score"),
-                # Compact nap-output view: jaccard + set size + provenance,
-                # never the full tier2_ids list (that stays in the stored
-                # diagnostic_history row only — see _compute_recall_set_continuity).
-                "recall_set_continuity": {
-                    "checkpoint_mode": recall_continuity["checkpoint_mode"],
-                    "jaccard": recall_continuity["jaccard"],
-                    "set_size": recall_continuity["set_size"],
-                    "prior_snapshot_turn": recall_continuity["prior_snapshot_turn"],
-                    "prior_checkpoint_mode": recall_continuity["prior_checkpoint_mode"],
-                    **({"reason": recall_continuity["reason"]} if recall_continuity["reason"] else {}),
-                },
             }
         finally:
             conn2.close()
@@ -3357,10 +4249,11 @@ def engram_checkpoint(payload_json: str) -> str:
         _bp = core._backup_push_view()
         result_dict["backup_push"] = (
             None if _bp is None
-            else {k: _bp[k] for k in ("result", "last_success_utc", "ahead", "behind")}
+            else {k: _bp[k] for k in ("result", "last_success_utc", "ahead", "behind", "next_step") if k in _bp}
         )
     except Exception:
         result_dict["backup_push"] = None
+    _lifecycle_mod._run_git_gc(result_dict)  # last: it delays nothing (#2652)
     banner = _walguard_degraded_banner()
     if banner:
         result_dict["_walguard_warning"] = banner
@@ -3699,13 +4592,11 @@ def engram_advance_turn(payload_json: str) -> str:
 
     Returns:
         JSON with new turn number, changes summary, graph stats, and memory
-        tiers.
-        `diagnostic_snapshot.recall_set_continuity` carries the Recall-Set
-        Continuity metric (v1, #1630) — same shape and semantics as
-        engram_checkpoint's (see that tool's docstring + engram_core's
-        _compute_recall_set_continuity docstring). Computed here too, not
-        just at nap: the sleep boundary's forgetting + consolidation makes
-        it the single most meaningful measurement point for this metric.
+        counts.
+        A call that another advance overtook returns turn_advanced: false
+        with the reason: this call moved no turn and wrote no log line or
+        diagnostic row (it may have taken a snapshot; the reason says so).
+        Do not call again.
         On payload-parsing failure, returns {"error": "..."}.
 
     See _advance_turn_impl for full semantics — kept callable with named kwargs
@@ -3725,6 +4616,8 @@ def engram_advance_turn(payload_json: str) -> str:
     result_dict = json.loads(_advance_turn_impl(**params))
     if "error" in result_dict:  # #1989: absent config.json; no diagnostic row for a failed advance
         return json.dumps(result_dict)
+    if result_dict.get("turn_advanced") is False:  # #2652: another call advanced; no row, no gc
+        return json.dumps(result_dict)
     # Diagnostic snapshot (best-effort, never blocks checkpoint). engram_diagnose
     # lives in server.py; the lifecycle impl cannot call it directly (acyclic
     # constraint), so the wrapper adds it here — wave-3 structural split.
@@ -3735,37 +4628,17 @@ def engram_advance_turn(payload_json: str) -> str:
         diag_metrics = json.loads(engram_diagnose())
         conn2 = core._get_db()
         try:
-            # Recall-Set Continuity (v1, #1630) — computed at the sleep
-            # checkpoint too, per the metric designer's call: the sleep
-            # boundary (forgetting + consolidation) is the most meaningful
-            # measurement point, not the least. See
-            # _compute_recall_set_continuity's docstring for the full
-            # cadence-decision rationale. Must run BEFORE the INSERT below
-            # so it reads the prior row, not the row it's about to add.
-            recall_continuity = core._compute_recall_set_continuity(conn2, mode)
-            diag_metrics["recall_set_continuity"] = recall_continuity
-            conn2.execute(
-                """INSERT INTO diagnostic_history (timestamp, turn, checkpoint_mode, metrics)
-                   VALUES (?, ?, ?, ?)""",
-                (now_str, new_turn, mode, json.dumps(diag_metrics)),
-            )
+            core._add_history_row(conn2, now_str, new_turn, mode, diag_metrics)
             conn2.commit()
             result_dict["diagnostic_snapshot"] = {
                 "stored": True,
                 "health_score": diag_metrics.get("health_score"),
-                "recall_set_continuity": {
-                    "checkpoint_mode": recall_continuity["checkpoint_mode"],
-                    "jaccard": recall_continuity["jaccard"],
-                    "set_size": recall_continuity["set_size"],
-                    "prior_snapshot_turn": recall_continuity["prior_snapshot_turn"],
-                    "prior_checkpoint_mode": recall_continuity["prior_checkpoint_mode"],
-                    **({"reason": recall_continuity["reason"]} if recall_continuity["reason"] else {}),
-                },
             }
         finally:
             conn2.close()
     except Exception:
         result_dict["diagnostic_snapshot"] = {"stored": False, "reason": "diagnostic computation failed"}
+    _lifecycle_mod._run_git_gc(result_dict)  # last: it delays nothing (#2652)
     banner = _walguard_degraded_banner()
     if banner:
         result_dict["_walguard_warning"] = banner
@@ -3867,6 +4740,8 @@ def engram_reflect(payload_json: str = "{}") -> str:
 
     Returns:
         JSON report with categorized issues and recommended actions.
+        - summary: each number is the true total; summary.listed holds the
+          number of entries of each list shown in this reply.
         - support_lost_cleared: cornerstones/lessons whose support_lost marker
           was just discharged by this call's recount (see above — this is the
           write this call makes).
@@ -3939,7 +4814,7 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
 @mcp.tool(
     name="engram_stats",
     capability=(
-        "Fixed graph-level sections (counts, confidence distribution, memory tiers) — NOT "
+        "Fixed graph-level sections (counts, confidence distribution, memory) — NOT "
         "arbitrary group-bys. mode= restricts to a recent creation-time window."
     ),
     annotations={
@@ -3985,7 +4860,8 @@ def engram_stats(payload_json: str = "{}") -> str:
             open_questions_count, open_questions_recent: open question summary.
             open_predictions_count, open_predictions_recent: open predictions.
             weakest_nodes: 5 lowest-confidence current non-evidence nodes.
-            memory: current_turn + tier thresholds.
+            memory: current_turn, importance_anchor (the anchor that
+                normalises importance in the ranking).
             confidence: distribution stats per type, quote_type, reasoning_type,
                 source_class.
             version: live build identity — alpha_sha, alpha_branch, alpha_dirty,
@@ -3996,33 +4872,7 @@ def engram_stats(payload_json: str = "{}") -> str:
             window (conditional): present only when mode != "all".
     """
     # ── Parse + validate payload ───────────────────────────────────────────
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-
-    mode = params.get("mode", "all")
-    sections_param = params.get("sections", None)
-
-    _VALID_MODES = {"all", "1-turn", "7-turn", "30-turn"}
-    if mode not in _VALID_MODES:
-        return json.dumps({
-            "error": f"Invalid mode '{mode}'. Must be one of: {sorted(_VALID_MODES)}"
-        })
-
-    # Section name validation is handled inside _stats_impl (engram_stats.py).
-    # engram-alpha#2940: engram_stats DOES compute "health_score" (plus a
-    # sibling "health_score_detail" object) when that section is requested,
-    # reading the latest health-v2 checkpoint via
-    # health.engine.read_latest_composed_summary() -- the same source
-    # engram_diagnose uses. health_score is None when no checkpoint has
-    # ever been written (never a fabricated live number).
-    if sections_param is not None:
-        if not isinstance(sections_param, list):
-            return json.dumps({"error": "sections must be a list of strings"})
-        if not all(isinstance(s, str) for s in sections_param):
-            return json.dumps({"error": "sections must be a list of strings"})
-
-    return _stats_mod._stats_impl(mode=mode, sections=sections_param)
+    return _tool_read("engram_stats", payload_json)
 
 
 # DESIGN INTENT — engram_sign (engram-alpha#3450)
@@ -4111,7 +4961,7 @@ def engram_sign(payload_json: str = "{}") -> str:
 # health_score is null when no checkpoint has ever run (fresh install, no
 # nap/sleep yet) -- never a fabricated number.
 #
-# Config summary block surfaces the runtime tunables (memory tiers, decay
+# Config summary block surfaces the runtime tunables (memory settings, decay
 # base, utility scoring α/β, etc.) so the diagnose snapshot doubles as an
 # operational config audit — "what knobs is this install currently set to?"
 @mcp.tool(
@@ -4166,7 +5016,7 @@ def engram_diagnose() -> str:
           {result, last_success_utc, last_attempt_utc, ahead, behind, flare}
           read from $ENGRAM_HOME/backup-push-status.json (written by the snapshot
           worker after every push to the off-disk remote). result is "ok" |
-          "refused" | "rejected-size" | "error" | "no-remote" | "unreadable", or null when the file
+          "refused" | "rejected-size" | "timeout" | "error" | "no-remote" | "unreadable", or null when the file
           does not exist yet. flare is true when result != ok and the last
           success is older than 24 h (or never), or when behind > 0.
           Repair a refused remote with tools/backup_remote_repair.py.
@@ -4285,7 +5135,7 @@ def engram_history(payload_json: str) -> str:
 
 
 # Set of legitimate field names for the engram_add_axiom payload.
-_ADD_AXIOM_FIELDS = frozenset({"claim", "basis", "context_ids"})
+_ADD_AXIOM_FIELDS = _tool_writes._ADD_AXIOM_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_axiom
@@ -4353,13 +5203,13 @@ def engram_add_axiom(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_AXIOM_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_axiom", payload_json)
     return _attach_walguard_banner(_add_axiom_impl(**params))
 
 
 # Set of legitimate field names for the engram_add_definition payload.
-_ADD_DEFINITION_FIELDS = frozenset({
-    "term", "definition", "context_ids", "recall_summary", "recall_keywords",
-})
+_ADD_DEFINITION_FIELDS = _tool_writes._ADD_DEFINITION_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_definition
@@ -4435,14 +5285,13 @@ def engram_add_definition(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_DEFINITION_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_definition", payload_json)
     return _attach_walguard_banner(_add_definition_impl(**params))
 
 
 # Set of legitimate field names for the engram_add_conjecture payload.
-_ADD_CONJECTURE_FIELDS = frozenset({
-    "claim", "basis", "initial_confidence", "context_ids",
-    "recall_summary", "recall_keywords",
-})
+_ADD_CONJECTURE_FIELDS = _tool_writes._ADD_CONJECTURE_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_conjecture
@@ -4537,11 +5386,13 @@ def engram_add_conjecture(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_CONJECTURE_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_conjecture", payload_json)
     return _attach_walguard_banner(_add_conjecture_impl(**params))
 
 
 # Set of legitimate field names for the engram_add_goal payload.
-_ADD_GOAL_FIELDS = frozenset({"claim", "motivation", "context_ids"})
+_ADD_GOAL_FIELDS = _tool_writes._ADD_GOAL_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_goal
@@ -4611,11 +5462,13 @@ def engram_add_goal(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_GOAL_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_goal", payload_json)
     return _attach_walguard_banner(_add_goal_impl(**params))
 
 
 # Set of legitimate field names for the engram_deactivate_goal payload.
-_DEACTIVATE_GOAL_FIELDS = frozenset({"goal_id", "reason"})
+_DEACTIVATE_GOAL_FIELDS = _tool_writes._DEACTIVATE_GOAL_FIELDS  # defined in engram_tool_writes.py (#5437)
 
 
 # DESIGN INTENT — engram_deactivate_goal
@@ -4672,22 +5525,11 @@ def engram_deactivate_goal(payload_json: str) -> str:
 
     See _deactivate_goal_impl for full semantics.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-
-    unknown = set(params.keys()) - _DEACTIVATE_GOAL_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_DEACTIVATE_GOAL_FIELDS)}"
-        })
-
-    return _attach_walguard_banner(_deactivate_goal_impl(**params))
+    return _tool_write("engram_deactivate_goal", payload_json)
 
 
 # Set of legitimate field names for the engram_activate_goal payload.
-_ACTIVATE_GOAL_FIELDS = frozenset({"goal_id", "reason"})
+_ACTIVATE_GOAL_FIELDS = _tool_writes._ACTIVATE_GOAL_FIELDS  # defined in engram_tool_writes.py (#5437)
 
 
 # DESIGN INTENT — engram_activate_goal
@@ -4736,38 +5578,10 @@ def engram_activate_goal(payload_json: str) -> str:
 
     See _activate_goal_impl for full semantics.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-
-    unknown = set(params.keys()) - _ACTIVATE_GOAL_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_ACTIVATE_GOAL_FIELDS)}"
-        })
-
-    return _attach_walguard_banner(_activate_goal_impl(**params))
+    return _tool_write("engram_activate_goal", payload_json)
 
 
-_ADD_PERSON_FIELDS = frozenset({
-    # Required
-    "name",
-    # Typed relational fields (shared human + agent; mutable-with-trace)
-    "relation", "pronouns", "aliases", "location_contact",
-    # Accepted at creation, but NOT mutable-with-trace via engram_update_person
-    # (alpha#1825 — one gate for trust_tier). Internal-circle tiers are
-    # refused here too; see engram_add_person's capability text.
-    "trust_tier",
-    # Agent-specific identity fields (immutable)
-    "lineage", "architecture", "first_session_date",
-    # Immutable identity
-    "birthday",
-    # Structural flags
-    "context_ids", "is_self",
-    # Deprecated alias for relation (accepted, flagged in response)
-    "role",
-})
+_ADD_PERSON_FIELDS = _tool_writes._ADD_PERSON_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_person
@@ -4861,20 +5675,13 @@ def engram_add_person(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_PERSON_FIELDS)}"
         })
 
-    # PR #68 fairy round-1 blocker: is_self is the only non-string field, and a
-    # JSON-string "false" or "true" is truthy in Python — silently creates a
-    # spurious self-anchor. Reject non-bool explicitly before splat.
-    if "is_self" in params and not isinstance(params["is_self"], bool):
-        return json.dumps({
-            "error": "is_self must be a JSON boolean (true/false), not a string or other type."
-        })
-
-    return _attach_walguard_banner(_trust_mod._add_person_impl(**params))
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_person", payload_json)
+    # The body function holds the is_self check, so the owner runs it too.
+    return _tool_writes.engram_add_person(payload_json, _attach_walguard_banner)
 
 
-_UPDATE_PERSON_FIELDS = frozenset({
-    "node_id", "updates", "reason",
-})
+_UPDATE_PERSON_FIELDS = _tool_writes._UPDATE_PERSON_FIELDS  # defined in engram_tool_writes.py (#5437)
 
 
 # DESIGN INTENT — engram_update_person
@@ -4940,36 +5747,10 @@ def engram_update_person(payload_json: str) -> str:
         for response-shape compatibility; trust_tier can no longer be
         changed via this tool (alpha#1825).
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-
-    unknown = set(params.keys()) - _UPDATE_PERSON_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_UPDATE_PERSON_FIELDS)}"
-        })
-
-    # Ensure updates is a dict, not a string or list.
-    if "updates" in params and not isinstance(params["updates"], dict):
-        return json.dumps({
-            "error": (
-                f"'updates' must be a JSON object (dict of field → value), "
-                f"got {type(params['updates']).__name__}."
-            )
-        })
-
-    return _attach_walguard_banner(_trust_mod._update_person_impl(
-        node_id=params.get("node_id", ""),
-        updates=params.get("updates", {}),
-        reason=params.get("reason", ""),
-    ))
+    return _tool_write("engram_update_person", payload_json)
 
 
-_ADD_SPECIAL_MOMENT_FIELDS = frozenset({
-    "person_id", "description", "node_id",
-})
+_ADD_SPECIAL_MOMENT_FIELDS = _tool_writes._ADD_SPECIAL_MOMENT_FIELDS  # defined in engram_tool_writes.py (#5437)
 
 
 # DESIGN INTENT — engram_add_special_moment
@@ -5044,23 +5825,10 @@ def engram_add_special_moment(payload_json: str) -> str:
 
     See _add_special_moment_impl in engram_trust.py for full semantics.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-
-    unknown = set(params.keys()) - _ADD_SPECIAL_MOMENT_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_ADD_SPECIAL_MOMENT_FIELDS)}"
-        })
-
-    return _attach_walguard_banner(_trust_mod._add_special_moment_impl(**params))
+    return _tool_write("engram_add_special_moment", payload_json)
 
 
-_SET_TRUST_TIER_FIELDS = frozenset({
-    "target_pn", "tier", "justification_obs_id", "primary_user_approval_obtained",
-})
+_SET_TRUST_TIER_FIELDS = _tool_writes._SET_TRUST_TIER_FIELDS  # defined in engram_tool_writes.py (#5437)
 
 
 # DESIGN INTENT — engram_set_trust_tier
@@ -5128,28 +5896,10 @@ def engram_set_trust_tier(payload_json: str) -> str:
             attestation fields. Read the error message carefully — it names
             the required fields and explains the structural-honesty stake.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _SET_TRUST_TIER_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_SET_TRUST_TIER_FIELDS - {'primary_user_approval_obtained'})}"
-        })
-    target_pn = params.get("target_pn", "")
-    tier = params.get("tier", "")
-    justification_obs_id = params.get("justification_obs_id", "") or ""
-    approval_flag = params.get("primary_user_approval_obtained", False)
-    return _attach_walguard_banner(_trust_mod._set_trust_tier_impl(
-        target_pn=target_pn,
-        tier=tier,
-        justification_obs_id=justification_obs_id,
-        primary_user_approval_obtained=approval_flag,
-    ))
+    return _tool_write("engram_set_trust_tier", payload_json)
 
 
-_SET_PERSON_LINEAGE_FIELDS = frozenset({"target_pn", "model_id"})
+_SET_PERSON_LINEAGE_FIELDS = _tool_writes._SET_PERSON_LINEAGE_FIELDS  # defined in engram_tool_writes.py (#5437)
 
 
 # DESIGN INTENT — engram_set_person_lineage
@@ -5201,24 +5951,10 @@ def engram_set_person_lineage(payload_json: str) -> str:
         JSON with status ("ok"), person_id, model_provider, model_family,
         model_version.  On error: {"error": "..."}.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _SET_PERSON_LINEAGE_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_SET_PERSON_LINEAGE_FIELDS)}"
-        })
-    return _attach_walguard_banner(_trust_mod._set_person_lineage_impl(
-        target_pn=params.get("target_pn", ""),
-        model_id=params.get("model_id", ""),
-    ))
+    return _tool_write("engram_set_person_lineage", payload_json)
 
 
-_ADD_TRUST_SIGNAL_FIELDS = frozenset({
-    "subject_pn", "source_obs_id", "kind", "polarity", "weight", "claim",
-})
+_ADD_TRUST_SIGNAL_FIELDS = _tool_writes._ADD_TRUST_SIGNAL_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_trust_signal
@@ -5307,13 +6043,12 @@ def engram_add_trust_signal(payload_json: str) -> str:
             "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
                      f"Allowed: {sorted(_ADD_TRUST_SIGNAL_FIELDS)}"
         })
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_trust_signal", payload_json)
     return _attach_walguard_banner(_trust_mod._add_trust_signal_impl(**{k: params[k] for k in params}))
 
 
-_ADD_CORNERSTONE_FIELDS = frozenset({
-    "tag", "title", "new_frame",
-    "prior_frame", "triggering_experience", "supporting_ids", "generalized_by",
-})
+_ADD_CORNERSTONE_FIELDS = _tool_writes._ADD_CORNERSTONE_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_cornerstone
@@ -5394,6 +6129,8 @@ def engram_add_cornerstone(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_CORNERSTONE_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_cornerstone", payload_json)
     return _attach_walguard_banner(_add_cornerstone_impl(**params))
 
 
@@ -5480,7 +6217,7 @@ def engram_outgrow_cornerstone(payload_json: str) -> str:
 
 
 # Set of legitimate field names for the engram_link_about payload.
-_LINK_ABOUT_FIELDS = frozenset({"node_id", "person_id"})
+_LINK_ABOUT_FIELDS = _tool_writes._LINK_ABOUT_FIELDS  # defined in engram_tool_writes.py (#5437)
 
 
 # DESIGN INTENT — engram_link_about
@@ -5542,22 +6279,11 @@ def engram_link_about(payload_json: str) -> str:
     See _link_about_impl for full semantics — kept callable with named kwargs
     for in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-
-    unknown = set(params.keys()) - _LINK_ABOUT_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_LINK_ABOUT_FIELDS)}"
-        })
-
-    return _attach_walguard_banner(_link_about_impl(**params))
+    return _tool_write("engram_link_about", payload_json)
 
 
 # Set of legitimate field names for the engram_remove_edge payload.
-_REMOVE_EDGE_FIELDS = frozenset({"source_id", "target_id", "relation"})
+_REMOVE_EDGE_FIELDS = _tool_writes._REMOVE_EDGE_FIELDS  # defined in engram_tool_writes.py (#5437)
 
 # Whitelist of edge relations that engram_remove_edge can delete.
 #
@@ -5669,22 +6395,11 @@ def engram_remove_edge(payload_json: str) -> str:
           - 'no_op_not_found': edge did not exist; idempotent success.
           - 'error': payload invalid, nodes missing, or relation not whitelisted.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-
-    unknown = set(params.keys()) - _REMOVE_EDGE_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_REMOVE_EDGE_FIELDS)}"
-        })
-
-    return _attach_walguard_banner(_remove_edge_impl(**params))
+    return _tool_write("engram_remove_edge", payload_json)
 
 
 # Set of legitimate field names for the engram_add_edge payload.
-_ADD_EDGE_FIELDS = frozenset({"source_id", "target_id", "relation"})
+_ADD_EDGE_FIELDS = _tool_writes._ADD_EDGE_FIELDS  # defined in engram_tool_writes.py (#5437)
 
 
 # DESIGN INTENT — engram_add_edge
@@ -5807,22 +6522,11 @@ def engram_add_edge(payload_json: str) -> str:
           - 'no_op_already_exists': edge already existed; idempotent success.
           - 'error': payload invalid, nodes missing, or relation not whitelisted.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-
-    unknown = set(params.keys()) - _ADD_EDGE_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_ADD_EDGE_FIELDS)}"
-        })
-
-    return _attach_walguard_banner(_add_edge_impl(**params))
+    return _tool_write("engram_add_edge", payload_json)
 
 
 # Set of legitimate field names for the engram_retype_edge payload.
-_RETYPE_EDGE_FIELDS = frozenset({"source_id", "target_id", "relation", "new_relation", "reason"})
+_RETYPE_EDGE_FIELDS = _tool_writes._RETYPE_EDGE_FIELDS  # defined in engram_tool_writes.py (#5437)
 
 
 # DESIGN INTENT — engram_retype_edge
@@ -5946,18 +6650,7 @@ def engram_retype_edge(payload_json: str) -> str:
             a pending cascade marker on either endpoint, or a failure during
             the transaction (rolled back — nothing is half-applied).
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-
-    unknown = set(params.keys()) - _RETYPE_EDGE_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_RETYPE_EDGE_FIELDS)}"
-        })
-
-    return _attach_walguard_banner(_retype_edge_impl(**params))
+    return _tool_write("engram_retype_edge", payload_json)
 
 
 _SCAN_EMERGENCE_FIELDS = frozenset({
@@ -6020,7 +6713,10 @@ def engram_scan_emergence(payload_json: str = "") -> str:
             similarity_threshold (float): Cosine similarity threshold for
                 clustering (default 0.55). Higher = stricter.
             focus (str): Scope of the scan — "self" (default), "all", or
-                "person:<pn_id>".
+                "person:<pn_id>". Every scope considers at most
+                SCAN_EMERGENCE_POOL_LIMIT nodes (500), the
+                highest-importance ones; the response's `pool_capped`
+                says when the store held more.
             node_type_filter (str): Comma-separated node types to include.
 
     Returns:
@@ -6045,9 +6741,7 @@ def engram_scan_emergence(payload_json: str = "") -> str:
     return _scan_emergence_impl(**params)
 
 
-_GOAL_TENSION_FIELDS = frozenset({
-    "goal_id_a", "goal_id_b", "description", "analysis",
-})
+_GOAL_TENSION_FIELDS = _tool_writes._GOAL_TENSION_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_goal_tension
@@ -6121,6 +6815,8 @@ def engram_goal_tension(payload_json: str) -> str:
                      f"Allowed: {sorted(_GOAL_TENSION_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_goal_tension", payload_json)
     return _attach_walguard_banner(_goal_tension_impl(**params))
 
 
@@ -6189,7 +6885,13 @@ def engram_add_lesson(payload_json: str) -> str:
             incident_ids (str, required): Comma-separated observation IDs of incidents.
             scaffolding_nudge (str, required): The action-focused prompt injected when tripwire fires.
             logical_chain (str, required): How the incidents lead to this lesson.
-            reasoning_type (str, optional): Default 'inductive_generalization'.
+            reasoning_type (str, optional): One of: deductive_modus_ponens,
+                deductive_modus_tollens, deductive_hypothetical_syllogism,
+                deductive_disjunctive, deductive_reductio, deductive_conjunction,
+                inductive_generalization, inductive_enumeration, inductive_statistical,
+                inductive_analogy, inductive_causal, abductive_best_explanation,
+                abductive_elimination, authority_expert, authority_consensus.
+                Default 'inductive_generalization'.
             context_ids (str, optional): Comma-separated node IDs for context references.
             situation_pattern (str, optional): Regex matched by the PreToolUse
                 tripwire hook (build_match_target() in
@@ -6200,7 +6902,12 @@ def engram_add_lesson(payload_json: str) -> str:
                     — the MCP tool's own name concatenated with its compact-JSON
                     args, so patterns can match either the tool name or a
                     substring of its arguments.
-                  - any other tool_name: "" — NEVER matched. Non-Bash/non-MCP
+                  - tool_name == "Agent" (a sub-agent dispatch):
+                    "Agent {subagent_type} {description} {prompt}", with only
+                    the first 500 characters of the prompt. Prefer a pattern
+                    on the agent type or the description. An Agent call is
+                    never denied, whatever the prevention_type.
+                  - any other tool_name: "" — NEVER matched. Other
                     tool calls (Read, Edit, Write, Glob, etc.) are invisible to
                     this field; those situations rely on the separate
                     prompt-time semantic recall path instead, not this
@@ -6259,7 +6966,7 @@ def engram_add_lesson(payload_json: str) -> str:
                 non-current, or wrong-type pair) refuses the whole call.
 
     Returns:
-        JSON with lesson ID, confidence, linked incidents, and similar
+        JSON with lesson ID, linked incidents, and similar
         existing lessons for consolidation hints. On payload-parsing failure,
         returns {"error": "..."}. When the claim is command-shaped and no
         situation_pattern was given, also returns `unarmed_warning` (advisory
@@ -6286,9 +6993,7 @@ def _rebuild_incidents_cache(*args, **kwargs):
     return core._rebuild_incidents_cache(*args, **kwargs)
 
 
-_LESSON_REGISTER_INCIDENT_FIELDS = frozenset({
-    "lesson_id", "incident_id", "note",
-})
+_LESSON_REGISTER_INCIDENT_FIELDS = _tool_writes._LESSON_REGISTER_INCIDENT_FIELDS  # defined in engram_tool_writes.py (#5437)
 
 
 # DESIGN INTENT — engram_lesson_register_incident
@@ -6352,49 +7057,10 @@ def engram_lesson_register_incident(payload_json: str) -> str:
     See _lesson_register_incident_impl for direct named-kwarg access.
     Delegates to _register_exemplar_impl internally.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-
-    unknown = set(params.keys()) - _LESSON_REGISTER_INCIDENT_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_LESSON_REGISTER_INCIDENT_FIELDS)}"
-        })
-
-    # Validate required fields using alias field names for backward-compat
-    # error messages that callers may depend on.
-    if "lesson_id" not in params or not (params.get("lesson_id") or "").strip():
-        return json.dumps({"error": "lesson_id is required and cannot be empty."})
-    if "incident_id" not in params or not (params.get("incident_id") or "").strip():
-        return json.dumps({"error": "incident_id is required and cannot be empty."})
-
-    # Field translation: lesson_id → target_id, incident_id → exemplar_id
-    unified_params: dict = {
-        "target_id": params["lesson_id"],
-        "exemplar_id": params["incident_id"],
-    }
-    if "note" in params:
-        unified_params["note"] = params["note"]
-
-    raw = _register_exemplar_impl(**unified_params)
-    # Backward-compat: translate "already_exists" → "noop" for lesson callers
-    # that depend on the original lesson-tool idempotency contract.
-    try:
-        result = json.loads(raw)
-        if isinstance(result, dict) and result.get("status") == "already_exists":
-            result["status"] = "noop"
-            result["reason"] = "edge already exists"
-            raw = json.dumps(result)
-    except (json.JSONDecodeError, TypeError):
-        pass
-    return _attach_walguard_banner(raw)
+    return _tool_write("engram_lesson_register_incident", payload_json)
 
 
-_UPDATE_LESSON_FIELDS = frozenset({
-    "node_id", "updates", "reason", "bypass_prose_check",
-})
+_UPDATE_LESSON_FIELDS = _tool_writes._UPDATE_LESSON_FIELDS  # defined in engram_tool_writes.py (#5437)
 
 
 # DESIGN INTENT — engram_update_lesson
@@ -6483,8 +7149,8 @@ def engram_update_lesson(payload_json: str) -> str:
 
     match_scope must be one of "command", "full" (#3920, part of #3911): the
     view of the tool call the PreToolUse tripwire hook matches this lesson's
-    situation_pattern against. "command" hides heredoc bodies and MCP prose-field values, so a
-    pattern written for a command stops firing on prose that only mentions
+    situation_pattern against. "command" hides heredoc bodies, MCP prose-field values and the
+    whole prompt of an Agent call, so a pattern written for a command stops firing on prose that only mentions
     it; "full" (also what a lesson with no match_scope gets) is the raw call, and is
     right for lessons that depend on body text (a node-id leak check on a posted
     message, a heredoc-composition check). Move a lesson to "command" only after
@@ -6513,37 +7179,10 @@ def engram_update_lesson(payload_json: str) -> str:
         not current, invalid regex, or prose-shaped pattern without
         bypass_prose_check), returns {"error": "..."}.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-
-    unknown = set(params.keys()) - _UPDATE_LESSON_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_UPDATE_LESSON_FIELDS)}"
-        })
-
-    # Ensure updates is a dict, not a string or list.
-    if "updates" in params and not isinstance(params["updates"], dict):
-        return json.dumps({
-            "error": (
-                f"'updates' must be a JSON object (dict of field → value), "
-                f"got {type(params['updates']).__name__}."
-            )
-        })
-
-    return _attach_walguard_banner(_update_lesson_impl(
-        node_id=params.get("node_id", ""),
-        updates=params.get("updates", {}),
-        reason=params.get("reason", ""),
-        bypass_prose_check=params.get("bypass_prose_check", False),
-    ))
+    return _tool_write("engram_update_lesson", payload_json)
 
 
-_REGISTER_EXEMPLAR_FIELDS = frozenset({
-    "target_id", "exemplar_id", "note",
-})
+_REGISTER_EXEMPLAR_FIELDS = _tool_writes._REGISTER_EXEMPLAR_FIELDS  # defined in engram_tool_writes.py (#5437)
 
 _VALID_EXEMPLAR_TARGET_TYPES = frozenset({"lesson", "cornerstone"})
 
@@ -6605,24 +7244,11 @@ def engram_register_exemplar(payload_json: str) -> str:
         design intent).
         On payload-parsing failure, returns {"error": "..."}.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-
-    unknown = set(params.keys()) - _REGISTER_EXEMPLAR_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_REGISTER_EXEMPLAR_FIELDS)}"
-        })
-
-    return _attach_walguard_banner(_register_exemplar_impl(**params))
+    return _tool_write("engram_register_exemplar", payload_json)
 
 
 
-_ADD_TASK_FIELDS = frozenset({
-    "description", "goal_id", "implements_ids", "parent_task_id", "scope",
-})
+_ADD_TASK_FIELDS = _tool_writes._ADD_TASK_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_task
@@ -6700,13 +7326,13 @@ def engram_add_task(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_TASK_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_task", payload_json)
     return _attach_walguard_banner(_add_task_impl(**params))
 
 
 
-_UPDATE_TASK_FIELDS = frozenset({
-    "task_id", "new_status", "note",
-})
+_UPDATE_TASK_FIELDS = _tool_writes._UPDATE_TASK_FIELDS  # defined in engram_tool_writes.py (#5437)
 
 
 # DESIGN INTENT — engram_update_task
@@ -6768,26 +7394,12 @@ def engram_update_task(payload_json: str) -> str:
     See _update_task_impl for the full importance-rebalancing semantics —
     kept callable with named kwargs for in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-
-    unknown = set(params.keys()) - _UPDATE_TASK_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_UPDATE_TASK_FIELDS)}"
-        })
-
-    return _attach_walguard_banner(_update_task_impl(**params))
+    return _tool_write("engram_update_task", payload_json)
 
 
 
 # Set of legitimate field names for the engram_report_feeling payload.
-_REPORT_FEELING_FIELDS = frozenset({
-    "reported_state", "trigger", "categorical_tag",
-    "intensity_hint", "context_ids",
-})
+_REPORT_FEELING_FIELDS = _tool_writes._REPORT_FEELING_FIELDS
 
 
 # DESIGN INTENT — engram_report_feeling
@@ -6864,6 +7476,9 @@ def engram_report_feeling(payload_json: str) -> str:
                      f"Allowed: {sorted(_REPORT_FEELING_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_report_feeling", payload_json)
+
     return _attach_walguard_banner(_report_feeling_impl(**params))
 
 
@@ -6874,11 +7489,7 @@ def engram_report_feeling(payload_json: str) -> str:
 
 
 # Set of legitimate field names for the engram_derive payload.
-_DERIVE_FIELDS = frozenset({
-    "claim", "supporting_ids", "logical_chain", "reasoning_type",
-    "derivation_mode", "context_ids", "use_stale", "use_contested", "warrant",
-    "recall_summary", "recall_keywords",
-})
+_DERIVE_FIELDS = _tool_writes._DERIVE_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_derive
@@ -6944,14 +7555,25 @@ def engram_derive(payload_json: str) -> str:
         payload_json: JSON object (as a string) with these fields:
             claim (str, required): The atomic, falsifiable claim being derived.
             supporting_ids (str, required): Comma-separated claim-bearing node IDs
-                (e.g. 'ob_NNNN_A,ob_NNNN_B,dv_NNNN'). Citing one clause of a
+                (e.g. 'ob_NNNN_A,ob_NNNN_B,dv_NNNN').
+                The cited nodes must each be one of these types: observation_factual,
+                observation_predictive, derivation, theory, axiom, conjecture.
+                Citing one clause of a
                 compound node? Extract that clause as its own atomic node
                 first (evidence: the compound node), then derive from the
                 extract - premises and cascades are node-grained.
             logical_chain (str, required): Explicit reasoning connecting the cited
                 premises to the conclusion. Show your work.
-            reasoning_type (str, optional): The type of logical argument. See
-                _derive_impl docstring for the full list and confidence discounts.
+            reasoning_type (str, optional): The type of logical argument.
+                One of: deductive_modus_ponens, deductive_modus_tollens,
+                deductive_hypothetical_syllogism, deductive_disjunctive, deductive_reductio,
+                deductive_conjunction (the claim is all the premises joined by AND);
+                inductive_generalization, inductive_enumeration (one source lists
+                distinct, independent instances), inductive_statistical, inductive_analogy,
+                inductive_causal;
+                abductive_best_explanation, abductive_elimination;
+                authority_expert, authority_consensus (independent sources agree).
+                ABDUCTIVE: abductive_best_explanation = the hypothesis that best fits the premises, rivals not ruled out (x0.80, cap 0.80); abductive_elimination = rivals named and each ruled out by a cited premise, so the one left stands (x0.88, cap 0.90).
                 DISCIPLINE NOTE — inductive_generalization: use only when
                 premises are from MULTIPLE INDEPENDENT nodes citing DISTINCT
                 evidence sources (typically 2+). NOT for: restating a single
@@ -6963,7 +7585,8 @@ def engram_derive(payload_json: str) -> str:
                 response key was removed in #4728; the lineage check is the
                 standpoint ⚠ inductive_generalization line in structure_warnings.)
             derivation_mode (str, optional): LEGACY — use reasoning_type instead.
-                Kept for backward compatibility: "chain" or "corroboration".
+                Kept for backward compatibility: "chain" or "corroboration". These are
+                values of this legacy field only, not of reasoning_type.
             context_ids (str, optional): Comma-separated node IDs for context
                 references (e.g. definitions). Creates 'about' edges (cites is
                 observation->evidence only).
@@ -7003,12 +7626,12 @@ def engram_derive(payload_json: str) -> str:
         structured block response (BLOCKED_TAINTED, BLOCKED_CONTRADICTED, or
         BLOCKED_STALE). On payload-parsing failure, returns {"error": "..."}.
 
-    See _derive_impl for full reasoning-type list, confidence-computation
-    semantics, and structural-validation details.
+    See _derive_impl for confidence-computation semantics and
+    structural-validation details.
     """
     # alpha #2574 WS5: `reached` -- see engram_add_observation above for the
     # full rationale. This target is reached from BOTH of engram_derive.py's
-    # _derive_impl sites (:283 blocked-path, :365 success-path -- see
+    # emit sites (`_emit_derive_blocked`, `_emit_derive_created` -- see
     # docs/internal/2574-telemetry-design.md §1's OUTCOME/dispatch-target paragraph);
     # this single `reached` write covers both.
     write_telemetry_record(manifest_id="server.py:engram_derive", event_type="engram.telemetry.reached", fields={})
@@ -7023,12 +7646,23 @@ def engram_derive(payload_json: str) -> str:
                      f"Allowed: {sorted(_DERIVE_FIELDS)}"
         })
 
-    return _attach_walguard_banner(_derive_impl(**params))
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        acks = []
+        reply = _tool_write_via_owner("engram_derive", payload_json, acks)
+        for result, resent in acks:  # called here, not in the shared helper: only this tool has these events
+            _emit_derive_event_for_owner_write(payload_json, result, resent)
+        return reply
+    events: list = []
+    try:
+        reply = _derive_impl(**params, events=events)
+    finally:  # an entry is there only once the outcome is settled
+        _derive_mod._emit_derive_events(events)
+    return _attach_walguard_banner(reply)
 
 
 
 # Set of legitimate field names for the engram_contradict payload.
-_CONTRADICT_FIELDS = frozenset({"node_id_a", "node_id_b", "description", "root_cause"})
+_CONTRADICT_FIELDS = _tool_writes._CONTRADICT_FIELDS  # defined in engram_tool_writes.py
 
 
 @mcp.tool(
@@ -7107,13 +7741,23 @@ def engram_contradict(payload_json: str) -> str:
                      f"Allowed: {sorted(_CONTRADICT_FIELDS)}"
         })
 
-    return _attach_walguard_banner(_contradict_impl(**params))
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        acks = []
+        reply = _tool_write_via_owner("engram_contradict", payload_json, acks)
+        for result, resent in acks:  # called here, not in the shared helper: only this tool has this event
+            _emit_contradict_event_for_owner_write(payload_json, result, resent)
+        return reply
+    created: list = []
+    try:
+        reply = _contradict_impl(**params, created=created)
+    finally:  # `created` holds an id only once the write has read back
+        for node_id in created:
+            _derive_mod._emit_contradict_event(params["node_id_a"], params["node_id_b"], node_id)
+    return _attach_walguard_banner(reply)
 
 
 
-_ASK_FIELDS = frozenset({
-    "question", "context_ids", "category", "lacks", "bears_on",
-})
+_ASK_FIELDS = _tool_writes._ASK_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_ask
@@ -7160,7 +7804,9 @@ def engram_ask(payload_json: str) -> str:
 
     Open questions persist across sessions and surface via auto-recall + dream-
     cycle fairy-1 scans. Pair with engram_resolve when a claim-bearing answer
-    is found. Pass all fields as one JSON object string in payload_json.
+    is found; that call states `coverage` ("full" if the answer settles the
+    whole question, "partial" if it answers only a part). Pass all fields as
+    one JSON object string in payload_json.
 
     Args:
         payload_json: JSON object (as a string) with these fields:
@@ -7198,6 +7844,8 @@ def engram_ask(payload_json: str) -> str:
                      f"Allowed: {sorted(_ASK_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_ask", payload_json)
     return _attach_walguard_banner(_ask_impl(**params))
 
 
@@ -7209,7 +7857,7 @@ def engram_ask(payload_json: str) -> str:
 # resolves edge. This eliminates the chain-dilution failure mode that broke
 # the chain-dilution contradiction-resolution saga (issue #229) and parallels how engram_supersede is pure-relational.
 _RESOLVE_FIELDS = frozenset({
-    "target_id", "resolving_node_id", "prediction_outcome",
+    "target_id", "resolving_node_id", "prediction_outcome", "coverage",
 })
 
 
@@ -7237,9 +7885,13 @@ _RESOLVE_FIELDS = frozenset({
 #   2. engram_resolve(target_id=..., resolving_node_id=...) wires the edge +
 #      flips status based on resolving_node.confidence.
 #
-# Status flip semantics: target's status becomes "resolved" if the resolving
-# node's confidence meets the resolution_confidence_threshold (config-driven,
-# default 0.70); otherwise "partially_resolved" with the resolver still wired.
+# Status semantics (#1824, #5562): ONE rule, core._recompute_resolution_target,
+# decides status and resolved_by. A question: "resolved" iff a live resolver wired
+# with coverage "full" meets the resolution_confidence_threshold (config-driven,
+# default 0.70), else "partially_resolved"; the caller states `coverage` ("full"
+# or "partial"), required for a question. A conjecture or prediction: the LATEST
+# live resolver's prediction_outcome. A contradiction or goal tension: by the
+# highest-confidence live resolver, as before.
 @mcp.tool(
     name="engram_resolve",
     capability=(
@@ -7275,13 +7927,33 @@ def engram_resolve(payload_json: str) -> str:
                 that resolves the target. Must be is_current=1.
             prediction_outcome (str, optional): Required for predictions
                 (confirmed/partially_confirmed/refuted/partially_refuted)
-                or conjectures (supported/refuted/inconclusive).
+                or conjectures (supported/refuted/inconclusive). Refused on
+                any other kind.
+            coverage (str, required for a question): "full" if the resolver
+                settles the whole question, "partial" if it answers only a
+                part of it and a rest stays open. Exactly "full" or "partial"
+                (lower case, a string); a missing or other value is refused
+                and nothing is written. Refused on any other kind. A question
+                is "resolved" only by a "full" resolver at or above the
+                resolution threshold; a "partial" one leaves it
+                "partially_resolved" whatever its confidence.
 
     Returns:
         JSON with the wired edge, target status flip, and resolving node's
         confidence. On payload-parsing failure, returns {"error": "..."}.
         When partial_resolution is due to threshold gate, includes
         discipline_hint advising against chain dilution.
+        Calling it again on an existing edge UPDATES it when the call states
+        something new (another coverage; for a conjecture or prediction another
+        outcome, or the same outcome when that edge no longer decides), status
+        "resolution_updated", no second utility reward; the same value on an
+        edge that already decides is a "no_op". When the call leaves two live
+        resolvers of a conjecture or prediction with different outcomes, the
+        reply carries `earlier_resolver_disagrees` (the earlier resolver and its
+        outcome) and a note naming the two acts: retract or supersede it, or
+        register a contradiction. If the latest live resolver of a conjecture or
+        prediction has no recorded outcome, the reply carries
+        `unknown_outcome_resolver`: the status is kept and resolved_by empty.
         When the target is a question with `bears_on` edges (#3615; also on
         the idempotent no_op path), the return adds `bears_on` (the LIVE
         DIRECT targets, each {target_id, target_type}; a superseded target
@@ -7622,9 +8294,7 @@ def engram_retract(payload_json: str) -> str:
 # MCP wrappers (@mcp.tool) remain here and delegate via engram_focus.<impl>.
 
 
-_FOCUS_FIELDS = frozenset({
-    "node_ids", "reason",
-})
+_FOCUS_FIELDS = _tool_writes._FOCUS_FIELDS  # defined in engram_tool_writes.py (#5449)
 
 
 @mcp.tool(
@@ -7673,25 +8343,10 @@ def engram_focus(payload_json: str) -> str:
     See _focus_impl for full semantics — kept callable with named kwargs for
     in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _FOCUS_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_FOCUS_FIELDS)}"
-        })
-    if "node_ids" not in params:
-        return json.dumps({"error": "payload_json must include required field 'node_ids'"})
-    if "reason" not in params:
-        return json.dumps({"error": "payload_json must include required field 'reason'"})
-    return _attach_walguard_banner(_focus_mod._focus_impl(**params))
+    return _tool_write("engram_focus", payload_json)
 
 
-_UNFOCUS_FIELDS = frozenset({
-    "node_ids",
-})
+_UNFOCUS_FIELDS = _tool_writes._UNFOCUS_FIELDS  # defined in engram_tool_writes.py (#5449)
 
 
 @mcp.tool(
@@ -7728,18 +8383,7 @@ def engram_unfocus(payload_json: str) -> str:
     See _unfocus_impl for full semantics — kept callable with named kwargs for
     in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _UNFOCUS_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_UNFOCUS_FIELDS)}"
-        })
-    if "node_ids" not in params:
-        return json.dumps({"error": "payload_json must include required field 'node_ids'"})
-    return _attach_walguard_banner(_focus_mod._unfocus_impl(**params))
+    return _tool_write("engram_unfocus", payload_json)
 
 
 @mcp.tool(
@@ -7768,12 +8412,10 @@ def engram_list_focused() -> str:
         {status, count, cap, active_set_name, focused: [{id, type, claim,
         confidence, focus_reason, focused_at}]}.
     """
-    return _focus_mod._list_focused_impl()
+    return _tool_read("engram_list_focused")
 
 
-_FOCUS_SAVE_FIELDS = frozenset({
-    "name", "description", "overwrite",
-})
+_FOCUS_SAVE_FIELDS = _tool_writes._FOCUS_SAVE_FIELDS  # defined in engram_tool_writes.py (#5449)
 
 
 @mcp.tool(
@@ -7822,23 +8464,10 @@ def engram_focus_save(payload_json: str) -> str:
     See _focus_save_impl for full semantics — kept callable with named kwargs
     for in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _FOCUS_SAVE_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_FOCUS_SAVE_FIELDS)}"
-        })
-    if "name" not in params:
-        return json.dumps({"error": "payload_json must include required field 'name'"})
-    return _attach_walguard_banner(_focus_mod._focus_save_impl(**params))
+    return _tool_write("engram_focus_save", payload_json)
 
 
-_FOCUS_LOAD_FIELDS = frozenset({
-    "name", "if_active",
-})
+_FOCUS_LOAD_FIELDS = _tool_writes._FOCUS_LOAD_FIELDS  # defined in engram_tool_writes.py (#5449)
 
 
 @mcp.tool(
@@ -7880,23 +8509,10 @@ def engram_focus_load(payload_json: str) -> str:
     See _focus_load_impl for full semantics — kept callable with named kwargs
     for in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _FOCUS_LOAD_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_FOCUS_LOAD_FIELDS)}"
-        })
-    if "name" not in params:
-        return json.dumps({"error": "payload_json must include required field 'name'"})
-    return _attach_walguard_banner(_focus_mod._focus_load_impl(**params))
+    return _tool_write("engram_focus_load", payload_json)
 
 
-_FOCUS_SWAP_FIELDS = frozenset({
-    "save_as", "load", "description",
-})
+_FOCUS_SWAP_FIELDS = _tool_writes._FOCUS_SWAP_FIELDS  # defined in engram_tool_writes.py (#5449)
 
 
 @mcp.tool(
@@ -7919,8 +8535,15 @@ def engram_focus_swap(payload_json: str) -> str:
     load-other, swapping one workstream's working knowledge out for another's
     whole. The canonical pivot op.
 
-    Both halves in one transaction: if the load target doesn't exist, the
-    save rolls back too. save_as == load is a no-op (returns already_active).
+    Both halves in one transaction: if the load target doesn't exist, nothing
+    is saved. save_as == load is a no-op (returns already_active).
+
+    Refused with status "error", nothing written, when load is non-empty and
+    differs from save_as, load is already the active set, and a set named
+    save_as exists. This is what a repeat of a landed swap looks like: if you
+    are repeating a call, the first one succeeded, so do not work around the
+    refusal. To save the current list over save_as, use engram_focus_save
+    with overwrite.
 
     Args:
         payload_json: JSON object (as a string) with these fields:
@@ -7937,18 +8560,7 @@ def engram_focus_swap(payload_json: str) -> str:
     See _focus_swap_impl for full semantics — kept callable with named kwargs
     for in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _FOCUS_SWAP_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_FOCUS_SWAP_FIELDS)}"
-        })
-    if "save_as" not in params:
-        return json.dumps({"error": "payload_json must include required field 'save_as'"})
-    return _attach_walguard_banner(_focus_mod._focus_swap_impl(**params))
+    return _tool_write("engram_focus_swap", payload_json)
 
 
 @mcp.tool(
@@ -7975,12 +8587,10 @@ def engram_focus_sets() -> str:
         JSON: {status, count, active_set_name, sets: [{name, node_count,
         description, created_at, last_loaded_at, load_count, is_active}]}.
     """
-    return _focus_mod._focus_sets_impl()
+    return _tool_read("engram_focus_sets")
 
 
-_FOCUS_DELETE_SET_FIELDS = frozenset({
-    "name",
-})
+_FOCUS_DELETE_SET_FIELDS = _tool_writes._FOCUS_DELETE_SET_FIELDS  # defined in engram_tool_writes.py (#5449)
 
 
 @mcp.tool(
@@ -8015,18 +8625,7 @@ def engram_focus_delete_set(payload_json: str) -> str:
     See _focus_delete_set_impl for full semantics — kept callable with named
     kwargs for in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _FOCUS_DELETE_SET_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_FOCUS_DELETE_SET_FIELDS)}"
-        })
-    if "name" not in params:
-        return json.dumps({"error": "payload_json must include required field 'name'"})
-    return _attach_walguard_banner(_focus_mod._focus_delete_set_impl(**params))
+    return _tool_write("engram_focus_delete_set", payload_json)
 
 
 # ---------------------------------------------------------------------------
@@ -8093,7 +8692,14 @@ def engram_set_recall_summaries(payload_json: str) -> str:
             "needs_reembed": ["..."],  # unique targets whose latest applied entry is pending
             "summaries_file": "<path>"  # present only when summaries_file was used
         }
+        An error that says "not attempted" means nothing was sent for that entry:
+        repeat it after fixing the cause named by the entry before it. An error
+        that says "outcome unknown" means that entry may have been written: read
+        the node back before repeating it.
     """
+    if _tool_writes_flag_on(SUMMARIES_WRITE_FLAG_KEY):
+        return _attach_walguard_banner(
+            _recall_summaries_mod._set_recall_summaries_impl(payload_json, _summaries_apply_via_owner))
     return _attach_walguard_banner(_recall_summaries_mod._set_recall_summaries_impl(payload_json))
 
 
@@ -8129,10 +8735,7 @@ def engram_set_recall_summaries(payload_json: str) -> str:
 #
 # Max-depth-8 nesting on filter trees: practical safety, prevents arbitrary-
 # depth queries from bloating the SQL. Top-level bare list = implicit AND.
-_LIST_FIELDS = frozenset({
-    "node_type", "status", "sort_by", "sort_order", "limit", "filters_json",
-    "fields_json", "unlimited", "include_superseded",
-})
+_LIST_FIELDS = _tool_reads._LIST_FIELDS  # defined in engram_tool_reads.py (#5297), with the body that uses it
 
 
 @mcp.tool(
@@ -8269,16 +8872,7 @@ def engram_list(payload_json: str = "{}") -> str:
     See _list_impl for full semantics — kept callable with named kwargs for
     in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _LIST_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_LIST_FIELDS)}"
-        })
-    return _list_impl(**params)
+    return _tool_read("engram_list", payload_json)
 
 
 # ---------------------------------------------------------------------------
@@ -8295,7 +8889,8 @@ def engram_list(payload_json: str = "{}") -> str:
 # The _query_pattern_impl compat forwarder at the top of this file delegates
 # through _query_mod to the canonical copy.
 #
-# The wrapper below stays in server.py (MCP registration point).
+# The wrapper below stays in server.py (MCP registration point) and calls
+# `_query_pattern_read`, not the forwarder.
 
 
 # DESIGN INTENT — engram_query_pattern
@@ -8315,10 +8910,7 @@ def engram_list(payload_json: str = "{}") -> str:
 # Registered patterns are dream-fairy scan primitives — each implements one of
 # the six dream-cycle categories. Calibration of preset thresholds is empirical
 # (the telemetry log is the data source).
-_QUERY_PATTERN_FIELDS = frozenset({
-    "pattern_name", "preset", "cosine_threshold_override",
-    "top_k_override", "min_confidence_override", "summary_top_k",
-})
+_QUERY_PATTERN_FIELDS = _tool_reads._QUERY_PATTERN_FIELDS  # defined in engram_tool_reads.py (#5438)
 
 
 @mcp.tool(
@@ -8349,8 +8941,13 @@ def engram_query_pattern(payload_json: str) -> str:
                   unambiguous the obsolescence signal is.
                 - open_question_answerable: open questions with a derivation
                   chain nearby (semantic) that may resolve them.
-                - stale_load_bearing: high-importance + low-recall non-
-                  cornerstone nodes (re-engagement candidates).
+                - stale_load_bearing: high-importance nodes not recalled
+                  for long (re-engagement candidates). Definitions, axioms,
+                  cornerstones, feeling reports, closed nodes and paused
+                  goals never enter; each type takes at most a third of the
+                  places unless places would stay empty. Protected nodes (a
+                  tripwire, a doc citation, or enough live edges) are left
+                  out too.
                 - cornerstone_candidate: high-importance observations/
                   derivations being cited recently (distinct current citers
                   gained in the preset's recent window, not lifetime;
@@ -8389,18 +8986,7 @@ def engram_query_pattern(payload_json: str) -> str:
     # alpha #2574 WS5: `reached` -- see engram_add_observation above for the
     # full rationale.
     write_telemetry_record(manifest_id="server.py:engram_query_pattern", event_type="engram.telemetry.reached", fields={})
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _QUERY_PATTERN_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_QUERY_PATTERN_FIELDS)}"
-        })
-    if "pattern_name" not in params:
-        return json.dumps({"error": "payload_json must include required field 'pattern_name'"})
-    return _query_pattern_impl(**params)
+    return _query_pattern_read(payload_json)
 
 
 # ---------------------------------------------------------------------------
@@ -8523,15 +9109,22 @@ def engram_embedding_cluster(payload_json: str) -> str:
         if px != py:
             parent[py] = px
 
-    pair_count = 0
     n = len(embedded_ids)
-    for i in range(n):
-        for j in range(i + 1, n):
-            a, b = embedded_ids[i], embedded_ids[j]
-            sim = core.EmbeddingManager.cosine_similarity(id_to_vec[a], id_to_vec[b])
-            pair_count += 1
-            if sim >= threshold:
-                _union(a, b)
+    pair_count = n * (n - 1) // 2
+    if pair_count:
+        vecs = [id_to_vec[nid] for nid in embedded_ids]
+        sim_matrix = _epistemic_mod._scan_similarity_matrix(vecs)
+        for i in range(n):
+            row = sim_matrix[i]
+            for j in range(i + 1, n):
+                sim = row[j]
+                # The matrix normalises before the dot product, so it can differ
+                # from cosine_similarity by a few ulps. Next to the threshold,
+                # cosine_similarity on the stored vectors decides.
+                if abs(sim - threshold) <= 1e-9:
+                    sim = core.EmbeddingManager.cosine_similarity(vecs[i], vecs[j])
+                if sim >= threshold:
+                    _union(embedded_ids[i], embedded_ids[j])
 
     # Collect groups.
     groups: dict[str, list[str]] = {}

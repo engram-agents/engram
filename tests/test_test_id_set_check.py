@@ -69,6 +69,7 @@ read_sources_at_rev = _mod.read_sources_at_rev
 _parse_workflow_scan_roots = _mod._parse_workflow_scan_roots
 TEST_SCAN_ROOTS = _mod.TEST_SCAN_ROOTS
 GhFetchError = _mod.GhFetchError
+NotAPullRequest = _mod.NotAPullRequest
 _fetch_pr_body = _mod._fetch_pr_body
 _extract_merged_pr_numbers = _mod._extract_merged_pr_numbers
 collect_markers_from_merged_range = _mod.collect_markers_from_merged_range
@@ -2096,6 +2097,137 @@ def test_3117_main_end_to_end_fails_loud_on_a_fetch_failure(
     assert "::error::" in captured.err
     assert "#101" in captured.err
     assert "tests/test_mod.py::test_a" in captured.out
+
+
+# ---------------------------------------------------------------------------
+# #3860 -- a `(#N)` that names an ISSUE is a skipped reference, not a failed fetch.
+#
+# A branch commit subject ending in `(#<issue>)` is read by
+# _extract_merged_pr_numbers as a squash-merged PR number; `gh pr view` then
+# answers "Could not resolve to a PullRequest". That answer (and only that
+# answer) is a non-PR reference: noted as a skipped line, never an ::error::.
+# Every other gh failure keeps the fail-safe (markers ABSENT, loud error), and
+# a skipped reference never accounts for a disappearance.
+# ---------------------------------------------------------------------------
+
+
+def _fake_gh_result(stderr: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeResult:
+        returncode = 1
+        stdout = ""
+
+    _FakeResult.stderr = stderr
+    monkeypatch.setattr(subprocess, "run", lambda cmd, capture_output=True, text=True: _FakeResult())
+
+
+def test_3860_fetch_pr_body_names_a_non_pr_number_as_not_a_pull_request(monkeypatch: pytest.MonkeyPatch):
+    """The stderr strings in these cells were captured from real `gh pr view` on an issue number and on a missing repository (2026-12-14)."""
+    _fake_gh_result("GraphQL: Could not resolve to a PullRequest with the number of 3853. (repository.pullRequest)", monkeypatch)
+    with pytest.raises(NotAPullRequest):
+        _fetch_pr_body("test-owner", "test-repo", 3853)
+
+
+def test_3860_fetch_pr_body_keeps_a_plain_failure_plain(monkeypatch: pytest.MonkeyPatch):
+    """Control: an auth failure is a GhFetchError and NOT the non-PR subclass."""
+    _fake_gh_result("gh: authentication required", monkeypatch)
+    with pytest.raises(GhFetchError) as info:
+        _fetch_pr_body("test-owner", "test-repo", 3853)
+    assert type(info.value) is GhFetchError
+
+
+def test_3860_fetch_pr_body_a_missing_repository_is_not_a_non_pr_reference(monkeypatch: pytest.MonkeyPatch):
+    """Neighbour: GitHub's other 'Could not resolve' answer (a wrong repository) is a real failure."""
+    _fake_gh_result("GraphQL: Could not resolve to a Repository with the name 'test-owner/test-repo'.", monkeypatch)
+    with pytest.raises(GhFetchError) as info:
+        _fetch_pr_body("test-owner", "test-repo", 3853)
+    assert type(info.value) is GhFetchError
+
+
+def test_3860_not_a_pull_request_is_a_gh_fetch_error_for_a_caller_that_knows_nothing_of_it():
+    """The class's contract: an `except GhFetchError` written before #3860 still catches it."""
+    try:
+        raise NotAPullRequest("simulated")
+    except GhFetchError as exc:
+        assert isinstance(exc, NotAPullRequest)
+
+
+def _runner_with_non_pr_101(owner: str, repo: str, pr_number: int) -> str:
+    if pr_number == 101:
+        raise NotAPullRequest("simulated: Could not resolve to a PullRequest with the number of 101")
+    return {
+        102: "Removed-test: tests/test_mod.py::test_b — no longer needed.\n",
+        103: "Removed-test: tests/test_mod.py::test_c — no longer needed.\n",
+    }[pr_number]
+
+
+def test_3860_a_non_pr_reference_is_a_note_not_a_warning(tmp_path: Path):
+    fx = _make_merged_range_fixture(tmp_path)
+    notes: list[str] = []
+    markers, warnings = collect_markers_from_merged_range(
+        Path(fx["repo"]), fx["base"], fx["head"], "test-owner", "test-repo",
+        gh_runner=_runner_with_non_pr_101, notes=notes,
+    )
+    assert warnings == []
+    assert len(notes) == 1 and "#101" in notes[0]
+    assert "ABSENT" not in notes[0], "a non-PR reference is skipped, not a fail-safe absence"
+    assert sorted(m.id for m in markers) == ["tests/test_mod.py::test_b", "tests/test_mod.py::test_c"]
+
+
+def test_3860_without_a_notes_sink_the_old_warning_stays(tmp_path: Path):
+    """Control: a caller that passes no `notes` keeps today's loud warning for the same error."""
+    fx = _make_merged_range_fixture(tmp_path)
+    _markers, warnings = collect_markers_from_merged_range(
+        Path(fx["repo"]), fx["base"], fx["head"], "test-owner", "test-repo", gh_runner=_runner_with_non_pr_101
+    )
+    assert len(warnings) == 1 and "#101" in warnings[0]
+
+
+def test_3860_a_real_failure_beside_a_non_pr_reference_still_warns(tmp_path: Path):
+    fx = _make_merged_range_fixture(tmp_path)
+
+    def runner(owner: str, repo: str, pr_number: int) -> str:
+        if pr_number == 101:
+            raise NotAPullRequest("simulated: not a pull request")
+        if pr_number == 102:
+            raise GhFetchError("simulated: gh rate-limited")
+        return "Removed-test: tests/test_mod.py::test_c — no longer needed.\n"
+
+    notes: list[str] = []
+    markers, warnings = collect_markers_from_merged_range(
+        Path(fx["repo"]), fx["base"], fx["head"], "test-owner", "test-repo", gh_runner=runner, notes=notes
+    )
+    assert len(warnings) == 1 and "#102" in warnings[0]
+    assert len(notes) == 1 and "#101" in notes[0]
+    assert [m.id for m in markers] == ["tests/test_mod.py::test_c"]
+
+
+def test_3860_a_skipped_reference_never_accounts_for_a_disappearance(tmp_path: Path):
+    fx = _make_merged_range_fixture(tmp_path)
+    notes: list[str] = []
+    markers, _warnings = collect_markers_from_merged_range(
+        Path(fx["repo"]), fx["base"], fx["head"], "test-owner", "test-repo",
+        gh_runner=_runner_with_non_pr_101, notes=notes,
+    )
+    base_ids, head_ids = _ids_at(fx["repo"], fx["base"], fx["head"])
+    report = evaluate(base_ids, head_ids, markers)
+    assert report.passed is False
+    assert report.unaccounted == ("tests/test_mod.py::test_a",)
+
+
+def test_3860_main_prints_a_notice_for_a_non_pr_reference_and_still_fails_the_disappearance(
+    tmp_path: Path, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(_mod, "_fetch_pr_body", _runner_with_non_pr_101)
+    fx = _make_merged_range_fixture(tmp_path)
+    exit_code = main(
+        ["--base", fx["base"], "--head", fx["head"], "--repo-root", fx["repo"], "--gh-repo", "test-owner/test-repo"]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 1, "test_a is still unaccounted"
+    assert "tests/test_mod.py::test_a" in captured.out
+    assert "::notice::" in captured.err and "#101" in captured.err
+    assert "could not fetch PR #101" not in captured.err
+    assert "::error::test_id_set_check: could not fetch" not in captured.err
 
 
 # ---------------------------------------------------------------------------

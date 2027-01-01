@@ -900,15 +900,15 @@ def _deep_home(base: Path, chars: int = 330) -> Path:
     return home
 
 
-def test_c1b_the_promises_sit_in_the_head_that_the_600_char_clip_keeps(dseat):
-    """report() keeps ~298 chars at each end of a message over 600 and cuts the middle (_HEAD_CLIP). The
+def test_c1b_the_promises_sit_in_the_head_that_the_report_clip_keeps(dseat):
+    """report() keeps ~598 chars at each end of a message over 1200 and cuts the middle (_HEAD_CLIP). The
     promises -- flags, recovery, what the stop hook does -- must be in the first 298, so a long home or a
     long tmp path (which only ever lengthen the TAIL) cannot lose them.  Three flags is the realistic
     worst case."""
     _fail_launch(dseat)
     flags = {"stop_reads_via_owner": True, "lesson_tripwire_reads_via_owner": True,
              "session_start_reads_via_owner": True}
-    home = _deep_home(dseat.tmp / "deep")
+    home = _deep_home(dseat.tmp / "deep", 850)
     (home / "config.json").write_text(json.dumps({"engramd": flags}))
     dseat.launchctl("no_gui_domain")
     rc, out, err, _ = dseat.run_timed({"ENGRAM_HOME": str(home)}, limit=20)
@@ -916,7 +916,7 @@ def test_c1b_the_promises_sit_in_the_head_that_the_600_char_clip_keeps(dseat):
     logged = [ln for ln in (home / "engramd-owner.log").read_text(encoding="utf-8").splitlines() if "OWNER REFUSED" in ln]
     assert len(logged) == 1, logged
     msg = logged[0].split("[start-engramd-owner] ", 1)[1]
-    assert len(msg) > 600, "the cell must be on the clipped side of the bound to mean anything"
+    assert len(msg) > 1200, "the cell must be on the clipped side of the bound to mean anything"
     head = msg[:298]
     for flag in flags:
         assert flag in head, (flag, head)
@@ -940,7 +940,7 @@ def test_c1b_the_refusal_for_a_very_long_home_keeps_its_lead_words_and_its_bound
     rc, out, err, _ = dseat.run_timed({"ENGRAM_HOME": str(home)}, limit=20)
     assert rc == 0, err[-300:]
     ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
-    assert len(ctx) <= 1000, len(ctx)
+    assert len(ctx) <= 1230, len(ctx)  # _HEAD_CLIP (1200) plus the trailer line
     assert "OWNER REFUSED" in ctx and "stop hook blocks every stop" in ctx and "user_identity_reads_via_owner" in ctx, ctx[:400]
 
 

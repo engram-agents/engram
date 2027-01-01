@@ -46,6 +46,10 @@ import engramd_client as ec  # noqa: E402
 import engramd_owner as eo  # noqa: E402
 import sqlite_vec  # noqa: E402
 
+from _copied_store import copied_store  # noqa: E402,F401
+
+pytestmark = pytest.mark.usefixtures("copied_store")
+
 KEY = "repair_embeddings_via_owner"
 OTHER_KEY = "regen_embeddings_via_owner"
 OP = "publish_prepared_embeddings"
@@ -839,17 +843,18 @@ def test_r3_a_failed_commit_rolls_the_whole_batch_back_and_a_same_id_retry_runs(
 # =====================================================================================================  A / T / D
 # The recording authorizer: every (action, arg1, arg2, db_name, trigger_or_view) the primitive produces, in PREPARED
 # mode, on the REAL schema, on a FRESH vec0-loaded connection per scenario (so the vec0 constructor's own events are
-# part of the record), over five scenarios: refreshed without a marker, refreshed with a marker (the metadata UPDATE and
-# its trigger), a mirror failure (ROLLBACK TO + the marker SET), a malformed-metadata deferral and a recipe deferral.
+# part of the record), over six scenarios: refreshed without a marker, refreshed with a marker (the metadata UPDATE and
+# its trigger), a mirror failure (ROLLBACK TO + the marker SET), a malformed-metadata deferral, a recipe deferral and a
+# node with no mirror row on a store whose newest chunk is full (the INSERT that opens a chunk).
 # Recorded from the primitive at A1 (SQLite 3.45.1, sqlite_vec 0.1.9, venv python); a change here is a change to the
 # surface the owner's allowlist must admit. A different SQLite or sqlite-vec build reddens `test_a2` by design:
 # re-record from the new build and review the diff before changing the owner's allowlist.
 S = sqlite3
 EXPECTED_EVENTS = frozenset({
-    (S.SQLITE_DELETE, "vec_nodes", None, "main", None),
-    (S.SQLITE_DELETE, "vec_nodes_rowids", None, "main", None),
     (S.SQLITE_INSERT, "vec_nodes", None, "main", None),
     (S.SQLITE_INSERT, "vec_nodes_rowids", None, "main", None),
+    (S.SQLITE_INSERT, "vec_nodes_chunks", None, "main", None),  # a row with no mirror row on a full newest chunk
+    (S.SQLITE_INSERT, "vec_nodes_vector_chunks00", None, "main", None),
     (S.SQLITE_READ, "nodes", "claim", "main", None),
     (S.SQLITE_READ, "nodes", "embedding", "main", None),
     (S.SQLITE_READ, "nodes", "id", "main", None),
@@ -878,6 +883,7 @@ EXPECTED_EVENTS = frozenset({
     (S.SQLITE_TRANSACTION, "COMMIT", None, None, None),
     (S.SQLITE_UPDATE, "nodes", "embedding", "main", None),
     (S.SQLITE_UPDATE, "nodes", "metadata", "main", None),
+    (S.SQLITE_UPDATE, "vec_nodes", "embedding", "main", None),
     (S.SQLITE_UPDATE, "vec_nodes_rowids", "chunk_id", "main", None),
     (S.SQLITE_UPDATE, "vec_nodes_rowids", "chunk_offset", "main", None),
     (S.SQLITE_FUNCTION, None, "json_valid", None, "nodes_metadata_json_guard_update"),
@@ -904,7 +910,7 @@ def measure_prepared_events(root: Path) -> frozenset:
         log.append((action, a1, a2, db, trig))
         return sqlite3.SQLITE_OK
 
-    def scenario(nid, *, sha=None, fail=False):
+    def scenario(nid, *, sha=None, fail=False, home=home):
         prep_conn = sqlite3.connect(str(home / "knowledge.db"))
         digest = sha or pub.current_recipe(prep_conn, nid)[1]
         prep_conn.close()
@@ -934,6 +940,18 @@ def measure_prepared_events(root: Path) -> frozenset:
     events |= scenario("m3", fail=True)
     events |= scenario("m4")
     events |= scenario("m1", sha="0" * 64)
+    # a node with NO mirror row on a store whose newest chunk is full (1024 rows): the INSERT opens a chunk
+    full = root / "meas_full"
+    make_store(full, ids=("m5",))
+    conn = sqlite3.connect(str(full / "knowledge.db"))
+    _load_vec(conn)
+    conn.execute("DELETE FROM vec_nodes WHERE node_id = 'm5'")
+    conn.executemany("INSERT INTO vec_nodes(node_id, embedding) VALUES (?, ?)",
+                     [(f"fill{i:04d}", sqlite_vec.serialize_float32(OLD)) for i in range(1024)])
+    conn.commit()
+    conn.close()
+    core._configure_paths(full)
+    events |= scenario("m5", home=full)
     return frozenset(events)
 
 
@@ -1170,7 +1188,7 @@ def test_a5_a_denied_statement_rolls_the_whole_op_back(owner, home, monkeypatch)
     ids = ["p0", "p1"]
     before = all_state(home, ids)
     monkeypatch.setattr(eo, "_publish_prepared_embeddings_allows",
-                        lambda action, a1, a2, db, trig: not (action == sqlite3.SQLITE_INSERT and str(a1).startswith("vec_nodes")))
+                        lambda action, a1, a2, db, trig: not (action == sqlite3.SQLITE_UPDATE and a1 == "vec_nodes"))
     refused(call(owner, make_params(home, ids)), "write_denied")
     assert all_state(home, ids) == before
 
@@ -1433,20 +1451,6 @@ def test_k3_a_keyboard_interrupt_from_the_readback_still_records_the_committed_o
 
 # ---- K4: the dedupe store is bounded ---------------------------------------------------------------------------------
 
-@requires_linux_owner
-def test_k4_past_the_cap_the_oldest_request_id_is_forgotten_and_a_recent_one_replays(owner, home, monkeypatch):
-    """Mutant: no eviction (the oldest id still replays)."""
-    monkeypatch.setattr(eo, "USE_REWARD_DEDUPE_CAP", 2)
-    for rid, nid in (("rid-k4-a", "p0"), ("rid-k4-b", "p1"), ("rid-k4-c", "p2")):
-        ok(call(owner, make_params(home, [nid]), rid=rid))
-    assert len(owner._publish_prepared_seen) == 2
-    recent = ok(call(owner, make_params(home, ["p2"]), rid="rid-k4-c"))
-    assert recent["duplicate"] is True  # a recent id replays
-    oldest = ok(call(owner, make_params(home, ["p0"]), rid="rid-k4-a"))
-    assert "duplicate" not in oldest  # the oldest was forgotten: it re-ran
-    assert statuses(oldest) == [("p0", "refreshed", None)]
-
-
 # ---- K5: validation edges ---------------------------------------------------------------------------------------------
 
 @requires_linux_owner
@@ -1678,24 +1682,6 @@ def test_l3a_the_fingerprint_covers_node_id_identical_text_and_vector_other_node
     refused(call(owner, make_params(home, ["p1"], {"p1": shared}), rid="rid-l3a"), "invalid_params", "request_id_reused")
     assert all_state(home, ["p0", "p1", "p2"]) == after_first  # nothing written for p1
     assert state(home, "p1")[0] == json.dumps(OLD)
-
-
-@requires_linux_owner
-def test_l3b_the_dedupe_is_lru_a_replayed_id_survives_and_the_oldest_unreplayed_one_is_forgotten(owner, home, monkeypatch):
-    """Cap 2. A and B are recorded; A is REPLAYED (a hit refreshes it); C is recorded and pushes past the cap. The one
-    forgotten is B (the oldest not hit), and A still replays. Mutant: no `move_to_end` on a hit (FIFO: A is forgotten)."""
-    monkeypatch.setattr(eo, "USE_REWARD_DEDUPE_CAP", 2)
-    ok(call(owner, make_params(home, ["p0"]), rid="rid-l3b-a"))
-    ok(call(owner, make_params(home, ["p1"]), rid="rid-l3b-b"))
-    hit = ok(call(owner, make_params(home, ["p0"]), rid="rid-l3b-a"))
-    assert hit["duplicate"] is True
-    ok(call(owner, make_params(home, ["p2"]), rid="rid-l3b-c"))
-    assert list(owner._publish_prepared_seen) == ["rid-l3b-a", "rid-l3b-c"]
-    still = ok(call(owner, make_params(home, ["p0"]), rid="rid-l3b-a"))
-    assert still["duplicate"] is True  # A survived because the replay refreshed it
-    forgotten = ok(call(owner, make_params(home, ["p1"]), rid="rid-l3b-b"))
-    assert "duplicate" not in forgotten  # B, the oldest non-hit entry, was forgotten: it re-ran
-    assert statuses(forgotten) == [("p1", "refreshed", None)]
 
 
 @requires_linux_owner

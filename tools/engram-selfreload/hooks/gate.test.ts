@@ -1,10 +1,10 @@
 // Cells for the two gates in front of a step (#4327 PR-A). Contract-first.
 //   C6  update and reload run the content check first and refuse unless it exits 0
-//   C17 reconnect needs the mod's own record of a gated memory-server stop, fail closed
+//   (C17, the reconnect record gate, is gone: the step is `replace` since #5326; see replace.test.ts)
 import { expect, test } from 'claude-code/testing'
 import { continuationText } from './selfreload.ts'
 import { GATE_GREEN, GATE_TAGGED, REFUSAL_TAGGED_NOT_GREEN } from './fixture.ts'
-import { ANNOTATION_DIGEST, COMPLETE, DIGEST, EH, PASS, PASS_GREEN, PASS_TAGGED, REF, ROWS, SESSION, START, callStep, resultText, rig, rows, seedRow } from './kit.ts'
+import { ANNOTATION_DIGEST, COMPLETE, DIGEST, EH, PASS, PASS_GREEN, PASS_TAGGED, REF, ROWS, SESSION, START, callStep, resultText, rig, rows, seedRow, seedUpdateOk } from './kit.ts'
 
 const ON = { options: { enabled: true } }
 const REFUSE = { exitCode: 1, stderr: 'selfreload_check: refused: no pinned key fingerprint is set: update and reload are refused' }
@@ -37,13 +37,15 @@ for (const step of ['update', 'reload']) {
     await callStep($, step)
     expect(seen.processCalls.length).toBe(1)
     const argv = seen.processCalls[0]!
-    expect(argv.length).toBe(6)
+    // (#4327) the helper is the installed tree's own and the mod names its own root: root.test.ts pins both
+    expect(argv.length).toBe(8)
     expect(argv[0]).toBe('python3')
-    expect(argv[1]!.endsWith('/bin/selfreload_check.py')).toBe(true)
+    expect(argv[1]).toBe(`${EH}/marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py`)
     expect(argv[2]).toBe('gate')
     expect(argv[3]).toBe(step)
     expect(argv[4]).toBe('--seat-home')
     expect(argv[5]).toBe(EH)
+    expect(argv[6]).toBe('--mod-root')
     // the helper ran before any command, any submit
     expect(seen.events.findIndex(e => e.startsWith('process:'))).toBe(0)
   })
@@ -53,14 +55,14 @@ test('C6 the helper gets the same home the rows go under: ENGRAM_HOME with trail
   const { seen } = rig(on, { gate: REFUSE, env: { ENGRAM_HOME: '/eh-x//' } })
   await $.session.start(START)
   await callStep($, 'update')
-  expect(seen.processCalls[0]!.slice(4)).toEqual(['--seat-home', '/eh-x'])
+  expect(seen.processCalls[0]!.slice(4, 6)).toEqual(['--seat-home', '/eh-x'])
 })
 
 test('C6 the helper gets $HOME/.engram when ENGRAM_HOME is not set', ON, async ($, on) => {
   const { seen } = rig(on, { gate: REFUSE, env: { HOME: '/hm/' } })
   await $.session.start(START)
   await callStep($, 'reload')
-  expect(seen.processCalls[0]!.slice(4)).toEqual(['--seat-home', '/hm/.engram'])
+  expect(seen.processCalls[0]!.slice(4, 6)).toEqual(['--seat-home', '/hm/.engram'])
 })
 
 test('C6 no home at all: the gate refuses with its own reason, the helper is not run, a refusal row is attempted', ON, async ($, on) => {
@@ -142,129 +144,6 @@ test('C6 status and reconnect do not run the content helper', ON, async ($, on) 
   expect(seen.processCalls.length).toBe(0)
 })
 
-// ---------------------------------------------------------------- C17: reconnect
-
-const STOP = { session_id: SESSION, step: 'server-stop', outcome: 'ok' }
-
-test('C17 reconnect with no record at all is refused, and a row says so', ON, async ($, on) => {
-  const { seen } = rig(on)
-  await $.session.start(START)
-  const r = await callStep($, 'reconnect')
-  expect(r.deny).toBeDefined()
-  expect(r.deny!).toContain('reconnect')
-  await $.turn.complete(COMPLETE)
-  expect(seen.commandCalls.length).toBe(0)
-  const written = rows(seen)
-  expect(written.length).toBe(1)
-  expect(written[0]!.step).toBe('reconnect')
-  expect(written[0]!.outcome).toBe('refused')
-})
-
-test('C17 a gated server stop in this session lets one reconnect through, literally', ON, async ($, on) => {
-  const { seen } = rig(on)
-  seedRow(seen, '00000000000001-00001-server-stop', STOP)
-  await $.session.start(START)
-  const r = await callStep($, 'reconnect')
-  expect(r.deny).toBeUndefined()
-  await $.turn.complete(COMPLETE)
-  expect(seen.commandCalls).toEqual([{ command: 'mcp', args: 'reconnect all' }])
-})
-
-test('C17 after a reconnect ran, a second one needs a new stop', ON, async ($, on) => {
-  const { seen } = rig(on)
-  seedRow(seen, '00000000000001-00001-server-stop', STOP)
-  await $.session.start(START)
-  expect((await callStep($, 'reconnect')).deny).toBeUndefined()
-  await $.turn.complete(COMPLETE)
-  expect((await callStep($, 'reconnect')).deny).toBeDefined()
-  seedRow(seen, '99999999999999-00001-server-stop', STOP)
-  expect((await callStep($, 'reconnect')).deny).toBeUndefined()
-})
-
-test('C17 a stop recorded for another session does not count', ON, async ($, on) => {
-  const { seen } = rig(on)
-  seedRow(seen, '00000000000001-00001-server-stop', { ...STOP, session_id: 'someone-else' })
-  await $.session.start(START)
-  expect((await callStep($, 'reconnect')).deny).toBeDefined()
-})
-
-test('C17 a stop row that did not succeed does not count', ON, async ($, on) => {
-  const { seen } = rig(on)
-  seedRow(seen, '00000000000001-00001-server-stop', { ...STOP, outcome: 'error' })
-  await $.session.start(START)
-  expect((await callStep($, 'reconnect')).deny).toBeDefined()
-})
-
-test('C17 a refused reconnect row does not use up the stop', ON, async ($, on) => {
-  const { seen } = rig(on)
-  seedRow(seen, '00000000000001-00001-reconnect', { session_id: SESSION, step: 'reconnect', outcome: 'refused' })
-  seedRow(seen, '00000000000002-00001-server-stop', STOP)
-  await $.session.start(START)
-  expect((await callStep($, 'reconnect')).deny).toBeUndefined()
-})
-
-test('C17 a failed reconnect attempt still uses up the stop', ON, async ($, on) => {
-  const { seen } = rig(on)
-  seedRow(seen, '00000000000001-00001-server-stop', STOP)
-  seedRow(seen, '00000000000002-00001-reconnect', { session_id: SESSION, step: 'reconnect', outcome: 'error' })
-  await $.session.start(START)
-  expect((await callStep($, 'reconnect')).deny).toBeDefined()
-})
-
-test('C17 fail closed: an unparsable row anywhere refuses', ON, async ($, on) => {
-  const { seen } = rig(on)
-  seedRow(seen, '00000000000001-00001-server-stop', STOP)
-  seen.writes.set(`${ROWS}/00000000000002-00001-garbage.json`, '{ not json')
-  await $.session.start(START)
-  expect((await callStep($, 'reconnect')).deny).toBeDefined()
-})
-
-test('C17 fail closed: no ENGRAM_HOME and no HOME refuses', { options: { enabled: true } }, async ($, on) => {
-  const { seen } = rig(on, { env: {} })
-  seen.writes.set(`${ROWS}/00000000000001-00001-server-stop.json`, JSON.stringify(STOP))
-  await $.session.start(START)
-  expect((await callStep($, 'reconnect')).deny).toBeDefined()
-})
-
-test('C17 HOME alone falls back to $HOME/.engram', ON, async ($, on) => {
-  const { seen } = rig(on, { env: { HOME: '/hm' } })
-  seen.writes.set('/hm/.engram/selfreload/rows/00000000000001-00001-server-stop.json', JSON.stringify(STOP))
-  await $.session.start(START)
-  expect((await callStep($, 'reconnect')).deny).toBeUndefined()
-})
-
-test('C17 fail closed: a session id that cannot be read refuses', ON, async ($, on) => {
-  const { seen } = rig(on, { idThrows: true })
-  seedRow(seen, '00000000000001-00001-server-stop', STOP)
-  await $.session.start(START)
-  expect((await callStep($, 'reconnect')).deny).toBeDefined()
-})
-
-test('C17 fail closed: a record directory that cannot be listed refuses', ON, async ($, on) => {
-  const { seen } = rig(on, { listThrows: true })
-  seedRow(seen, '00000000000001-00001-server-stop', STOP)
-  await $.session.start(START)
-  expect((await callStep($, 'reconnect')).deny).toBeDefined()
-})
-
-test('C17 the mod never stops the server itself: no step but the three literal commands ever runs', ON, async ($, on) => {
-  const { seen } = rig(on, { gate: PASS })
-  seedRow(seen, '00000000000001-00001-server-stop', STOP)
-  await $.session.start(START)
-  for (const step of ['update', 'reload', 'reconnect']) {
-    await callStep($, step)
-    await $.turn.complete(COMPLETE)
-  }
-  for (const c of seen.commandCalls) expect(['plugin', 'reload-plugins', 'mcp']).toContain(c.command)
-  expect(seen.commandCalls.map(c => `${c.command} ${c.args}`)).toEqual([
-    'plugin marketplace update engram-local',
-    'reload-plugins --force',
-    'mcp reconnect all',
-  ])
-  void EH
-  void resultText
-})
-
 // ---------------------------------------------------------------- G: tagged vs green, and the record that shows it
 // The helper decides (signature, annotation, tester match). The mod only refuses on its exit code, then
 // takes state, tester and the two digests from the helper's stdout, validated, and from nowhere else.
@@ -290,6 +169,7 @@ test('G6 a green step: the row says green and shows BOTH digests side by side', 
 
 test('G6 a tagged step: the row says tagged (tester-only) and names the tester', ON, async ($, on) => {
   const { seen } = rig(on, { gate: PASS_TAGGED })
+  seedUpdateOk(seen)
   await $.session.start(START)
   expect((await callStep($, 'reload')).deny).toBeUndefined()
   await $.turn.complete(COMPLETE)
@@ -316,6 +196,7 @@ test('G6 status exposes both digests, the state and the tester for each step it 
     state: TAGGED_LABEL,
     tester: 'sol',
     signer: 'holder-a',
+    helper: `${EH}/marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py`,
   })
   expect(seen.touched.process).toBe(2) // the request-time and the run-time check; status itself ran no helper
 })
@@ -390,18 +271,6 @@ test('G6 a refused attempt leaves no state on the record and never defaults to g
   expect(JSON.stringify(row)).not.toContain('"green"')
 })
 
-test('G6 reconnect carries no state (it ran no content check)', ON, async ($, on) => {
-  const { seen } = rig(on)
-  seedRow(seen, '00000000000001-00001-server-stop', STOP)
-  await $.session.start(START)
-  await callStep($, 'reconnect')
-  await $.turn.complete(COMPLETE)
-  const row = rows(seen).at(-1)!
-  expect(row.step).toBe('reconnect')
-  expect(row.state).toBeNull()
-  expect(row.annotation_digest).toBeNull()
-})
-
 // ---------------------------------------------------------------- R3: the gate runs again right before the command
 
 const TREE_CHANGED = { exitCode: 1, stderr: 'selfreload_check: refused: the installed tree differs from the tagged tree' }
@@ -446,6 +315,7 @@ test('R3 a run-time helper that cannot run refuses; it never runs the command by
 
 test('R3 the run-time check runs the helper by the same argument vector, before the command', ON, async ($, on) => {
   const { seen } = rig(on, { gate: PASS_GREEN })
+  seedUpdateOk(seen)
   await $.session.start(START)
   await callStep($, 'reload')
   await $.turn.complete(COMPLETE)
@@ -472,16 +342,6 @@ test('R3 a run-time answer that is not a valid pass refuses even though exit was
   await callStep($, 'update')
   await $.turn.complete(COMPLETE)
   expect(seen.commandCalls.length).toBe(0)
-})
-
-test('R3 reconnect is not re-gated by the content helper', ON, async ($, on) => {
-  const { seen } = rig(on, { gate: [PASS_GREEN, TREE_CHANGED] })
-  seedRow(seen, '00000000000001-00001-server-stop', STOP)
-  await $.session.start(START)
-  await callStep($, 'reconnect')
-  await $.turn.complete(COMPLETE)
-  expect(seen.processCalls.length).toBe(0)
-  expect(seen.commandCalls.length).toBe(1)
 })
 
 // ---------------------------------------------------------------- R4: exact shapes
@@ -570,6 +430,7 @@ test('V the mod parses the helper fixture for the TAGGED state into exactly thes
 
 test('V the mod parses the helper fixture for the GREEN state into exactly these row fields', ON, async ($, on) => {
   const { seen } = rig(on, { gate: { exitCode: 0, stdout: GATE_GREEN } })
+  seedUpdateOk(seen)
   await $.session.start(START)
   expect((await callStep($, 'reload')).deny).toBeUndefined()
   await $.turn.complete(COMPLETE)
@@ -597,7 +458,7 @@ test('K a refused base-tag row has exactly these keys', ON, async ($, on) => {
   await $.session.start(START)
   await callStep($, 'update')
   const row = rows(seen)[0]!
-  expect(Object.keys(row)).toEqual(['t', 'session_id', 'trigger', 'step', 'command', 'args', 'literal', 'ref', 'digest', 'annotation_digest', 'state', 'tester', 'signer', 'outcome', 'reason'])
+  expect(Object.keys(row)).toEqual(['t', 'session_id', 'trigger', 'step', 'command', 'args', 'literal', 'ref', 'digest', 'annotation_digest', 'state', 'tester', 'signer', 'helper', 'outcome', 'reason'])
   expect(row.step).toBe('update')
   expect(row.outcome).toBe('refused')
 })
@@ -608,7 +469,7 @@ test('K a green row has exactly these keys, and the file is <home>/selfreload/ro
   await callStep($, 'update')
   await $.turn.complete(COMPLETE)
   const row = rows(seen).at(-1)!
-  expect(Object.keys(row)).toEqual(['t', 'session_id', 'trigger', 'step', 'command', 'args', 'literal', 'ref', 'digest', 'annotation_digest', 'state', 'tester', 'signer', 'outcome'])
+  expect(Object.keys(row)).toEqual(['t', 'session_id', 'trigger', 'step', 'command', 'args', 'literal', 'ref', 'digest', 'annotation_digest', 'state', 'tester', 'signer', 'helper', 'note', 'outcome'])
   const path = [...seen.writes.keys()].find(p => p.startsWith(`${ROWS}/`))!
   expect(path).toMatch(new RegExp(`^${EH}/selfreload/rows/\\d{14}-\\d{5}-update\\.json$`))
 })
@@ -620,7 +481,7 @@ test('K status shows the digest pair, the state and the tester for a tagged step
   await $.turn.complete(COMPLETE)
   void seen
   expect(resultText(await callStep($, 'status'))).toBe(
-    `{"enabled":true,"lost_rows":0,"last":[{"step":"update","outcome":"ok","ref":"${SAMPLE_REF}","digest":"${SAMPLE_DIGEST}","annotation_digest":"${SAMPLE_DIGEST}","state":"tagged (tester-only)","tester":"sol","signer":"holder-a"}]}`,
+    `{"enabled":true,"steps":["update","reload","replace","status"],"lost_rows":0,"last":[{"step":"update","outcome":"ok","ref":"${SAMPLE_REF}","digest":"${SAMPLE_DIGEST}","annotation_digest":"${SAMPLE_DIGEST}","state":"tagged (tester-only)","tester":"sol","signer":"holder-a","helper":"${EH}/marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py"}]}`,
   )
 })
 
@@ -639,12 +500,3 @@ test('R5 a turn that completes while the slot is reserved but not ready neither 
   expect(seen.commandCalls.length).toBe(1)
 })
 
-test('R5 parallel reconnect calls: one slot too', ON, async ($, on) => {
-  const { seen } = rig(on)
-  seedRow(seen, '00000000000001-00001-server-stop', STOP)
-  await $.session.start(START)
-  const answers = await Promise.all([callStep($, 'reconnect'), callStep($, 'reconnect')])
-  expect(answers.filter(a => a.deny === undefined).length).toBe(1)
-  await $.turn.complete(COMPLETE)
-  expect(seen.commandCalls.length).toBe(1)
-})

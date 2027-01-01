@@ -13,7 +13,11 @@ row, unmapped id, mixed harness, unreadable transcript): print nothing.  The wri
 
 Known gap: the first wrong-family turn has nothing to read before it, so it gets no warning; the write block
 covers its writes.  The hook always exits 0.
+
+It also shows a model read hold (engram#5362): while anything is at ``model-read-hold.json`` in the ENGRAM home,
+a fixed, code-filled block is injected, whatever the config or the transcript say, ahead of the warning above.
 """
+import importlib.util
 import json
 import os
 import sys
@@ -35,18 +39,24 @@ except Exception as _exc:  # noqa: BLE001 - main() reports it on stderr and stil
 
 _core = None
 read_model_tail = None
+shown_model_id = None
+shown_lineage = None
+NOT_SHOWN = None
 
 
 def _warning_text(model_id, lineage, self_lineage):
-    return (f"ENGRAM model-family gate: the last reply in this session came from model `{model_id}` "
-            f"(family `{lineage}`), but this ENGRAM memory is locked to `{self_lineage}`. ENGRAM writes "
+    # The id goes through the one shared printer rule (#5333): bracket-stripped, then printed only if displayable.
+    shown = shown_model_id(model_id)
+    text = (f"ENGRAM model-family gate: the last reply in this session came from model `{shown[0]}` "
+            f"(family `{shown_lineage(lineage)}`), but this ENGRAM memory is locked to `{self_lineage}`. ENGRAM writes "
             f"are blocked while this holds. Per the identity rule: stop autonomous and loop work, and "
             f"tell the human which model this is and which family the memory is locked to. Relaunching "
             f"on `{self_lineage}`, or changing `self_lineage` in the config, is the human's decision.")
+    return text if shown[1] else f"{text} {NOT_SHOWN}"
 
 
 def _load_runtime():
-    global _core, read_model_tail
+    global _core, read_model_tail, shown_model_id, shown_lineage, NOT_SHOWN
     if _core is not None:
         return True
     d = _gate.find_dir(__file__, "engram_core.py", "engram_signature.py")
@@ -55,11 +65,45 @@ def _load_runtime():
     if d not in sys.path:
         sys.path.insert(0, d)
     import engram_core
-    from engram_signature import read_model_tail as _rmt
+    from engram_signature import read_model_tail as _rmt, shown_model_id as _smi, shown_lineage as _sl, NOT_SHOWN as _ns
     _core = engram_core
     if read_model_tail is None:
         read_model_tail = _rmt
+    shown_model_id = _smi
+    shown_lineage = _sl
+    NOT_SHOWN = _ns
     return True
+
+
+def _read_hold(home):
+    """``tools/_model_read_hold.read_hold``, loaded by path (tools/ stays off sys.path, #4471).  A tree where
+    it cannot be loaded still holds on the marker's presence."""
+    try:
+        d = _gate.find_dir(__file__, "tools/_model_read_hold.py")
+        spec = importlib.util.spec_from_file_location("_model_read_hold",
+                                                      os.path.join(d, "tools", "_model_read_hold.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.read_hold(home)
+    except Exception:  # noqa: BLE001
+        try:
+            os.lstat(os.path.join(home, "model-read-hold.json"))
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError:
+            pass
+        return {"decision": "unknown", "dir": "unknown", "time": "unknown"}
+
+
+def hold_text(home):
+    """The hold block, or None."""
+    hold = _read_hold(home)
+    if hold is None:
+        return None
+    return (f"ENGRAM model read hold: an ENGRAM model read holds autonomous and loop work. Decision: "
+            f"`{hold['decision']}`. Time: `{hold['time']}`. Read directory: `{hold['dir']}`. Do not start or "
+            f"continue a loop. Show the human the `hold_rows` from `unblinded.json` in the read directory (the `dir` field of `model-read-hold.json`). You "
+            f"never decide, and you never remove `model-read-hold.json`: only the human does.")
 
 
 def decide(payload, home):
@@ -91,11 +135,12 @@ def main():
     except Exception:  # noqa: BLE001
         payload = {}
     if _IMPORT_ERROR:
-        sys.stderr.write("engram model-gate: helper import failed (%s); the warning did not run\n" % _IMPORT_ERROR)
+        sys.stderr.write("engram model-gate: helper import failed (%s); the warning did not run, and no model-read hold is shown\n" % _IMPORT_ERROR)
         return 0
     try:
-        text = decide(payload, _engram_home_or_exit())
-        if text is not None:
+        home = _engram_home_or_exit()
+        text = "\n\n".join(t for t in (hold_text(home), decide(payload, home)) if t)
+        if text:
             budget = get_harness_budgets(detect_harness())["budget"]
             block = _emit_context(text, [], budget=budget, target=budget)
             sys.stdout.write(json.dumps({"hookSpecificOutput": {

@@ -12,15 +12,20 @@ Coverage:
   9. Missing node_ids rejected.
   10. node_ids not a list rejected.
   11. Too many node_ids (>500) rejected.
+  12. Same output as the old per-pair loop, with and without numpy (#5297):
+      pairs on the threshold, zero vectors, unequal lengths.
 """
 
 import atexit
 import json
 import math
 import os
+import random
 import shutil
 import sys
 import tempfile
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -236,3 +241,187 @@ def test_too_many_node_ids():
         json.dumps({"node_ids": [f"ob_{i:04d}" for i in range(501)]})
     ))
     assert "error" in result
+
+
+# ── 12. One-pass similarity matrix: same output as the pairwise loop (#5297) ─
+
+def _set_numpy(monkeypatch, use_numpy: bool) -> None:
+    if use_numpy:
+        pytest.importorskip("numpy")
+    else:
+        # A None entry makes `import numpy` raise ImportError.
+        monkeypatch.setitem(sys.modules, "numpy", None)
+
+
+def _seed_vectors(server, vecs: list[list[float]]) -> list[str]:
+    ids = []
+    for k, vec in enumerate(vecs):
+        nid = _seed_observation(server, f"vector claim {k}")
+        _store_embedding(server, nid, vec)
+        ids.append(nid)
+    return ids
+
+
+def _cluster(server, ids, threshold, min_cluster_size=2) -> dict:
+    return json.loads(server.engram_embedding_cluster(json.dumps({
+        "node_ids": ids, "threshold": threshold, "min_cluster_size": min_cluster_size,
+    })))
+
+
+def _reference_cluster(server, ids, threshold, min_cluster_size=2) -> dict:
+    """The tool's clustering as it was: one cosine_similarity call per pair."""
+    cosine = server.core.EmbeddingManager.cosine_similarity
+    marks = ",".join("?" * len(ids)) if ids else "NULL"
+    rows = server._get_db().execute(
+        f"SELECT id, embedding FROM nodes WHERE id IN ({marks})", ids
+    ).fetchall() if ids else []
+    vecs = {r["id"]: json.loads(r["embedding"]) for r in rows if r["embedding"] is not None}
+    order = list(vecs)
+    parent = {nid: nid for nid in order}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    pairs = 0
+    for i, a in enumerate(order):
+        for b in order[i + 1:]:
+            pairs += 1
+            if cosine(vecs[a], vecs[b]) >= threshold:
+                ra, rb = find(a), find(b)
+                if ra != rb:
+                    parent[rb] = ra
+    groups = {}
+    for nid in order:
+        groups.setdefault(find(nid), []).append(nid)
+    return {
+        "clusters": sorted(
+            [g for g in groups.values() if len(g) >= min_cluster_size], key=lambda g: -len(g)
+        ),
+        "singletons": [n for n in order if len(groups[find(n)]) < min_cluster_size],
+        "unembedded": [n for n in ids if n not in vecs],
+        "pair_count": pairs,
+        "embedding_model": server.core.DEFAULT_EMBEDDING_MODEL,
+    }
+
+
+def _adversarial_vectors() -> list[list[float]]:
+    rng = random.Random(5297)
+    dim = 8
+    vecs = [[rng.uniform(-1, 1) for _ in range(dim)] for _ in range(8)]
+    vecs += [[rng.uniform(0, 1) for _ in range(dim)] for _ in range(4)]
+    base = vecs[0]
+    vecs += [
+        list(base),                       # identical
+        [3.0 * x for x in base],          # parallel
+        [0.1 * x for x in base],          # parallel
+        [-x for x in base],               # opposite
+        [x + 1e-12 for x in base],        # nearly identical
+        [1e6 * x for x in vecs[1]],       # large magnitude
+        _make_unit_vec(dim, 0),           # orthogonal to the next
+        _make_unit_vec(dim, 1),
+        [0.0] * dim,                      # zero
+        [0.0] * dim,
+        [0.1, 0.2, 0.3] + [0.0] * (dim - 3),
+        [0.1, 0.2, 0.3] + [0.0] * (dim - 3),
+    ]
+    return vecs
+
+
+@pytest.mark.parametrize("use_numpy", [True, False])
+def test_parity_with_pairwise_loop(monkeypatch, use_numpy):
+    server = fresh_server()
+    vecs = _adversarial_vectors()
+    ids = _seed_vectors(server, vecs)
+    _set_numpy(monkeypatch, use_numpy)
+    cosine = server.core.EmbeddingManager.cosine_similarity
+    actual = sorted({
+        s for i, a in enumerate(vecs) for b in vecs[i + 1:]
+        if 0.0 <= (s := cosine(a, b)) <= 1.0
+    })
+    thresholds = {0.0, 1e-12, 0.3, 0.55, 0.9, 1.0 - 1e-12, 1.0}
+    for s in actual:
+        thresholds.update({s, max(0.0, math.nextafter(s, -1.0)), min(1.0, math.nextafter(s, 2.0))})
+    for threshold in sorted(thresholds):
+        for size in (1, 2):
+            assert _cluster(server, ids, threshold, size) == _reference_cluster(
+                server, ids, threshold, size
+            ), f"threshold={threshold!r} min_cluster_size={size}"
+    # A few small subsets, so transitive closure cannot hide a single wrong edge.
+    for i in range(len(ids)):
+        for j in range(i + 1, len(ids)):
+            s = cosine(vecs[i], vecs[j])
+            for threshold in (0.0, 1.0, s):
+                if 0.0 <= threshold <= 1.0:
+                    pair = [ids[i], ids[j]]
+                    assert _cluster(server, pair, threshold) == _reference_cluster(
+                        server, pair, threshold
+                    ), f"pair=({i}, {j}) threshold={threshold!r}"
+
+
+@pytest.mark.parametrize("use_numpy", [True, False])
+def test_pair_exactly_on_threshold_survives_matrix_rounding(monkeypatch, use_numpy):
+    """Threshold = a pair's own cosine_similarity, for pairs whose matrix value
+    is a few ulps BELOW it: deciding from the matrix alone would drop them."""
+    server = fresh_server()
+    _set_numpy(monkeypatch, use_numpy)
+    matrix = sys.modules["engram_epistemic"]._scan_similarity_matrix
+    cosine = server.core.EmbeddingManager.cosine_similarity
+    rng = random.Random(1154)
+    found = []
+    for _ in range(2000):
+        a = [rng.uniform(0, 1) for _ in range(6)]
+        b = [rng.uniform(0, 1) for _ in range(6)]
+        exact = cosine(a, b)
+        if matrix([a, b])[0][1] < exact <= 1.0:
+            found.append((a, b, exact))
+            if len(found) == 3:
+                break
+    assert found, "no pair where the matrix rounds below cosine_similarity"
+    for a, b, exact in found:
+        ids = _seed_vectors(server, [a, b])
+        assert _cluster(server, ids, exact)["clusters"] == [_reference_cluster(
+            server, ids, exact)["clusters"][0]]
+
+
+@pytest.mark.parametrize("use_numpy", [True, False])
+def test_zero_vectors(monkeypatch, use_numpy):
+    server = fresh_server()
+    ids = _seed_vectors(server, [[0.0] * 4, _make_unit_vec(4, 0), [0.0] * 4])
+    _set_numpy(monkeypatch, use_numpy)
+    at_zero = _cluster(server, ids, 0.0)
+    assert at_zero == _reference_cluster(server, ids, 0.0)
+    assert [set(c) for c in at_zero["clusters"]] == [set(ids)]
+    above = _cluster(server, ids, 0.5)
+    assert above["clusters"] == []
+    assert set(above["singletons"]) == set(ids)
+    assert above["pair_count"] == 3
+
+
+@pytest.mark.parametrize("use_numpy", [True, False])
+def test_unequal_length_vectors(monkeypatch, use_numpy):
+    """Dot product over the shared prefix, each norm over the full vector."""
+    server = fresh_server()
+    ids = _seed_vectors(server, [[1.0, 0.0], [1.0, 0.0, 5.0]])
+    _set_numpy(monkeypatch, use_numpy)
+    exact = 1.0 / math.sqrt(26.0)
+    for threshold, joined in ((exact, True), (exact - 0.01, True), (exact + 0.01, False), (1.0, False)):
+        result = _cluster(server, ids, threshold)
+        assert result == _reference_cluster(server, ids, threshold)
+        assert bool(result["clusters"]) is joined, threshold
+        assert result["pair_count"] == 1
+
+
+def test_pairs_away_from_threshold_are_decided_by_the_matrix(monkeypatch):
+    server = fresh_server()
+    ids = _seed_vectors(server, [_make_unit_vec(4, 0), _make_unit_vec(4, 0), _make_unit_vec(4, 1)])
+
+    def _no_pairwise(a, b):
+        raise AssertionError("per-pair cosine_similarity called away from the threshold")
+
+    monkeypatch.setattr(server.core.EmbeddingManager, "cosine_similarity", staticmethod(_no_pairwise))
+    result = _cluster(server, ids, 0.55)
+    assert [set(c) for c in result["clusters"]] == [set(ids[:2])]
+    assert result["pair_count"] == 3

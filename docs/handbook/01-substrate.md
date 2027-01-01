@@ -101,14 +101,14 @@ Embedding stored at creation via `_compute_and_store_embedding()` (called by `_s
 
 ---
 
-## **5. Memory Tiers, Importance Decay & Recall Surfaces**
+## **5. Importance Decay & Recall Surfaces**
 
-**what** — Two-tier memory architecture based on importance scores (confidence × surprise × exponential decay). Tier 1, the old working-memory band, is retired (#1220). Tier 2 (searchable, ~1000 nodes) filters retrieval candidates; Tier 3 (total archive) holds the rest. Exponential decay driven by turn counter: `importance_score = importance_base × decay_base^turn` (default decay_base=1.014). Nodes acquire `importance_base` at creation (from confidence + surprise), then decay exponentially as turns accumulate. Recall events (surface/query/inspect) update `recall_turn` and `recall_count`, boosting the node's importance_score back up.
+**what** — Importance scores (confidence × surprise × exponential decay) rank what recall returns. There are no memory tiers: tier 1, the old working-memory band, is retired (#1220), and no limit on what is searched or counted remains (#5501). The auto-surface and `engram_query` search every current node. The setting `tier2_max_nodes` (default 10000) sets the anchor that normalises importance in the ranking; it limits nothing. Exponential decay driven by turn counter: `importance_score = importance_base × decay_base^turn` (default decay_base=1.014). Nodes acquire `importance_base` at creation (from confidence + surprise), then decay exponentially as turns accumulate. Recall events (surface/query/inspect) update `recall_turn` and `recall_count`, boosting the node's importance_score back up.
 
 **how** — Core functions:
 - `_compute_importance()` in `engram_core.py:1900`: `base × decay_base^turn`
 - `_importance_base_for_node()` in `engram_core.py:1907`: `confidence × (1 + surprise)`
-- `_get_tier_threshold()` in `engram_core.py`: dynamic percentile-based threshold, targets tier2_max_nodes (default 10000)
+- `_importance_anchor()` in `engram_core.py`: the smallest positive importance among the `tier2_max_nodes` (default 10000) most important searchable nodes, or among all of them when there are fewer; 1.0 on an empty graph. The ranking divides a node's importance by it, and `engram_stats` / `engram_diagnose` report it as `importance_anchor`
 - `_refresh_recall()` in `engram_query.py:576`: re-stamps recalled nodes with current turn's importance
 - `_stamp_new_node()` in `engram_core.py:1959`: sets importance_base and importance_score on creation
 
@@ -116,9 +116,9 @@ Columns: `nodes.importance_base`, `nodes.importance_score`, `nodes.recall_turn`,
 
 **status-candidate** — **prod-presumed** (active in every retrieval; turn counter drives time passage).
 
-**files** — `engram_core.py` (core mechanics: `_compute_importance()` :1900, `_importance_base_for_node()` :1907, `_get_tier_threshold()` :1919, `_stamp_new_node()` :1959; `_get_memory_config()` :1747). `engram_query.py` (`_refresh_recall()` :576; threshold in `_search_nodes()` :1150).
+**files** — `engram_core.py` (core mechanics: `_compute_importance()` :1900, `_importance_base_for_node()` :1907, `_importance_anchor()`, `_stamp_new_node()` :1959; `_get_memory_config()` :1747). `engram_query.py` (`_refresh_recall()` :576; anchor used in `_search_nodes()`).
 
-**key constants** — Default decay_base=1.014 (lei 2026-05-19 calibration). Tier 2 max nodes 1000 (defaults in `engram_core.py:1753`). Decay formula preserves semantic memory indefinitely but down-weights old observations (asymptotic forgetting curve).
+**key constants** — Default decay_base=1.014 (lei 2026-05-19 calibration). `tier2_max_nodes` default 10000 (`DEFAULT_TIER2_MAX_NODES` in `engram_restamp.py`). Decay formula preserves semantic memory indefinitely but down-weights old observations (asymptotic forgetting curve).
 
 **tests** — Implicit in all recall-related tests; explicit decay testing in integration suites.
 
@@ -245,7 +245,7 @@ Table: `focus_sets(name PRIMARY KEY, node_ids TEXT JSON array, description, crea
 
 **what** — Two checkpoint mechanisms: `engram_checkpoint()` (formerly `engram_nap()`; renamed in issue #3015 — `engram_nap` remains a deprecated alias for one release) persists context WITHOUT advancing the turn counter (used before compaction, end of work burst); `engram_advance_turn()` increments the global turn counter (used only at sleep/session end, triggers exponential memory decay). Both mechanisms snapshot the graph to git (graph_snapshot.md + SQL dump), append to session_log.md, and compute diagnostic metrics. Nap arms a "nap_checkpoint" feeling-report nudge (TTL 5 turns).
 
-**how** — `_checkpoint_internal()` (7620–7771) shared logic: collects stats, appends to LOG_PATH, calls `_commit_snapshot()`, stores diagnostic snapshot in diagnostic_history. Parameter `advance_turn` decides whether to increment the turn counter (`_set_current_turn(new_turn+1)`) or leave it alone.
+**how** — `_checkpoint_internal()` shared logic, in this order: collects stats; captures the snapshot; writes the turn counter (`_set_current_turn`, only when `advance_turn`); appends to LOG_PATH; runs the snapshot's commit phase (queue the worker job, or stage/commit/push on the synchronous path), which also runs when the counter or log write failed; writes the health snapshot. The server wrappers then store the diagnostic snapshot in diagnostic_history and run the daily `git gc` last. A process that dies during the capture leaves the counter unchanged, so the call can be made again. The capture runs on its own thread and DB connection and is waited for at most `SNAPSHOT_STEP_TIMEOUT_S` seconds (`engram_lifecycle.py`); a failed or late one is reported in `version_control` and never stops the advance. A late one is not killed: it commits when it ends, and until then each later checkpoint reports it and starts no other.
 
 Entry points:
 - `engram_checkpoint()` (formerly `engram_nap()`; 7813–7856): calls _nap_impl with advance_turn=False
@@ -267,7 +267,7 @@ Nap behavior: mode="nap", turn unchanged, feeling-nudge written via `_write_feel
 
 **what** — Durable version-controlled record of graph state: at each checkpoint (nap/sleep), the graph is serialized as a human-readable Markdown snapshot (graph_snapshot.md) and a full SQL text dump (knowledge.sql, written whole and verified on disk; git tracks it as the parts in knowledge.sql.d/, #5017, with knowledge.sql itself gitignored). Both are committed to the local git repo (~/.engram/.git) with the checkpoint message as the commit log. This provides a restore point for schema migrations, audit trail for graph evolution, and rollback mechanism for errors.
 
-**how** — `_generate_snapshot()` (4333–4549) walks all nodes grouped by type, renders each as Markdown sections with status/confidence/edges. `_commit_snapshot()` (4552–4776) calls _generate_snapshot, writes SNAPSHOT_PATH, computes SQL dump, checks out git, stages specific files (graph_snapshot.md, session_log.md, config.json, warm-briefing.md, and the dump's parts as `git add -A -- knowledge.sql.d`), and commits with the provided message. Best-effort: never raises; git errors are logged but don't block the checkpoint.
+**how** — `_generate_snapshot()` (4333–4549) walks all nodes grouped by type, renders each as Markdown sections with status/confidence/edges. `_commit_snapshot()` has a capture phase and a commit phase; a checkpoint runs them apart (section 12), the walguard emergency and recovery dumps run both at once. On its synchronous path it calls _generate_snapshot, writes SNAPSHOT_PATH, computes the SQL dump, then (commit phase) stages specific files (graph_snapshot.md, session_log.md, config.json, warm-briefing.md, and the dump's parts as `git add -A -- knowledge.sql.d`), and commits with the provided message. Best-effort: never raises; git errors are logged but don't block the checkpoint.
 
 Git setup: `_init_git()` (748–790) initializes ~/.engram/.git if absent. `_git()` helper (721–743) runs git commands via subprocess. Conditional: `_git_available` flag (746) is False if git init fails or ENGRAM_DISABLE_GIT env var is set.
 
@@ -277,7 +277,7 @@ Git setup: `_init_git()` (748–790) initializes ~/.engram/.git if absent. `_git
 
 **restore drill** (#4647) — a backup nobody has restored is a hope, not a backup. `python3 tools/restore_drill.py` restores the committed dump (the parts in `knowledge.sql.d/`, or the single `knowledge.sql` of an older commit) and the transcript archive into a scratch directory and compares them with the live graph. It never creates, modifies or deletes a file in the live home (a `-wal` file without a `-shm` file, or the reverse, is refused: exit 2). It took 26.8 s on one seat with the model cached, nearly all of it the re-embed; a first run that has to load the model takes longer. Run it on demand (`--no-embed` is a quick smoke test; `--from-git` reads the dump committed at HEAD, joining the parts of `knowledge.sql.d/` when HEAD has them). Exit 0 is a pass, 1 means a comparison failed, 2 means it could not run. Any restore of `knowledge.sql` should use Python's `sqlite3` module (`sqlite3.connect(new_db).executescript(dump_text)`), not the `sqlite3` command-line program: that program is missing on some machines, and the drill never uses it.
 
-**key constants** — `GIT_EXE` (`engram_core.py:542`); `GIT_TIMEOUT=15s` (`engram_core.py:548`; temporarily bumped to 30s during init); git config user email/name set in `_init_git()` (`engram_core.py:578`).
+**key constants** — `GIT_EXE` (`engram_core.py:542`); `GIT_TIMEOUT=15s` (`engram_core.py:548`; temporarily bumped to 30s during init); `GIT_PUSH_TIMEOUT=300s` (the snapshot worker's push only; jobs left by an earlier server are committed at start and share one push of the worker thread afterwards); git config user email/name set in `_init_git()` (`engram_core.py:578`).
 
 **tests** — test_git_backup_embeddings.py. Implicit in checkpoint tests (snapshot generated but not always inspected).
 

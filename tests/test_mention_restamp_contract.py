@@ -280,7 +280,7 @@ def test_hook_restamps_in_flattened_deployed_layout_without_plugin_root(tmp_path
     resolve_runtime_dir walk, not a fixed parents[N]."""
     root = tmp_path / "plugin_root"
     (root / "hooks").mkdir(parents=True)
-    for name in ("_hooklib.py",):
+    for name in ("_hooklib.py", "_stophooklib.py"):
         shutil.copy(SRC_ENGRAM / "hooks" / "claude" / name, root / "hooks" / name)
     shutil.copy(HOOK_PATH, root / "hooks" / HOOK_PATH.name)
     for name in ("engram_ids.py", "engram_restamp.py", "engram_config_io.py", "engram_regular_io.py"):

@@ -182,7 +182,8 @@ METHODS = {
     "weakest-belief": "re-verify its weakest premise at the source, then supersede, retract or "
                       "confirm it with an observation",
     "question": "search the graph, then one external source; write an observation that answers "
-                "or narrows it, then engram_resolve or leave it open with what you learned",
+                "or narrows it, then engram_resolve (coverage full if it settles the whole "
+                "question, partial if only a part) or leave it open with what you learned",
     "conjecture": "design one check that could falsify it, run it, then resolve, promote or "
                   "refute with the result as evidence",
     "cascade": "run the engram-resolve-cascade skill on this node",

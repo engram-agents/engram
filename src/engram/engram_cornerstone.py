@@ -13,6 +13,7 @@ House rules (wave pattern):
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from datetime import datetime, timezone
@@ -176,7 +177,7 @@ def _add_cornerstone_impl(
             row = conn.execute(
                 "SELECT id, is_current FROM nodes WHERE id = ?", (sid,)
             ).fetchone()
-            if not row:
+            if not row or sid == node_id:  # #5548: the new node's own id counts as unknown
                 missing.append(sid)
             elif not row["is_current"]:
                 non_current.append(sid)
@@ -231,7 +232,9 @@ def _add_cornerstone_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
@@ -440,7 +443,7 @@ def _outgrow_cornerstone_impl(
             row = conn.execute(
                 "SELECT id, is_current FROM nodes WHERE id = ?", (sid,)
             ).fetchone()
-            if not row:
+            if not row or sid == new_id:  # #5548: the new node's own id counts as unknown
                 missing_supports.append(sid)
                 continue
             if not row["is_current"]:
@@ -656,6 +659,21 @@ def _outgrow_cornerstone_impl(
         conn.close()
 
 
+def _special_moment_suggestion(person_id: str, person_name, node_id: str) -> dict:
+    """The auto-suggest block of a new `about` edge. The owner path rebuilds it from the re-read name (#5437)."""
+    return {
+        "person_id": person_id,
+        "person_name": person_name,
+        "source_node_id": node_id,
+        "message": f"add to {person_name}'s special_moments?",
+        "how": (
+            "call engram_add_special_moment with {person_id, "
+            "node_id (use this source_node_id), description "
+            "(your read of the moment)}"
+        ),
+    }
+
+
 def _link_about_impl(
     node_id: str = "",
     person_id: str = "",
@@ -760,17 +778,7 @@ def _link_about_impl(
         if created and person:
             person_meta = core._metadata_dict(person["metadata"])
             person_name = person_meta.get("name", person_id)
-            result["special_moment_suggestion"] = {
-                "person_id": person_id,
-                "person_name": person_name,
-                "source_node_id": node_id,
-                "message": f"add to {person_name}'s special_moments?",
-                "how": (
-                    "call engram_add_special_moment with {person_id, "
-                    "node_id (use this source_node_id), description "
-                    "(your read of the moment)}"
-                ),
-            }
+            result["special_moment_suggestion"] = _special_moment_suggestion(person_id, person_name, node_id)
 
         return json.dumps({
             **result,
@@ -1458,7 +1466,9 @@ def _retype_edge_impl(
         # rollback here reverts the UPDATE/INSERT already issued in this
         # connection — nothing was committed until the conn.commit() call
         # above, which this except branch never reaches on a raised error.
-        conn.rollback()
+        # A lent connection raises on rollback() and records the attempt; its lender rolls back (#5437).
+        with contextlib.suppress(core.LentConnectionRollback):
+            conn.rollback()
         return json.dumps({
             "error": f"engram_retype_edge failed and was rolled back: {exc!r}"
         })

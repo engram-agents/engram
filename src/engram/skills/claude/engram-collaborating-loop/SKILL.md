@@ -36,7 +36,7 @@ This skill is a **specialization of `engram-loop`**. Everything about the loop
 *formality* — the `~/.engram/loop-mode.json` (under `$ENGRAM_HOME`, default `~/.engram`) marker (entry-guard / write-on-
 start / remove-on-end), the start-vs-continuation decision, the **engaged-gate**
 (run `engram-loop-gate` on a heartbeat wake; `defer <N>` → re-arm + stop, the
-#1456 defer-to-a-present-user step), the loop-aware drowsiness banner — lives in
+#1456 defer-to-a-present-user step; reason `model-read-hold` is not a defer to re-arm: stop, see `engram-loop`), the loop-aware drowsiness banner — lives in
 `engram-loop` and is NOT restated here. Read that first; this skill adds only the
 coordination layer on top. (The engaged-gate applies to the `ScheduleWakeup`
 heartbeat wake; the Monitor wakes already self-suppress during the engaged
@@ -161,7 +161,9 @@ making relaxation safe.
 ## Step 1 — Start the loop (inherit the formality)
 
 Follow `engram-loop` Step 0/1: decide START vs CONTINUATION and, on a fresh
-start, write `~/.engram/loop-mode.json` (under `$ENGRAM_HOME`, default `~/.engram`) with your cadence. Write your starting cadence here:
+start, create the marker `~/.engram/loop-mode.json` (under `$ENGRAM_HOME`, default `~/.engram`) with
+`"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" start`
+(engram-loop Step 1; the JSON goes on stdin). Put your starting cadence in that JSON. Part of it:
 
 ```json
 { "cadence_seconds": <the number `loop_prompt.py --cadence` prints>, "pacer": "scheduleWakeup", "kind": "work", "...": "..." }
@@ -270,8 +272,9 @@ call for it. Advance the read cursor as you go, then continue the loop body.
 
 ## Step 4 — End the loop
 
-`TaskStop` the Monitor and remove the `loop-mode.json` marker (per
-`engram-loop`'s remove-on-end ritual). A persistent Monitor left armed after the
+`TaskStop` the Monitor and remove the `loop-mode.json` marker with
+`"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" remove`
+(per `engram-loop` Step 3). A persistent Monitor left armed after the
 loop ends keeps polling for the rest of the session — stop it explicitly. If you
 armed a forum-mention Monitor (below), `TaskStop` that one too.
 

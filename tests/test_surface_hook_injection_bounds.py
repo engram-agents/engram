@@ -185,7 +185,7 @@ class TestWorstCaseCombinedOutage:
         monkeypatch.setattr(mod, "check_warm_briefing", lambda count: "[ENGRAM: warm briefing pointer]")
         sys.modules["context_tracker"] = types.SimpleNamespace(
             estimate_usage=lambda *a, **kw: {"prompts_since_compaction": 999},
-            format_drowsiness=lambda usage: "[ENGRAM Nap URGENT: nap warning text]",
+            format_drowsiness=lambda *a, **kw: "[ENGRAM Nap URGENT: nap warning text]",
         )
 
         # Spy on emit_context so we can assert on the actual `head` string

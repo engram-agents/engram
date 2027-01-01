@@ -1,0 +1,26 @@
+{
+ "engram_focus_sets": {
+  "lines": 1,
+  "returns": "str",
+  "sha256": "e22e1a87be251b481ea14b2b362fe6b45d7cf4819961a00f3d2ea9a7915c8136",
+  "signature": ""
+ },
+ "engram_list": {
+  "lines": 10,
+  "returns": "str",
+  "sha256": "21a518a391812adb9176941c89ee1cfb19d77fd02a35b34d7de7b28bb4090140",
+  "signature": "payload_json: str='{}'"
+ },
+ "engram_list_focused": {
+  "lines": 1,
+  "returns": "str",
+  "sha256": "1482cb8b9bf2f41f4da5e90eaad6d8c7eb8375cf02dbddebecb216b240d47648",
+  "signature": ""
+ },
+ "engram_stats": {
+  "lines": 27,
+  "returns": "str",
+  "sha256": "3620bfae9e481f2d3da685c7f40c975146558be3adc384cc2d8078cd160fede6",
+  "signature": "payload_json: str='{}'"
+ }
+}

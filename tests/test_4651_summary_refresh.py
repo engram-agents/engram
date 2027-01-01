@@ -498,8 +498,11 @@ def test_successful_real_vec_refresh_matches_fresh_float32_oracle(monkeypatch):
     assert vec_row(srv, node_id) == core._sqlite_vec.serialize_float32(expected)
 
 
-def test_real_core_insert_after_delete_failure_restores_both_vectors_and_marks_debt(monkeypatch):
-    """The actual core helper's vec INSERT failure rolls back its preceding DELETE."""
+@pytest.mark.parametrize("how", ["update_denied", "fails_after_the_write"])
+def test_real_core_mirror_failure_restores_both_vectors_and_marks_debt(monkeypatch, how):
+    """The actual core helper fails in two ways. `update_denied`: the UPDATE of `vec_nodes` is refused, so the mirror
+    never changed. `fails_after_the_write`: the helper RUNS and then raises, so the mirror has really changed and the
+    savepoint must bring the old bytes back."""
     srv = fresh_server()
     node_id = add_obs(srv, "actual core mirror failure")
     fake, core = install_fake_encoder(monkeypatch, srv)
@@ -510,21 +513,35 @@ def test_real_core_insert_after_delete_failure_restores_both_vectors_and_marks_d
     old_json = node_row(srv, node_id)["embedding"]
     old_mirror = vec_row(srv, node_id)
     original_get_db = core._get_db
+    wrote = []
 
     def authorizing_db():
         conn = original_get_db()
-        conn.set_authorizer(
-            lambda action, arg1, _arg2, _db, _source: (
-                sqlite3.SQLITE_DENY
-                if action == sqlite3.SQLITE_INSERT and arg1 == "vec_nodes"
-                else sqlite3.SQLITE_OK
+        if how == "update_denied":
+            conn.set_authorizer(
+                lambda action, arg1, _arg2, _db, _source: (
+                    sqlite3.SQLITE_DENY
+                    if action == sqlite3.SQLITE_UPDATE and arg1 == "vec_nodes"
+                    else sqlite3.SQLITE_OK
+                )
             )
-        )
         return conn
+
+    if how == "fails_after_the_write":
+        real_put = core._put_vec_row
+
+        def put_then_fail(conn, nid, serialized):
+            real_put(conn, nid, serialized)
+            wrote.append(bytes(conn.execute("SELECT embedding FROM vec_nodes WHERE node_id = ?", (nid,)).fetchone()[0]))
+            raise sqlite3.OperationalError("disk I/O error after the write")
+
+        monkeypatch.setattr(core, "_put_vec_row", put_then_fail)
 
     monkeypatch.setattr(core, "_get_db", authorizing_db)
     result = apply(srv, [entry(node_id, "new summary survives", ["one", "two", "three"])])
     assert fake.texts, "the real _compute_and_store_embedding path must have embedded first"
+    if how == "fails_after_the_write":
+        assert wrote and wrote[0] != bytes(old_mirror), "the mirror must have changed before the failure"
     assert result["ok"] == [{
         "node_id": node_id, "embedding_refresh": "pending", "embedding_refresh_reason": "mirror",
     }], result

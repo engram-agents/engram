@@ -70,7 +70,8 @@ PYTHON = sys.executable
 # SAME directory in both build topologies (see _harness.py's own
 # docstring), so it belongs in this fixture's sibling set for the same
 # reason _hooklib.py already is.
-_SHARED_SIBLINGS = ("_hooklib.py", "_harness.py", "_stophooklib.py", "context_tracker.py")
+# _session_probe.py (#5318): engram-session-start-hook.py imports it module-scope too.
+_SHARED_SIBLINGS = ("_hooklib.py", "_harness.py", "_stophooklib.py", "context_tracker.py", "_session_probe.py")
 
 # All eight emitter-importing hooks (gh#2570's own enumeration, confirmed
 # via `grep -l engram_log_emitter src/engram/hooks/claude/*.py`).

@@ -36,6 +36,9 @@ from .coordination import default_store_root
 from .coordination import markdown as _md
 from .coordination.names import InvalidProjectId as _InvalidProjectId
 from .coordination.names import is_valid_project_id as _is_valid_project_id
+from .coordination.seq import AllocationHeld as _AllocationHeld
+from .coordination.store import ProjectNotReadable as _ProjectNotReadable
+from .coordination.store_file import STORE_READ_ERROR_ATTR as _STORE_READ_ERROR_ATTR
 from .render import render_post_body
 
 
@@ -292,6 +295,18 @@ def _load_baton_gate():
         _BATON_GATE_MODULE_CACHE.append(None)
         return None
 
+    # Version skew: the installed copy may be older than this server. A module
+    # that lacks the shared gate names cannot judge an advance, so it is treated
+    # exactly like one that failed to load (callers fail closed on None).
+    missing = [n for n in ("advance_gate", "bound_repo", "pr_author_refusal")
+               if not callable(getattr(module, n, None))]
+    if missing:
+        logger.warning(
+            "installed baton gate module %s is older than the server (missing %s); "
+            "treating the gate as unavailable", candidate, ", ".join(missing))
+        _BATON_GATE_MODULE_CACHE.append(None)
+        return None
+
     _BATON_GATE_MODULE_CACHE.append(module)
     return module
 
@@ -422,11 +437,6 @@ def _github_off(login_map_cfg: Optional[dict]) -> bool:
     return (login_map_cfg or {}).get("github_integration") == "off"
 
 
-# Per-login verdicts that refuse an advance even when ANOTHER mapped login of the
-# same colleague is `approved_current` (R4).
-_APPROVAL_BLOCKERS = frozenset({"changes_requested", "ambiguous", "unknown", "incomplete"})
-
-
 def _duplicate_key_refusal(raw: Optional[str]) -> Optional[tuple]:
     """``(message, 422)`` when ``raw``'s frontmatter repeats a key the gates trust.
 
@@ -449,236 +459,32 @@ def _advance_gate(gate, pid: str, fields: dict, body: str, to_agent: str,
                   login_map_cfg: Optional[dict], *, raw: Optional[str] = None):
     """The ONE strict gate for the edge ``phase: peer -> phase: merge`` (#3039 U2b).
 
-    ``raw`` is the baton file text ``fields``/``body`` were parsed from: when
-    given, a duplicated guarded frontmatter key refuses first (round 4, R2).
-    Both callers pass it.
+    The composition itself is ``baton_gate.advance_gate`` (one function, so any
+    other caller reaches the identical verdict). This wrapper adds what is the
+    forum's own: ``raw`` is the baton file text ``fields``/``body`` were parsed
+    from -- when given, a duplicated guarded frontmatter key refuses FIRST
+    (round 4, R2; it guards the forum's file store, which the shared function
+    never sees) -- and the forum's deployment config, passed in: whether GitHub
+    integration is off, the off texts, and its logger. Both callers pass ``raw``.
 
     Called by BOTH spellings -- ``POST /api/projects/<pid>/advance`` and a
     ``POST .../flip`` that resolves as this transition -- so a refusal is
     identical (same text, same status) whichever door was used, and there is
-    no skip path.
-
-    Returns ``(refusal, ticket)``: ``refusal`` is ``(message, status)`` or
-    None; ``ticket`` (on pass) carries what the check-and-set write must
-    re-verify under the lock plus the two verdicts. ``ticket["noop"]`` is True
-    when the baton is already at ``merge`` (nothing to check, nothing to write).
-
-    Order: local checks first (anchor, phase, target, colleague, map), then CI
-    (red/pending refuse; ``unknown`` stays ADVISORY and is reported as a
-    warning), then the approval verdict (ONLY ``approved_current`` passes;
-    ``unknown``/``incomplete`` refuse). The two verdicts are kept separate in
-    the ticket and in the refusal text.
+    no skip path. Returns ``(refusal, ticket)`` exactly as
+    ``baton_gate.advance_gate`` does.
     """
     dup_refusal = _duplicate_key_refusal(raw)
     if dup_refusal is not None:
         return dup_refusal, None
-    github_anchor = (fields.get("github") or "").strip().lower()
-    parsed = gate._parse_github_anchor(github_anchor)
-    if not github_anchor:
-        # Round 6 (R-b): no anchor => no PR to verify. Refused here, before any
-        # status/phase/gh work, naming the missing anchor.
-        return (
-            (f"'{pid}' has no github anchor, so there is no PR whose CI/approval the "
-             "peer->merge advance can verify. The anchor can only be set while the baton is "
-             "in 'fairy' (it is write-once afterwards); it cannot be added at peer/merge.", 422),
-            None,
-        )
-    if parsed is None or parsed[0] != "pr":
-        return (
-            (f"'{pid}' is not a PR baton (its github anchor must be "
-             "pr/<owner>/<repo>/<N>); the peer->merge advance applies only to PR batons.", 422),
-            None,
-        )
-    pr_num, pr_repo = parsed[2], parsed[1]
-    anchor_shown = None
-    if pr_repo is None:
-        # Round 6 (D1): DERIVE, never write. An unqualified ``pr/<N>`` is read as
-        # ``pr/<repos[prefix]>/<N>`` -- the repo comes from the admin login map by
-        # the baton id's prefix, never from the request -- so a legacy unqualified
-        # peer baton can still advance without any anchor write. The number is
-        # still bound to the id below. No map / unmapped prefix => refused, as ever.
-        anchor_shown = github_anchor
-        pr_repo = _bound_repo(gate, pid, login_map_cfg)
-    if pr_repo is None:
-        # Same refusal as the weak flip gate has always given (#1918/#2511).
-        return (
-            (f"'{pid}' has no repo-qualified github anchor -- refusing to "
-             f"guess which repo's PR #{pr_num} to verify "
-             "CI/approval/colleague state against. Run "
-             f"'baton anchor {pid} --github pr/<owner>/<repo>/{pr_num}' "
-             "first.", 422),
-            None,
-        )
-    status = (fields.get("status") or "").strip().lower()
-    if status in ("merged", "cancelled"):
-        return ((f"'{pid}' is {status}; cannot advance a closed baton.", 422), None)
-
-    try:
-        cur_phase, _legacy = gate._resolve_phase(fields, is_bunch=False)
-    except gate.PoolSentinelUnresolved as e:
-        return ((f"cannot evaluate flip gate for {pid}: {e}", 422), None)
-    if cur_phase == "merge":
-        return (None, {"noop": True})
-    if cur_phase not in ("peer", ""):
-        # #3914: message-only. A 'fairy' baton WITH a colleague reaches 'peer' only
-        # via a flip to that colleague (it writes fairy->peer), so say so, naming the
-        # baton id and the colleague. Fairy without a colleague (no such route) and
-        # every other phase keep the text below exactly. Status stays 409.
-        msg = (f"'{pid}' is in phase {cur_phase!r}, not 'peer'; the peer->merge "
-               "advance applies only to a baton in the peer phase.")
-        hint_colleague = (fields.get("colleague") or "").strip().lower()
-        if cur_phase == "fairy" and hint_colleague:
-            msg += (f" To reach peer, flip it to its colleague first "
-                    f"(baton flip {pid} {hint_colleague}), which writes the "
-                    "fairy->peer transition; then advance.")
-        return ((msg, 409), None)
-
-    to_agent = (to_agent or "").strip().lower()
-    current_holder = (fields.get("turn") or "").strip().lower()
-    colleague_name = (fields.get("colleague") or "").strip().lower()
-    author_name = (fields.get("author") or "").strip().lower() or gate._derive_legacy_author(body)
-    participants = [
-        p.strip().lower()
-        for p in re.split(r"[,\[\]]", fields.get("participants", ""))
-        if p.strip()
-    ]
-    try:
-        is_sentinel = gate._is_legacy_pool_sentinel(to_agent)
-        is_merge_target = gate._is_maintainer_flip(to_agent, current_holder, colleague_name, author_name)
-    except gate.PoolSentinelUnresolved as e:
-        return ((f"cannot evaluate flip gate for {pid}: {e}", 422), None)
-    if not is_sentinel and to_agent not in participants:
-        return (
-            (f"'{to_agent}' is not a participant in {pid} (participants: {participants}); "
-             "name the merge seat.", 422),
-            None,
-        )
-    if not is_merge_target:
-        return (
-            (f"'{to_agent}' is not a merge-seat target for {pid}: it is the current "
-             "holder, the colleague, or the author.", 422),
-            None,
-        )
-
-    if not colleague_name:
-        return (
-            (f"{pid} has no colleague assigned, so there is no reviewer whose approval "
-             "the peer->merge advance can check. Set one: "
-             f"'baton set-colleague {pid} <agent>'.", 422),
-            None,
-        )
-    cfg = login_map_cfg or {}
-    if _github_off(cfg):
-        # #3568 OFF: nothing is read from GitHub, so no login map is REQUIRED and no
-        # approval can be checked. The id<->anchor binding is not a GitHub read: it
-        # still applies whenever a map (the only home of the ``repos`` table) loads.
-        try:
-            off_map = gate._load_login_map(
-                cfg.get("path"),
-                extra_trusted_uids=cfg.get("admin_uids") or (),
-                trust_anchor=cfg.get("trust_anchor") or "/",
-            )
-        except gate.LoginMapError:
-            off_map = None
-        if off_map is not None:
-            off_binding = gate._anchor_id_binding_refusal(
-                pid, pr_repo, pr_num, getattr(off_map, "repos", None), anchor_shown=anchor_shown)
-            if off_binding is not None:
-                return ((off_binding, 422), None)
-        logger.warning(
-            "advance gate: GitHub integration is off -- advancing %s without reading CI or approval", pid)
-        return (
-            None,
-            {
-                "noop": False,
-                "anchor": github_anchor,
-                "colleague": colleague_name,
-                "pr": pr_num,
-                "repo": pr_repo,
-                "ci": {"state": "unknown", "detail": GITHUB_OFF_DETAIL},
-                "approval": {"state": "unknown", "detail": GITHUB_OFF_DETAIL},
-                "warnings": [GITHUB_OFF_WARNING],
-                "log_note": GITHUB_OFF_LOG_NOTE,
-            },
-        )
-    try:
-        login_map = gate._load_login_map(
-            cfg.get("path"),
-            extra_trusted_uids=cfg.get("admin_uids") or (),
-            trust_anchor=cfg.get("trust_anchor") or "/",
-        )
-    except gate.LoginMapError as e:
-        return ((str(e), 422), None)
-    # A2 (round 4): the baton id binds the anchor's number AND repo -- checked
-    # BEFORE any GitHub call, so a re-pointed or mis-anchored baton never even
-    # causes a query against the wrong PR.
-    binding_refusal = gate._anchor_id_binding_refusal(
-        pid, pr_repo, pr_num, getattr(login_map, "repos", None), anchor_shown=anchor_shown)
-    if binding_refusal is not None:
-        return ((binding_refusal, 422), None)
-    logins = login_map.get(colleague_name)
-    if not logins:
-        return (
-            (f"colleague '{colleague_name}' has no entry in the baton login map, so their "
-             "GitHub approval cannot be identified. The admin must add the mapping.", 422),
-            None,
-        )
-
-    ci_state, ci_detail = gate._pr_ci_state(pr_num, repo=pr_repo)
-    if ci_state in ("red", "pending"):
-        return (
-            (f"CI is {ci_state} on PR #{pr_num} ({ci_detail}) -- the current "
-             "tip is not merge-ready. Re-flip when checks are green.", 422),
-            None,
-        )
-    warnings = []
-    if ci_state == "unknown":
-        logger.warning(
-            "advance gate: could not verify CI state for PR #%s (%s) -- proceeding anyway",
-            pr_num, ci_detail,
-        )
-        warnings.append(f"could not verify CI state for PR #{pr_num} ({ci_detail}); CI is advisory here")
-
-    # R4 (round 4): EVERY mapped login is read (no stopping at the first
-    # approval). Pass = at least one `approved_current` AND no login's verdict is
-    # a blocker -- `changes_requested` / `ambiguous` (an objection or an
-    # unorderable pair of opinions) or `unknown` / `incomplete` (we could not
-    # tell whether that login objects: unknown must not render as permitted).
-    # `no_review` / `dismissed` / `stale_head` / `self_review` beside an
-    # approving login are fine -- they hold no standing objection.
-    verdicts = []
-    approval = None
-    for login in logins:
-        state, detail = gate._reviewer_approval_state(pr_num, pr_repo, login)
-        verdicts.append((login, state, detail))
-        if state == "approved_current" and approval is None:
-            approval = (state, detail)
-    blockers = [v for v in verdicts if v[1] in _APPROVAL_BLOCKERS]
-    if approval is None or blockers:
-        shown = "; ".join(f"{login}: {state} ({detail})" for login, state, detail in verdicts)
-        why = (
-            "a mapped login of the colleague objects or cannot be read"
-            if approval is not None else "no current approval"
-        )
-        return (
-            (f"approval check refused on PR #{pr_num}: {why} by "
-             f"{colleague_name}'s mapped GitHub account(s) ({shown}). Only an APPROVED review on the "
-             "current head, still that account's latest opinionated review, with no other mapped "
-             "login objecting, advances peer -> merge.", 422),
-            None,
-        )
-    return (
-        None,
-        {
-            "noop": False,
-            "anchor": github_anchor,
-            "colleague": colleague_name,
-            "pr": pr_num,
-            "repo": pr_repo,
-            "ci": {"state": ci_state, "detail": ci_detail},
-            "approval": {"state": approval[0], "detail": approval[1]},
-            "warnings": warnings,
+    return gate.advance_gate(
+        pid, fields, body, to_agent, login_map_cfg,
+        github_off=_github_off(login_map_cfg),
+        off_texts={
+            "detail": GITHUB_OFF_DETAIL,
+            "warning": GITHUB_OFF_WARNING,
+            "log_note": GITHUB_OFF_LOG_NOTE,
         },
+        warn=logger.warning,
     )
 
 
@@ -751,11 +557,29 @@ def _check_flip_gate(
         # anchored case below and hand it to the strict gate, whose first check
         # refuses a missing anchor. A baton with no colleague (so no peer
         # phase) and anything that is not PR-shaped are unchanged.
+        #
+        # Read the colleague BEFORE loading the gate: "no colleague" needs no
+        # module, so a missing or stale gate module must not block it.
+        colleague_name = (fields.get("colleague") or "").strip().lower()
+        if not colleague_name:
+            return None
         gate = _load_baton_gate()
         if gate is None:
-            return None
-        colleague_name = (fields.get("colleague") or "").strip().lower()
-        if not colleague_name or not gate._is_pr_baton(pid, fields):
+            # Same state the anchored branch fails closed on. A flip whose
+            # target IS the colleague is the author -> colleague hand-off, never
+            # a maintainer flip, so it is decided from the fields alone and
+            # proceeds; any other target could be the merge seat and cannot be
+            # classified without the module.
+            if (to_agent or "").strip().lower() == colleague_name:
+                return None
+            return (
+                f"flip gate unavailable for {pid} (server could not load its "
+                "gate module) -- refusing to flip a colleague-held baton that "
+                "has no anchor without being able to verify it. "
+                "See server logs.",
+                422,
+            )
+        if not gate._is_pr_baton(pid, fields):
             return None
         current_holder = (fields.get("turn") or "").strip().lower()
         author_name = (fields.get("author") or "").strip().lower() or gate._derive_legacy_author(body)
@@ -1594,27 +1418,6 @@ def _close_binding_check(pid: str, stored_anchor: Optional[str],
     return (refusal + remedy, 422), None
 
 
-def _bound_repo(gate, pid: str, login_map_cfg: Optional[dict]) -> Optional[str]:
-    """The ``owner/repo`` (lower-case) the baton id's prefix maps to in the admin
-    ``repos`` table, or None when that cannot be known: no map configured / map
-    unreadable or untrusted / the id carries no ``<PREFIX>-<N>`` / the prefix is
-    not in the table. None keeps the narrow pre-round-5 behaviour (state it: with
-    no table there is nothing to check a repo against)."""
-    m = gate._ID_BIND_RE.fullmatch(pid or "")
-    cfg = login_map_cfg or {}
-    if m is None or not cfg.get("path"):
-        return None
-    try:
-        login_map = gate._load_login_map(
-            cfg.get("path"),
-            extra_trusted_uids=cfg.get("admin_uids") or (),
-            trust_anchor=cfg.get("trust_anchor") or "/",
-        )
-    except gate.LoginMapError:
-        return None
-    return (getattr(login_map, "repos", None) or {}).get(m.group("prefix").upper())
-
-
 def _pr_exists_refusal(gate, route: str, project_id: str, github: str, participants,
                        colleague: Optional[str], login_map_cfg: Optional[dict]) -> Optional[str]:
     """#3638: refusal text when a new PR baton's PR does not exist on GitHub, is
@@ -1660,21 +1463,10 @@ def _pr_exists_refusal(gate, route: str, project_id: str, github: str, participa
     if state != "exists":
         return (f"{route} {project_id}: could not read PR {repo}#{number} from GitHub "
                 f"({detail}); nothing was created. Retry in a moment.")
-    # The reader already lower-cases; the reverse lookup is case-insensitive here too.
-    login = detail.strip().lower() if isinstance(detail, str) else ""
-    if not login or login_map is None:
-        return None
-    owners = sorted(a for a, logins in login_map.items() if login in logins)
-    if not owners:
-        return None
-    present = {(p or "").strip().lower() for p in participants}
-    if colleague:
-        present.add(colleague.strip().lower())
-    if present.intersection(owners):
-        return None
-    return (f"{route} {project_id}: PR {repo}#{number} was opened by GitHub user {login!r} "
-            f"({', '.join(owners)}), who is not on this baton's participants. The PR belongs "
-            f"to someone not on the baton -- check the number.")
+    # The author check lives in the gate module, shared with the gate helper; only the
+    # route and the id are the forum's own words.
+    refusal = gate.pr_author_refusal(repo, number, detail, participants, colleague, login_map)
+    return f"{route} {project_id}: {refusal}" if refusal is not None else None
 
 
 def _id_exists(store, project_id: str) -> bool:
@@ -1754,7 +1546,7 @@ def _anchor_write_binding_refusal(gate, pid: str, is_pr: bool, anchor_norm: str,
     stranded the baton in ``peer``. This is the ONE check shared by the three
     write sites: init (qualified and unqualified) and ``POST /anchor`` in
     ``fairy`` / legacy. It reuses the gate's own binding (``_ID_BIND_RE``,
-    ``_same_number``, ``_anchor_id_binding_refusal``) and :func:`_bound_repo`.
+    ``_same_number``, ``_anchor_id_binding_refusal``) and ``gate.bound_repo``.
 
     Applies only to a PR-shaped baton (``is_pr``) and a ``pr/`` anchor whose id
     carries a number; ``project/<N>`` anchors, bunches and number-less ids are
@@ -1776,7 +1568,7 @@ def _anchor_write_binding_refusal(gate, pid: str, is_pr: bool, anchor_norm: str,
         # anchor-derived): this makes the PR -> bunch -> PR round trip through a
         # ``project/<N>`` anchor unreachable. Unmapped prefix / no number / no map
         # => unchanged. Legacy files on disk are never touched by a read path.
-        if m is not None and _bound_repo(gate, pid, login_map_cfg) is not None:
+        if m is not None and gate.bound_repo(pid, login_map_cfg) is not None:
             return (
                 f"the baton id {pid!r} is PR-shaped (its prefix is mapped to a repo in "
                 f"the admin login map), so it takes only a pr/ anchor that matches the "
@@ -1786,7 +1578,7 @@ def _anchor_write_binding_refusal(gate, pid: str, is_pr: bool, anchor_norm: str,
     if not is_pr or parsed[0] != "pr" or m is None:
         return None
     _kind, anchor_repo, number = parsed
-    want = _bound_repo(gate, pid, login_map_cfg)
+    want = gate.bound_repo(pid, login_map_cfg)
     if want is None:
         if gate._same_number(m.group("num"), number):
             return None
@@ -2277,6 +2069,21 @@ def _verdict_for_token(values, token_agent) -> str:
 
 
 
+def _probe_errno_name(coord_root, rel: str) -> str:
+    """The errno NAME (``EACCES``) a read of ``<coord_root>/<rel>`` fails with, else ``""``.
+
+    For the one stderr line that says why allocation is held (#4512); the operator
+    log is the only place the name goes. A probe that no longer fails, or whose
+    error carries no errno, yields ``""`` and the line names the file alone.
+    """
+    try:
+        fd = os.open(os.path.join(str(coord_root), rel), os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as exc:
+        return errno.errorcode.get(exc.errno, "") if exc.errno else ""
+    os.close(fd)
+    return ""
+
+
 def _scan_board(
     store, *, active_only: bool = False, fail_soft: bool = True
 ) -> tuple[list | None, int | None]:
@@ -2460,7 +2267,24 @@ def create_app(
         from .coordination import FileStore, SeqAllocator
         _coord_store = FileStore(coord_root)
         app.config["COORD_STORE"] = _coord_store
-        app.config["COORD_ALLOCATOR"] = SeqAllocator(recover=_coord_store.recover_max_seq)
+        # #4512: an incomplete recovery (a regular store file exists and could
+        # not be read) must not stop the forum from starting, and must not hand
+        # out a seq it cannot vouch for. Start on the readable high-water, HOLD
+        # allocation (every route that would allocate answers 503 and writes
+        # nothing; reads work), say so on stderr once, and let /health show it.
+        # No release, no override: it clears by a restart with the file readable.
+        _recovery = _coord_store.recover_seq()
+        _coord_allocator = SeqAllocator(recover=lambda: _recovery.hi)
+        if _recovery.unreadable:
+            _named = ", ".join(
+                f"{_rel} ({_n})" if (_n := _probe_errno_name(coord_root, _rel)) else _rel
+                for _rel in _recovery.unreadable
+            )
+            # repr: a file name is writer-controlled, and a newline in it must not
+            # split this into a second, well-formed-looking log line.
+            _coord_allocator.hold(f"cannot read {_named!r}")
+            print(f"[forum] seq allocation HELD: cannot read {_named!r}", file=sys.stderr)
+        app.config["COORD_ALLOCATOR"] = _coord_allocator
 
     # Register avatar as a Jinja filter so templates can call:
     #   {{ author.avatar_seed | avatar(40) | safe }}
@@ -2474,6 +2298,44 @@ def create_app(
         if request.method == "GET":
             return jsonify({"error": "project not found"}), 404
         return jsonify({"error": str(exc)}), 422
+
+    # #4512: a held allocator (the start-up seq recovery could not read a store
+    # file) refuses every route that would allocate a seq, BEFORE a byte is
+    # written. 503 with a FIXED body: no path, no exception text (the hold's
+    # reason names the file; it goes to stderr at startup, never to a client).
+    # AllocationHeld is neither an OSError nor a ValueError, so it passes the
+    # handlers the write routes already carry (init's `except OSError`).
+    @app.errorhandler(_AllocationHeld)
+    def _handle_allocation_held(exc):
+        return jsonify({"error": "sequence allocation is held: a store file cannot be read"}), 503
+
+    # #4512: a single-project route over a baton that cannot be read must not
+    # answer "not found" (that would read as free-to-create). Both the
+    # non-regular-file refusal and a read error from the store's read path are a
+    # 503 with a FIXED body; the detail, which can carry an absolute path, goes
+    # to stderr only (same rule as the board-updates route).
+    @app.errorhandler(_ProjectNotReadable)
+    def _handle_project_not_readable(exc):
+        print(f"[forum] project read refused ({exc.reason}) for {exc.project_id!r}",
+              file=sys.stderr)
+        return jsonify({"error": "project file cannot be read"}), 503
+
+    @app.errorhandler(OSError)
+    def _handle_store_read_error(exc):
+        # This handler sees EVERY unhandled OSError in the app; only one that
+        # FileStore.read_project tagged came from the store's read path. Anything
+        # else (a full disk on a write, a DM thread read) keeps the behaviour it
+        # had: re-raised unchanged.
+        if not getattr(exc, _STORE_READ_ERROR_ATTR, False):
+            raise exc
+        if exc.errno == errno.ENAMETOOLONG:
+            # A name too long for the filesystem cannot name a file: absent, as
+            # it always read (init maps it to its own 422 before it gets here).
+            pid = (request.view_args or {}).get("pid", "")
+            return jsonify({"error": f"project not found: {pid}"}), 404
+        print(f"[forum] project store read failed ({type(exc).__name__}, "
+              f"errno={errno.errorcode.get(exc.errno, exc.errno)}): {exc}", file=sys.stderr)
+        return jsonify({"error": "project file cannot be read"}), 503
 
     # Always-load the embedding model at app creation time (RAM fine per
     # design-settlement; embed-on-write keeps it warm). See issue #807.
@@ -2676,6 +2538,8 @@ def create_app(
     #   {"status": "ok"|"degraded", "auth_mode": "report"|"enforce",
     #    "deps": {"<dep>": "ok"|"degraded"|"missing"}}
     # plus, in report mode only, "auth_report_failures" (int) and "auth_report_overdue" (bool).
+    # plus, only while seq allocation is held (#4512), "allocation": "held" with
+    # "status": "degraded" (no path; the file is named on the server's stderr).
     # ------------------------------------------------------------------
     @app.route("/health")
     def health() -> Response:
@@ -2701,7 +2565,16 @@ def create_app(
             if v != "ok":
                 overall = "degraded"
                 break
+        # #4512: a held allocator is a degraded forum (reads work, every write
+        # that would allocate a seq answers 503). The payload says THAT, never
+        # which file: the reason names a path and stays on stderr.
+        _allocator = app.config.get("COORD_ALLOCATOR")
+        _alloc_held = isinstance(getattr(_allocator, "held", None), str)
+        if _alloc_held:
+            overall = "degraded"
         payload: dict = {"status": overall, "auth_mode": auth_mode}
+        if _alloc_held:
+            payload["allocation"] = "held"
         if report_mode:
             payload["auth_report_failures"] = auth_report.failures
             payload["auth_report_overdue"] = _auth_overdue()
@@ -3490,29 +3363,20 @@ def create_app(
                 return jsonify({"error": str(exc)}), 400
             except FileNotFoundError as exc:
                 # engram-pkg CLI is absent — the validator dependency is missing.
-                # Return 503 (service unavailable) with enough detail for the
-                # caller to diagnose without source-reading.
+                # The 503 body carries only the component name and a literal
+                # relative location; the absolute path goes to the log (same
+                # rule as the board-updates route, issue 4703).
+                # The log line carries the exception text, which is coupled to
+                # _load_engram_pkg_cli's message.
                 msg = str(exc)
-                # Message format from _load_engram_pkg_cli:
-                #   "engram-pkg CLI not found at <path>. Cannot run ..."
-                # Extract the path by splitting on ". " (period-space) which
-                # separates the path from the following sentence fragment.
-                # Fall back to the canonical relative location on mismatch.
-                # Format-drift risk: this parsing is coupled to the exact text
-                # of _load_engram_pkg_cli's FileNotFoundError message — if that
-                # message changes, "not found at " won't match and the fallback
-                # path fires silently. This coupling is intentional for v1
-                # (simple, no new exception types); the durable fix is a typed
-                # exception carrying the path as a structured attribute.
-                if "not found at " in msg:
-                    after = msg.split("not found at ", 1)[1]
-                    expected_path = after.split(". ")[0].strip()
-                else:
-                    expected_path = "tools/engram-pkg/engram-pkg"
+                print(
+                    f"[forum] POST /api/packs: engram-pkg CLI missing: {msg!r}",
+                    file=sys.stderr,
+                )
                 return jsonify({
                     "error": "pack validator unavailable — engram-pkg CLI not found",
                     "missing_component": "engram-pkg",
-                    "expected_path": expected_path,
+                    "expected_location": "tools/engram-pkg/engram-pkg",
                 }), 503
 
             # Determine version and pack-id.
@@ -3969,8 +3833,11 @@ def create_app(
             # cursor past data it never saw. 503 + {"error"}, the status and shape
             # this route already uses for "coordination store not configured", and
             # no `as_of`.
+            # #4703: the exception's text can carry a filesystem path or other host
+            # detail, so it goes to the server log only; the client gets a fixed
+            # message and the exception's class name.
             print(f"[forum] api_board_updates error: {exc}", file=sys.stderr)
-            return jsonify({"error": f"coordination store read failed: {exc}"}), 503
+            return jsonify({"error": f"coordination store read failed ({type(exc).__name__})"}), 503
 
         # Upper-bound to seq <= as_of so the served set is exactly the
         # (since, as_of] window the response promises (idempotent re-poll).
@@ -4470,7 +4337,7 @@ def create_app(
                 # D2: an unqualified pr/<N> is qualified from the ADMIN map by the id's
                 # prefix (never from the request), or refused -- a baton is never
                 # created whose anchor the gate cannot bind to a repo.
-                want = None if gate is None else _bound_repo(gate, project_id, _login_map_cfg(app))
+                want = None if gate is None else gate.bound_repo(project_id, _login_map_cfg(app))
                 m_id = None if gate is None else gate._ID_BIND_RE.fullmatch(project_id)
                 if want is None or m_id is None:
                     return jsonify({"error": (

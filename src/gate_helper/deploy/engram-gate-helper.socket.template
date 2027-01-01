@@ -1,0 +1,27 @@
+# ENGRAM gate helper: systemd socket unit TEMPLATE (system manager, root-owned).
+# Rendered by render-units.sh. One connection = one helper process (Accept=yes).
+#
+# The socket sits directly in /run, which only root can write, so no agent can plant a
+# socket at this path. It must NOT sit in the service's RuntimeDirectory: systemd gives
+# that directory to the helper's account.
+#
+# connect() needs write permission on the socket file: SocketUser + SocketMode=0600 let in
+# the engine's account and root. The helper then checks the peer's uid again with
+# SO_PEERCRED against --engine-uid; root is refused by that second check.
+# No TCP listener.
+
+[Unit]
+Description=ENGRAM gate helper socket
+
+[Socket]
+ListenStream=/run/engram-gate-helper.sock
+SocketUser={{ENGINE_ACCOUNT}}
+SocketMode=0600
+Accept=yes
+# The total cap on helpers running at once is systemd's.
+MaxConnections=4
+# A tripped trigger limit stops the socket until an admin restarts it; no limit, on purpose.
+TriggerLimitBurst=0
+
+[Install]
+WantedBy=sockets.target

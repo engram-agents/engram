@@ -40,7 +40,7 @@ there, because the predicate is evaluated against the site):
                         is a Call classified flag-OFF by ifexp-orelse, if-else-branch or
                         early-return-guard in ITS enclosing function (depth one: no
                         chains), and F holds no other unguarded path to the opener.
-  special               a non-empty reason string; the closed list is exactly three.
+  special               a non-empty reason string; the closed list is exactly four.
 
 OWNER GATE and POLARITY. A gate is (a) a call to a helper in `GATE_HELPERS`
 (`_owner_active`, `_owner_reads_enabled`: the two the 21 real sites use), by name or through
@@ -57,7 +57,9 @@ negated gate; a call in the flag-ON branch is never recognised.
 
 SPECIALS are named, not exempt. Each carries a `special_shape` the scanner still reads off the
 site's AST: a flag-OFF shape (the session-start `user_version` guard holds if-else-branch, the
-surface liveness probe holds early-return-guard), or, for the attached-pack read, that its
+surface liveness probe holds early-return-guard); for the session-start probe (#5318), that the
+call is in the body of `if state == "down":` (no reader's flag gates it: once the probe runs, which
+needs a socket file or some owner flag on, and it concludes the owner is down, it reads the store); or, for the attached-pack read, that its
 `uri_params` argument is a string constant naming `immutable=1`. The last does not prove the
 first argument is a pack path; that part is the reason string's claim.
 
@@ -91,7 +93,8 @@ SPECIAL = "special"
 CLOSED_SHAPES = SHAPES + (SPECIAL,)
 # what a special may be checked against: a flag-OFF shape, or the attached-pack opener argument
 ATTACHED_PACK_URI = "attached-pack-uri"
-SPECIAL_CHECKS = SHAPES + (ATTACHED_PACK_URI,)
+OWNER_DOWN_BRANCH = "owner-down-branch"
+SPECIAL_CHECKS = SHAPES + (ATTACHED_PACK_URI, OWNER_DOWN_BRANCH)
 
 # The gate helpers the 21 real sites use (directly, or through a local assigned from one).
 # A rename of one is a visible edit here, and a red cell until it is made.
@@ -456,6 +459,24 @@ def attached_pack_uri(site):
     return isinstance(arg, ast.Constant) and isinstance(arg.value, str) and "immutable=1" in arg.value.split("&")
 
 
+def owner_down_branch(site):
+    """The call is in the BODY (not the else) of an `if state == "down":` of its own function. It
+    reads the branch, not how `state` was set: that "down" means nothing is listening is the
+    reason string's claim."""
+    child = site.call
+    for cur in _ancestors(site.call, site.module):
+        if isinstance(cur, _FUNCS):
+            return False
+        if isinstance(cur, ast.If) and child in cur.body:
+            test = cur.test
+            if (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and test.left.id == "state"
+                    and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)
+                    and isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value == "down"):
+                return True
+        child = cur
+    return False
+
+
 def tracked_py_files():
     try:
         out = subprocess.run(
@@ -529,6 +550,13 @@ NAMED_SITES = {
         ATTACHED_PACK_URI,
     ),
     (_SURF, "_main_impl", 1): Entry(_IFX),
+    # session-start probe (#5318)
+    (H + "_session_probe.py", "_store_version", 1): Entry(
+        SPECIAL,
+        "reads PRAGMA user_version / table_list only, and only when the probe concludes the owner is "
+        "down: a store behind the installed tree has to be reported then, so no reader's flag gates it",
+        OWNER_DOWN_BRANCH,
+    ),
     # user-identity hook: the gate is in the function's only caller
     (H + "engram-user-identity-hook.py", "get_person_nodes", 1): Entry(_SOLE),
 }
@@ -609,9 +637,10 @@ def test_table_uses_only_the_closed_shape_set_and_every_special_has_a_reason():
             assert not entry.special_shape, f"{key}: only a special carries a special_shape"
 
 
-def test_exactly_the_three_named_specials():
+def test_exactly_the_four_named_specials():
     specials = sorted((k[0], k[1], e.special_shape) for k, e in NAMED_SITES.items() if e.shape == SPECIAL)
     assert specials == [
+        (H + "_session_probe.py", "_store_version", OWNER_DOWN_BRANCH),
         (H + "engram-session-start-hook.py", "_main_impl", "if-else-branch"),
         (H + "engram-surface-hook.py", "_check_db_liveness", "early-return-guard"),
         (H + "engram-surface-hook.py", "_query_attached_packs", ATTACHED_PACK_URI),
@@ -629,6 +658,8 @@ def test_each_special_still_holds_the_structure_recorded_for_it():
             continue
         if entry.special_shape == ATTACHED_PACK_URI:
             ok, saw = attached_pack_uri(s), "no immutable=1 uri_params argument"
+        elif entry.special_shape == OWNER_DOWN_BRANCH:
+            ok, saw = owner_down_branch(s), 'not in the body of `if state == "down":`'
         else:
             holds = shapes_holding(s, population)
             ok, saw = entry.special_shape in holds, holds or NO_SHAPE
@@ -1315,6 +1346,19 @@ def test_a_constant_false_guard_is_not_a_gate():
                 return 1
             return connect_regular_ro(p)
     """) == ["early-return-guard"]
+
+
+@pytest.mark.parametrize("body,expected", [
+    ('if state == "up":\n        pass\n    elif state == "down":\n        connect_regular_ro(p)', True),
+    ('if state == "down":\n        pass\n    else:\n        connect_regular_ro(p)', False),
+    ('if state != "down":\n        connect_regular_ro(p)', False),
+    ('if state == "up":\n        connect_regular_ro(p)', False),
+    ('connect_regular_ro(p)', False),
+    ('if state == "down":\n        def g():\n            connect_regular_ro(p)', False),
+])
+def test_owner_down_branch_reads_the_enclosing_test(body, expected):
+    sites, _ = _sites("def f(state, p):\n    " + body + "\n")
+    assert [owner_down_branch(s) for s in sites] == [expected]
 
 
 def test_attached_pack_uri_reads_the_opener_argument():

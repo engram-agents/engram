@@ -54,10 +54,26 @@ def _clock(mod, now):
     mod.time = types.SimpleNamespace(**ns)
 
 
+class _OwnerConnStub:
+    """What `_record_owner_failure` reads from the connection: `owner_time`, in seconds."""
+
+    def __init__(self, owner_time):
+        self.owner_time = owner_time
+
+
 class Surface:
     name = "surface"
     budget_ms = 3000
     stderr_prefix = "engram-surface-hook: owner read failed: "
+    # #5193: the surface budget counts OWNER time, so the figure beside the fire budget is the owner
+    # time, which these cells make DIFFERENT from the wall time (half of it): a hook that passed the
+    # wall figure again would turn them red.
+    owner_share = 0.5
+
+    def fig(self, wall_ms):
+        """The figure the line must print beside the fire budget, for a fire whose wall time is
+        `wall_ms`: this hook's owner time."""
+        return int(wall_ms * self.owner_share)
 
     def __init__(self, home, monkeypatch):
         self.mod = load_surface_hook(home, monkeypatch)
@@ -67,6 +83,11 @@ class Surface:
     def fail(self, site, exc, now, started=T0):
         if started is not None:
             self.run["t0"] = started
+            # a connection that has used `owner_share` of the wall time since the fire started
+            self.run["conn"] = _OwnerConnStub((now - started) * self.owner_share)
+        else:
+            # unknown start: a connection whose owner time cannot be read -> owner_ms is None
+            self.run["conn"] = object()
         _clock(self.mod, now)
         assert self.mod._record_owner_failure(site, exc)
 
@@ -92,6 +113,10 @@ class Tripwire:
     name = "tripwire"
     budget_ms = 2000
     stderr_prefix = "engram-lesson-tripwire-hook: owner read failed: "
+
+    def fig(self, wall_ms):
+        """The tripwire's budget is wall time: the figure beside it is the wall figure."""
+        return wall_ms
 
     def __init__(self, home, monkeypatch):
         self.mod = load_tripwire_hook(home, monkeypatch)
@@ -139,9 +164,10 @@ def test_t10_the_text_prints_the_bound_and_the_fire_elapsed(h):
     h.fail("calibration", _owner_err("unavailable", _unavailable(0.37)), now=T0 + 2.63)
     assert h.run["failure"]["elapsed_ms"] == 2630
     text = h.head(h.text())
+    fig = h.fig(2630)
     assert "bound 370 ms" in text, text
-    assert f"failed 2630 ms into the {h.budget_ms} ms fire budget" in text, text
-    assert text.index("bound 370 ms") < text.index("failed 2630 ms")
+    assert f"failed {fig} ms into the {h.budget_ms} ms fire budget" in text, text
+    assert text.index("bound 370 ms") < text.index(f"failed {fig} ms")
 
 
 def test_t10b_the_budget_in_the_text_is_the_hooks_own_constant(h):
@@ -156,7 +182,7 @@ def test_t10c_the_elapsed_is_taken_at_the_first_failure_not_the_last(h):
     h.fail("first_site", _owner_err("unavailable", _unavailable(1.0)), now=T0 + 0.5)
     h.fail("calibration", _owner_err("unavailable", _unavailable(0.1)), now=T0 + 2.9)
     text = h.head(h.text())
-    assert "failed 500 ms into" in text and "bound 1000 ms" in text, text
+    assert f"failed {h.fig(500)} ms into" in text and "bound 1000 ms" in text, text
 
 
 def test_t11_no_bound_text_without_a_bound_but_the_elapsed_stays(h):
@@ -168,7 +194,7 @@ def test_t11_no_bound_text_without_a_bound_but_the_elapsed_stays(h):
         h.fail("calibration", _owner_err(kind, result), now=T0 + 1.0)
         text = h.text()
         assert "bound" not in text, (kind, text)
-        assert f"failed 1000 ms into the {h.budget_ms} ms fire budget" in text, (kind, text)
+        assert f"failed {h.fig(1000)} ms into the {h.budget_ms} ms fire budget" in text, (kind, text)
 
 
 def test_t11b_a_non_numeric_bound_is_ignored_and_never_raises(h):
@@ -177,10 +203,10 @@ def test_t11b_a_non_numeric_bound_is_ignored_and_never_raises(h):
         res = type("R", (), {"reason": "timeout", "bound": odd, "socket_path": "/x/sock",
                              "agent_steps": ["a"], "human_steps": ["h"]})()
         h.set_failure({"site": "calibration", "kind": "unavailable", "cause": None,
-                       "result": res, "elapsed_ms": 10})
+                       "result": res, "elapsed_ms": 10, "owner_ms": h.fig(10)})
         text = h.text()
         assert "bound" not in text, (odd, text)
-        assert "failed 10 ms" in text, (odd, text)
+        assert f"failed {h.fig(10)} ms" in text, (odd, text)
 
 
 def test_t11c_an_unknown_start_gives_no_elapsed_text_and_no_exception(h):
@@ -188,6 +214,7 @@ def test_t11c_an_unknown_start_gives_no_elapsed_text_and_no_exception(h):
     from a None start (TypeError) or print `None ms` -> red."""
     h.fail("calibration", _owner_err("unavailable", _unavailable(0.37)), now=T0 + 2.63, started=None)
     assert h.run["failure"]["elapsed_ms"] is None
+    assert h.run["failure"].get("owner_ms") is None
     text = h.head(h.text())
     assert "bound 370 ms" in text and "fire budget" not in text and "None" not in text, text
 
@@ -211,7 +238,7 @@ def test_t12_the_cap_survives_a_long_failure_and_keeps_the_new_text(h):
     cap = h.mod._OWNER_NOTICE_CAP
     assert len(text) <= cap
     text = h.head(text)
-    assert "bound 370 ms" in text and f"failed 2630 ms into the {h.budget_ms} ms fire budget" in text, text
+    assert "bound 370 ms" in text and f"failed {h.fig(2630)} ms into the {h.budget_ms} ms fire budget" in text, text
 
 
 def test_t13_the_stderr_line_carries_both_fields_under_its_cut(h):
@@ -219,7 +246,7 @@ def test_t13_the_stderr_line_carries_both_fields_under_its_cut(h):
     h.fail("calibration", _owner_err("unavailable", _unavailable(0.37)), now=T0 + 2.63)
     out = h.stderr()
     assert f"{h.stderr_prefix}unavailable at calibration" in out, out
-    assert "bound 370 ms" in out and f"failed 2630 ms into the {h.budget_ms} ms fire budget" in out, out
+    assert "bound 370 ms" in out and f"failed {h.fig(2630)} ms into the {h.budget_ms} ms fire budget" in out, out
     assert all(len(line) <= 300 for line in out.splitlines())
     # a long site cannot push the line past the cut
     h.run["failure"] = None
@@ -313,9 +340,12 @@ def test_f2_the_surface_elapsed_counts_from_the_connection_not_from_process_impo
     s.mod._owner_client = lambda: fake
     s.mod._owner_conn()
     assert s.run["t0"] == T0
+    s.run["conn"] = _OwnerConnStub(1.315)
     _clock(s.mod, T0 + 2.63)
     assert s.mod._record_owner_failure("calibration", _owner_err("unavailable", _unavailable(0.37)))
     assert s.run["failure"]["elapsed_ms"] == 2630
     text = s.text()
-    assert "failed 2630 ms into the 3000 ms fire budget" in text, text
-    assert "102630" not in text
+    # the figure is the connection's owner time (#5193), 1315 ms here; the wall figure 2630 is not it
+    assert "failed 1315 ms into the 3000 ms fire budget" in text, text
+    assert "failed 102630" not in text         # the process-start figure is not the budget's figure
+    assert "wall 102630 ms since hook start" in text   # it is the wall clause's own, from process start

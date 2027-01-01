@@ -29,13 +29,17 @@ Which path a run takes (the install self-check's ruled shape, #4118), decided on
   flag ON and the owner answers a ping -> store_read: path=owner
   flag ON and the ping is Unavailable with reason `down` (nothing is listening)
                                        -> store_read: path=direct-ro (owner down)
-  flag ON and the ping fails any other way (rejected, malformed, timeout, busy, ...), or the owner's read
+  flag ON and the ping fails any other way (rejected, malformed, timeout, busy, permission, ...), or the owner's read
   fails after a good ping              -> store_read: refused (<the owner's answer>), exit 3, and the store is
                                           never opened: no direct open beside a live owner
 
 An owner socket path over the AF_UNIX limit is reason `path_too_long`, never `down` (#4868), so it is refused
 like the rest: an owner started under a shorter spelling of the same ENGRAM_HOME (a symlink) can be live while
 this spelling's socket path cannot be addressed.
+
+A socket this caller may not reach (EACCES / EPERM before connect) is reason `permission` (#5164), never `down`: it
+is refused too. Nothing is known about the owner (one may be live and writing the store), so the store is never
+opened, and the refusal names the socket's permissions as the remedy; restarting the owner will not help.
 
 The tool never writes: every direct open is `mode=ro`.
 

@@ -55,6 +55,8 @@ import pytest
 
 from _fake_owner import FakeOwner, registered_sql
 from _owner_platform import requires_linux_owner
+from _pinned_ref import show_at_ref
+from _vec_probe_ok import CHILD_PRELOAD, pin_vec_probe
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _SRC_ENGRAM = str(REPO_ROOT / "src" / "engram")
@@ -78,6 +80,10 @@ from test_tripwire_owner_read_3665 import (  # noqa: E402,F401 -- fixtures and h
     owner_of,
     spying_read,
 )
+
+from _copied_store import copied_store  # noqa: E402,F401
+
+pytestmark = pytest.mark.usefixtures("copied_store")
 
 FLAG_KEY = "session_start_reads_via_owner"
 NOTICE_KEY = "session-start-owner"
@@ -233,6 +239,11 @@ def stub_modules(monkeypatch):
     monkeypatch.setitem(sys.modules, "engram_client", MagicMock(EngramClient=_NoCalibration))
 
 
+def no_session_probe(mod):
+    """#5318's probe sends its own `ping`; a cell that counts the cold-start wait's pings turns it off."""
+    mod._run_session_probe = lambda deadline: ([], None)
+
+
 def stub_calibration_reads(monkeypatch):
     """#3741: the in-process twin of `stub_modules`' `_NoCalibration` for the flag-ON path -- the
     calibration block's owner request is answered locally with an empty distribution (renders no
@@ -260,6 +271,7 @@ def quiet(mod):
 def load_ss(home: Path, monkeypatch, path: Path = _HOOK_PATH, hermetic: bool = True):
     monkeypatch.setenv("ENGRAM_HOME", str(home))
     monkeypatch.setenv("HOME", str(home / "userhome"))
+    pin_vec_probe(monkeypatch)  # #3142
     for var in ("ENGRAM_RUNTIME_DIR", "CLAUDE_PLUGIN_ROOT", "ENGRAM_SESSION_ROLE"):
         monkeypatch.delenv(var, raising=False)
     (home / "userhome").mkdir(exist_ok=True)
@@ -634,7 +646,7 @@ json.dump({"rc": rc, "stdout": o, "stderr": e, "elapsed": elapsed, "opens": open
 def run_hook_subprocess(hook_path: Path, home: Path, tmp: Path, *, source="startup", stub_calibration=True,
                         spy_read=False, runtime_dir=None, module_attrs=None, timeout=90) -> dict:
     runner = tmp / "runner3735.py"
-    runner.write_text(RUNNER)
+    runner.write_text(CHILD_PRELOAD + RUNNER)  # #3142
     scen = tmp / "scen3735.json"
     scen.write_text(json.dumps({
         "home": str(home), "stdin": stdin_for(home, source), "stub_calibration": stub_calibration,
@@ -664,17 +676,15 @@ def attributed_to_six(opens) -> list:
 
 
 def _oracle_source():
-    r = subprocess.run(["git", "show", f"{BASE_REF}:src/engram/hooks/claude/engram-session-start-hook.py"],
-                       capture_output=True, text=True, cwd=str(REPO_ROOT))
-    return r.stdout if r.returncode == 0 and r.stdout else None
+    return show_at_ref(REPO_ROOT, BASE_REF, "src/engram/hooks/claude/engram-session-start-hook.py",
+                       pinned_by="tests/test_session_start_owner_read_3735.py::BASE_REF")
 
 
 def oracle_hook(tmp: Path) -> Path:
     """The UNMODIFIED hook (`git show 6a7b1ed9:<path>`) as a sibling of copies of the hook helpers
-    in a throwaway directory, so its imports resolve. Skips when the base object is not in the clone."""
+    in a throwaway directory, so its imports resolve. Fails in a full clone when the pinned commit is
+    missing; skips in a shallow clone (tests/_pinned_ref.py)."""
     src = _oracle_source()
-    if src is None:
-        pytest.skip(f"base commit {BASE_REF} not available in this clone")
     d = tmp / "oracle-hooks"
     d.mkdir(exist_ok=True)
     for p in _HOOKS_SRC.glob("*.py"):
@@ -1259,7 +1269,9 @@ def test_d2_an_owner_that_never_comes_up_degrades_within_the_bound_with_one_wait
     pings = [c for c in out["calls"] if c[0] == "ping"]
     assert len(statements) == 1, statements
     assert 2 <= len(pings) <= int(mod_consts["WAIT"] / mod_consts["POLL"]) + 4, len(pings)
-    assert out["opens"] == []
+    # #5318: with the owner down, the session probe reads the schema version itself, once, read-only.
+    # The owner-backed readers still open nothing.
+    assert [(o["event"], o["ro"]) for o in out["opens"]] == [("connect", True)], out["opens"]
 
 
 def _constants(root: Path) -> dict:
@@ -1299,6 +1311,7 @@ def test_d5_an_owner_that_is_up_has_no_wait_and_no_wait_line(home, monkeypatch):
     """Owner already up: zero ping attempts, no wait line, no notice. Mutation: a ping before the
     first read (an unconditional probe) -> pings > 0 -> red."""
     mod = full_fire_setup(home, monkeypatch)
+    no_session_probe(mod)  # this cell counts the cold-start wait's pings only
     stub_calibration_reads(monkeypatch)
     s = Script(monkeypatch, lambda m, sql, n: None)
     with FakeOwner(home):
@@ -1314,6 +1327,7 @@ def test_d6_an_unavailable_after_a_success_does_not_wait(home, monkeypatch):
     mid-fire): no wait (the wait is for the cold start only: 'no read has succeeded yet').
     Mutation: wait after a success (M6) -> pings > 0 -> red."""
     mod = full_fire_setup(home, monkeypatch)
+    no_session_probe(mod)  # this cell counts the cold-start wait's pings only
     s = Script(monkeypatch, lambda m, sql, n: _unavailable("down", home) if (m == "read" and sql == SQL_FOCUS) else None)
     with FakeOwner(home):
         run = run_main(mod, home)
@@ -1363,6 +1377,7 @@ def test_d9_the_retry_after_the_wait_is_exactly_one_attempt(home, monkeypatch):
     exactly TWICE in all (the first try and ONE retry), the function degrades, and no second wait
     follows. Mutation: retry twice (M19) -> 3 sends -> red."""
     mod = full_fire_setup(home, monkeypatch)
+    no_session_probe(mod)  # this cell counts the cold-start wait's pings only
     state = {"n": 0}
 
     def h(method, sql, n):

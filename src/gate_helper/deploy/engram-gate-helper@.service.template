@@ -1,0 +1,43 @@
+# ENGRAM gate helper: systemd service unit TEMPLATE (one instance per connection).
+# Rendered by render-units.sh. Root-owned, writable by root only.
+#
+# THE REPLY PATH: StandardInput=socket hands the helper the connection as fd 0, and the
+# helper writes its reply to THAT socket. Standard output and error go to the journal,
+# never the reply: a stray print in the gate module cannot corrupt a reply.
+#
+# The helper program, the gate module, /usr/bin/python3 and gh are all root-owned. The
+# gate module's sha256 is pinned here; every later change of the module needs a new copy
+# and a new digest, by the admin.
+
+[Unit]
+Description=ENGRAM gate helper (one connection)
+CollectMode=inactive-or-failed
+
+[Service]
+User={{HELPER_ACCOUNT}}
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+ExecStart=/usr/bin/python3 -I /usr/local/lib/engram-gate-helper/gate_helper.py \
+    --engine-uid {{ENGINE_UID}} \
+    --gate-module /usr/local/lib/engram-gate-helper/baton_gate.py \
+    --gate-sha256 {{GATE_SHA256}} \
+    --path-dir /usr/bin \
+    --login-map {{LOGIN_MAP}}{{LOGIN_MAP_ADMIN_ARGS}} \
+    --pool-marker {{POOL_MARKER}} \
+    --lock-dir /run/engram-gate-helper-locks
+# The token is a credential of this unit alone; the file path is rendered, never its content.
+LoadCredential=gh-token:{{TOKEN_FILE}}
+RuntimeDirectory=engram-gate-helper-locks
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+# A choice, not a measurement. A run that is cut gives the engine an end of file, which it
+# must treat as a refusal.
+RuntimeMaxSec=45
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

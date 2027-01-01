@@ -267,6 +267,13 @@ class TestNoBareJoinOutsideHelper:
         # per-harness budget), with no head/body split. Same atomic-emitter reasoning
         # as the four above; the nudge itself is a `reason`, not additionalContext.
         "engram-stop-hook.py",
+        # engram-state-start-hook.py (#5368): prints one of two constant whole output
+        # lines (LINE_LOST, LINE_NO_TRANSCRIPT) or nothing; nothing from the payload, a
+        # state or a path enters them, so there is no head/body split. The longer line's
+        # additionalContext is 106 chars, the other 83 (len() of the field after
+        # json.loads of each constant). tests/test_state_start_hook_5368.py pins both
+        # complete lines literally, so a change of the text goes red there.
+        "engram-state-start-hook.py",
         # engram-session-start-hook.py: NO LONGER excluded (engram-alpha#127
         # closed this gap) -- its main() now routes the whole
         # priority-tagged block assembly through _hooklib.emit_context(),

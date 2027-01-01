@@ -43,6 +43,8 @@ from pathlib import Path
 
 import pytest
 
+from _pinned_ref import GitUnusable, show_at_ref
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 HOOK_SRC_DIR = PROJECT_ROOT / "src" / "engram" / "hooks" / "claude"
 HOOK_NAME = "engram-lesson-tripwire-hook.py"
@@ -137,23 +139,26 @@ def flat(tmp_path_factory):
     for p in HOOK_SRC_DIR.glob("*.py"):
         shutil.copy(p, new / p.name)
     # the deployed layout ships the flag helper at the plugin root (#3665)
-    shutil.copy(PROJECT_ROOT / "src" / "engram" / "engramd_owner_flags.py", root / "engramd_owner_flags.py")
+    # and the runtime modules beside it: the flag helper (#3665), the state module (engram 5368)
+    for p in (PROJECT_ROOT / "src" / "engram").glob("*.py"):
+        shutil.copy(p, root / p.name)
     dev = root / "dev"
     shutil.copytree(new, dev)
+    dev_error = None
     try:
-        src = subprocess.run(
-            ["git", "show", f"{DEV_BASE}:src/engram/hooks/claude/{HOOK_NAME}"],
-            cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=10, check=True,
-        ).stdout
-    except Exception:  # noqa: BLE001
-        src = None
+        src = show_at_ref(PROJECT_ROOT, DEV_BASE, f"src/engram/hooks/claude/{HOOK_NAME}",
+                          pinned_by="tests/test_lesson_tripwire_total_budget_3677.py::DEV_BASE")
+    except (pytest.skip.Exception, pytest.fail.Exception, GitUnusable) as exc:
+        # _pinned_ref decided (fail in a full clone, skip in a shallow one); the tests that
+        # compare against dev re-raise it, so the tests that do not need dev still run (#4591).
+        src, dev_error = None, exc
     if src is not None:
         (dev / HOOK_NAME).write_text(src)
     drv = root / "driver"
     drv.mkdir()
     (drv / "driver.py").write_text(DRIVER)
     return {"new": new / HOOK_NAME, "dev": (dev / HOOK_NAME) if src is not None else None,
-            "driver": drv / "driver.py", "root": root}
+            "dev_error": dev_error, "driver": drv / "driver.py", "root": root}
 
 
 def _ids(*nums, prefix="ph"):
@@ -208,11 +213,14 @@ class Run:
         return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
 
     def state(self):
-        p = self.home / "in-turn-recall-state.json"
+        p = self.home / "state" / "minds" / SESSION / "main" / "in-turn-recall.json"
         return json.loads(p.read_text()) if p.exists() else {}
 
+    def shown_ids_remembered(self):
+        return [i for _, i in self.state()["ids"]]
+
     def shown(self):
-        return self.read_jsonl(f"sessions/{SESSION}.shown.jsonl")
+        return self.read_jsonl(f"state/minds/{SESSION}/main/shown.jsonl")
 
     def routes(self):
         p = self.home / "probe" / "mods-recall" / SESSION / "routes" / "tool_recall.jsonl"
@@ -234,7 +242,7 @@ def run(flat, tmp_path, *, which="new", harness="claude-code", nudges=None, chai
     home.mkdir(parents=True, exist_ok=True)
     hook = flat[which]
     if hook is None:
-        pytest.skip("base commit object not available for the differential")
+        raise flat["dev_error"]
     tripwires = [["tripwirepat", n, f"ls_ph{i}"] for i, n in enumerate(nudges or [])]
     scen = {"tripwires": tripwires, "chain": chain, "response": response, "terms": list(terms),
             "harness": harness, "ws4": ws4, "tool_use_id": tool_use_id, "raise_in": raise_in,
@@ -364,14 +372,27 @@ def _scrub(obj):
     return obj
 
 
+def _memory_shown(r):
+    """What was remembered, without the times: the base hook keeps it in one seat-wide file, the
+    new hook in the memory of the mind (engram 5368). Both sides must remember the same."""
+    old = r.home / "in-turn-recall-state.json"
+    if old.exists():
+        value = json.loads(old.read_text())
+        return {"terms": value.get("recent_term_sets", []), "ids": value.get("recent_ids", [])}
+    value = r.state()
+    if not value:
+        return {}
+    return {"terms": [terms for _, terms in value["terms"]], "ids": [nid for _, nid in value["ids"]]}
+
+
 def _snapshot(r):
     ws4 = []
     for row in r.ws4():
         row = dict(row)
         row.pop("chain_cut", None)  # the one additive field (C9), asserted separately
         ws4.append(row)
-    return {"stdout": _norm(r.out["stdout"]), "rc": r.rc, "state": _scrub(r.state()),
-            "shown": _scrub(r.shown()), "routes": _scrub(r.routes()),
+    return {"stdout": _norm(r.out["stdout"]), "rc": r.rc, "state": _scrub(_memory_shown(r)),
+            "routes": _scrub(r.routes()),
             "fires": _scrub(r.fires()), "ws4": _scrub(ws4)}
 
 
@@ -417,7 +438,17 @@ def test_c2_differential_byte_identical_when_everything_fits(flat, tmp_path, i):
         assert _norm(n.out["stdout"]) == _norm(d.out["stdout"])
     else:
         assert n.out["stdout"] == d.out["stdout"], "stdout must be byte-identical"
-    assert _snapshot(n) == _snapshot(d)
+    expected = _snapshot(d)
+    if sc.get("response") is None:  # engram 5463: no answer has its own outcome and ledger source
+        for fire in expected["fires"]:
+            if fire["outcome"] == "no_matches":
+                fire["outcome"] = "no_answer"
+        for route in expected["routes"]:
+            route["source"] = "no_answer"
+    assert _snapshot(n) == expected
+    # The shown record: the base hook hands the current helper a session id, which names no mind, so its
+    # side keeps none (engram 5368). The new record holds what the base rendered, no line for no ids.
+    assert [row["ids"] for row in n.shown()] == [f["rendered_ids"] for f in d.fires() if f["rendered_ids"]]
     for row in n.ws4():
         assert row.get("chain_cut") is False
 
@@ -497,7 +528,7 @@ def test_c4_state_recent_ids_only_survivors_and_cut_id_shown_again(flat, tmp_pat
     r, nudge, lines, ids = _cut_scenario(flat, tmp_path, block_len=7000, line_len=900, sub="s")
     k = expected_keep(lines, B - 64 - (BLOCK_OVERHEAD + len(nudge)) - 1)
     assert 0 < k < 3
-    assert r.state()["recent_ids"] == ids[:k]
+    assert r.shown_ids_remembered() == ids[:k]
     # next fire (same ENGRAM_HOME, new terms, a small block => room): the cut ids come back
     base = tmp_path / "s"
     sp = base / "scen2.json"
@@ -543,11 +574,11 @@ def test_c4_all_cut_outcome_budget_cut_returns_empty_and_counts_the_fire(flat, t
     r, nudge, lines, ids = _cut_scenario(flat, tmp_path, block_len=B - 150, line_len=400, sub="ac")
     row = r.fires()[-1]
     assert row["outcome"] == "budget_cut" and row["rendered_ids"] == []
-    assert r.state()["last_fire_ts"] > 0 and r.state().get("recent_term_sets")
-    assert r.state().get("recent_ids", []) == []
+    assert r.state()["last_fire_ts"] > 0 and r.state()["terms"]
+    assert r.shown_ids_remembered() == []
     route = r.routes()[0]
     assert route["shown"] == [] and all(v == "tail_budget" for v in route["cut"].values())
-    assert r.shown()[-1]["ids"] == []
+    assert r.shown() == []
 
 
 # ============================================================ C5: the marker

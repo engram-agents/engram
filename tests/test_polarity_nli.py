@@ -61,6 +61,7 @@ def fresh_server(*, polarity_enabled: bool, nli_score: float | None = None):
     server._embedder = _StubEmb()
     engram_core._embedder = server._embedder
     engram_core._get_embedding_config = lambda: {"enabled": True}
+    engram_core._similarity_probe_vector = lambda claim: [1.0, 0.0, 0.0]
 
     # Patch polarity.enabled into config.json (read-modify-write) per the
     # fixture flag. The production default is `enabled=False` as of

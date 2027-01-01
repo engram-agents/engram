@@ -67,7 +67,7 @@ ALLOWED = (
     # -- a fixture of the past -------------------------------------------------------------------------
     ("tools/test_migrate_to_plugin.sh", '{"multi_agent": false}', "fixture of a pre-retirement scatter-era config: the legacy key written on purpose"),
     # -- a test-map row that names a test by its exact filename (#5076) ---------------------------------
-    ("src/engram/packaging/test-map.json", '"tests/test_retired_multi_agent_axis_4255.py",', "the src/build/ row of the test map names the build-running test by its exact filename, which carries the retired word; the selector globs that name", True),
+    ("src/engram/packaging/test-map.json", '"tests/test_retired_multi_agent_axis_4255.py"', "the src/build/ row of the test map names the build-running test by its exact filename, which carries the retired word; the selector globs that name", True),
 )
 
 

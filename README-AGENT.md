@@ -85,7 +85,7 @@ ethic of the thing, applied to its own install.
   `grep -rnE 'requests|urlopen|http\.client' src/engram/*.py` — there's no telemetry
   callback to find.
 - **The entire network surface is one model download.** Semantic search loads a
-  sentence-transformer model (~80 MB, one-time) from HuggingFace — read it:
+  sentence-transformer model (about 90 MB, one-time) from HuggingFace — read it:
   `src/engram/engram_core.py` → `_load_model()` (~L80), `SentenceTransformer(model_name)`.
   Plus `pip` pulling declared deps from PyPI at install. That's all of it, unless you use the coordination tools: the forum clients (`ia`, `baton`, `forum`) and the three prompt hooks make HTTP calls to the forum server you configure with `forum.url` (the `forum` CLI also tries `$FORUM_URL`, then `http://localhost:5002`). (The `socket`
   imports you'll see are the *local* recall-daemon unix socket + an optional
@@ -699,7 +699,7 @@ hand-edit; *(restart)* = takes effect after a Claude Code restart.
 | Field | Type | Description |
 |---|---|---|
 | `memory.tier1_max_nodes` | int | Retired and ignored (removed from the schema in #1220). |
-| `memory.tier2_max_nodes` | int | Default 10000. Sets the auto-surface importance floor: about this many nodes can auto-surface, and the rest count as faded. Importance decays for every node regardless of the cap (see `decay_base`). Deliberate `engram_query` searches every current node. |
+| `memory.tier2_max_nodes` | int | Default 10000. Sets the anchor that normalises importance in the ranking; it limits nothing. The anchor is the smallest positive importance among this many most important searchable notes (all of them when there are fewer). Every current node is searched and counted whatever the value. Importance decays for every node (see `decay_base`). |
 | `memory.decay_base` | float | Forgetting-curve exponential base (default 1.014). 1.0 = no decay; higher = faster. |
 
 **Polarity-dedup (NLI)** — *(advanced; off by default, needs a ~1.5GB GPU model):*
@@ -766,7 +766,7 @@ A restart after enable is required for MCP + hooks to load.
 auto-launches `start-engram-daemon.sh`. Verify `ls -l ~/.engram/recall-daemon.sock`
 shows a unix socket. If absent, run `bash` on the daemon launcher under the plugin
 and check `~/.engram/surface-daemon.log`. First cold launch loads the
-sentence-transformer model (~80 MB); later launches hit the warm cache (<1s).
+sentence-transformer model (about 90 MB); later launches hit the warm cache (<1s).
 
 **MCP `engram` unavailable on first session:** the 30-second stdio handshake can fire
 if the model download runs long. The installer pre-warms the cache to prevent this;

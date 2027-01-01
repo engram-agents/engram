@@ -38,6 +38,6 @@ except (ValueError, json.JSONDecodeError, OSError):
 
 usage = estimate_usage(transcript_path=transcript_path, session_id=session_id)
 if usage:
-    msg = format_drowsiness(usage)
+    msg = format_drowsiness(usage, session_id=session_id)
     if msg:
         print(msg)

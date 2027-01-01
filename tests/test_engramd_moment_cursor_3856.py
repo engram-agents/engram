@@ -52,6 +52,12 @@ from test_moment_cursor_3856 import direct_write, make_store as _make_scratch_st
 from test_engramd_use_reward_3822 import (  # noqa: E402
     _FLAT_MODULES, _hold_write_lock, _release, _release_later, norm,
 )
+from _s41_harness import EXPECTED as TOOL_WRITE_NAMES  # the fourteen tool writes (#5437), by name
+from _s42_harness import EXPECTED as FOCUS_WRITE_NAMES  # the six focus writes (#5449), by name
+
+from _copied_store import copied_store  # noqa: E402,F401
+
+pytestmark = pytest.mark.usefixtures("copied_store")
 
 LO, HI = -(2 ** 53), 2 ** 53  # [LO, HI)
 MOMENTS = [{"description": f"Moment {i}."} for i in range(3)]
@@ -126,8 +132,8 @@ def cursor_of(db, nid):
 
 
 def test_write_set_is_exactly_the_two_ops_and_the_version_is_1_3():  # name kept for a stable test id; the set is now the four ops
-    assert eo.WRITE_METHODS == frozenset({"use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen", "cascade_unblock_start", "cascade_unblock_end", "publish_prepared_embeddings", "ensure_setup"})  # #4651: publish_prepared_embeddings; fill_embeddings / finish_embedding_regen: #3879; cascade_unblock_*: #4421
-    assert ec.CONTRACT_VERSION == "1.5"
+    assert eo.WRITE_METHODS == frozenset({"use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen", "cascade_unblock_start", "cascade_unblock_end", "publish_prepared_embeddings", "ensure_setup"}) | TOOL_WRITE_NAMES | FOCUS_WRITE_NAMES | {"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict", "engram_add_axiom", "engram_add_definition", "engram_add_goal", "engram_derive", "engram_add_trust_signal", "engram_add_person", "engram_add_cornerstone", "engram_add_task", "engram_report_feeling", "engram_set_recall_summaries"}  # S-4.3; #4651: publish_prepared_embeddings; fill_embeddings / finish_embedding_regen: #3879; cascade_unblock_*: #4421
+    assert ec.CONTRACT_VERSION == "1.6"
     assert eo.METHOD_KINDS == frozenset({"read", "write"})
 
 
@@ -145,7 +151,7 @@ def test_the_new_method_is_in_the_table_kind_write_and_the_read_set_is_unchanged
     assert OP in owner._methods
     assert {m for m, k in owner._method_kinds.items() if k == "write"} == set(eo.WRITE_METHODS)
     reads = {m for m, k in owner._method_kinds.items() if k == "read"}
-    assert reads == {"ping", "snapshot", "read", "df", "chain", "confidence_by_type", "cascade_unblock_get", "user_version", "store_class"}  # cascade_unblock_get: #4421; user_version: #2652 row 43; store_class: #5098
+    assert reads == {"ping", "snapshot", "read", "df", "chain", "confidence_by_type", "cascade_unblock_get", "cascade_unblock_pending_count", "user_version", "store_class"} | set(eo.TOOL_READ_METHODS) | set(eo.INTERNAL_READ_METHODS)  # the four pure-read tool methods: #5297; cascade_unblock_get: #4421; user_version: #2652 row 43; store_class: #5098; the owner's own reads: #5473
 
 
 @requires_linux_owner
@@ -178,8 +184,8 @@ def test_minor_skew_is_tolerated_both_ways():
 @requires_linux_owner
 def test_ping_reports_contract_1_3(owner):
     r = ec.read("ping", {}, socket_path=owner.socket_path, timeout=3.0)
-    assert isinstance(r, ec.Ok) and r.result["contract_version"] == "1.5"
-    assert owner.contract_version == "1.5"
+    assert isinstance(r, ec.Ok) and r.result["contract_version"] == "1.6"
+    assert owner.contract_version == "1.6"
 
 
 @requires_linux_owner

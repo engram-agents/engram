@@ -80,18 +80,23 @@ export-and-compare <repo> <tree-id> <installed-root>
     sides with the same exclusions, print `exported=<digest>` and `installed=<digest>`,
     and exit 0 only when they are equal.
 
-gate <update|reload> --seat-home <absolute dir>
-    What the mod runs. `main()` calls `run_gate(step, seat_home, PINNED_KEYS)`; there is NO
+gate <update|reload> --seat-home <absolute dir> --mod-root <absolute dir>
+    What the mod runs, from the installed plugin tree. `main()` calls `run_gate(step, seat_home, PINNED_KEYS, mod_root)`; there is NO
     command-line way to pass another key (any extra argument is a usage refusal). Exit 0
     prints `format_gate_success` (the lines `ref`, `digest`, `annotation_digest`, `state`, `tester` (tagged only), `signer`); any refusal is a reason on stderr. The first
     failure refuses, in this order:
       1. an empty pin (`no pinned release key is set: update and reload are refused`; a tree
          edited back to `{}`, and it stays FIRST), then a malformed or duplicate pin entry;
       2. `seat_home` is absolute and exists (no `--seat-home` refuses here, with a usage reason);
+      2b. `--mod-root` is given, absolute, and resolves to `<seat_home>/marketplace/plugins/engram/tools/engram-selfreload`
+         (the mod folder inside the installed tree), and this helper file itself resolves to `bin/selfreload_check.py`
+         inside it. Both refusals name both paths. They come after the seat-home checks and before the deploy
+         record; `digest`, `diff` and `export-and-compare` never look at the position;
       3. `<seat_home>/.deployed-version` (`key=value` lines) is readable, with `alpha_tag` set and
-         not `none`, `alpha_sha` 7 to 40 hex (compared in lower case) and `alpha_dirty` equal to `clean`;
+         not `none` (it may be the comma-joined set of deployable tags: `select_deploy_tag` picks the one
+         deploy tag name in it), `alpha_sha` 7 to 40 hex (compared in lower case) and `alpha_dirty` equal to `clean`;
       4. `selfreload_source_clone` in `<seat_home>/config.json` is an absolute path to a git repository;
-      5. `verify_tag(clone, alpha_tag, pin, seat_home)` passes (its refusals pass through; a tag
+      5. `verify_tag(clone, <the selected deploy tag>, pin, seat_home)` passes (its refusals pass through; a tag
          that is not in that clone has its own reason);
       6. the signed `commit:` starts with `alpha_sha`;
       7. the `tier` in `<seat_home>/marketplace/plugins/engram/.engram-build-manifest.json` equals
@@ -411,6 +416,42 @@ def _pinned_keys(raw) -> dict[str, str]:
     return keys
 
 
+MAX_NAMED_TAGS = 5  # the record is agent-writable: a refusal names at most this many candidates, then "and K more"
+DEPLOYABLE_TAG = re.compile(r"(v|deploy/)")  # the installer's deployable predicate (deploy_tag.py)
+
+
+def select_deploy_tag(raw: str) -> str:
+    """The deploy record's `alpha_tag` is the comma-joined set of deployable tags at the installed commit, so a release
+    commit lists its `v*` tags beside the signed `deploy/*` tag (#5248). Split on commas, trim, drop empty parts; every
+    part must be deployable (`v*` or `deploy/*`); exactly one must be a deploy tag name this gate accepts, with ONE exception
+    (#5256): exactly two deploy names that are `deploy/D` and `deploy/D-green` for the same D (the optional tagged state
+    before green names one commit twice) are one deployable state, and the GREEN name is returned, in whatever order the
+    record lists them. Any other two (different dates, two greens, two bases, a repeat), three or more, or none, is a
+    refusal; order never decides. The record is agent-writable, so anything echoed is bounded."""
+    parts = [p.strip() for p in raw.split(",")]
+    parts = [p for p in parts if p]
+    if not parts:
+        raise Refused("the deploy record has no tag: alpha_tag is missing")
+    for part in parts:
+        if not DEPLOYABLE_TAG.match(part):
+            raise Refused(f"the deploy record lists a part that is not a deployable tag (v* or deploy/*): {part[:64]!r}")
+    found = [p for p in parts if BASE_TAG_NAME.fullmatch(p) or GREEN_TAG_NAME.fullmatch(p)]
+    if not found:
+        raise Refused(f"the deploy record lists no deploy tag (deploy/YYYY-MM-DD or deploy/YYYY-MM-DD-green): {raw[:200]!r}")
+    if len(found) == 2:
+        bases = [p for p in found if BASE_TAG_NAME.fullmatch(p)]
+        greens = [p for p in found if GREEN_TAG_NAME.fullmatch(p)]
+        # One deployable state with two names: deploy/D and deploy/D-green for the SAME D (#5256). Green is the state
+        # that is deployed, whatever order the record lists them in.
+        if len(bases) == 1 and len(greens) == 1 and greens[0] == bases[0] + "-green":
+            return greens[0]
+    if len(found) > 1:
+        shown = ", ".join(repr(p[:64]) for p in found[:MAX_NAMED_TAGS])
+        more = f" and {len(found) - MAX_NAMED_TAGS} more" if len(found) > MAX_NAMED_TAGS else ""
+        raise Refused(f"the deploy record lists more than one deploy tag: {shown}{more}")
+    return found[0]
+
+
 def verify_tag(repo: str, name: str, pin, seat_home: str | None = None) -> Release:
     """`pin`: fingerprint -> holder (see PINNED_KEYS). EITHER pinned key verifies; the matched holder rides on the
     Release as `signer`. In the tagged state, after the signature verifies and the annotation parses, and BEFORE
@@ -502,7 +543,9 @@ def format_gate_success(rel: Release, installed_digest: str) -> str:
 
 ALPHA_SHA = re.compile(r"[0-9a-f]{7,40}")
 BUILD_MANIFEST = ".engram-build-manifest.json"
-GATE_USAGE = "usage: selfreload_check.py gate <update|reload> --seat-home <absolute dir>"
+GATE_USAGE = "usage: selfreload_check.py gate <update|reload> --seat-home <absolute dir> --mod-root <absolute dir>"
+# The mod folder inside the installed plugin tree, under the seat home: the one place the helper and the mod may run from.
+INSTALLED_MOD = ("marketplace", "plugins", "engram", "tools", "engram-selfreload")
 
 
 def _read_record(path: str) -> dict[str, str]:
@@ -524,7 +567,7 @@ def _read_record(path: str) -> dict[str, str]:
     return record
 
 
-def run_gate(step: str, seat_home: str | None, pin) -> str:
+def run_gate(step: str, seat_home: str | None, pin, mod_root: str | None = None) -> str:
     """The content gate in front of `update` and `reload`: the success text, or `Refused`.
 
     The pin is a PARAMETER so a test can pass its own; `main()` passes PINNED_KEYS and the command line has no
@@ -541,6 +584,19 @@ def run_gate(step: str, seat_home: str | None, pin) -> str:
         raise Refused("the seat home is not an absolute path")
     if not os.path.isdir(seat_home):
         raise Refused("the seat home does not exist")
+    # The helper that judges the tree and the mod that calls it must be the installed (digested) tree's own: a copy
+    # elsewhere (a plugin cache copy) is not covered by the digest, so an edit to it would change nothing the gate sees.
+    if mod_root is None:
+        raise Refused(f"no mod root was given: {GATE_USAGE}")
+    if not os.path.isabs(mod_root):
+        raise Refused("the mod root is not an absolute path")
+    installed_mod = os.path.realpath(os.path.join(seat_home, *INSTALLED_MOD))
+    if os.path.realpath(mod_root) != installed_mod:
+        raise Refused(f"the mod runs from {os.path.realpath(mod_root)}, not from the installed tree ({installed_mod})")
+    own = os.path.realpath(__file__)
+    want = os.path.realpath(os.path.join(installed_mod, "bin", "selfreload_check.py"))
+    if own != want:
+        raise Refused(f"the helper runs from {own}, not from the installed tree ({want})")
     record = _read_record(os.path.join(seat_home, ".deployed-version"))
     alpha_tag = record.get("alpha_tag", "")
     if not alpha_tag:
@@ -575,7 +631,7 @@ def run_gate(step: str, seat_home: str | None, pin) -> str:
         _need_repo(clone)
     except Refused as why:
         raise Refused(f"selfreload_source_clone is not a git repository ({why})") from why
-    rel = verify_tag(clone, alpha_tag, pin, seat_home)
+    rel = verify_tag(clone, select_deploy_tag(alpha_tag), pin, seat_home)
     if not rel.commit.lower().startswith(alpha_sha):
         raise Refused("the signed commit differs from the installed record (alpha_sha)")
     root = os.path.join(seat_home, "marketplace", "plugins", "engram")
@@ -662,7 +718,7 @@ def export_and_compare(repo: str, tree_id: str, installed: str) -> tuple[str, st
 def _usage() -> Refused:
     return Refused(
         "usage: selfreload_check.py digest <root> [--lines] | verify-tag <repo> <tag> <fingerprint>=<holder>[,<fingerprint>=<holder>...] [--seat-home <dir>] | "
-        "export-and-compare <repo> <tree-id> <installed-root> | diff <rootA> <rootB> | gate <update|reload> --seat-home <absolute dir>"
+        "export-and-compare <repo> <tree-id> <installed-root> | diff <rootA> <rootB> | gate <update|reload> --seat-home <absolute dir> --mod-root <absolute dir>"
     )
 
 
@@ -715,14 +771,18 @@ def main(argv: list[str]) -> int:
             if entries:
                 raise Refused(f"the two trees differ in {len(entries)} path(s)")
         elif cmd == "gate":
-            # `gate <step> [--seat-home <dir>]` and nothing else: there is no way to name a key here.
+            # `gate <step> --seat-home <dir> --mod-root <dir>` and nothing else: there is no way to name a key here.
             seat_home = None
-            if len(args) == 3 and args[1] == "--seat-home":
+            mod_root = None
+            if len(args) == 5 and args[1] == "--seat-home" and args[3] == "--mod-root":
+                seat_home, mod_root = args[2], args[4]
+                args = args[:1]
+            elif len(args) == 3 and args[1] == "--seat-home":
                 seat_home = args[2]
                 args = args[:1]
             if len(args) != 1 or args[0] not in ("update", "reload"):
                 raise _usage()
-            sys.stdout.write(run_gate(args[0], seat_home, PINNED_KEYS))
+            sys.stdout.write(run_gate(args[0], seat_home, PINNED_KEYS, mod_root))
         else:
             raise _usage()
     except Refused as why:

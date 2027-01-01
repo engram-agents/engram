@@ -310,10 +310,10 @@ def test_handshake_major_version_mismatch_is_rejected(owner_running):
 
 @requires_linux_owner
 def test_handshake_minor_version_mismatch_is_accepted(owner_running):
-    # Owner's contract version is engramd_client.CONTRACT_VERSION ("1.5" --
+    # Owner's contract version is engramd_client.CONTRACT_VERSION ("1.6" --
     # MAJOR "1"). Sending "1.7" is a MINOR skew on the SAME major, which
     # check_contract_version() accepts (None -- proceed to serve the call).
-    assert owner_running.contract_version == "1.5"
+    assert owner_running.contract_version == "1.6"
     response = _raw_request(
         owner_running.socket_path,
         {"contract_version": "1.7", "method": "ping", "params": {}, "request_id": None},
@@ -684,11 +684,11 @@ def test_socket_file_mode_is_not_bind_default(owner_running):
 # separate process (own uid under sudo), so it imports engramd_client the same
 # way any client would.
 _CROSSUID_HELPER = """\
-import dataclasses, json, sys
+import json, sys
 from pathlib import Path
 import engramd_client as ec
 r = ec.read("ping", {}, timeout=5.0, socket_path=Path(sys.argv[1]))
-print(json.dumps({"type": type(r).__name__, **dataclasses.asdict(r)}))
+print(json.dumps({"type": type(r).__name__, **{n: getattr(r, n) for n in type(r)._FIELDS}}))
 """
 
 

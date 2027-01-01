@@ -29,8 +29,9 @@ Contract (written before the implementation; the cells below are the design):
 
 W1-W5 run against the reference (engram_config_io.write_config_json, already
 conforming: the non-vacuity control) and against the two writers this issue
-generalises onto it: _hooklib.atomic_write_json and loop_prompt's marker
-writer. G1 is red until the plain writers delegate to the shared one.
+generalises onto it: _hooklib.atomic_write_json (the loop marker's writer,
+tools/loop_marker_set.py, has the same cells in test_loop_marker_set_4025.py).
+G1 is red until the plain writers delegate to the shared one.
 """
 
 import importlib.util
@@ -64,7 +65,6 @@ def writers():
     finally:
         sys.path.remove(str(SRC_ENGRAM))
     hooklib = _load("_hooklib_4013", SRC_ENGRAM / "hooks" / "claude" / "_hooklib.py")
-    loop_prompt = _load("loop_prompt_4013", SRC_ENGRAM / "tools" / "loop_prompt.py")
 
     def via_config(path, payload=None):
         engram_config_io.write_config_json(path, payload if payload is not None else {"k": 1})
@@ -72,18 +72,13 @@ def writers():
     def via_hooklib(path, payload=None):
         hooklib.atomic_write_json(path, payload if payload is not None else {"k": 1})
 
-    def via_marker(path, payload=None):
-        marker = payload if payload is not None else {"kind": "heartbeat"}
-        loop_prompt._write_next_due_at(str(path), marker, "2026-10-21T16:00:00Z")
-
     return {
         "config_io (reference)": via_config,
         "_hooklib.atomic_write_json": via_hooklib,
-        "loop_prompt marker": via_marker,
     }
 
 
-WRITER_IDS = ["config_io (reference)", "_hooklib.atomic_write_json", "loop_prompt marker"]
+WRITER_IDS = ["config_io (reference)", "_hooklib.atomic_write_json"]
 
 
 def _mode(path):
@@ -160,7 +155,7 @@ def test_w5a_the_reference_writes_through_a_symlink(writers, tmp_path):
     assert json.loads(real.read_text()) == {"k": 2}
 
 
-@pytest.mark.parametrize("wid", ["_hooklib.atomic_write_json", "loop_prompt marker"])
+@pytest.mark.parametrize("wid", ["_hooklib.atomic_write_json"])
 def test_w5b_hook_and_tool_writers_replace_a_symlink_and_leave_its_target(writers, tmp_path, wid):
     real = tmp_path / "real.json"
     real.write_text('{"secret": true}')
@@ -172,7 +167,7 @@ def test_w5b_hook_and_tool_writers_replace_a_symlink_and_leave_its_target(writer
         control = tmp_path / "control.json"
         with open(control, "w") as fh:
             fh.write("{}")
-        writers[wid](link, {"kind": "heartbeat"} if wid == "loop_prompt marker" else {"k": 2})
+        writers[wid](link, {"k": 2})
     finally:
         os.umask(old_umask)
     assert not link.is_symlink(), "the link was written through instead of replaced"

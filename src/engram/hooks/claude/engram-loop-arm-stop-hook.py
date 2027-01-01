@@ -318,6 +318,10 @@ only an extra nudge). Both effects last one turn.
 The one path with no scan to record (the managed-Codex pacer nudge, which
 returns before any delta is read) still stats the transcript when it writes.
 
+Model read hold (engram#5362): while anything is at ``model-read-hold.json`` in the ENGRAM home, no nudge to
+arm or continue a loop is emitted (arm, Codex pacer and quiet-wake alike).  The reply-delivery gate is not
+about the loop and stays.
+
 Best-effort: any failure fails toward EMITTING the nudge (evidence, not
 testimony -- the absence of provable evidence is itself the trigger to
 nudge), except the top-level stdin-read/loop-marker-absent checks, which
@@ -339,6 +343,7 @@ crash the session.
 """
 
 import html
+import importlib.util
 import json
 import os
 import re
@@ -376,7 +381,7 @@ LOOP_MARKER_PATH = os.path.join(ENGRAM_HOME, "loop-mode.json")
 
 # This hook's OWN byte-offset state file -- never shared with
 # engram-stop-hook.py's `.write-nudge-last-fire.json` or
-# engram-deference-detector-stop.py's `deference-detected.json`.
+# the note of engram-deference-detector-stop.py (state `deference-detected`).
 _LOOP_ARM_STATE_FILE = os.path.join(ENGRAM_HOME, ".loop-arm-nudge-last-fire.json")
 
 # #1855: the largest transcript size any delta scan in this invocation used
@@ -665,6 +670,29 @@ def _is_managed_codex_runtime() -> bool:
     return bool(os.environ.get("CODEX_PLUGIN_ROOT", "").strip())
 
 
+def _model_read_held() -> bool:
+    """True when the model read holds (engram#5362).  Asks tools/_model_read_hold.py, found in this file's
+    own tree; a tree without it still holds on the marker's presence."""
+    try:
+        root = os.environ.get("CLAUDE_PLUGIN_ROOT", "").strip()
+        for d in ([Path(root)] if root else []) + _bounded_parents(Path(__file__).resolve()):
+            reader = d / "tools" / "_model_read_hold.py"
+            if reader.is_file():
+                spec = importlib.util.spec_from_file_location("_model_read_hold", reader)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod.read_hold(ENGRAM_HOME) is not None
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        os.lstat(os.path.join(ENGRAM_HOME, "model-read-hold.json"))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
+
+
 _NUDGE_HEAD = (
     "[Loop Arm Check: a loop marker is active and this turn shows no "
     "verified re-arm (ScheduleWakeup + CronList in the same parallel block). "
@@ -706,12 +734,41 @@ def _loop_prompt_helper_path() -> str:
     return _LOOP_PROMPT_FALLBACK_PATH
 
 
+def _load_loop_marker_json(loop_marker_path: str):
+    """The marker's parsed JSON, read through engram_loop_marker (#5368): one regular file only, a
+    link is never followed, a FIFO never blocks. Raises when there is no JSON object to give. When
+    the module cannot be imported, the read is the earlier one (non-blocking, follows a link)."""
+    look = None
+    try:
+        from _hooklib import load_loop_marker
+
+        look = load_loop_marker(ENGRAM_HOME).Look(loop_marker_path)
+    except Exception:  # noqa: BLE001
+        look = None
+    if look is None:
+        with open_regular_text(loop_marker_path, encoding="utf-8") as f:
+            return json.load(f)
+    if look.kind != "ok":
+        raise ValueError("no usable loop marker: " + look.kind)
+    return look.data
+
+
+def _another_sessions_loop(session_id: str | None) -> bool:
+    """True only when the loop marker is certainly another session's (#5368). ``session_id`` is the
+    payload's id or None, never a placeholder. Any failure: False."""
+    try:
+        from _hooklib import another_sessions_loop
+
+        return another_sessions_loop(ENGRAM_HOME, LOOP_MARKER_PATH, session_id) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _marker_has_loop_prompt(loop_marker_path: str) -> bool:
     """True iff the marker parses and carries a non-empty str `loop_prompt`.
     Unreadable / unparseable / non-dict marker -> False (never raises)."""
     try:
-        with open_regular_text(loop_marker_path, encoding="utf-8") as f:
-            marker = json.load(f)
+        marker = _load_loop_marker_json(loop_marker_path)
         lp = marker.get("loop_prompt")
         return isinstance(lp, str) and bool(lp)
     except Exception:  # noqa: BLE001
@@ -777,9 +834,10 @@ def _pacer_is_schedule_wakeup(loop_marker_path: str) -> bool:
     fail-toward-emitting policy.
     """
     try:
-        with open_regular_text(loop_marker_path, encoding="utf-8") as f:
-            marker = json.load(f)
+        marker = _load_loop_marker_json(loop_marker_path)
     except Exception:
+        return False
+    if not isinstance(marker, dict):
         return False
     pacer = marker.get("pacer")
     if not isinstance(pacer, str):
@@ -795,8 +853,7 @@ def _read_waiting_on(loop_marker_path: str) -> tuple[str, str] | None:
     as a future ISO-8601 timestamp. Any exception → None (never raises).
     """
     try:
-        with open_regular_text(loop_marker_path, encoding="utf-8") as f:
-            marker = json.load(f)
+        marker = _load_loop_marker_json(loop_marker_path)
         wo = marker.get("waiting_on")
         if not isinstance(wo, dict):
             return None
@@ -1832,6 +1889,7 @@ def main() -> None:
     _t0 = time.perf_counter()
 
     session_id = "unknown"
+    payload_session_id = None  # the payload's own id, or None: the placeholder above is never compared
     transcript_path = ""
     payload_text = None
     try:
@@ -1850,6 +1908,7 @@ def main() -> None:
             sid = payload.get("session_id")
             if isinstance(sid, str) and sid:
                 session_id = sid
+                payload_session_id = sid
             tp = payload.get("transcript_path")
             if isinstance(tp, str) and tp:
                 transcript_path = tp
@@ -1880,9 +1939,14 @@ def main() -> None:
     # A stale scheduleWakeup marker is harmful on Codex: the normal nudge
     # would demand a Claude-only tool. Detect the runtime before the regular
     # pacer gate and provide only a concrete managed-bridge/systemd repair.
+    # #5368: a marker that is certainly another session's is no loop of this one. It returns before
+    # the Codex branch and before any state file: the reply gate is off too. Asked only after the
+    # presence test above, so that a dangling link stays "no marker".
+    if _another_sessions_loop(payload_session_id):
+        return
     pacer_is_schedule_wakeup = _pacer_is_schedule_wakeup(LOOP_MARKER_PATH)
     if _is_managed_codex_runtime():
-        if not pacer_is_schedule_wakeup:
+        if not pacer_is_schedule_wakeup or _model_read_held():
             return
         print(json.dumps({"decision": "block", "reason": _CODEX_PACER_NUDGE_TEXT}))
         if _STOPHOOKLIB_OK:
@@ -1939,6 +2003,13 @@ def main() -> None:
         if _STOPHOOKLIB_OK:
             _write_offset_state(_LOOP_ARM_STATE_FILE, transcript_path, offset=_SCANNED_SIZE)
         _emit_hook_fire(session_id, transcript_path, _t0)
+        return
+
+    # engram#5362: a model read hold ends every loop nudge. After the reply gate (a human still gets the reply).
+    if _model_read_held():
+        _quiet_wake_step(transcript_path, can_nudge=False)  # keep the counter honest
+        if _STOPHOOKLIB_OK:
+            _write_offset_state(_LOOP_ARM_STATE_FILE, transcript_path, offset=_SCANNED_SIZE)
         return
 
     # A human-answering turn whose reply rendered, with a wake still pending:

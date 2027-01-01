@@ -69,6 +69,10 @@ CASES = {
     "refused": (lambda: rj("invalid_params"),
                 "the engramd owner refused the m write (invalid_params: DET); REM. Nothing was written. Not writing the "
                 "store directly. If that does not help, set engramd.k to false.", "invalid_params", None),
+    "committed_unreproducible": (lambda: rj("replayed_unreproducible", "committed"),
+                                 "the engramd owner m COMMITTED, but its reply cannot be reproduced "
+                                 "(replayed_unreproducible: DET); REM. Not writing the store directly.",
+                                 "replayed_unreproducible", "committed"),
     "flag_off": (lambda: rj("flag_off"),
                  "the engramd owner refused the m write (flag_off: DET); REM. Nothing was written. Not writing the store "
                  "directly. If that does not help, set engramd.k to false.", "flag_off", None),

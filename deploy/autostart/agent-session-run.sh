@@ -38,6 +38,61 @@ _log_warn() {
     echo "[autostart] WARNING: $message" >&2
 }
 
+# Modification time of a file as epoch seconds (GNU stat, then BSD stat).
+# Prints nothing when it cannot be read; callers treat that as "unknown".
+_mtime_epoch() {
+    local t
+    t="$(stat -c %Y "$1" 2>/dev/null)" || t=""
+    if [[ ! "$t" =~ ^[0-9]+$ ]]; then
+        t="$(stat -f %m "$1" 2>/dev/null)" || t=""
+    fi
+    [[ "$t" =~ ^[0-9]+$ ]] && printf '%s' "$t"
+    return 0
+}
+
+# ISO-8601 UTC for an epoch (GNU date, then BSD date); "unknown" on any failure.
+_fmt_epoch() {
+    local t
+    t="$(date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" \
+        || t="$(date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" \
+        || t=""
+    printf '%s' "${t:-unknown}"
+}
+
+# An override silently replacing the shared charge is the #3446 trap: say so
+# (log + stderr only; stdout of _resolve_charge is the returned path), then
+# render a temporary copy "source line + override text". The user-owned
+# override itself is never rewritten.
+_use_override() {
+    local used="$1" shadowed="$2" base="$3" rendered
+    local o_epoch b_epoch o_time b_time msg
+    # The source line below would make an empty override look non-empty and
+    # slip past the launch guard, so refuse it here, before any temp copy.
+    if [[ ! -s "$used" ]]; then
+        echo "ERROR: boot-charge override '$used' is unreadable or empty" >&2
+        return 1
+    fi
+    o_epoch="$(_mtime_epoch "$used")"
+    b_epoch="$(_mtime_epoch "$base")"
+    o_time="unknown"; [[ -n "$o_epoch" ]] && o_time="$(_fmt_epoch "$o_epoch")"
+    b_time="unknown"; [[ -n "$b_epoch" ]] && b_time="$(_fmt_epoch "$b_epoch")"
+    msg="boot-charge override in use: '$used' (modified $o_time) replaces the shared charge '$base' (modified $b_time)"
+    if [[ -n "$shadowed" ]]; then
+        msg="$msg; shadowed and ignored: '$shadowed'"
+    fi
+    if [[ -n "$o_epoch" && -n "$b_epoch" && "$o_epoch" -lt "$b_epoch" ]]; then
+        msg="$msg; the override is older than the shared charge"
+    fi
+    _log_warn "$msg"
+    mkdir -p "$HOME/.engram"
+    rendered="$(mktemp "$HOME/.engram/boot-charge-${platform}.XXXXXX.md")" || return 1
+    {
+        printf '[boot-charge source: override %s (modified %s)]\n' "$used" "$o_time"
+        cat "$used"
+    } > "$rendered" || { rm -f "$rendered"; return 1; }
+    printf '%s\n' "$rendered"
+}
+
 # Choose a complete, harness-valid boot charge only after platform detection.
 # Explicit per-harness overrides are user-owned and therefore never rewritten:
 #   ~/.engram/boot-charge-claude.md
@@ -64,21 +119,24 @@ _resolve_charge() {
         esac
     fi
 
+    base="$CHARGE_DIR/boot-charge-${profile}.md"
+
     if [[ -r "$explicit_override" ]]; then
-        printf '%s\n' "$explicit_override"
-        return 0
+        local shadowed=""
+        [[ "$platform" == "claude" && -r "$legacy_override" ]] && shadowed="$legacy_override"
+        _use_override "$explicit_override" "$shadowed" "$base"
+        return
     fi
 
     if [[ "$platform" == "claude" && -r "$legacy_override" ]]; then
-        printf '%s\n' "$legacy_override"
-        return 0
+        _use_override "$legacy_override" "" "$base"
+        return
     fi
 
     if [[ "$platform" == "codex" && -r "$legacy_override" ]]; then
         _log_warn "ignoring legacy generic boot charge '$legacy_override' for Codex; use '$HOME/.engram/boot-charge-codex.md' for an explicit Codex override"
     fi
 
-    base="$CHARGE_DIR/boot-charge-${profile}.md"
     component="$CHARGE_DIR/boot-charge-${profile}-${platform}.md"
     # Codex policy is intentionally shared by profiles: only the common
     # default/quiet framing differs, while its harness actions must remain
@@ -94,6 +152,7 @@ _resolve_charge() {
 
     mkdir -p "$HOME/.engram"
     rendered="$(mktemp "$HOME/.engram/boot-charge-${platform}.XXXXXX.md")" || return 1
+    printf '[boot-charge source: shared profile %s from %s]\n' "$profile" "$base" > "$rendered"
     while IFS= read -r line || [[ -n "$line" ]]; do
         if [[ "$line" == '{{HARNESS_BOOT_INSTRUCTIONS}}' ]]; then
             cat "$component" >> "$rendered"

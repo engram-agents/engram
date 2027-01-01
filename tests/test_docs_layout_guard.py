@@ -46,6 +46,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 ALLOWLIST = {
     "CHANGELOG.md": "release history, the file users read to see what changed between versions",
     "CODEX-MOBILE.md": "README.md and README-AGENT.md send Codex users to it for continuing their local agent from an iPhone",
+    "ENGRAM_STATE.md": "engram_state.py names it in its docstring as the text of its --readme option",
     "FORUM-SERVER.md": "README.md and README-AGENT.md send users to it for running the forum server",
     "README.md": "the index of docs/ itself, for public readers (carries the docs/internal/ pointer sentence)",
     "VERSIONING.md": "the user-facing page on version names, branches, tags and the v0.5.6 history change; README.md and CHANGELOG.md link to it",

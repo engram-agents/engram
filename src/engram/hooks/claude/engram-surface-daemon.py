@@ -9,6 +9,7 @@ auto-exits after idle timeout.
 Protocol (newline-delimited JSON):
   Request:  {"query": "...", "top_k": 10}
   Response: {"status": "ok", "result": {...}}  (engram_surface output)
+            {"status": "refused", "kind": "...", "reason": "...", "detail": "..."}
             {"status": "error", "message": "..."}
 """
 
@@ -196,7 +197,7 @@ ENGRAM_HOME = _resolve_engram_home()
 _this_dir = os.path.dirname(os.path.abspath(__file__))
 if _this_dir not in sys.path:
     sys.path.insert(0, _this_dir)
-from _hooklib import resolve_runtime_dir
+from _hooklib import read_daemon_reply, resolve_runtime_dir
 # #3628: the daemon's file opens are non-blocking and regular-file-only (a FIFO
 # planted at a daemon-owned path must not hang it); the helpers live in _hooklib.
 from _hooklib import open_regular_text, open_regular_text_write
@@ -275,8 +276,34 @@ def handle_client(conn, client):
             # engram_surface calls (from an agent, not this daemon) don't pay
             # for or receive the raw vector.
             args["include_query_embedding"] = True
-            result = _client.call("engram_surface", args)
+            # #5297: very long text is cut, with every setting. With the owner's embedding reads switched on (off by
+            # default, see engram_tool_reads.py), that lets the recall run on the owner's fast connection.
+            if PROJECT_DIR not in sys.path:
+                sys.path.insert(0, PROJECT_DIR)
+            from engramd_client import cut_surface_args
+            sent = cut_surface_args(args)
+            if sent is not args:
+                try:  # lengths only, never the text
+                    lengths = ", ".join(
+                        f"{name} {len(args[name])} -> {len(sent[name])} chars"
+                        for name in ("query", "embed_query") if isinstance(args.get(name), str))
+                    print(f"[engram-daemon] recall text cut: {lengths}", file=sys.stderr)
+                except Exception:
+                    pass  # a failing stderr must not change the reply
+            result = _client.call("engram_surface", sent)
             response = {"status": "ok", "result": result}
+            # #5463: a refused or failed recall is not sent as an answer.
+            _, refusal = read_daemon_reply(response)
+            if refusal is not None:
+                response = {"status": "refused", **refusal._asdict()}
+                try:  # the only trace of the error's text; the query itself is not logged
+                    print(
+                        f"[engram-daemon] recall refused: kind={refusal.kind} reason={refusal.reason} "
+                        f"detail={refusal.detail}",
+                        file=sys.stderr,
+                    )
+                except Exception:
+                    pass  # a failing stderr must not change the reply
 
         conn.sendall((json.dumps(response) + "\n").encode("utf-8"))
 
@@ -994,7 +1021,13 @@ def main():
     _client = EngramClient()
 
     # Force-load the embedding model now so first query is fast
-    _client.call("engram_surface", {"query": "warmup", "top_k": 1, "semantic": True})
+    warm = _client.call("engram_surface", {"query": "warmup", "top_k": 1, "semantic": True})
+    _, refusal = read_daemon_reply({"status": "ok", "result": warm})
+    if refusal is not None:
+        print(
+            f"[engram-daemon] warm-up recall was not answered: kind={refusal.kind} reason={refusal.reason}",
+            file=sys.stderr,
+        )
 
     _write_pidfile()
 

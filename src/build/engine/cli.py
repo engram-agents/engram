@@ -2,7 +2,7 @@
 
 Usage:
     python3 -m tools.engine.cli build [--tier T] [--output DIR]
-                                      [--target <claude-code|codex>]
+                                      [--target <claude-code|codex|antigravity>]
                                       [--identity <self|foreign>]
                                       [--engram-home PATH]
     python3 -m tools.engine.cli plan <flow>
@@ -23,9 +23,9 @@ Exit codes for `run`:
 Flag-compatible with tools/build-plugin.sh (build subcommand):
     --tier <essential|convenience|dev>   depth tier (default: manifest's default_tier)
     --output <DIR>                        output directory (default: build/plugin)
-    --target <claude-code|codex>          platform target (default: claude-code)
+    --target <claude-code|codex|antigravity>  platform target (default: claude-code)
     --identity <self|foreign>             identity scope (default: self)
-    --engram-home <PATH>                  ENGRAM_HOME path for foreign/codex bundles
+    --engram-home <PATH>                  ENGRAM_HOME path for foreign/codex/antigravity bundles
     --help / -h                           show help and exit
 
 Must be run from the repo root (the directory containing server.py).
@@ -89,7 +89,7 @@ def build_command(args: list[str]) -> int:
         "--target",
         default="claude-code",
         metavar="TARGET",
-        help="Platform target: claude-code (default) or codex",
+        help="Platform target: claude-code (default), codex or antigravity",
     )
     parser.add_argument(
         "--identity",
@@ -135,7 +135,7 @@ def build_command(args: list[str]) -> int:
         print(
             "Usage: python3 -m tools.engine.cli build "
             "[--tier <essential|convenience|dev>] [--output DIR]\n"
-            "       [--target <claude-code|codex>] [--identity <self|foreign>]\n"
+            "       [--target <claude-code|codex|antigravity>] [--identity <self|foreign>]\n"
             "       [--engram-home PATH]\n"
             "\n"
             "Assembles the ENGRAM plugin tree.\n"
@@ -145,7 +145,7 @@ def build_command(args: list[str]) -> int:
             "                      Default: the manifest's default_tier (convenience).\n"
             "                      Cumulative: dev includes convenience includes essential.\n"
             "  --output <DIR>      Output directory. Default: build/plugin\n"
-            "  --target <TARGET>   Platform target: claude-code (default) or codex.\n"
+            "  --target <TARGET>   Platform target: claude-code (default), codex or antigravity.\n"
             "  --identity <scope>  Identity scope: self (default) or foreign.\n"
             "                      foreign drops identity_coupled entries and runs a\n"
             "                      leak-scan over the emitted bundle.\n"
@@ -164,7 +164,7 @@ def build_command(args: list[str]) -> int:
         return 0
 
     # Validate --target
-    valid_targets = {"claude-code", "codex"}
+    valid_targets = {"claude-code", "codex", "antigravity"}
     if parsed.target not in valid_targets:
         print(
             f"[build-plugin] ERROR: Unknown --target {parsed.target!r}. "
@@ -203,11 +203,17 @@ def build_command(args: list[str]) -> int:
     # existing deferred-import convention for engine modules).
     from .deploy_tag import refresh_and_check_deployable_tag_at
 
+    # #5213: the refusal texts below must name the release-candidate path too (text only; the
+    # accepting logic lives in refresh_and_check_deployable_tag_at, shared with the other callers).
+    _RC_PATH_NOTE = (
+        "A release-candidate tag vX.Y.Z-rcN is also deployable, when origin has that tag on this commit and HEAD is on origin/release/X.Y.Z (the tag's own version); if a candidate was refused, the 'deploy-tag: rc candidate ... refused' line printed above names the check that failed."
+    )
+
     import subprocess as _sp
     deployable_tag = refresh_and_check_deployable_tag_at(repo_root)
 
     # #794 branch guard: refuse builds from PR/feature branches unless --allow-branch is set,
-    # OR HEAD is at a deployable tag that is merged history (the #2586/#2711/#3092 exception —
+    # OR HEAD is at a deployable tag that is merged history, or an accepted -rcN (#5213) (the #2586/#2711/#3092 exception —
     # mirrors install-local-marketplace.sh's own DEPLOYABLE_ANCESTOR exception).
     # Valid production branches: 'dev' (private dev source) and 'main' (public release branch).
     # git branch --show-current returns "" in detached HEAD — treat as a block (fail safe).
@@ -224,6 +230,7 @@ def build_command(args: list[str]) -> int:
                 "Pass --allow-branch to override (e.g. for metric-eval checkouts), or check out a "
                 "deployable tag (v*/deploy/*) that is merged into origin/dev or origin/main — no flag "
                 "needed for that. "
+                f"{_RC_PATH_NOTE} "
                 "Guard per #794.",
                 file=sys.stderr,
             )
@@ -243,7 +250,9 @@ def build_command(args: list[str]) -> int:
             f"nearest by ancestry: {_nearest}). The health-snapshot versioning gate (engram-alpha#2563) "
             "treats tags as the deployable set; snapshots written from untagged code are invisible to it "
             "and can orphan your health history. Rebuild from a tag (fetch --tags origin first if your "
-            "tags are stale), or pass --allow-untagged to proceed anyway. Guard per #2586/#3092.",
+            "tags are stale), or pass --allow-untagged to proceed anyway. "
+            f"{_RC_PATH_NOTE} "
+            "Guard per #2586/#3092.",
             file=sys.stderr,
         )
         return 1

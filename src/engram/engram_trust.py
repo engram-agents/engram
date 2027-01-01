@@ -10,6 +10,7 @@ HOUSE RULES (mirror engram_core.py § HOUSE RULES):
 """
 
 import json
+import math
 import sqlite3
 
 import engram_core as core
@@ -40,6 +41,73 @@ INTERNAL_THRESHOLD = 3  # our_side and above
 # ---------------------------------------------------------------------------
 # Person impl
 # ---------------------------------------------------------------------------
+
+# The helpers below are used by the body and by the owner path (#2652), for its vector text and its reply.
+
+_ROLE_DEPRECATION = ("'role' is deprecated — use 'relation' instead. "
+                     "Value accepted and stored as 'relation'.")
+
+
+def _person_relation(relation, role) -> str:
+    """Prefer an explicit `relation`, fall back to the deprecated `role`."""
+    return relation.strip() if relation and relation.strip() else (
+        role.strip() if role and role.strip() else ""
+    )
+
+
+def _person_claim(name, relation, role) -> str:
+    """The claim a person node stores, and so the text its vector is made from."""
+    resolved_relation = _person_relation(relation, role)
+    return f"{name.strip()} — {resolved_relation}" if resolved_relation else name.strip()
+
+
+def _person_aliases(aliases) -> list:
+    """`aliases` as a list: a list or a CSV string is accepted."""
+    if isinstance(aliases, list):
+        return [str(a).strip() for a in aliases if str(a).strip()]
+    if aliases:
+        return [s.strip() for s in core._as_csv(aliases).split(",") if s.strip()]
+    return []
+
+
+def _person_tier_refusal(trust_tier) -> "str | None":
+    """The reply that refuses `trust_tier` at creation, or None. It looks at the value only."""
+    if trust_tier is None:
+        return None
+    if not isinstance(trust_tier, str):
+        return json.dumps({"error": "trust_tier must be a string."})
+    tier = trust_tier.strip()
+    if not tier:
+        return None
+    if tier not in TIER_RANK:
+        return json.dumps({
+            "error": f"Invalid trust_tier '{tier}'. "
+                     f"Must be one of: {', '.join(sorted(TIER_RANK, key=lambda t: TIER_RANK[t], reverse=True))}"
+        })
+    # alpha#1825: one gate for trust_tier. A tier at/above the
+    # internal-circle threshold cannot be granted at creation time —
+    # that would bypass the primary-user approval gate enforced by
+    # engram_set_trust_tier. No node is created on this path.
+    if TIER_RANK[tier] >= INTERNAL_THRESHOLD:
+        if tier == "self":
+            remedy = (
+                "add_person(is_self=True), then "
+                "engram_set_trust_tier(tier='self')"
+            )
+        else:
+            remedy = "create the person, then engram_set_trust_tier"
+        return json.dumps({
+            "error": (
+                f"trust_tier '{tier}' is at or above the "
+                f"internal-circle threshold (rank {INTERNAL_THRESHOLD}) "
+                f"and cannot be granted at creation time — it would "
+                f"bypass the primary-user approval gate enforced by "
+                f"engram_set_trust_tier. No node was created. "
+                f"Remedy: {remedy}."
+            )
+        })
+    return None
+
 
 def _add_person_impl(
     name: str = "",
@@ -132,10 +200,7 @@ def _add_person_impl(
     if not name or not name.strip():
         return json.dumps({"error": "name is required and cannot be empty."})
 
-    # Resolve relation: prefer explicit 'relation', fall back to deprecated 'role'.
-    resolved_relation = relation.strip() if relation and relation.strip() else (
-        role.strip() if role and role.strip() else ""
-    )
+    resolved_relation = _person_relation(relation, role)
 
     conn = core._get_db()
     try:
@@ -148,19 +213,17 @@ def _add_person_impl(
                     "error": f"Self-anchor person node already exists: {existing['id']}. Only one self-node is permitted.",
                     "existing_self_id": existing["id"],
                 })
+        # Before `_next_id`, so a refusal uses no id.
+        refusal = _person_tier_refusal(trust_tier)
+        if refusal is not None:
+            return refusal
         node_id = core._next_id(conn, "person")
         now = core._now()
 
         # claim: human-readable summary from typed fields.
-        claim_text = f"{name.strip()} — {resolved_relation}" if resolved_relation else name.strip()
+        claim_text = _person_claim(name, relation, role)
 
-        # Parse aliases — accept list or CSV string.
-        if isinstance(aliases, list):
-            alias_list = [str(a).strip() for a in aliases if str(a).strip()]
-        elif aliases:
-            alias_list = [s.strip() for s in core._as_csv(aliases).split(",") if s.strip()]
-        else:
-            alias_list = []
+        alias_list = _person_aliases(aliases)
 
         # Build typed metadata — no free-form description/logical_chain bins.
         meta_dict = {
@@ -174,33 +237,6 @@ def _add_person_impl(
         if pronouns and pronouns.strip():
             meta_dict["pronouns"] = pronouns.strip()
         if trust_tier and trust_tier.strip():
-            if trust_tier.strip() not in TIER_RANK:
-                return json.dumps({
-                    "error": f"Invalid trust_tier '{trust_tier.strip()}'. "
-                             f"Must be one of: {', '.join(sorted(TIER_RANK, key=lambda t: TIER_RANK[t], reverse=True))}"
-                })
-            # alpha#1825: one gate for trust_tier. A tier at/above the
-            # internal-circle threshold cannot be granted at creation time —
-            # that would bypass the primary-user approval gate enforced by
-            # engram_set_trust_tier. No node is created on this path.
-            if TIER_RANK[trust_tier.strip()] >= INTERNAL_THRESHOLD:
-                if trust_tier.strip() == "self":
-                    remedy = (
-                        "add_person(is_self=True), then "
-                        "engram_set_trust_tier(tier='self')"
-                    )
-                else:
-                    remedy = "create the person, then engram_set_trust_tier"
-                return json.dumps({
-                    "error": (
-                        f"trust_tier '{trust_tier.strip()}' is at or above the "
-                        f"internal-circle threshold (rank {INTERNAL_THRESHOLD}) "
-                        f"and cannot be granted at creation time — it would "
-                        f"bypass the primary-user approval gate enforced by "
-                        f"engram_set_trust_tier. No node was created. "
-                        f"Remedy: {remedy}."
-                    )
-                })
             meta_dict["trust_tier"] = trust_tier.strip()
         if location_contact and location_contact.strip():
             meta_dict["location_contact"] = location_contact.strip()
@@ -227,7 +263,8 @@ def _add_person_impl(
             (node_id, claim_text, now, json.dumps(meta_dict), tier_col),
         )
 
-        context = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
+        context = core._without_self_id(
+            [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()], node_id)
         for cid in context:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
             if exists:
@@ -250,7 +287,9 @@ def _add_person_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
@@ -290,10 +329,7 @@ def _add_person_impl(
             "context_nodes": context,
         }
         if role and not relation:
-            result["deprecation_warning"] = (
-                "'role' is deprecated — use 'relation' instead. "
-                "Value accepted and stored as 'relation'."
-            )
+            result["deprecation_warning"] = _ROLE_DEPRECATION
         _emb_block = core._embedding_response_block(_emb_outcome)  # #345 PR3 B4
         if _emb_block:
             result["embedding_failure"] = _emb_block  # R1: renamed key
@@ -338,6 +374,17 @@ _PERSON_IMMUTABLE_FIELDS = frozenset({
 # eviction was empirically false for entries added without a prior
 # engram_link_about call.
 _SPECIAL_MOMENTS_CAP = 100
+
+
+def _person_field_value(field: str, new_value):
+    """The value `engram_update_person` stores and echoes for `field`: `aliases` accepts a list or a CSV string
+    and is normalised to a list; every other value is taken as given. Also the owner path's echo (#5437)."""
+    if field == "aliases":
+        if isinstance(new_value, list):
+            return [str(a).strip() for a in new_value if str(a).strip()]
+        if isinstance(new_value, str):
+            return [s.strip() for s in new_value.split(",") if s.strip()]
+    return new_value
 
 
 def _update_person_impl(
@@ -467,15 +514,8 @@ def _update_person_impl(
 
             # Apply the new value. trust_tier can never reach here — refused
             # above, before this loop, so no trust_tier branch exists (alpha#1825).
-            if field == "aliases":
-                # Accept list or CSV string — normalize to list.
-                if isinstance(new_value, list):
-                    new_value = [str(a).strip() for a in new_value if str(a).strip()]
-                elif isinstance(new_value, str):
-                    new_value = [s.strip() for s in new_value.split(",") if s.strip()]
-                meta["aliases"] = new_value
-            else:
-                meta[field] = new_value
+            new_value = _person_field_value(field, new_value)
+            meta[field] = new_value
 
             updated_fields[field] = new_value
 
@@ -825,9 +865,17 @@ def _backfill_special_moment_about_edges(conn: sqlite3.Connection) -> int:
 # ``gpt-6.2-sol`` (#4968) is the one id that seat's transcript carries (measured
 # 2026-12-01 in ``turn_context.payload.model``, unsuffixed); other variants are
 # added only once measured.
+# ``gpt-6.3-astra`` (#5319) is the id that seat's rollouts carry (read by the
+# seat's owner 2026-12-18 in ``turn_context.payload.model``, unsuffixed); the
+# other ids in that harness's catalog are not rows, because they are listed, not
+# measured.  Two kinds of claim sit in that row: the id's existence was read from
+# the transcripts; the family assignment (``openai:gpt``) is a judgement from the
+# id's provider token under this table's own convention, the same one that made
+# ``gpt-6.2-sol`` a row.
 _NON_CLAUDE_MODEL_TABLE: dict[str, tuple[str, str, str]] = {
     "gpt-6.1-sol": ("openai", "gpt", "6.1"),
     "gpt-6.2-sol": ("openai", "gpt", "6.2"),
+    "gpt-6.3-astra": ("openai", "gpt", "6.3"),
     "deepseek-flash": ("deepseek", "flash", ""),
     "deepseek-v4.1-flash": ("deepseek", "flash", "4.1"),
     "deepseek-v4.1-flash:cloud": ("deepseek", "flash", "4.1"),
@@ -851,6 +899,10 @@ def _parse_model_id(model_id: str) -> dict:
     Anthropic also issues IDs of the form claude-3-5-sonnet-20241022, where digits
     appear inside the family name — those would produce wrong field assignments here.
     Only pass IDs that match the {family}-{major}-{minor} scheme.
+
+    A non-numeric token after the version stays in the family name (`claude-opus-9-trial` → `anthropic:opus-trial`),
+    so such an id does not map to its unsuffixed family and is refused until its exact id is added as a reviewed
+    row; numeric date suffixes (`-20251001`) are ignored.
     """
     mid = model_id.strip()
     entry = _NON_CLAUDE_MODEL_TABLE.get(mid)
@@ -1131,6 +1183,34 @@ def _set_trust_tier_impl(
 # Trust signal impl
 # ---------------------------------------------------------------------------
 
+def _sqlite_float_text(value: float) -> str:
+    """A finite float as text, in the form SQLite before 3.52 gave it in a TEXT column: 15 digits, always a decimal
+    point (3.52 and later write up to 17). Equal to that text for a number of up to 15 significant digits; for a
+    longer one the last digit can differ by one. The body stores this text whatever SQLite runs, so the row and the
+    vector agree."""
+    mantissa, e, exponent = f"{value:.15g}".partition("e")
+    if "." not in mantissa:
+        mantissa += ".0"
+    return mantissa + e + exponent
+
+
+def _trust_claim(claim):
+    """The claim `engram_add_trust_signal` stores, or None when it counts as missing: an empty value, a string of
+    white space only, a float that is not finite. A string is kept as typed; a number becomes text here, in the
+    form SQLite would give it (for a float, see `_sqlite_float_text`), so the vector can be made before there is a
+    row. Any other value is returned as it is, for the store to refuse. The body and the owner path's vector text
+    both use this."""
+    if isinstance(claim, str):
+        return claim if claim.strip() else None
+    if not claim or (isinstance(claim, float) and not math.isfinite(claim)):
+        return None
+    if isinstance(claim, int) and -2 ** 63 <= claim < 2 ** 63:
+        return str(int(claim))
+    if isinstance(claim, float):
+        return _sqlite_float_text(claim)
+    return claim
+
+
 def _add_trust_signal_impl(
     subject_pn: str = "",
     source_obs_id: str = "",
@@ -1152,7 +1232,8 @@ def _add_trust_signal_impl(
         missing.append("polarity")
     if weight is None:
         missing.append("weight")
-    if not claim:
+    claim = _trust_claim(claim)
+    if claim is None:
         missing.append("claim")
     if missing:
         return json.dumps({"error": f"Missing required fields: {missing}"})
@@ -1246,7 +1327,9 @@ def _add_trust_signal_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, ts_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, ts_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
@@ -1282,8 +1365,6 @@ def _add_trust_signal_impl(
         if _emb_block:
             _result["embedding_failure"] = _emb_block  # R1: renamed key
         return json.dumps(_result)
-    except Exception:
-        conn.rollback()
-        raise
     finally:
+        # No rollback: closing without a commit discards the transaction, and a lent connection refuses one.
         conn.close()

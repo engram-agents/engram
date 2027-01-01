@@ -82,29 +82,31 @@ def test_helper_fts_no_importance_floor_for_lessons():
     conn.execute("UPDATE nodes SET importance_score = 0.1 WHERE id = ?", (lesson_id,))
     conn.commit()
 
-    # Monkey-patch tier-2 threshold to 0.5 — above the seeded lesson's 0.1
-    # Target: server.core._get_tier_threshold — _similar_existing_matches was
-    # promoted to engram_core in #872 wave 4, so it resolves _get_tier_threshold
-    # from core's namespace, not server's.
-    original_get_tier = server.core._get_tier_threshold
-    server.core._get_tier_threshold = (
-        lambda c, t: 0.5 if t == 2 else original_get_tier(c, t)
-    )
+    # Put the graph over the limit with a more important node, so the seeded
+    # lesson is under the importance anchor.
+    conn.execute(
+        "INSERT INTO nodes (id, type, claim, created_at, is_current, importance_score) "
+        "VALUES ('n_heavy', 'definition', 'an unrelated term', '2026-01-01T00:00:00', 1, 3.0)")
+    conn.commit()
+    server.core._get_memory_config = lambda: {"decay_base": 1.014, "current_turn": 0, "tier2_max_nodes": 1}
+    assert server.core._importance_anchor(conn) > 0.1
+
     try:
         matches = server._similar_existing_matches(
             conn, "read error output before",
+            probe_vector=None,
             type_filter={"lesson"},
             extra_metadata_keys=("scaffolding_nudge",),
         )
         # Semantic disabled via ENGRAM_NO_EMBEDDINGS, so only the FTS path
-        # contributes. #3058: the floor is gone from the FTS WHERE clause, so
-        # the importance-0.1 lesson is found despite the stubbed 0.5 floor.
+        # contributes. #3058: the FTS WHERE clause has no importance floor, so
+        # the importance-0.1 lesson is found although the anchor is above it.
         assert any(m["id"] == lesson_id for m in matches), (
             f"#3058: lesson {lesson_id} (importance 0.1) must be found by the "
-            f"dedup FTS even below the 0.5 tier-2 floor, got: {matches}"
+            f"dedup FTS even under the importance anchor, got: {matches}"
         )
     finally:
-        server.core._get_tier_threshold = original_get_tier
+        conn.close()
 
 
 def test_helper_pulls_extra_metadata_keys_for_lessons():
@@ -126,6 +128,7 @@ def test_helper_pulls_extra_metadata_keys_for_lessons():
     # nowhere — keep the search vocabulary tight to the seeded text.
     matches = server._similar_existing_matches(
         conn, "read error output before",
+        probe_vector=None,
         type_filter={"lesson"},
         extra_metadata_keys=("scaffolding_nudge",),
     )
@@ -150,6 +153,7 @@ def test_helper_empty_type_filter_returns_empty():
     conn = server._get_db()
     matches = server._similar_existing_matches(
         conn, "anything",
+        probe_vector=None,
         type_filter=set(),
     )
     assert matches == []
@@ -162,7 +166,7 @@ def test_helper_exception_logs_warning_and_returns_empty(caplog):
     Guards the fix in server.py: `except Exception as e:
     logging.warning(...)` replacing the bare `except Exception: return []`.
 
-    #3058: the helper no longer calls _get_tier_threshold, so the failure is
+    #3058: the helper reads no importance cutoff, so the failure is
     injected through _sanitize_fts_query (still called first inside the try)
     to keep exercising the except branch.
     """
@@ -179,6 +183,7 @@ def test_helper_exception_logs_warning_and_returns_empty(caplog):
         with caplog.at_level(logging.WARNING, logger="root"):
             matches = server._similar_existing_matches(
                 conn, "any query",
+                probe_vector=None,
                 type_filter={"observation_factual"},
             )
     finally:
@@ -195,11 +200,11 @@ def test_helper_semantic_complement_ignores_enabled_false():
     """(#345 PR2, A2) The dedup semantic complement (engram_core.py ~8072,
     inside _similar_existing_matches) no longer consults the retired
     `enabled` key: with `enabled: False` mocked, the semantic complement
-    must still run (is_available()=True) and contribute a match that FTS
+    must still run (a probe vector is given) and contribute a match that FTS
     alone would never find (a synonym with zero shared FTS tokens).
 
-    Mutation target: restoring the
-    `_embedder.is_available() and _get_embedding_config().get("enabled", True)`
+    Mutation target: adding a
+    `_get_embedding_config().get("enabled", True)`
     check here turns this RED (the semantic-only match disappears).
     """
     server = fresh_server()
@@ -215,7 +220,7 @@ def test_helper_semantic_complement_ignores_enabled_false():
 
     def _stub_semantic_search(conn, claim, top_k=10, min_similarity=0.3,
                                type_filter=None, importance_threshold=0.0,
-                               include_superseded=False):
+                               include_superseded=False, strict=False, query_vector=None):
         return [{
             "id": "sem_only_345", "claim": "semantic-only synonym match",
             "confidence": 0.8, "similarity": 0.9,
@@ -228,6 +233,7 @@ def test_helper_semantic_complement_ignores_enabled_false():
     try:
         matches = server._similar_existing_matches(
             conn, "anything unrelated to the fts tokens",
+            probe_vector=[1.0, 0.0, 0.0],
             type_filter={"observation_factual"},
         )
     finally:

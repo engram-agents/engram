@@ -19,7 +19,8 @@ via its harness's selected wake mechanism, rather than turn-by-turn with the
 user. The load-bearing convention is a single marker file:
 **`~/.engram/loop-mode.json`** (under `$ENGRAM_HOME`, default `~/.engram`).
 
-Its presence is the ONLY thing the drowsiness module (invoked via the surface hook)
+Its presence, unless it is certainly another session's (its `owner_session` and this
+session's id are both known and differ), is what the drowsiness module (invoked via the surface hook)
 checks to switch from the normal nap-nudge to the loop-aware banner
 ("compaction is near and the summary will not carry your work across it —
 capture the LAST burst (history arc + nodes), run the engram-nap skill
@@ -226,11 +227,42 @@ decides whether you write the marker or check it:
   this (warm-briefing is already in context). Then run the stale-check:
 
   ```bash
-  cat "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json 2>/dev/null
+  "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" show
   ```
 
-  - **present** → the loop is live → run the **engaged-gate** (below) first, then continue the iteration via Step 1.5 (staleness sanity check) then Step 2 (loop body).
-  - **absent** → the loop already ended (the marker is removed at loop-end); this
+  The first line says whose the marker is. The marker itself follows. A session that is not the
+  owner also gets a line that says so, at session start and on a `<loop-wake>` prompt. That line
+  only reports; the rules below decide whether to claim.
+
+  - **another session's** (the first line says so) → it may still be your own loop.
+    `/clear` gives you a new session id, and wakes armed before it still arrive.
+    - A `<loop-wake>` prompt reached this session: compare the `last written` time in
+      the first line with now, against the marker's `cadence_seconds` (count more than
+      3600 as 3600, the longest delay `ScheduleWakeup` takes).
+      - Written about one cadence ago or longer: claim it, then go on as for your own.
+      - Written clearly more recently: another session is running the loop. So do not claim,
+        do not run the loop body, and do not re-arm. Say so.
+    - No `<loop-wake>` prompt: claim it only if you know that loop is the one you
+      continue. If not, do not run the loop body and do not re-arm. Say so.
+
+    ```bash
+    "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" claim --reason "continuing this loop after /clear"
+    ```
+
+  - **cannot tell** (the first line says this session's id is unknown) → go on as for
+    your own marker.
+  - **cannot be told (not a JSON object)** → the loop's state is lost. Do not run the
+    loop body from this marker. Say so. Only when you know the loop is yours and it
+    should go on: remove the file by hand first
+    (`rm "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`), then write a new marker with
+    `start` (Step 1), taking the state from the history file. If you do not know that
+    the loop is yours: do not remove the file, do not run the loop, and say so.
+  - **`show` refuses with anything other than `no marker`** → say the line and run `show`
+    once more. If it still refuses: do not run the loop body, do not arm a new wake, and
+    leave the file. Only when the line itself offers `rm` and you know the loop is yours
+    and should go on: do as in the branch above.
+  - **present** (yours, or no owner) → the loop is live → run the **engaged-gate** (below) first, then continue the iteration via Step 1.5 (staleness sanity check) then Step 2 (loop body).
+  - **absent** (`show` fails with `no marker`) → the loop already ended (the marker is removed at loop-end); this
     re-fire is a **MISFIRE** (stale-marker misfire failure mode). Do NOT run the loop body, and do NOT
     re-arm. Note "stale loop — marker absent, stopping" and stop.
 
@@ -247,7 +279,12 @@ decides whether you write the marker or check it:
   - **`defer <N>`** → the user is *here* (or has asked to be left focused). **Do NOT
     run the loop body.** Re-arm `ScheduleWakeup` for `<N>` seconds with the same loop
     prompt, and stop. This is **defer-not-drop** — the marker stays, no work is lost,
-    the wake just slides past the suppression window.
+    the wake just slides past the suppression window. **On any `defer`, first read `--json`: reason
+    `model-read-hold` is the exception below.**
+
+  **One exception: `--json` reason `model-read-hold`.** The values read after a model change did not
+  pass (skill `engram-model-switch-read`). Do NOT run the loop body and do NOT re-arm; show the human the
+  hold. Only the human removes `model-read-hold.json`, and the seat never decides.
 
   **Surface *why* you deferred (suspended ≠ dead).** Read the `--json` `reason` and
   put it in your stop line, so a presence-suspended loop never reads as a stuck/dead
@@ -317,14 +354,25 @@ robust across compaction.
 
 The FIRST action on a fresh start (Step 0), before arming any wakeup. The marker
 holds the loop's full state — topic, the per-iteration brief, and the live
-pending-work — not just an "I'm looping" flag:
+pending-work — not just an "I'm looping" flag.
+
+Write it with `start`, which takes the JSON on stdin. `start` creates the marker and
+records your session as its owner. It refuses to replace another session's marker.
+If you mean to take that loop over, run `claim --reason TEXT` first, then `start`.
+
+If the line is about the JSON you passed (it names `start input`, or says `start needs
+one JSON object`), correct the JSON and run `start` again. If `start` refuses for any
+other reason, say the line and try once more. If it still refuses, the loop has not
+started: arm no wake. Only when the line itself offers `rm` and you know that the marker
+is your loop's: run that `rm`, then `start` again. Otherwise leave what is there and ask
+the user.
 
 ```bash
 # Cadence FIRST, into a variable: a failed lookup (older plugin without --cadence, missing tool)
 # must never leave `"cadence_seconds": ,` in the marker -- it falls back to 900, loudly.
 CADENCE_SECONDS="$("$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_prompt.py" --cadence </dev/null)" || CADENCE_SECONDS=""
 case "$CADENCE_SECONDS" in ''|*[!0-9]*|0*) echo "loop_prompt.py --cadence failed or printed a non-positive-integer (${CADENCE_SECONDS:-nothing}) -- falling back to 900" >&2; CADENCE_SECONDS=900;; esac
-cat > "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json <<JSON
+"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" start <<JSON
 {
   "FIRST_ACTION": "THE RE-ARM NOW HAPPENS LAST, NOT FIRST — see Step 2 item 3 (arm-last ritual; if the turn carries a reply the human must see, item 3's reply-carrying split applies: batch the arm with a sibling tool call in one parallel block, reply as the turn's final text, #2098). Do the iteration's actual work first, using this marker's 'state' + 'instructions' fields. At the END of the turn — the FINAL action, after the work is done AND this marker's 'state' field is rewritten to reflect it: read cadence_seconds from this marker and batch ScheduleWakeup at that value with CronList in ONE parallel block (the ONLY documented arm shape; a solo ScheduleWakeup IS the defect, Step 2 item 3c, #4007). For the prompt COPY THIS FILE'S OWN loop_prompt FIELD VERBATIM — copy-paste it; never hand-type or paraphrase it, and note that the word 'stub' invites paraphrasing, so don't. The CronList result is your verify step: confirm the armed prompt actually LEADS with the <loop-wake> marker — an ABSENT marker, or one that is present but not leading, makes the wake self-stamp as user activity and the loop defers perpetually. An escaped &lt;loop-wake&gt; is fine: the classifiers HTML-unescape before matching, so a mangled marker still classifies correctly; absence and position are what they cannot rescue.",
   "activated": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
@@ -362,10 +410,12 @@ JSON
 - `state` — the live handoff, **rewritten each iteration** (Step 2 item 3b) so
   the marker always reflects where the loop is. This is what a post-compaction
   self (or a teammate) reads to resume.
-- `cadence_seconds` — the loop's **input** cadence: hand-written at the
+- `owner_session` — the session that owns the loop. `start` and `claim` write it;
+  do not put it in the input.
+- `cadence_seconds` — the loop's **input** cadence: set at the
   configured heartbeat cadence (`loop_prompt.py --cadence`), and overwritten whenever a cadence is named
   (Step 2 item 1's cases (a)/(b)). It is the interval the arm obeys. It is
-  INPUT, not derived — hand-writing it is correct and expected.
+  INPUT, not derived — choosing it yourself is correct and expected.
 - `loop_prompt` — the exact text passed to `ScheduleWakeup`'s `prompt` parameter.
   The deference-detector cooldown hook uses this to distinguish cron heartbeats
   from real user messages.
@@ -389,6 +439,9 @@ the work is. If they diverge — the marker is stale FROM the PREVIOUS
 iteration's failure to run the arm-last ritual's marker-update step
 (Step 2 item 3b) — fix it now before proceeding so this iteration's actions
 get recorded properly.
+
+If `show` says the marker is another session's, do not overwrite or remove it. If
+that loop is yours to continue, `claim` it first (Step 0).
 
 **A stale marker remains a TOLERATED, recoverable failure** (Step 2 item 3)
 — if an iteration forgets the marker `state` rewrite (b) but still arms (c),
@@ -418,7 +471,7 @@ age=$(( $(date +%s) - mtime ))
 echo "marker age: $(( age / 3600 ))h"
 ```
 
-Calibrate the threshold to the loop's *own* cadence, not a fixed number: read `cadence_seconds` from the marker and treat an age beyond a small multiple (≈ 2×) as dormant — which for a sub-hourly loop means roughly `> 2h`. If the age exceeds that — especially across an overnight/sleep boundary — **do NOT trust the marker's `state` as current truth.** Re-derive fresh from the reconciled record (the latest `~/.engram/history/YYYY-MM-DD.md` rollup + live ENGRAM state) before continuing, and overwrite the marker's `state`; or, if a sleep ran since the marker was written, treat the loop as ended — `rm "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json` and stop (a fresh start will re-arm), so a dormant loop doesn't leave a stale marker behind. This is the failure mode where a pre-sleep snapshot gets relayed as current work-status. `engram-sleep` Phase A should normally remove the marker at sleep so this never arises — this guard is the backstop for a missed or crashed sleep-stop.
+Calibrate the threshold to the loop's *own* cadence, not a fixed number: read `cadence_seconds` from the marker and treat an age beyond a small multiple (≈ 2×) as dormant — which for a sub-hourly loop means roughly `> 2h`. If the age exceeds that — especially across an overnight/sleep boundary — **do NOT trust the marker's `state` as current truth.** Re-derive fresh from the reconciled record (the latest `~/.engram/history/YYYY-MM-DD.md` (under `$ENGRAM_HOME`, default `~/.engram`) rollup + live ENGRAM state) before continuing, and overwrite the marker's `state`; or, if a sleep ran since the marker was written, treat the loop as ended — run Step 3's `remove` and stop (a fresh start will re-arm), so a dormant loop doesn't leave a stale marker behind. This is the failure mode where a pre-sleep snapshot gets relayed as current work-status. `engram-sleep` Phase A should normally remove the marker at sleep so this never arises — this guard is the backstop for a missed or crashed sleep-stop.
 
 *(Skip this step on a fresh START — the marker was just written in Step 1 and
 cannot be stale.)*
@@ -564,9 +617,9 @@ cannot be stale.)*
 
    a. *…do the iteration's actual work…*
    b. **Rewrite the marker's `state`** with the **`loop_marker_set.py` helper** — required for
-      iterations, not a `cat > … <<JSON` wholesale rewrite: pending work,
-      in-flight fairies, key node IDs, next step. (Step 1's FIRST write is
-      the one place the heredoc is correct.) The marker is the CANONICAL
+      iterations, not a new `start`: pending work,
+      in-flight fairies, key node IDs, next step. (Step 1 is the one place
+      the whole marker is written.) The marker is the CANONICAL
       HANDOFF; the wake prompt is just a pointer.
 
       ```bash
@@ -583,8 +636,27 @@ cannot be stale.)*
       number, `"3300"` a string, so a NUMERIC field such as `cadence_seconds`
       takes no `--string` — a string there is rejected by the re-arm helper,
       which falls back to the configured default. It prints `loop_marker_set: <KEY>
-      set` on success and refuses (exit 1, one stderr line) on a missing or
-      unparseable marker; it never creates one.
+      set` on success. It refuses (exit 1, one stderr line) on a missing or
+      unparseable marker, and on another session's marker. Only `start`
+      creates one.
+
+      If the write is refused, the work of this iteration is still done: do not
+      run the loop body again, also where Step 0 says to go on. Say the line.
+      Unless it names another owner, try the write once more. If the state is still
+      not written, write it to today's history file and say that the marker does
+      not hold it. Then run `show`, and once more if it refuses. The answer of
+      the LAST `show` decides:
+      - Yours, no owner, or it cannot tell because this session's id is unknown:
+        arm as in c.
+      - Another session's: decide by Step 0's rule. If you claim the marker,
+        write the state into it and arm as in c. If not, arm no wake.
+      - Anything else (no marker, not a JSON object, `show` still refuses): go by
+        Step 0's branches. If you write a new marker there, with this state, arm
+        as in c. If not, arm no wake.
+
+      If a wake is already armed (a reply-carrying turn arms in the same block as
+      this write) and the rule says to arm none: stop that wake with
+      `ScheduleWakeup` and `stop: true`, before the reply.
 
    c. **Arm at `cadence_seconds` from the marker, batched with `CronList` in ONE parallel block.**
 
@@ -726,8 +798,14 @@ cannot be stale.)*
 Remove the marker the moment the loop ends:
 
 ```bash
-rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json
+"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" remove
 ```
+
+It prints whose marker it removed and when it was last written. It refuses another
+session's marker: that loop is not yours, so leave it. If it is the loop you ran
+(for example before `/clear`), `claim` it first, then `remove`.
+
+A refusal that is not about the owner (the lock, a marker that cannot be read): say the line and try once more. If it still refuses, run `show`. If its first line says the marker belongs to another session, leave the marker; if it is the loop you ran, say that its marker stays behind. If `show` fails too, leave the marker and say so; only when its line offers `rm` and you know that the marker is your loop's, run that `rm`. If its first line says that the owner cannot be told and you do not know that the marker is your loop's, leave it and say so. Otherwise run `rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`.
 
 **Triggers for removal:** the loop's work is genuinely done · the user takes
 the wheel back / says stop · a sleep cycle (engram-sleep removes it as part of
@@ -844,7 +922,7 @@ threads.
 
 ### Declaring a bounded wait
 
-Write a `waiting_on` field into `~/.engram/loop-mode.json` (under `$ENGRAM_HOME`, default `~/.engram`) when starting a bounded wait:
+Set a `waiting_on` field in `~/.engram/loop-mode.json` (under `$ENGRAM_HOME`, default `~/.engram`) with the helper when starting a bounded wait (snippets below). The field looks like this:
 
     {
       "waiting_on": {

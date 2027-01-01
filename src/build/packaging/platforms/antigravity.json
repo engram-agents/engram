@@ -1,0 +1,42 @@
+{
+  "platform": "antigravity",
+  "plugin_manifest": ".antigravity-plugin/plugin.json",
+  "plugin_root_env": "PLUGIN_ROOT",
+  "mcp_config": "mcp_config.json",
+  "hooks_config": "hooks.json",
+  "skills_dir": "skills/",
+  "min_version": "1.5.22",
+  "exclude": [
+    "agents/",
+    "output-styles/",
+    "hooks/hooks.json"
+  ],
+  "unavailable_names": [
+    "ScheduleWakeup",
+    "CronCreate",
+    "CronList",
+    "CronDelete",
+    "TaskCreate",
+    "TaskUpdate",
+    "TaskList",
+    "TaskStop",
+    "SendMessage",
+    "AskUserQuestion",
+    "EnterPlanMode",
+    "ExitPlanMode",
+    "TodoWrite",
+    "Monitor",
+    "ToolSearch",
+    {"name": "Agent", "tool_only": true},
+    "WebFetch",
+    "WebSearch",
+    "subagent_type",
+    "run_in_background",
+    "CLAUDE_PLUGIN_ROOT",
+    "CLAUDE_PROJECT_DIR",
+    "CLAUDE_CODE_SESSION_ID",
+    "~/.claude/",
+    "/loop",
+    "/reload-plugins"
+  ]
+}

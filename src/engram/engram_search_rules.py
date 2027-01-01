@@ -7,9 +7,9 @@ rule from the same source, never from a hand-copied literal.
 
 Node types in ``SEARCH_EXCLUDED_TYPES`` are reached by TRAVERSAL (cites edges,
 engram_inspect, engram_get_subgraph, engram_list), never by SEARCH (FTS or
-semantic), and they do not consume tier-2 slots -- the tier budget exists
-purely for search efficiency. "Searchable" = is_current AND type NOT IN this
-set. Do NOT hand-write ``type != 'evidence'`` anywhere else.
+semantic), and they take no part in the importance anchor or the searchable
+count. "Searchable" = is_current AND type NOT IN this set. Do NOT hand-write
+``type != 'evidence'`` anywhere else.
 """
 
 from __future__ import annotations

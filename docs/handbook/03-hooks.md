@@ -124,7 +124,7 @@ Based on tracked file inventory (`git ls-files hooks/claude/`, 19 tracked files)
 
 ### **3.3 engram-surface-hook.py**
 
-**what** — Shallow ENGRAM recall nudge: semantic + keyword search via persistent recall-daemon (Unix socket) or FTS fallback. Connects to engram-surface-daemon.py for fast sentence-transformer embedding queries. Also injects prompt-counter tracking, nap warnings (drowsiness from context_tracker), warm-briefing pointer (post-compact), feeling-nudge marker, repair-pending marker, error-pattern alerts, and MCP-offline health warning.
+**what** — Shallow ENGRAM recall nudge: semantic + keyword search via persistent recall-daemon (Unix socket) or FTS fallback. Connects to engram-surface-daemon.py for fast sentence-transformer embedding queries. A refused recall prints one line with the reason and asks for no daemon relaunch. Also injects prompt-counter tracking, nap warnings (drowsiness from context_tracker), warm-briefing pointer (post-compact), feeling-nudge marker, repair-pending marker, error-pattern alerts, and MCP-offline health warning.
 
 **how** — Entry point: main() (700–847). Key operations:
 - Daemon socket connection: _socket_query() (550–640) sends {"query": "...", "top_k": 10} to SOCKET_PATH (recall-daemon.sock), timeout 2s, falls back to FTS on error.
@@ -149,13 +149,14 @@ Based on tracked file inventory (`git ls-files hooks/claude/`, 19 tracked files)
 
 ### **3.4 engram-deference-detector-prompt.py**
 
-**what** — UserPromptSubmit companion to engram-deference-detector-stop.py. Reads deference-detected.json marker written by the Stop hook and surfaces a one-turn alert with hit examples (up to 5 unique patterns de-duped). Clears the marker after surfacing so the alert fires only once per detection. **LOOP_MARKER GATE: intentionally off in interactive sessions** — the hook only operates when `~/.engram/loop-mode.json` exists (loop/autonomous mode). In interactive mode it no-ops immediately after telemetry (lines 73–79 clear any stale marker and exit). Design rationale (#287): deference is RLHF-baked and not correctable via prompt injection in interactive context; the hook only adds value in autonomous loops. Confirmed INTENTIONALLY GATED (not silently broken) by live probe 2026-06-09.
+**what** — UserPromptSubmit companion to engram-deference-detector-stop.py. Reads the note written by the Stop hook and surfaces a one-turn alert with hit examples (up to 5 unique patterns de-duped). Empties the note after surfacing so the alert fires only once per detection. **The note belongs to one session** (#5441): a session with a usable id and the state module keeps it in `state/minds/<session id>/main/deference-detected.json` and reads no other session's. It shows the note only in a loop that is not certainly another session's; outside one it empties the note. A session without a usable id, or without the state module, uses the old file `deference-detected.json`, which names no session. A session with its own place deletes an old file unshown, unless the loop is another session's (when there is a loop, with one line in `deference-detector.log`: the count of hits, no text). A payload with an `agent_id` (a helper) touches neither. **LOOP_MARKER GATE: intentionally off in interactive sessions** — the hook only operates when `~/.engram/loop-mode.json` exists (loop/autonomous mode). In interactive mode it clears any stale note and exits. Design rationale (#287): deference is RLHF-baked and not correctable via prompt injection in interactive context; the hook only adds value in autonomous loops. Confirmed INTENTIONALLY GATED (not silently broken) by live probe 2026-06-09.
 
 **how** — Entry point: main() (50–156). Key operations:
-- LOOP_MARKER gate: lines 73–83 check LOOP_MARKER_PATH; interactive → clear stale marker + sys.exit(0).
-- Marker read: DEFERENCE_MARKER_PATH (line 88–101) checks pending=true, extracts hits array.
+- Place of the note: `_hooklib.DeferenceNote(payload)`, the one implementation for both hooks.
+- LOOP_MARKER gate: checks LOOP_MARKER_PATH; interactive → clear stale note + sys.exit(0).
+- Note read: checks pending=true, extracts the hits list; a broken own note is emptied and not shown.
 - Output: hookSpecificOutput/UserPromptSubmit/additionalContext (133–139) with hit-count summary + snippet lines (lines 114–129).
-- Marker cleanup: removes DEFERENCE_MARKER_PATH after surfacing (143–145).
+- Cleanup of the note: the own note is emptied to `{}`, the old file is removed, after surfacing.
 - Event logging: engram.hook.fire emitted (148–152).
 - Silent exit on missing/stale marker (101–103).
 
@@ -163,7 +164,7 @@ Based on tracked file inventory (`git ls-files hooks/claude/`, 19 tracked files)
 
 **files** — engram-deference-detector-prompt.py.
 
-**key constants** — DEFERENCE_MARKER_PATH (~/.engram/deference-detected.json), LOOP_MARKER_PATH (~/.engram/loop-mode.json).
+**key constants** — DEFERENCE_MARKER_PATH (the old file, ~/.engram/deference-detected.json), LOG_PATH, LOOP_MARKER_PATH (~/.engram/loop-mode.json).
 
 **tests** — test_hooks_json_stdout_audit.py (parametrized UserPromptSubmit/engram-deference-detector-prompt.py).
 
@@ -218,7 +219,7 @@ Based on tracked file inventory (`git ls-files hooks/claude/`, 19 tracked files)
 **how** — Entry point: main() (451–577). Key operations:
 - Baton discovery: _list_batons() (125–145) reads baton data from BATON_PROJECTS_DIR/.../project.json or .baton/baton.json.
 - Status rendering: grouped by status (in_your_court, waiting_on_peer, approved, parked). For in_your_court, explicit decision prompt (549–556) forces action classification.
-- Live GitHub status: _get_live_status() (200–230) calls `gh api repos/<owner>/<repo>/pulls/<num> --jq '.merged_at'` with _GH_TIMEOUT=5s, caches result.
+- Live GitHub status: _get_live_status() calls `gh pr view` (PR anchors) or `gh project item-list` (project anchors) and caches the result. Uncached anchors are fetched concurrently (8 at a time, each once) on daemon threads. The whole run has a budget of 3.5s counted from import (_TOTAL_BUDGET); each call gets min(_GH_TIMEOUT, time left). A status that was not refreshed is marked " · not refreshed", or reads "status not fetched in time" when nothing is cached. When `gh` fails fast and nothing is cached, the line carries no status. The cache is saved before the auto-archive pass, which stops when the budget is used up.
 - Auto-archive on MERGED: lines 529–538 detect live_status=="MERGED" + PR-shaped project_id + status!="merged", then run `baton close <pid> --status merged` (best-effort, failures swallowed).
 - Cache: _load_cache()/_save_cache() (50–100) JSON file at HOOK_CACHE_PATH, keyed by [gh_ok, github_anchor].
 - Output: hookSpecificOutput/UserPromptSubmit/additionalContext (567–572).
@@ -227,7 +228,7 @@ Based on tracked file inventory (`git ls-files hooks/claude/`, 19 tracked files)
 
 **files** — engram-baton-prompt-hook.py.
 
-**key constants** — BATON_PROJECTS_DIR, HOOK_CACHE_PATH (~/.engram/baton-prompt-hook-cache.json), _GH_TIMEOUT=5s, _PR_ID_RE=r'^PR-\d+$'.
+**key constants** — BATON_PROJECTS_DIR, HOOK_CACHE_PATH (~/.engram/baton-prompt-hook-cache.json), _GH_TIMEOUT=4s, _TOTAL_BUDGET=3.5s, _PR_ID_RE=r'^PR-\d+$'.
 
 **tests** — test_baton_hook.py, test_hooks_json_stdout_audit.py (parametrized).
 
@@ -302,7 +303,7 @@ Based on tracked file inventory (`git ls-files hooks/claude/`, 19 tracked files)
 
 ### **4.2 engram-deference-detector-stop.py**
 
-**what** — Stop hook companion to engram-deference-detector-prompt.py. Scans the last assistant message for deference phrasing ("should I...", "let me know if you want me to...", "do you want me to...") and intent-without-execution patterns ("I could", "I can" without commitment). Two-layer detection: phrase-rules (whole message) + intent-rules (last paragraph of text-ending messages). Writes deference-detected.json marker (pending=true, hit list) so next-turn prompt hook surfaces it. DATA SOURCE (ob_1540 race FIXED 2026-05-07): stdin's `last_assistant_message` is primary source (synchronous at hook fire time); JSONL fallback retained for malformed stdin only. **LOOP_MARKER GATE: intentionally suppressed in interactive sessions** (lines 318–323 call sys.exit(0) after telemetry only; #287 design decision). Fires only in autonomous loop mode (loop-mode.json present). **Design gap**: no cooldown after real user message — hook fires on every Stop in loop mode regardless of whether the turn was cron-prompted or user-prompted; a mid-loop Lei message gets the same detection pass as an autonomous turn. Lei confirmed (2026-06-09) loops ARE used and the hook remains relevant for loop-mode deference detection.
+**what** — Stop hook companion to engram-deference-detector-prompt.py. Scans the last assistant message for deference phrasing ("should I...", "let me know if you want me to...", "do you want me to...") and intent-without-execution patterns ("I could", "I can" without commitment). Two-layer detection: phrase-rules (whole message) + intent-rules (last paragraph of text-ending messages). Writes a note (pending=true, hit list) so that the next prompt of the same session surfaces it: in the session's own state folder, or in the old file `deference-detected.json` for a session without one (see 3.4). A reply without a match empties the own note. A helper's payload writes no note; the scan still adds its line to the log. DATA SOURCE (ob_1540 race FIXED 2026-05-07): stdin's `last_assistant_message` is primary source (synchronous at hook fire time); JSONL fallback retained for malformed stdin only. **LOOP_MARKER GATE: intentionally suppressed in interactive sessions** (lines 318–323 call sys.exit(0) after telemetry only; #287 design decision). Fires only in autonomous loop mode (loop-mode.json present). After a person's own message the hook stays quiet for the cooldown time (`deference-cooldown-at.txt`, written by the prompt hook). Lei confirmed (2026-06-09) loops ARE used and the hook remains relevant for loop-mode deference detection.
 
 **how** — Entry point: main() (298–396). Key operations:
 - Stdin path: read last_assistant_message directly (line 265).
@@ -310,7 +311,7 @@ Based on tracked file inventory (`git ls-files hooks/claude/`, 19 tracked files)
 - Phrase-rules: _PHRASE_RULES (65–77, 7 patterns: "let-me-know-if", "should-i-q", "do-you-want-me", etc.).
 - Intent-rules: _INTENT_RULES (78–87, 3 patterns: "i could", "i would if", "i'll be happy" without execution).
 - De-duplication: by label (370–377), cap surfaced examples to 5 (384).
-- Marker write: lines 379–391.
+- Note write: `_hooklib.DeferenceNote(payload).save()`, or the old file (mode 0600).
 - Logging: _log() (197–200) appends to deference-detector.log with hit count + unique labels.
 - Event logging: engram.hook.fire (emitted via _emit_hook_fire, lines 245–270, success logged even on no-hits).
 
@@ -387,11 +388,12 @@ findings verified against 6,981 real logged invocations spanning three months:
 zero repairs, zero calls that could have matched the stale dict. See #172 for
 the full evidence.
 
-The file `hooks/claude/engram-toolcall-repair.py` still ships in v0.5.2 as an
+The file `hooks/claude/engram-toolcall-repair.py` shipped from v0.5.2 on as an
 unregistered no-op tombstone (#3249), not a hook: sessions started before
-v0.5.2-rc4 still register the old PreToolUse entry, and a missing file would
-exit 2 (a block) on every ENGRAM tool call. It is deleted in the first release
-after v0.5.2; do not remove it earlier as dead code.
+v0.5.2-rc4 still registered the old PreToolUse entry, and a missing file would
+have exited 2 (a block) on every ENGRAM tool call. It was still in the tree
+at v0.5.8-rc3, past the first-release-after-v0.5.2 deadline its own text set;
+it is now removed.
 
 ---
 
@@ -424,7 +426,7 @@ after v0.5.2; do not remove it earlier as dead code.
 
 ## **8. Daemon Process — engram-surface-daemon.py**
 
-**what** — Persistent Unix-socket daemon that loads sentence-transformers model into memory and serves engram_surface queries. Requests arrive via newline-delimited JSON ({"query": "...", "top_k": 10}), responses are {"status": "ok", "result": {...}} or {"status": "error", "message": "..."}. Auto-exits after IDLE_TIMEOUT=28800s (8 hours) without queries. Thread-per-connection model; handles multiple concurrent surface-hook queries.
+**what** — Persistent Unix-socket daemon that loads sentence-transformers model into memory and serves engram_surface queries. Requests arrive via newline-delimited JSON ({"query": "...", "top_k": 10}), responses are {"status": "ok", "result": {...}}, {"status": "refused", "kind": ..., "reason": ..., "detail": ...} (the recall was refused or failed, so it is not an answer about the graph) or {"status": "error", "message": "..."}. Both hooks that read the socket decode a reply with `_hooklib.read_daemon_reply`, which also recognises a refusal wrapped as `ok`. Auto-exits after IDLE_TIMEOUT=28800s (8 hours) without queries. Thread-per-connection model; handles multiple concurrent surface-hook queries.
 
 **how** — Entry point: main() (lines 155+). Key operations:
 - Socket setup: lines 155–180 create AF_UNIX socket at SOCKET_PATH, bind/listen.
@@ -478,6 +480,30 @@ after v0.5.2; do not remove it earlier as dead code.
 **key constants** — None.
 
 **tests** — None (unused hook).
+
+---
+
+## **9b. Antigravity PostToolUse Hook — engram-agy-model-record.py**
+
+Ships only in the `antigravity` bundle, wired by the root `hooks.json` the build writes (the vendor's native format);
+it is not in `hooks/hooks.json`. After a tool that creates a node, it appends one line per new node to
+`model-record/agy.jsonl` under the ENGRAM home, saying which model made the call. It prints `{}` and exits 0 on every
+path, and never replaces a tool's output. `engram-model-record-report.py` reads the file. Built from the vendor's
+documentation; not run inside Antigravity (#3074). Tests: test_agy_model_record.py.
+
+---
+
+## **9c. Antigravity SessionStart and PreInvocation Hook — engram-agy-context.py**
+
+Ships only in the `antigravity` bundle, wired by the root `hooks.json` the build writes (group `engram-context`); it is
+not in `hooks/hooks.json`. It runs a fixed list of shared hooks from its own folder, one after the other, and hands
+their text to the harness as one `systemMessage` of at most 4,000 characters, under a fixed frame. At SessionStart it
+runs the two start scripts, the session-start hook and the state hook. At PreInvocation it runs the time bar and the
+recall hook, only for the first model call of a user turn in a top-level conversation. It prints one JSON object and
+exits 0 on every path, names a job that did not answer, and writes no file. The Stop hooks do not run there yet, nor
+does the speaker-identity hook. A new SessionStart, UserPromptSubmit or Stop hook must be added to its job table or to
+the left-out list in the tests. Built from the vendor's documentation; no model has seen it (#3074). Tests:
+test_agy_context.py.
 
 ---
 

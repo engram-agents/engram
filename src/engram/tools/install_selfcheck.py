@@ -671,8 +671,10 @@ def _graph_decision(ctx):
       direct open.
     * flag ON and the ping is Unavailable with reason `down` (nothing is listening): the ruled fallback,
       the direct `mode=ro` open. This is the installer re-run before any session, when no owner runs.
-    * flag ON and anything else (the owner is present but refuses, times out, is busy or answers garbage):
-      REFUSED. The graph checks FAIL naming the owner's answer; no direct open beside a live owner.
+    * flag ON and anything else (the owner is present but refuses, times out, is busy, answers garbage, or its
+      socket is one this user may not reach, `permission`): REFUSED. The graph checks FAIL naming the owner's
+      answer; no direct open beside a live owner (for `permission` nothing is known about the owner, so the
+      same refusal holds; its remedy is the socket's permissions, not a restart).
 
     An owner that has not yet bound its socket (mid-startup) reads as `down`, so for that moment the
     tool takes the direct read-only path. That is inside the ruling ("no live owner") and it only reads.

@@ -202,6 +202,17 @@ class TestIsHumanPrompt:
         payload = {"prompt": "Stop hook feedback:\n[Loop Arm Check: a loop marker is active and this turn shows no ScheduleWakeup call. Arm now.]"}
         assert tbh._is_human_prompt(payload) is False
 
+    def test_compaction_continuation_without_prompt_source_is_not_human(self):
+        """The compaction mod's own continuation (part of #4426) carries no promptSource and
+        the bare submitted text: it must not read as a person's prompt."""
+        payload = {"prompt": "engram-compaction continuation: the compaction you asked for ended (outcome: compacted). Read the warm briefing and the newest history file, then resume the work in the focus list."}
+        assert tbh._is_human_prompt(payload) is False
+
+    def test_compaction_continuation_prefix_mid_text_is_human(self):
+        """It is a PREFIX match: a person's sentence that merely contains the prefix still stamps."""
+        payload = {"prompt": "what does engram-compaction continuation: mean in the log?"}
+        assert tbh._is_human_prompt(payload) is True
+
     def test_no_prompt_source_plain_text_is_human(self):
         """No promptSource + plain text body → treated as human (fallback)."""
         payload = {"prompt": "What is the status of #1077?"}
@@ -253,6 +264,16 @@ class TestStampUserActivity:
         if tbh._is_human_prompt(payload):
             tbh._stamp_user_activity(_time.time())
         assert not activity_path.exists()  # gate correctly blocked the write
+
+    def test_stamp_not_written_on_compaction_continuation(self, tmp_path, monkeypatch):
+        """The continuation does not move last-user-activity (part of #4426)."""
+        activity_path = tmp_path / "last-user-activity"
+        monkeypatch.setattr(tbh, "LAST_USER_ACTIVITY", activity_path)
+        import time as _time
+        payload = {"prompt": "engram-compaction continuation: the compaction you asked for ended (outcome: refused). Read the warm briefing and the newest history file, then resume the work in the focus list."}
+        if tbh._is_human_prompt(payload):
+            tbh._stamp_user_activity(_time.time())
+        assert not activity_path.exists()
 
     def test_stamp_write_error_is_swallowed(self, tmp_path, monkeypatch):
         """Write to a path that will fail (directory, not file) → no exception raised."""

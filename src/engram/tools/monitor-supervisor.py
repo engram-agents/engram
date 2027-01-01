@@ -130,6 +130,8 @@ not a single regular file (a FIFO, symlink, hard link, directory, socket ...):
 ONE stderr line names it, nothing was started, no child was spawned; the same
 meaning as the engramd owner's EXIT_PIDFILE_NOT_REGULAR. A pidfile or status
 file that is not a regular file is read as unknown and never blocks `--check`.
+Exit 2 (start, #5378): --purpose is empty or has a character outside
+[a-zA-Z0-9_-]: ONE stderr line, nothing was reaped or started.
 
 See --help for every override (script paths, pidfile/status-file locations,
 backoff/status-interval tuning, and the --*-cmd-json escape hatches the test
@@ -142,6 +144,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -247,6 +250,9 @@ CHILD_NAMES = ("bell", "updates", "mention")
 # `return 2 2>/dev/null || exit 2`), and those monitors must keep their restart
 # path.
 TERMINAL_EXIT_CODES: dict[str, frozenset[int]] = {"bell": frozenset({2})}
+
+# How long a dead child's watcher waits for that child's last stdout lines.
+READER_JOIN_TIMEOUT_SECONDS = 1.0
 
 # R4: capped exponential backoff. 1, 2, 4, 8, 16, 32, 60, 60, ... -- an
 # ambiguous-decision (the spec names the shape, not the exact cap): see the
@@ -518,8 +524,8 @@ class _Child:
         # and clipped, kept as evidence for a terminal-stop record. stderr never
         # sets it (an interpreter's traceback is not the child's last stdout).
         self.last_line: str | None = None
-        # The stdout reader thread, joined before a terminal stop is recorded so
-        # a line printed just before exit is not lost to a scheduling race.
+        # The stdout reader thread. The watcher waits for it, for a bounded time,
+        # before it announces the exit, so the child's last lines come out first.
         self.stdout_reader: threading.Thread | None = None
         self.started_at: float | None = None
         # Set when this child exited with a code in TERMINAL_EXIT_CODES[name];
@@ -617,17 +623,19 @@ class Supervisor:
         if self.shutdown.is_set():
             return
         code = proc.returncode
+        # Join the stdout reader before either line below: the child's last line
+        # often says WHY it stopped, so it must come out first (and a terminal
+        # stop records it). The timeout bounds the wait when a grandchild keeps
+        # the pipe open (#4143).
+        if child.stdout_reader is not None:
+            child.stdout_reader.join(timeout=READER_JOIN_TIMEOUT_SECONDS)
+            if self.shutdown.is_set():
+                return  # stopped while waiting: announce no restart that will not happen
         if code in TERMINAL_EXIT_CODES.get(name, ()):
             # Terminal exit: retrying cannot help (the bell's auth failure), and
             # a 60s restart loop would wake the agent forever. One line, record
             # the stop for `--check`, leave this child stopped; the supervisor
             # and every other child keep running. No EXITED line, no backoff.
-            # Join the stdout reader first: a line printed just before exit can
-            # otherwise be lost to scheduling, so the join narrows that race.
-            # No deterministic control pins it -- the terminal-stop cell stays
-            # green with the join removed if the reader happens to win.
-            if child.stdout_reader is not None:
-                child.stdout_reader.join(timeout=1.0)
             child.stopped_terminal = {
                 "code": code,
                 "at": time.time(),
@@ -1196,7 +1204,8 @@ def build_argparser() -> argparse.ArgumentParser:
     )
     p.add_argument("--purpose", default="collab-loop",
                     help="Forwarded as --purpose to both forum monitor "
-                         "scripts (default: collab-loop).")
+                         "scripts (default: collab-loop). One or more of "
+                         "[a-zA-Z0-9_-].")
     # umwelt bell defaults / overrides
     p.add_argument("--umwelt-agent", default=None)
     p.add_argument("--umwelt-world-url", default=None)
@@ -1237,11 +1246,27 @@ def build_argparser() -> argparse.ArgumentParser:
     return p
 
 
+# forum-updates-monitor.sh and forum-mention-monitor.sh, which receive --purpose
+# from here, refuse an empty value or other characters. This is the ASCII reading
+# of their rule and the stricter side: in some locales their shell pattern lets
+# through some non-ASCII characters that are refused here.
+_PURPOSE_RE = re.compile(r"[a-zA-Z0-9_-]+")
+EXIT_BAD_PURPOSE = 2
+
+
 def main(argv: list[str] | None = None) -> None:
     args = build_argparser().parse_args(argv)
 
     if args.check:
         sys.exit(run_check(args.pidfile, args.status_file, args.max_status_age))
+
+    # #5378: refuse before the reap, the pidfile and the children. A value the
+    # forum monitors refuse would leave both of them restarting forever.
+    if not _PURPOSE_RE.fullmatch(args.purpose):
+        print(f"monitor-supervisor: refusing to start: --purpose "
+              f"{ascii(args.purpose)} must be one or more of [a-zA-Z0-9_-]; "
+              f"nothing was started", file=sys.stderr, flush=True)
+        sys.exit(EXIT_BAD_PURPOSE)
 
     reap_stale_supervisor(args.pidfile)
     # R5: become our own process-group leader before spawning children -- but

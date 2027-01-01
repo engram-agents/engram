@@ -124,6 +124,20 @@ test('R3 a tool_recall line matching no step attaches to step 0 with unmatched: 
   expect(join.steps['1']?.routes ?? []).toEqual([])
 })
 
+test('R3a a line of a helper (it has an agent_id) attaches to no step of the main agent', async ($, on) => {
+  const files = ledgerFiles([
+    routeLine('prompt_surface', 'abc123', [RO1], { agent_id: 'h1' }),
+    routeLine('tool_recall', READ_FIRE_KEY, [RO2], { agent_id: null }),
+    routeLine('tool_recall', READ_FIRE_KEY, [RO3]),
+  ])
+  const { seen } = await twoSteps($, on, { files })
+  await $.turn.complete(COMPLETE)
+  const text = appended(seen)[0]!.content[0]!.text
+  expect(text).toContain(RO3)
+  expect(text).not.toContain(RO1)
+  expect(text).not.toContain(RO2)
+})
+
 test('R3b a line stamped after turn.complete is outside this turn: nothing attaches', async ($, on) => {
   const files = ledgerFiles([routeLine('prompt_surface', 'abc123', [RO1], { ts: 9_999_999 })])
   const { seen } = await twoSteps($, on, { files })

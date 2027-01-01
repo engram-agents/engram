@@ -283,6 +283,49 @@ def test_version_empty_tag_no_suffix(env):
     assert _build(env).line == HAPPY_LINE
 
 
+def test_version_none_sentinel_no_suffix(env):
+    # the installer records alpha_tag=none for an untagged build (#5247)
+    _write_stamp(env, "alpha_tag=none\nalpha_dirty=clean\n")
+    r = _build(env)
+    assert r.line == HAPPY_LINE
+    assert r.parts["alpha_tag"] is None
+
+
+@pytest.mark.parametrize("recorded, shown", [
+    # the final release tag wins over deploy tags and candidates, any order
+    ("deploy/2026-12-14-green,v0.5.8,v0.5.8-rc3", "v0.5.8"),
+    ("v0.5.8-rc3,v0.5.8,deploy/2026-12-14", "v0.5.8"),
+    ("v0.5.9-rc1,v0.5.8", "v0.5.8"),
+    # several finals: the higher version, compared numerically
+    ("v0.5.9,v0.5.10", "v0.5.10"),
+    ("v0.10.0,v0.9.9", "v0.10.0"),
+    ("v1.0.0,v0.99.99", "v1.0.0"),
+    # candidates only: the highest, compared numerically
+    ("deploy/x,v0.5.9-rc9,v0.5.9-rc10", "v0.5.9-rc10"),
+    ("v0.5.9-rc3,v0.6.0-rc1", "v0.6.0-rc1"),
+    # no release tag: the first listed tag that is not the sentinel
+    ("deploy/2026-12-14,deploy/2026-12-14-green", "deploy/2026-12-14"),
+    ("none,deploy/x", "deploy/x"),
+    (" , deploy/x , v0.5.8 ", "v0.5.8"),
+    # only an exact vX.Y.Z or vX.Y.Z-rcN counts as a release tag
+    ("deploy/x,v0.5.8-hotfix", "deploy/x"),
+    # a single ordinary tag is returned as is
+    ("v0.5.8", "v0.5.8"),
+    ("v0.5.8-rc3", "v0.5.8-rc3"),
+])
+def test_version_tag_list_shows_exactly_one(env, recorded, shown):
+    _write_stamp(env, f"alpha_tag={recorded}\nalpha_dirty=clean\n")
+    r = _build(env)
+    assert r.line == HAPPY_LINE.replace(VERSION, f"{VERSION} ({shown})")
+    assert r.parts["alpha_tag"] == shown
+
+
+@pytest.mark.parametrize("recorded", ["none,none", ",", " , none"])
+def test_version_tag_list_without_a_tag_no_suffix(env, recorded):
+    _write_stamp(env, f"alpha_tag={recorded}\nalpha_dirty=clean\n")
+    assert _build(env).line == HAPPY_LINE
+
+
 def test_deployed_version_absent_is_ok(env):
     assert not (env.data / ".deployed-version").exists()
     r = _build(env)
@@ -443,6 +486,8 @@ def test_no_network(env, monkeypatch):
     ("claude-opus-4-7[1m]", "anthropic:opus"),
     ("claude-haiku-4-5-20251001", "anthropic:haiku"),
     ("gpt-9", ""),
+    ("claude-opus-9-trial", "anthropic:opus-trial"),
+    ("claude-sonnet-4-5-preview", "anthropic:sonnet-preview"),
 ])
 def test_model_id_to_lineage(mid, expected):
     assert engram_core.model_id_to_lineage(mid) == expected
@@ -699,3 +744,20 @@ def test_parts_human_without_display(env):
     assert r.ok is True
     assert r.parts["primary_user"] == "aperson"
     assert r.parts["human"] == "aperson"
+
+
+def test_5333_shown_model_id_displayable_bracketed_and_out_of_form():
+    assert sig.shown_model_id("claude-sonnet-5-5") == ("claude-sonnet-5-5", True)
+    assert sig.shown_model_id("  claude-sonnet-5-5[1m] ") == ("claude-sonnet-5-5", True)
+    bad = "claude`x"
+    assert sig.shown_model_id(bad) == (sig.placeholder(bad), False)
+    long_id = "a" * 121
+    assert sig.shown_model_id(long_id) == (sig.placeholder(long_id), False)
+    assert sig.NOT_SHOWN == ("The id is outside the allowed form (characters or length) and is not shown; "
+                             "do not add a row for it.")
+
+
+def test_5333_shown_lineage_displayable_and_over_long():
+    assert sig.shown_lineage("anthropic:sonnet") == "anthropic:sonnet"
+    long_lineage = "anthropic:sonnet-" + "a" * 300
+    assert sig.shown_lineage(long_lineage) == sig.placeholder(long_lineage)

@@ -18,6 +18,7 @@ Checkpoint/backup layers (both written in _commit_snapshot on every nap):
 """
 
 import contextlib
+import contextvars
 import errno
 import functools
 import hashlib
@@ -29,10 +30,12 @@ import re
 import signal
 import socket
 import sqlite3
+import string
 import subprocess
 import sys
 import textwrap
 import threading
+import types
 import time
 import uuid as _uuid
 from datetime import date, datetime, timedelta, timezone
@@ -44,6 +47,7 @@ import engram_restamp as _restamp  # noqa: E402
 import engram_config_io as _config_io  # noqa: E402
 import engram_regular_io as _regular_io  # noqa: E402
 import engram_home_resolver as _home_resolver  # noqa: E402  (#3863 step 2)
+import engram_vec_probe as _vec_probe  # noqa: E402  (#3142)
 from engram_confidence import (  # noqa: E402
     CONFIDENCE_MAP,
     PREDICTIVE_CONFIDENCE_CAP,
@@ -99,6 +103,30 @@ except Exception:  # pragma: no cover
 
 
 _VEC_BACKEND_AVAILABLE = _SQLITE_VEC_IMPORT_OK
+
+# #3142: taken (never released) by the first announcement that a load turned the
+# backend off, so a process prints that line once. A missing module already
+# printed above and never reaches the load.
+_vec_off_notice = threading.Lock()
+
+
+def _announce_vec_off(reason: str) -> None:
+    if not _vec_off_notice.acquire(blocking=False):
+        return
+    try:
+        # sys.stderr can be None, and print(file=None) would write to stdout
+        # (the MCP and hook channel).
+        if sys.stderr is not None:
+            print(
+                f"[engram] sqlite-vec turned off: {reason}. Semantic search "
+                "continues on the slower pure-Python cosine fallback, except "
+                "owner-served reads (embedding_reads_via_owner), which do not "
+                "use it.",
+                file=sys.stderr,
+                flush=True,
+            )
+    except Exception:
+        pass
 
 
 # #3898: where the embedder (and the polarity cross-encoder) run. SentenceTransformer
@@ -474,7 +502,7 @@ class EmbeddingManager:
                         # genuine first-time download happens here, lazily,
                         # on first real use — README-AGENT.md's documented
                         # "first cold launch loads the sentence-transformer
-                        # model (~80 MB); later launches hit the warm cache"
+                        # model (about 90 MB); later launches hit the warm cache"
                         # behavior. Fall back to a one-time online download
                         # so a fresh install keeps working; every subsequent
                         # load hits the local_files_only path above.
@@ -500,6 +528,9 @@ class EmbeddingManager:
 
     def is_available(self) -> bool:
         """Check if sentence-transformers is installed."""
+        lent = _LENT_VECTORS.get()
+        if lent is not None:  # #5438: inside `lend_vectors` the lender says, never this process
+            return lent.available
         if os.environ.get("ENGRAM_NO_EMBEDDINGS"):
             return False
         try:
@@ -512,6 +543,9 @@ class EmbeddingManager:
         """Compute embedding for a text string. Returns None if unavailable."""
         if not text or not self.is_available():
             return None
+        lent = _LENT_VECTORS.get()
+        if lent is not None:
+            return lent.take([text], model_name)[0]
         self._load_model(model_name)
         if self._model is None:
             return None
@@ -528,6 +562,9 @@ class EmbeddingManager:
         """Compute embeddings for multiple texts. Returns None if unavailable."""
         if not texts or not self.is_available():
             return None
+        lent = _LENT_VECTORS.get()
+        if lent is not None:
+            return lent.take(texts, model_name)
         self._load_model(model_name)
         if self._model is None:
             return None
@@ -738,9 +775,10 @@ _embedder = EmbeddingManager()
 
 DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 
-# The one shipped default of memory.tier2_max_nodes (#3058): the auto-surface importance
-# floor. Defined in engram_restamp (imported above; it cannot import
-# this module), re-exported here; every reader of the default uses this name.
+# The one shipped default of memory.tier2_max_nodes (#3058). The setting sets the anchor
+# that normalises importance in the ranking; it limits nothing (#5501). Defined in
+# engram_restamp (imported above; it cannot import this module), re-exported here; every
+# reader of the default uses this name.
 DEFAULT_TIER2_MAX_NODES = _restamp.DEFAULT_TIER2_MAX_NODES
 
 
@@ -872,6 +910,8 @@ _SETUP_LOCK_POLL_S = 0.05
 SETUP_WAIT_HOOK = "hook"
 SETUP_WAIT_SERVER = "server"
 SETUP_WAIT_OWNER = "owner"
+# #5097: the one place the caller classes are listed, for `_set_process_setup_wait`.
+_SETUP_WAIT_CLASSES = (SETUP_WAIT_HOOK, SETUP_WAIT_SERVER, SETUP_WAIT_OWNER)
 
 # ── #3882 (U19 of #2652): the store-MAINTENANCE lock ────────────────────────
 # The same primitive under a second name: `<db>.maint.lockdir`. The engramd owner holds it for its whole
@@ -1004,7 +1044,7 @@ def _setup_lock_unusable(lock_path: str, exc: BaseException, stage: str) -> "DbS
     )
 
 
-def _open_db_setup_lock_dir(lock_path: str, unusable=None) -> int:
+def _open_db_setup_lock_dir(lock_path: str, unusable=None, acl_check=None) -> int:
     """Create (if absent) + open + validate the setup lock DIRECTORY; return the
     open fd (not yet flocked).
 
@@ -1022,12 +1062,14 @@ def _open_db_setup_lock_dir(lock_path: str, unusable=None) -> int:
     longer refers to the locked directory (#3791).
     """
     fd = None
+    created = False
     try:
         import errno as _errno
         import stat as _stat
 
         try:
             os.mkdir(lock_path, 0o700)
+            created = True
         except FileExistsError:
             pass
         try:
@@ -1049,6 +1091,24 @@ def _open_db_setup_lock_dir(lock_path: str, unusable=None) -> int:
             raise OSError(
                 f"is owned by uid {st.st_uid}, not the current uid {os.geteuid()}"
             )
+        if created and _stat.S_IMODE(st.st_mode) != 0o700:
+            # A directory THIS call just created is still umask-filtered (e.g.
+            # 0o500 / 0o600 under an owner-masking umask) and may carry an
+            # inherited default ACL. Normalise it before the ACL check; a
+            # directory already at 0o700 needs no fchmod (#3791 m5), and an
+            # EXISTING directory is left unrepaired until after the check.
+            try:
+                os.fchmod(fd, 0o700)
+            except Exception as exc:
+                mode = _stat.S_IMODE(st.st_mode)
+                what = "wider than 0o700" if mode & 0o077 else "not 0o700"
+                raise OSError(
+                    f"has mode {mode:#o}, {what}, and cannot be set to 0o700: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
+            st = os.fstat(fd)
+        if acl_check is not None:
+            acl_check(lock_path, fd)
         mode = _stat.S_IMODE(st.st_mode)
         if mode != 0o700:
             # mkdir's mode is umask-filtered and ignored for an existing
@@ -1096,6 +1156,7 @@ class _LockPolicy(NamedTuple):
     expired: object             # (lock_path, holder) -> exception, raised when wait_s runs out
     log_wait: object            # (lock_path, holder) -> None, or None for a lock that never logs
     holder_payload: bytes       # written into `holder` once the flock is held
+    acl_check: object           # (lock_path, fd) -> None, or None for the plain mode rule
 
 
 def _acquire_lock_dir(lock_path: str, policy: _LockPolicy) -> int:
@@ -1108,7 +1169,7 @@ def _acquire_lock_dir(lock_path: str, policy: _LockPolicy) -> int:
         import fcntl
     except Exception as exc:
         raise policy.unusable(lock_path, exc, "use") from exc
-    fd = _open_db_setup_lock_dir(lock_path, policy.unusable)
+    fd = _open_db_setup_lock_dir(lock_path, policy.unusable, policy.acl_check)
     deadline = time.monotonic() + policy.wait_s
     next_log = 0.0
 
@@ -1138,7 +1199,7 @@ def _acquire_lock_dir(lock_path: str, policy: _LockPolicy) -> int:
                 os.close(fd)
                 fd = None
                 time.sleep(min(_SETUP_LOCK_POLL_S, max(deadline - time.monotonic(), 0.001)))
-                fd = _open_db_setup_lock_dir(lock_path, policy.unusable)
+                fd = _open_db_setup_lock_dir(lock_path, policy.unusable, policy.acl_check)
                 continue
             now = time.monotonic()
             holder = policy.read_holder(fd)
@@ -1217,6 +1278,7 @@ def _acquire_db_setup_lock(setup_wait: str) -> int:
         expired=_expired,
         log_wait=None if is_hook else _log_wait,
         holder_payload=f"{os.getpid()}\n".encode("ascii"),
+        acl_check=None,
     ))
 
 
@@ -1336,6 +1398,7 @@ def acquire_store_maint_lock(db_path, role: str) -> int:
         expired=_store_maint_held,
         log_wait=None,
         holder_payload=f"{os.getpid()} {role}\n".encode("ascii"),
+        acl_check=None,
     ))
 
 
@@ -1368,6 +1431,138 @@ def _daemon_lock_held(lock_path: str, holder) -> "DaemonLockHeld":
     return DaemonLockHeld(f"another process holds the daemon lock {lock_path}")
 
 
+_DAEMON_LOCK_ACL_XATTR = "system.posix_acl_access"
+
+
+def _daemon_lock_perm_text(bits: int) -> str:
+    return ("r" if bits & 4 else "-") + ("w" if bits & 2 else "-") + ("x" if bits & 1 else "-")
+
+
+def _check_daemon_lock_acl(lock_path: str, fd: int) -> None:
+    """Refuse a daemon lock directory another principal can effectively use (#4840).
+
+    Runs on the opened directory fd (the same inode as the flock target) BEFORE
+    `_open_db_setup_lock_dir`'s fchmod, which zeroes the ACL mask and would hide
+    a real grant. The owner needs USER_OBJ rwx, and no other principal may hold
+    an effective permission: the access ACL is judged when one exists (its mask
+    is applied, so a zero-effective entry grants nothing), otherwise the mode.
+    Raises OSError on refusal and returns None on pass. A malformed ACL or an
+    xattr read failure other than ENODATA/EOPNOTSUPP/ENOTSUP refuses (fail
+    closed)."""
+    import stat as _stat
+    import struct as _struct
+
+    def _mode_fallback() -> None:
+        mode = _stat.S_IMODE(os.fstat(fd).st_mode)
+        if (mode & 0o700) == 0o700 and (mode & 0o077) == 0:
+            return
+        raise OSError(f"has mode {mode:#o}, not 0o700")
+
+    if not hasattr(os, "getxattr"):
+        _mode_fallback()
+        return
+    try:
+        blob = os.getxattr(fd, _DAEMON_LOCK_ACL_XATTR)
+    except OSError as exc:
+        absent = {
+            errno.ENODATA,
+            errno.EOPNOTSUPP,
+            getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+        }
+        if exc.errno in absent:
+            _mode_fallback()
+            return
+        name = errno.errorcode.get(exc.errno, str(exc.errno))
+        raise OSError(
+            f"cannot read the access ACL ({_DAEMON_LOCK_ACL_XATTR}) of this lock "
+            f"directory: {type(exc).__name__}: {exc} [{name}]"
+        ) from exc
+
+    def _unparsable(reason: str) -> OSError:
+        return OSError(
+            f"access ACL is unparsable ({reason}); refusing to use this lock directory"
+        )
+
+    if not isinstance(blob, (bytes, bytearray)):
+        raise _unparsable(f"expected bytes, got {type(blob).__name__}")
+    if len(blob) < 4:
+        raise _unparsable(f"{len(blob)} bytes is shorter than the version header")
+    (version,) = _struct.unpack_from("<I", blob, 0)
+    if version != 2:
+        raise _unparsable(f"version {version}, expected 2")
+    if (len(blob) - 4) % 8:
+        raise _unparsable(f"length {len(blob)} is not 4 + 8k")
+
+    entries = []
+    seen_fixed = set()
+    for off in range(4, len(blob), 8):
+        tag, perm, ident = _struct.unpack_from("<HHI", blob, off)
+        if tag not in (0x01, 0x02, 0x04, 0x08, 0x10, 0x20):
+            raise _unparsable(f"unknown entry tag {tag:#x}")
+        if perm & ~0o7:
+            raise _unparsable(f"entry tag {tag:#x} has permission bits {perm:#o}")
+        if tag in (0x01, 0x04, 0x10, 0x20):
+            if tag in seen_fixed:
+                raise _unparsable(f"duplicate entry tag {tag:#x}")
+            seen_fixed.add(tag)
+        entries.append((tag, perm, ident))
+
+    if 0x01 not in seen_fixed:
+        raise _unparsable("missing USER_OBJ entry")
+    if 0x04 not in seen_fixed:
+        raise _unparsable("missing GROUP_OBJ entry")
+    if 0x20 not in seen_fixed:
+        raise _unparsable("missing OTHER entry")
+
+    fixed = {tag: perm for tag, perm, _ in entries if tag not in (0x02, 0x08)}
+    mask = fixed.get(0x10)
+
+    def _effective(perm: int, tag: int) -> int:
+        return perm & mask if mask is not None and tag in (0x02, 0x04, 0x08) else perm
+
+    def _label(tag: int, perm: int, ident) -> str:
+        text = _daemon_lock_perm_text(perm)
+        eff = _daemon_lock_perm_text(_effective(perm, tag))
+        if tag == 0x01:
+            return f"user::{text} (effective {eff})"
+        if tag == 0x20:
+            return f"other::{text} (effective {eff})"
+        if tag == 0x04:
+            return f"group::{text} (effective {eff})"
+        kind = "user" if tag == 0x02 else "group"
+        return f"{kind}:{ident}:{text} (effective {eff})"
+
+    owner_bad = fixed[0x01] != 0o7
+    offending = None
+    if owner_bad:
+        offending = (0x01, fixed[0x01], None)
+    elif fixed[0x20] != 0:
+        offending = (0x20, fixed[0x20], None)
+    elif _effective(fixed[0x04], 0x04) != 0:
+        offending = (0x04, fixed[0x04], None)
+    else:
+        for tag, perm, ident in entries:
+            if tag in (0x02, 0x08) and _effective(perm, tag) != 0:
+                offending = (tag, perm, ident)
+                break
+    if offending is None:
+        return
+    tag, perm, ident = offending
+    entry = _label(tag, perm, ident)
+    mask_note = (
+        f" under mask::{_daemon_lock_perm_text(mask)}" if mask is not None else ""
+    )
+    lead = (
+        "access ACL does not grant the owner full access"
+        if owner_bad
+        else "access ACL grants non-owner access"
+    )
+    raise OSError(
+        f"{lead}: {entry}{mask_note}; clear the effective access with: "
+        f"chmod 700 {lock_path}"
+    )
+
+
 def acquire_daemon_lock(lock_path: str) -> int:
     """Take the surface daemon's lifetime lock at `lock_path` (NON-BLOCKING); return the open fd (#4374).
 
@@ -1379,20 +1574,6 @@ def acquire_daemon_lock(lock_path: str) -> int:
 
     One non-blocking attempt plus the inode recheck, no wait loop (wait_s=0). This copies the store-maintenance
     lock's policy ("a held lock is the answer"), not the setup lock's wait loop."""
-    try:
-        existing = os.lstat(lock_path)
-    except FileNotFoundError:
-        existing = None
-    except OSError as exc:
-        raise _daemon_lock_unusable(lock_path, exc, "use") from exc
-    if existing is not None:
-        import stat as _stat
-        mode = _stat.S_IMODE(existing.st_mode)
-        if _stat.S_ISDIR(existing.st_mode) and mode != 0o700:
-            # The shared primitive would fchmod a wrong-mode directory to 0700; for the daemon lock a
-            # directory someone else could have opened is refused instead (#4374 D4).
-            raise _daemon_lock_unusable(
-                lock_path, OSError(f"has mode {mode:#o}, not 0o700"), "use")
     return _acquire_lock_dir(lock_path, _LockPolicy(
         wait_s=0,
         error_base=DaemonLockError,
@@ -1401,6 +1582,7 @@ def acquire_daemon_lock(lock_path: str) -> int:
         expired=_daemon_lock_held,
         log_wait=None,
         holder_payload=f"{os.getpid()} daemon\n".encode("ascii"),
+        acl_check=_check_daemon_lock_acl,
     ))
 
 
@@ -1513,8 +1695,21 @@ def acquire_store_maint_lock_or_report(db_path, role: str, *, file=None):
         return None
 
 
+def _require_absolute_data_dir(data_dir: str | Path) -> None:
+    """Refuse a data_dir that is not an absolute path (#5233). The one check `_configure_paths` and
+    `engram_sandbox` share, so the condition and its message live in one place."""
+    if not Path(data_dir).is_absolute():
+        raise ValueError("data_dir must be an absolute path, got %r" % (data_dir,))
+
+
 def _configure_paths(data_dir: str | Path) -> None:
     """Reconfigure ALL module-level path globals from a single data_dir.
+
+    `data_dir` must be an ABSOLUTE path; a relative one (or an unexpanded `~`) raises ValueError before any
+    global is touched (#5233). A relative spelling would make every path global depend on the working directory
+    at call time, and the failing-owner negative-cache key in `_decide_setup_beside_owner` would be the only
+    thing keeping two different stores apart. Expanding `~` belongs to the callers
+    (`EngramClient`, `engram_home()`), which also refuse relative input, so this function receives an absolute path.
 
     This is the ONLY safe way to redirect ENGRAM to a different directory.
     Manually patching individual path variables is fragile — if a new path
@@ -1530,6 +1725,7 @@ def _configure_paths(data_dir: str | Path) -> None:
     global FEELING_NUDGE_MARKER, ERROR_INCIDENTS_PATH, CORNERSTONE_ANCHORS_PATH
     global PRINCIPLE_TRIGGERS_PATH
     global _walguard_last_check, _walguard_startup_done, _walguard_disabled_logged
+    _require_absolute_data_dir(data_dir)
     DATA_DIR = Path(data_dir)
     DB_PATH = DATA_DIR / "knowledge.db"
     SNAPSHOT_PATH = DATA_DIR / "graph_snapshot.md"
@@ -1629,6 +1825,7 @@ def engram_sandbox(data_dir: str | Path | None = None, keep: bool = False):
 
         # Create sandbox directory
         if data_dir is not None:
+            _require_absolute_data_dir(data_dir)
             sandbox_path = Path(data_dir)
             sandbox_path.mkdir(parents=True, exist_ok=True)
             created_tmpdir = False
@@ -1642,7 +1839,7 @@ def engram_sandbox(data_dir: str | Path | None = None, keep: bool = False):
             _SANDBOX_ACTIVE = True
 
             # Write default config -- under the same rule as _ensure_data_dir (#4705): not into a
-            # data dir that already holds a knowledge.db (C5); the sandbox keeps its own literal.
+            # data dir that already holds a knowledge.db (C5); the sandbox writes its own minimal config.
             if not CONFIG_PATH.exists() and _may_write_default_config():
                 _config_io.write_config_json(CONFIG_PATH, {
                     "trust_pool": [],
@@ -1650,7 +1847,7 @@ def engram_sandbox(data_dir: str | Path | None = None, keep: bool = False):
                     "memory": {
                         "decay_base": 1.014,
                         "current_turn": 0,
-                        "tier2_max_nodes": 2000,
+                        "tier2_max_nodes": DEFAULT_TIER2_MAX_NODES,
                     },
                 })
 
@@ -2390,6 +2587,57 @@ def prediction_pairing_exemption_sql(target_col: str = "n.id") -> "tuple[str, tu
         "              )"
     )
     return sql, tuple(_PREDICTION_PAIRING_RELATIONS_SORTED)
+
+
+def no_citing_derivation_sql(target_col: str = "n.id") -> "tuple[str, tuple[str, ...]]":
+    """NOT-EXISTS SQL fragment + params: does no derivation or theory cite `target_col`? (#5325)
+
+    The one home of the "is this observation cited" test, shared by
+    engram_stats.py (``uncited_observations``) and engram_lifecycle.py (the
+    reflect list). The source node is reached with a JOIN on its primary key.
+    The earlier form, ``e.source_id IN (SELECT id FROM nodes WHERE type IN
+    (...))``, was planned as a correlated list walk and took seconds on a
+    store of tens of thousands of nodes; the join takes milliseconds and gives
+    the same answer. Do not rewrite it as ``NOT IN (SELECT e.target_id ...)``:
+    that form is NULL-unsafe.
+
+    Deliberately NO ``is_current`` test on the source node ``s``: a superseded
+    derivation that cites an observation still counts as citing it, as it did
+    in the earlier form. An edge whose source names no node never joins, so
+    it cites nothing.
+
+    The edge alias is ``e`` and the source alias is ``s``; the caller's own
+    query must not reuse them at the same level (the pairing helper above also
+    uses ``e``, which is fine: each lives in its own subquery).
+
+    Args:
+        target_col: the observation node's id column in the caller's query.
+            Guarded to a bare identifier or ``table.column`` for the same
+            reason as in ``prediction_pairing_exemption_sql``.
+
+    Returns:
+        (sql_fragment, params): an already-parenthesised ``NOT EXISTS (...)``
+        and the CITATION_SUPPORT_RELATIONS values, in sorted order, for its
+        placeholders. Embed the fragment with an f-string and put `params` in
+        the position the fragment appears.
+
+    Raises:
+        ValueError: if `target_col` is not a bare SQL identifier or
+            `table.column` reference.
+    """
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?", target_col):
+        raise ValueError(
+            f"target_col must be a bare SQL identifier or table.column, got {target_col!r}"
+        )
+    sql = (
+        "NOT EXISTS (\n"
+        "                  SELECT 1 FROM edges e JOIN nodes s ON s.id = e.source_id\n"
+        f"                  WHERE e.target_id = {target_col}"
+        f" AND e.relation IN ({_CITATION_SUPPORT_RELATION_PLACEHOLDERS})\n"
+        "                  AND s.type IN ('derivation', 'theory')\n"
+        "              )"
+    )
+    return sql, tuple(_CITATION_SUPPORT_RELATIONS_SORTED)
 
 
 # ── Edge tier taxonomy ───────────────────────────────────────────────────────
@@ -3133,11 +3381,75 @@ GIT_TIMEOUT = 15
 GIT_GC_TIMEOUT = 300
 
 
-def _git(*args: str, **kwargs) -> subprocess.CompletedProcess:
-    """Run a git command with timeout and no interactive prompts."""
+# The snapshot worker's push to the off-disk remote (#5032). One manual push needed 38 s before the host
+# answered with its size refusal, so GIT_TIMEOUT (15s) cut the push off before the answer and the reason was
+# lost. Not derived from a measured first push of a full split dump: that measurement is still open. Only the
+# worker's own thread uses it. The direct commit path, whose caller waits, keeps GIT_TIMEOUT; the replay inside
+# start_worker makes no push and leaves one to the thread.
+GIT_PUSH_TIMEOUT = 300
+
+
+def _kill_process_group(proc: subprocess.Popen) -> tuple:
+    """Stop ``proc`` and the children it started; -> (stdout, stderr), what they had written until then. ``proc``
+    must lead its own group (start_new_session on POSIX, CREATE_NEW_PROCESS_GROUP on Windows). Never raises, and
+    waits at most 5 s for the end."""
+    try:
+        if os.name == "nt":
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            # The leader's pid IS the group id; os.getpgid would fail once the leader has been reaped, and its
+            # children would live on.
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, OSError):
+        pass  # process (or group) already gone — nothing left to kill
+    proc.kill()  # make sure the immediate process itself is reaped too
+    try:
+        out, err = proc.communicate(timeout=5)
+        return out or "", err or ""
+    except subprocess.TimeoutExpired as e:
+        # A child that left the group still holds the pipe: best effort, don't hang the caller on it. What was read
+        # until now is on the exception, as bytes even for a text pipe.
+        return tuple(t.decode("utf-8", "replace") if isinstance(t, bytes) else t or "" for t in (e.output, e.stderr))
+
+
+def _run_git_in_own_group(args: tuple, timeout: float, env: dict) -> subprocess.CompletedProcess:
+    """Run git with its own time limit; when it runs out, git's children (the transport helper of a push) are
+    stopped with it. Raises what ``subprocess.run`` raises; the TimeoutExpired carries what git had written.
+
+    When git itself has ended and only a child still holds its output open, git's own answer counts: that is a
+    result, not a timeout."""
+    group: dict = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+                   else {"start_new_session": True})
+    # errors="replace": the time can run out in the middle of a character the host was writing.
+    proc = subprocess.Popen([GIT_EXE, *args], cwd=DATA_DIR, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, errors="replace", env=env, **group)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        ended = proc.poll()  # before the kill, which would give a running git an exit code too
+        out, err = _kill_process_group(proc)
+        if ended is None:
+            e.output, e.stderr = out, err
+            raise
+    except BaseException:
+        _kill_process_group(proc)
+        raise
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
+def _git(*args: str, timeout: Optional[float] = None, **kwargs) -> subprocess.CompletedProcess:
+    """Run a git command with timeout and no interactive prompts.
+
+    ``timeout`` replaces GIT_TIMEOUT for this call and stops git's children too when it runs out. The result has
+    ``timed_out = True`` when the time ran out, and only then: the text of a failure cannot tell, because a host
+    can print "timed out" itself. ``partial_stderr`` then holds what git had written when ``timeout`` was given."""
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"  # never prompt for credentials/input
     try:
+        if timeout is not None:
+            if kwargs:
+                raise TypeError(f"_git: timeout cannot be combined with {sorted(kwargs)}")
+            return _run_git_in_own_group(args, timeout, env)
         return subprocess.run(
             [GIT_EXE, *args],
             cwd=DATA_DIR,
@@ -3154,6 +3466,9 @@ def _git(*args: str, **kwargs) -> subprocess.CompletedProcess:
         result = subprocess.CompletedProcess(args=[GIT_EXE, *args], returncode=1)
         result.stdout = ""
         result.stderr = str(e)
+        result.timed_out = isinstance(e, subprocess.TimeoutExpired)
+        if result.timed_out and timeout is not None:
+            result.partial_stderr = e.stderr or ""
         return result
 
 
@@ -3166,7 +3481,7 @@ def _has_upstream() -> bool:
     return r.returncode == 0
 
 
-def _push_head_ensuring_upstream() -> subprocess.CompletedProcess:
+def _push_head_ensuring_upstream(timeout: Optional[float] = None) -> subprocess.CompletedProcess:
     """Push HEAD to origin, wiring up the upstream tracking ref if the current
     branch does not already have one (#2046).
 
@@ -3181,10 +3496,40 @@ def _push_head_ensuring_upstream() -> subprocess.CompletedProcess:
     it's safe to call unconditionally rather than gating this behind a one-time
     install/enrollment step — which matters because a `~/.engram` ($ENGRAM_HOME) repo's remote may
     predate this fix and simply never have had `-u` used against it.
+
+    ``timeout``: the snapshot worker passes GIT_PUSH_TIMEOUT (#5032). Without it (the direct commit path) the push
+    has GIT_TIMEOUT. A push that ran out of time says so in ``stderr``, with the next step, after the end of what the
+    host had said (known only when ``timeout`` was given).
     """
-    if _has_upstream():
-        return _git("push", "origin", "HEAD")
-    return _git("push", "-u", "origin", "HEAD")
+    args = ("push", "origin", "HEAD") if _has_upstream() else ("push", "-u", "origin", "HEAD")
+    push = _git(*args) if timeout is None else _git(*args, timeout=timeout)
+    if _push_timed_out(push):
+        limit = GIT_TIMEOUT if timeout is None else timeout
+        said = " ".join(getattr(push, "partial_stderr", "").split())[-_PUSH_PARTIAL_CAP:]
+        push.stderr = ((f"{said} | " if said else "")
+                       + f"the push did not finish within {limit:g} s; {BACKUP_PUSH_TIMEOUT_STEP}")
+    return push
+
+
+def _push_timed_out(push) -> bool:
+    return getattr(push, "timed_out", False) is True
+
+
+def _push_result(push, has_remote: bool) -> str:
+    """The ``result`` of one push attempt for the status file: "timeout" when it ran out of time, else what
+    ``_classify_push`` reads from the exit code and the text."""
+    if _push_timed_out(push):
+        return "timeout"
+    return _classify_push(push.returncode, push.stderr or "", has_remote)
+
+
+def _remote_push_text(push) -> str:
+    """The ``remote_push`` value of a commit result: "success", "timeout: ..." or "failed: ..."."""
+    if push.returncode == 0:
+        return "success"
+    if _push_timed_out(push):
+        return f"timeout: {push.stderr.strip()[:_BACKUP_PUSH_STDERR_CAP]}"  # the next step is at its end
+    return f"failed: {push.stderr.strip()[:200]}"
 
 
 # ── Off-disk backup push status (#4205) ────────────────────────────────────
@@ -3193,6 +3538,9 @@ def _push_head_ensuring_upstream() -> subprocess.CompletedProcess:
 # and engram_diagnose instead of dying in the worker's stderr.
 BACKUP_PUSH_STATUS_NAME = "backup-push-status.json"
 _BACKUP_PUSH_STDERR_CAP = 300
+_PUSH_PARTIAL_CAP = 150  # with the timeout sentence and the step after it, the text stays under the cap above
+# At most 120 characters: the SessionStart line shows only the last 120 of the recorded text.
+BACKUP_PUSH_TIMEOUT_STEP = "run `git push -u origin HEAD` once by hand in the ENGRAM home and read the host's answer"
 _BACKUP_PUSH_FLARE_AGE_SECS = 24 * 3600
 
 
@@ -3209,7 +3557,9 @@ def _classify_push(returncode: int, stderr: str, has_remote: bool) -> str:
 
     refused = the remote turned the push away because histories diverged
     (non-fast-forward / [rejected] / fetch first). no-remote = nothing to push
-    to. Anything else non-zero is "error" (network, auth, a remote hook)."""
+    to. Anything else non-zero is "error" (network, auth, a remote hook).
+
+    A push that ran out of time has no answer to classify: ``_push_result`` returns "timeout" for it first."""
     if returncode == 0:
         return "ok"
     low = (stderr or "").lower()
@@ -3292,7 +3642,8 @@ def _write_backup_push_status(*, result: str, stderr: str, commit_sha, ahead, be
 def _backup_push_view():
     """The status file as the readers want it: None when absent; a dict with
     result/last_success_utc/last_attempt_utc/ahead/behind otherwise; result
-    "unreadable" (other fields None) when the file is malformed."""
+    "unreadable" (other fields None) when the file is malformed. A "timeout" also
+    has ``next_step``, what to do about it (#5032)."""
     path = Path(DATA_DIR) / BACKUP_PUSH_STATUS_NAME
     if not path.exists():
         return None
@@ -3303,7 +3654,10 @@ def _backup_push_view():
     except (OSError, ValueError):
         return {"result": "unreadable", "last_success_utc": None, "last_attempt_utc": None,
                 "ahead": None, "behind": None}
-    return {k: doc.get(k) for k in ("result", "last_success_utc", "last_attempt_utc", "ahead", "behind")}
+    view = {k: doc.get(k) for k in ("result", "last_success_utc", "last_attempt_utc", "ahead", "behind")}
+    if view["result"] == "timeout":
+        view["next_step"] = f"the last push did not finish; {BACKUP_PUSH_TIMEOUT_STEP}"
+    return view
 
 
 def _backup_push_flare(view) -> bool:
@@ -3497,6 +3851,11 @@ ENGRAM_GITIGNORE_PATTERNS = [
     "db-backup/binary/",
     # #4967: the supervisor-liveness Stop hook keeps one small per-session state file here.
     ".supervisor-liveness-*.json",
+    # #5318: the session-start probe's last-seen owner restart count (seat state, rewritten each fire).
+    "owner-restart-count.json",
+    # #5368: the state module's folder (seat/ and minds/) stays on this machine. The leading
+    # slash means only the data directory's own folder.
+    "/state/",
 ]
 
 
@@ -3714,7 +4073,9 @@ def _untrack_gitignored_paths(data_dir: "Path", patterns: list) -> list:
             return removed  # not a git repo yet (or a bare/non-standard layout) — nothing to untrack
         # Concrete path patterns only — a glob like *.db or *?mode=* isn't a
         # literal path `git rm -- <path>` can target.
-        concrete = [p.rstrip("/") for p in patterns if "*" not in p and "?" not in p]
+        # A leading slash anchors a .gitignore pattern to the root; in a pathspec it would
+        # mean the file system's root, which git refuses. So it is stripped too.
+        concrete = [p.strip("/") for p in patterns if "*" not in p and "?" not in p]
         import sys
         env = os.environ.copy()
         env["GIT_TERMINAL_PROMPT"] = "0"  # never prompt for credentials/input
@@ -4010,40 +4371,231 @@ def _edge_is_current(conn: sqlite3.Connection, source_id, target_id) -> bool:
     return _is_live_node(conn, source_id) and _is_live_node(conn, target_id)
 
 
-def _best_resolver_for(conn: sqlite3.Connection, target_id: str):
-    """Return the argmax-confidence current, non-retracted resolver for target_id.
+# ---------------------------------------------------------------------------
+# The resolution rule (#1824, #5562): ONE function decides a target's status and
+# resolved_by. `_recompute_resolution_target` below is the only code that does;
+# `_resolve_impl`, retract, supersede, the start-up reconciler and
+# `_backfill_resolved_by` all go through it.
+#
+# What an edge carries (edges.metadata of a `resolves` edge, merged key by key,
+# never overwritten; other writers use the column too):
+#   question                 coverage: "full" | "partial"; stated_at
+#   conjecture, prediction   outcome: the prediction_outcome of the call; stated_at
+#   contradiction, goal_tension  nothing (confidence rule, as before)
+# ---------------------------------------------------------------------------
 
-    Queries the resolves edge set and returns a sqlite3.Row with columns
-    (id, confidence) for the highest-confidence qualifying resolver, or None
-    if no such resolver exists. Shared helper used by:
-      - _resolve_impl normal path (engram_revision.py)
-      - _resolve_impl no_op self-heal (engram_revision.py)
-      - _backfill_resolved_by (below)
+COVERAGE_VALUES = ("full", "partial")
+PREDICTION_OUTCOMES = frozenset({"confirmed", "partially_confirmed", "refuted", "partially_refuted"})
+CONJECTURE_OUTCOMES = frozenset({"supported", "refuted", "inconclusive"})
+_OUTCOMES_BY_TYPE = {"prediction": PREDICTION_OUTCOMES, "conjecture": CONJECTURE_OUTCOMES}
 
-    Does NOT commit. Caller manages the transaction.
-    """
-    return conn.execute(
-        """SELECT n.id, n.confidence FROM edges e
-           JOIN nodes n ON e.source_id = n.id
-           WHERE e.target_id = ? AND e.relation = 'resolves'
-           AND """ + _LIVE_NODE_PREDICATE.format(a="n") + """
-           ORDER BY n.confidence DESC LIMIT 1""",
+
+def _instant(value):
+    """A time stamp as an aware UTC-comparable datetime, or None when it is not one.
+
+    Stamps in the store differ in form (``Z`` or ``+00:00``, with or without
+    fractions), so two of them are compared as instants, never as text. A
+    stamp with no zone is read as UTC (``_now`` always writes one)."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text[-1] in "Zz":
+        text = text[:-1] + "+00:00"
+    try:
+        t = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _edge_metadata_for_write(raw) -> "tuple[dict, Optional[str]]":
+    """An edge's metadata text as a dict to merge into, or a refusal text.
+
+    None or an empty string is no metadata ({}); a JSON object is returned as
+    parsed; anything else (invalid JSON, or JSON that is not an object) is
+    refused: the caller writes NOTHING and names the error. Never overwritten,
+    so a key another writer put there survives the merge."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}, None
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError, RecursionError):
+            parsed = None
+        else:
+            if isinstance(parsed, dict):
+                return parsed, None
+    return {}, ("the stored edge metadata is not a JSON object (type "
+                f"{type(raw).__name__}, length {len(raw) if hasattr(raw, '__len__') else 0}); nothing was written "
+                "so that no key another writer stored is lost. Repair that edge's metadata first")
+
+
+def _live_resolver_edges(conn: sqlite3.Connection, target_id: str) -> list:
+    """The `resolves` edges into target_id whose source is LIVE, oldest edge first.
+
+    Each is a dict: edge_id, resolver (source id), confidence (None kept as
+    None), created_at, meta (the metadata object, {} when absent or not an
+    object: reading is lenient, only a WRITE refuses), unreadable (True when
+    there is metadata and it is not a JSON object, by the check a write uses)."""
+    rows = conn.execute(
+        "SELECT e.id AS edge_id, e.source_id, e.created_at, e.metadata, n.confidence "
+        "FROM edges e JOIN nodes n ON e.source_id = n.id "
+        "WHERE e.target_id = ? AND e.relation = 'resolves' AND "
+        + _LIVE_NODE_PREDICATE.format(a="n") + " ORDER BY e.id",
         (target_id,),
-    ).fetchone()
+    ).fetchall()
+    return [{"edge_id": r["edge_id"], "resolver": r["source_id"], "confidence": r["confidence"],
+             "created_at": r["created_at"], "meta": _metadata_dict(r["metadata"]),
+             "unreadable": _edge_metadata_for_write(r["metadata"])[1] is not None} for r in rows]
+
+
+def _resolved_history_row(conn: sqlite3.Connection, target_id: str, resolver_id: str):
+    """The latest `resolved` edit_history row of this (target, resolver) pair, as
+    (timestamp, details dict), or None.
+
+    A row belongs to the pair when its ``resolving_node_id`` (rows written since
+    #1824) or, in a row without one, its ``resolved_by`` names the resolver. For
+    the categorical kinds ``resolved_by`` of an old row IS the resolver of the
+    call; for a question it is the winner, so this is never used to find the
+    caller of a question. A row the history backfill made (``backfilled``: its
+    `status` is the target's status at that day, not this call's outcome) is not
+    a record of the call and is skipped."""
+    best = None
+    for r in conn.execute(
+            "SELECT id, timestamp, details FROM edit_history WHERE node_id = ? AND action = 'resolved' "
+            "ORDER BY id", (target_id,)):
+        try:
+            d = json.loads(r["details"] or "{}")
+        except (ValueError, TypeError, RecursionError):
+            continue
+        if not isinstance(d, dict) or d.get("backfilled"):
+            continue
+        if (d.get("resolving_node_id") or d.get("resolved_by")) != resolver_id:
+            continue
+        best = (r["timestamp"], d)
+    return best
+
+
+def _known_word(value, words):
+    """`value` when it is a string in `words`, else None. For a value read from stored JSON, which can be of any
+    type: a list or an object is not hashable, so a bare `value in words` would raise on it."""
+    return value if isinstance(value, str) and value in words else None
+
+
+def _edge_coverage(edge: dict):
+    """The coverage a question's resolver edge (one of `_live_resolver_edges`) states: 'full' when it has no such key
+    (an edge from before #1824), the stored word when it is a known one, None for a damaged value (null, a number,
+    another word) and for metadata that cannot be read at all. None is NOT full: damage may leave a question open,
+    which costs a second look; it may not close one, which nobody sees."""
+    if edge["unreadable"]:
+        return None
+    return _known_word(edge["meta"].get("coverage", "full"), COVERAGE_VALUES)
+
+
+def _edge_outcome_and_time(conn, target_type: str, target_id: str, edge: dict):
+    """(outcome or None, instant) of one resolver edge of a conjecture or prediction.
+
+    Outcome: metadata ``outcome``, else the ``resolution_status`` of the edge's own
+    `resolved` history row; a value outside the kind's outcome set counts as
+    unknown. Time: metadata ``stated_at``, else the time of that history row,
+    else the edge's ``created_at``; as instants."""
+    valid = _OUTCOMES_BY_TYPE[target_type]
+    hist = None
+    outcome = _known_word(edge["meta"].get("outcome"), valid)
+    stated = _instant(edge["meta"].get("stated_at"))
+    if outcome is None or stated is None:
+        hist = _resolved_history_row(conn, target_id, edge["resolver"])
+    if outcome is None and hist is not None:
+        outcome = _known_word(hist[1].get("outcome", hist[1].get("resolution_status")), valid)
+    when = stated
+    if when is None and hist is not None:
+        when = _instant(hist[0])
+    if when is None:
+        when = _instant(edge["created_at"])
+    return outcome, (when or _EPOCH)
+
+
+def _decide_resolution(conn: sqlite3.Connection, target: dict, threshold: float) -> dict:
+    """What a CURRENT target's status and resolved_by must be, from its LIVE
+    resolvers. Pure read; `_recompute_resolution_target` writes the answer.
+
+    Over the live resolvers (``_LIVE_NODE_PREDICATE``):
+      - none                      -> status 'open', pointer None
+      - question                  -> an edge is FULL when its coverage is 'full' or
+                                     missing; a damaged one is not (`_edge_coverage`). 'resolved' iff a full one has confidence
+                                     (None counts as 0.0) >= threshold, else
+                                     'partially_resolved'. Pointer: a full edge at or above
+                                     the threshold first, then any full edge, then
+                                     confidence; the same on all of these: the edge wired
+                                     FIRST (lowest edge id), so the order never depends on
+                                     the row order.
+      - conjecture, prediction    -> the LATEST edge decides status and pointer together
+                                     (time: see `_edge_outcome_and_time`; the same instant:
+                                     the higher edge id). A latest edge with no known outcome
+                                     keeps the status and leaves the pointer empty
+                                     (``unknown_outcome_resolver`` names it).
+      - contradiction, goal_tension (and any other type) -> as before: the
+                                     highest-confidence resolver (None counts as 0.0), status
+                                     by the threshold.
+    Returns {status, resolved_by, unknown_outcome_resolver, edge_id}."""
+    edges = _live_resolver_edges(conn, target["id"])
+    ttype = target["type"]
+    out = {"status": target["status"], "resolved_by": None,
+           "unknown_outcome_resolver": None, "edge_id": None}
+    if not edges:
+        out["status"] = "open"
+        return out
+    if ttype in _OUTCOMES_BY_TYPE:
+        best = None
+        for e in edges:
+            outcome, when = _edge_outcome_and_time(conn, ttype, target["id"], e)
+            key = (when, e["edge_id"])
+            if best is None or key > best[0]:
+                best = (key, e, outcome)
+        _, e, outcome = best
+        out["edge_id"] = e["edge_id"]
+        if outcome is None:
+            out["unknown_outcome_resolver"] = e["resolver"]
+        else:
+            out["status"], out["resolved_by"] = outcome, e["resolver"]
+        return out
+    if ttype == "question":
+        def conf(e):
+            return e["confidence"] if e["confidence"] is not None else 0.0
+
+        def is_full(e):
+            return _edge_coverage(e) == "full"
+
+        def key(e):
+            return (is_full(e) and conf(e) >= threshold, is_full(e), conf(e), -e["edge_id"])
+        best = max(edges, key=key)
+        out["status"] = ("resolved" if any(is_full(e) and conf(e) >= threshold for e in edges)
+                         else "partially_resolved")
+    else:
+        def conf(e):
+            return e["confidence"] if e["confidence"] is not None else 0.0
+        best = max(edges, key=lambda e: (conf(e), -e["edge_id"]))
+        out["status"] = "resolved" if conf(best) >= threshold else "partially_resolved"
+    out["resolved_by"], out["edge_id"] = best["resolver"], best["edge_id"]
+    return out
 
 
 def _backfill_resolved_by(conn: sqlite3.Connection) -> int:
-    """One-time pass: write resolved_by for resolved nodes that are missing it.
+    """Start-up pass: fill resolved_by for resolved nodes that are missing it.
 
-    Targets nodes with resolved_by IS NULL and a resolution status — the
-    pre-#759 state for contradictions and other resolvable types. For each,
-    runs the argmax-confidence resolver lookup via _best_resolver_for and
-    writes resolved_by. Idempotent: only touches rows with NULL resolved_by.
+    Targets nodes with resolved_by IS NULL and a resolution status (the
+    pre-#759 state). A node with no live resolver is left alone (it is another
+    defect's, as before). Every other node goes through
+    ``_recompute_resolution_target``, the one rule, so this pass has no pointer
+    arithmetic of its own: it fills a pointer the rule names, and leaves empty
+    one the rule leaves empty (a conjecture or prediction whose latest live
+    resolver has no known outcome, #5562: filling that by confidence would undo
+    the rule at the next start).
 
-    Applies to all resolvable-status nodes (not just contradictions) for
-    thoroughness. The named defect class is contradictions (pre-#759 gap).
-
-    Returns the count of rows updated. Commits only if rows were updated.
+    Returns the count of nodes changed. Commits only if it changed something.
     """
     RESOLVED_STATUSES = ("resolved", "partially_resolved", "confirmed",
                          "partially_confirmed", "refuted", "partially_refuted",
@@ -4056,26 +4608,20 @@ def _backfill_resolved_by(conn: sqlite3.Connection) -> int:
     ).fetchall()
     if not rows:
         return 0
+    threshold = _config_io.read_config_json(CONFIG_PATH).get(
+        "resolution_confidence_threshold", DEFAULT_RESOLUTION_THRESHOLD)
     updated = 0
     for r in rows:
         node_id = r["id"]
-        best = _best_resolver_for(conn, node_id)
-        if best is None:
-            continue  # no qualifying resolver in edges — skip
-        conn.execute(
-            "UPDATE nodes SET resolved_by = ? WHERE id = ?",
-            (best["id"], node_id),
-        )
-        updated += 1
+        if not _live_resolver_edges(conn, node_id):
+            continue  # no qualifying resolver in edges: skip
+        res = _recompute_resolution_target(
+            conn, node_id, threshold, cause="backfill_resolved_by")
+        if res["action"] != "unchanged":
+            updated += 1
     if updated:
         conn.commit()
     return updated
-
-
-# Types whose resolution status is a categorical outcome (supported / refuted /
-# confirmed ...), not a confidence projection. The recompute never rewrites
-# their status except to reopen them when no live resolver remains.
-_CATEGORICAL_RESOLUTION_TYPES = ("prediction", "conjecture")
 
 
 _SUCCESSOR_WALK_CAP = 50
@@ -4119,26 +4665,36 @@ def _stale_resolver_successors(conn: sqlite3.Connection, target_id: str) -> list
 
 
 def _recompute_resolution_target(conn: sqlite3.Connection, target_id: str,
-                                 threshold: float, cause: str = "") -> dict:
-    """Recompute ONE target's resolution state from its LIVE resolvers (#3586).
+                                 threshold: float, cause: str = "",
+                                 log: bool = True) -> dict:
+    """Recompute ONE target's resolution state from its LIVE resolvers (#3586,
+    #1824, #5562).
 
-    Single source of truth for "what is this target's resolution state right
-    now". A live resolver is the source of a ``resolves`` edge into the target
-    satisfying ``_LIVE_NODE_PREDICATE`` (``_best_resolver_for``).
-    Used by retract (step 1b), supersede, and the startup reconciler.
+    The single source of truth for "what is this target's status and
+    resolved_by right now"; nothing else decides either. The rule itself, per
+    kind of target, is `_decide_resolution` (read its docstring). Used by
+    engram_resolve, retract, supersede, the start-up reconciler and
+    `_backfill_resolved_by`.
 
-      - no live resolver            -> status 'open', resolved_by NULL ("reopened")
-      - live resolvers, ordinary    -> resolved_by = argmax-confidence resolver;
-                                       status 'resolved' if its confidence (NULL
-                                       counts as 0.0) >= threshold, else
-                                       'partially_resolved' ("repointed")
-      - live resolvers, categorical -> only resolved_by moves; status untouched
-      - already consistent, or the target is not current -> writes nothing
-                                       ("unchanged")
+      - target not current               -> writes nothing ("unchanged")
+      - state already as the rule says   -> writes nothing ("unchanged")
+      - no live resolver                 -> "reopened" (status 'open', resolved_by NULL)
+      - otherwise                        -> "repointed" (status and/or pointer moved)
+
+    ``needs_tightening`` is set only when the STATUS really changes and the
+    target already carries a recall_summary (#1777); a pointer-only move leaves
+    the summary valid.
 
     Does NOT commit; the caller owns the transaction. Logs one
     ``resolution_recomputed`` edit_history row (before/after status and
-    resolved_by, ``cause`` and ``stale_resolver_successors``) when it changes anything.
+    resolved_by, ``cause``, ``stale_resolver_successors`` and, when the latest
+    resolver of a conjecture or prediction has no known outcome,
+    ``unknown_outcome_resolver``) when it changes anything; ``log=False`` is for
+    the one caller (engram_resolve) that writes its own, richer row.
+
+    The result carries ``unknown_outcome_resolver`` (None unless a conjecture or
+    prediction's latest live resolver has no outcome in its edge metadata or its
+    `resolved` history row: the status is kept and the pointer left empty).
     """
     row = conn.execute(
         "SELECT id, type, claim, status, resolved_by, is_current, recall_summary "
@@ -4149,29 +4705,27 @@ def _recompute_resolution_target(conn: sqlite3.Connection, target_id: str,
         return {"id": target_id, "type": "unknown", "claim": "",
                 "action": "unchanged", "before_status": None,
                 "after_status": None, "before_resolved_by": None,
-                "after_resolved_by": None, "stale_resolver_successors": []}
+                "after_resolved_by": None, "stale_resolver_successors": [],
+                "unknown_outcome_resolver": None}
     before_status = row["status"]
     before_rb = row["resolved_by"]
     after_status, after_rb = before_status, before_rb
+    unknown = None
     if row["is_current"]:
-        best = _best_resolver_for(conn, target_id)
-        if best is None:
-            after_status, after_rb = "open", None
-        else:
-            after_rb = best["id"]
-            if row["type"] not in _CATEGORICAL_RESOLUTION_TYPES:
-                conf = best["confidence"] if best["confidence"] is not None else 0.0
-                after_status = "resolved" if conf >= threshold else "partially_resolved"
+        decided = _decide_resolution(
+            conn, {"id": target_id, "type": row["type"], "status": before_status}, threshold)
+        after_status, after_rb = decided["status"], decided["resolved_by"]
+        unknown = decided["unknown_outcome_resolver"]
     successors: list = []
     if (after_status, after_rb) == (before_status, before_rb):
         action = "unchanged"
     else:
         successors = _stale_resolver_successors(conn, target_id)
         action = "reopened" if (after_status == "open" and after_rb is None) else "repointed"
-        # #1777 (as _resolve_impl): a recall_summary written for the old
-        # status is now stale, so flag it for the batch-summary fairy. Only on
-        # a STATUS change; a pointer-only move leaves the summary valid.
-        # A target with no summary is left as it was (summary_missing tracks it).
+        # #1777: a recall_summary written for the old status is now stale, so
+        # flag it for the batch-summary fairy. Only on a STATUS change; a
+        # pointer-only move leaves the summary valid. A target with no summary
+        # is left as it was (summary_missing tracks it).
         if after_status != before_status and row["recall_summary"]:
             conn.execute(
                 "UPDATE nodes SET status = ?, resolved_by = ?, needs_tightening = 1 "
@@ -4180,17 +4734,55 @@ def _recompute_resolution_target(conn: sqlite3.Connection, target_id: str,
             conn.execute(
                 "UPDATE nodes SET status = ?, resolved_by = ? WHERE id = ?",
                 (after_status, after_rb, target_id))
-        _log_edit(conn, "resolution_recomputed", target_id, row["type"], {
-            "before_status": before_status, "after_status": after_status,
-            "before_resolved_by": before_rb, "after_resolved_by": after_rb,
-            "cause": cause,
-            "stale_resolver_successors": successors,
-        })
+        if log:
+            details = {
+                "before_status": before_status, "after_status": after_status,
+                "before_resolved_by": before_rb, "after_resolved_by": after_rb,
+                "cause": cause,
+                "stale_resolver_successors": successors,
+            }
+            if unknown:
+                details["unknown_outcome_resolver"] = unknown
+            _log_edit(conn, "resolution_recomputed", target_id, row["type"], details)
     return {"id": target_id, "type": row["type"], "claim": row["claim"],
             "action": action, "before_status": before_status,
             "after_status": after_status, "before_resolved_by": before_rb,
             "after_resolved_by": after_rb,
-            "stale_resolver_successors": successors}
+            "stale_resolver_successors": successors,
+            "unknown_outcome_resolver": unknown}
+
+
+def _resolution_turned(res: dict) -> "Optional[dict]":
+    """The reply fields for a recompute that TURNED a stored verdict or status
+    around (#5562 revision 2), or None when it did not.
+
+    Turned: the status changed and the target is still answered (a reopen is
+    reported by its own fields). A pointer-only move turns nothing."""
+    if (res.get("action") == "unchanged" or res["before_status"] == res["after_status"]
+            or res["after_status"] == "open"):
+        return None
+    return {"target_id": res["id"], "target_type": res["type"],
+            "status_before": res["before_status"], "status_after": res["after_status"],
+            "decided_by": res["after_resolved_by"]}
+
+
+def _resolver_edge_verdict(conn: sqlite3.Connection, target_id: str, resolver_id: str) -> dict:
+    """What the `resolves` edge resolver_id -> target_id says: {"coverage": ...} for a
+    question (None when the edge has none), {"outcome": ...} for a conjecture or
+    prediction (metadata, else its history row; None when unknown). {} otherwise.
+    Read-only; used to word the exact engram_resolve call a reply suggests."""
+    t = conn.execute("SELECT type FROM nodes WHERE id = ?", (target_id,)).fetchone()
+    e = conn.execute("SELECT id, created_at, metadata FROM edges WHERE source_id = ? AND target_id = ? "
+                     "AND relation = 'resolves'", (resolver_id, target_id)).fetchone()
+    if t is None or e is None:
+        return {}
+    edge = {"edge_id": e["id"], "resolver": resolver_id, "created_at": e["created_at"],
+            "meta": _metadata_dict(e["metadata"])}
+    if t["type"] == "question":
+        return {"coverage": _known_word(edge["meta"].get("coverage"), COVERAGE_VALUES)}
+    if t["type"] in _OUTCOMES_BY_TYPE:
+        return {"outcome": _edge_outcome_and_time(conn, t["type"], target_id, edge)[0]}
+    return {}
 
 
 def _reconcile_resolution_targets(conn: sqlite3.Connection) -> list:
@@ -4244,19 +4836,18 @@ def _load_vec_extension(conn: sqlite3.Connection) -> bool:
 
     Must be called per-connection — extensions are not shared across SQLite
     connections. Flips the module-level _VEC_BACKEND_AVAILABLE flag to False
-    on any failure so subsequent connections skip the attempt.
+    on any failure so subsequent connections skip the attempt, and says why on
+    stderr once per process (#3142).
     """
     global _VEC_BACKEND_AVAILABLE
     if not _VEC_BACKEND_AVAILABLE or _sqlite_vec is None:
         return False
-    try:
-        conn.enable_load_extension(True)
-        _sqlite_vec.load(conn)
-        conn.enable_load_extension(False)
+    status, reason = _vec_probe.load_vec(conn, _sqlite_vec)
+    if status == _vec_probe.STATUS_OK:
         return True
-    except Exception:
-        _VEC_BACKEND_AVAILABLE = False
-        return False
+    _VEC_BACKEND_AVAILABLE = False
+    _announce_vec_off(reason)
+    return False
 
 
 def _assert_sqlite_version(conn: sqlite3.Connection):
@@ -4461,6 +5052,41 @@ def _owner_answer_words(client, answer) -> str:
     return f"unusable owner answer: {type(answer).__name__}"
 
 
+def _owner_store_identity(ping_result, db_path=None) -> "tuple[str, str]":
+    """The ONE store-identity check of an owner's ping (#5164 item 1, shared with the S-3a tool-read transport, #5297).
+
+    `ping_result` is the `result` of an `Ok` ping; `db_path` is the store THIS process uses (default `DB_PATH`).
+    Returns ``(verdict, detail)``:
+
+      ("same", "")            the ping's `store_path` is this process's store: `realpath` on BOTH sides, because an
+                              owner may legitimately spell the same file through a symlink or a `..` path and a raw
+                              string compare would refuse an honest owner
+      ("unnamed", "")         the ping has no string `store_path` (contract drift, or a peer that is not our owner):
+                              fail closed
+      ("uncomparable", why)   `realpath` raised an OSError: `why` is "<ExceptionName>: <first 80 chars>"
+      ("different", names)    another store path after `realpath`: `names` is "(owner: <path>; this process: <path>)",
+                              each path cut at 200 characters
+
+    "different" is path inequality after `realpath`, NOT proof that the two names are different stores: a bind mount or
+    a case-variant spelling on a case-insensitive filesystem names one file through two realpath strings. Every caller
+    treats it as a refusal (fail closed, retry). `contract_version` is deliberately not gated on: a version check would
+    refuse an owner for a reason unrelated to store identity. Callers word their own refusals from the verdict."""
+    owner_store = ping_result.get("store_path") if isinstance(ping_result, dict) else None
+    if not isinstance(owner_store, str):
+        return "unnamed", ""
+    mine = str(DB_PATH if db_path is None else db_path)
+    try:
+        same_store = os.path.realpath(owner_store) == os.path.realpath(mine)
+    except OSError as exc:
+        return "uncomparable", f"{type(exc).__name__}: {' '.join(str(exc).split())[:80]}"
+    if same_store:
+        return "same", ""
+    return "different", (
+        f"(owner: {owner_store[:200]}{'…' if len(owner_store) > 200 else ''}; "
+        f"this process: {mine[:200]}{'…' if len(mine) > 200 else ''})"
+    )
+
+
 def _ask_owner_for_store_class() -> "tuple[str, object]":
     """Ask the owner to classify the store. Returns ``(route, detail)``:
 
@@ -4470,17 +5096,39 @@ def _ask_owner_for_store_class() -> "tuple[str, object]":
                                              say "damaged"
 
     Only the ping's Unavailable(`down`) means "nothing is listening"; a `down` from the `store_class` call itself is
-    an owner that went away mid-question, and that is a decline, never a license to open the file."""
+    an owner that went away mid-question, and that is a decline, never a license to open the file.
+
+    #5164 item 1: the ping already names the store the owner serves, so its `store_path` is checked BEFORE the
+    `store_class` call. An owner that names a different store path is a decline, never "damaged": a second owner on
+    the same host must not get this process's good database moved aside. The comparison runs through
+    `os.path.realpath` on BOTH sides, because an owner may legitimately spell the same file through a symlink or a
+    `..` path and a raw string compare would refuse an honest owner. A ping with no string `store_path` (contract
+    drift, or a peer that is not our owner) is also a decline: the owner path is lost and the seat gets the
+    "classification declined" message, the fail-closed direction. That shape has never shipped — `store_path` has
+    been in `ping`'s result since the first owner build (#3151) — so it is a drift guard, not a compatibility path. `contract_version` is deliberately not gated on: a version check would refuse an owner
+    for a reason unrelated to store identity."""
     try:
         owner_read, spec = _config_missing_owner()
         client = owner_read.import_runtime("engramd_client")
         sock = client.socket_path_for_home(spec.home)
         pinged = client.read("ping", {}, timeout=spec.per_call, socket_path=sock)
-        # The client maps a pre-connect OSError (EACCES on the socket included) to `down`, as the sibling readers do, so an owner we cannot connect to for permission reasons reads as "nothing listening".
+        # Only `down` is "nothing is listening". A pre-connect PermissionError (EACCES / EPERM on the socket, #5164)
+        # is its own reason, `permission`: this process cannot reach an owner that may be live, so it falls to the
+        # decline below, never to the direct open.
         if isinstance(pinged, client.Unavailable) and pinged.reason == "down":
             return "down", None
         if not isinstance(pinged, client.Ok):
             return "declined", _owner_answer_words(client, pinged)
+        verdict, why = _owner_store_identity(pinged.result)
+        if verdict == "unnamed":
+            return "declined", (
+                "the owner's ping did not name the store it serves (no string `store_path`); "
+                "the classification cannot be tied to this store"
+            )
+        if verdict == "uncomparable":
+            return "declined", f"the store paths could not be compared ({why})"
+        if verdict == "different":
+            return "declined", f"the owner names a different store path {why}"
         answer = client.read("store_class", {}, timeout=spec.per_call, socket_path=sock)
         if not isinstance(answer, client.Ok):
             return "declined", _owner_answer_words(client, answer)
@@ -5371,6 +6019,22 @@ def _take_pre_migration_backup_if_pending(
 # every-start self-heal in _run_db_one_time_setup, so the two cannot drift.
 _CREATED_AT_INDEX_SQL = "CREATE INDEX IF NOT EXISTS idx_nodes_created_at ON nodes(created_at)"
 
+# #4271: the covering index for the calibration read (engram_stats._confidence_by_type). Its WHERE is that
+# query's own filter, so SQLite uses it only for statements that ask for exactly those rows. No schema
+# version: without it the answers are the same and one read is slower, so a failed build must never stop a
+# start. Created by the every-start block at the end of _run_db_one_time_setup, and only once some row
+# matches the WHERE: ANALYZE on SQLite 3.45.1 writes no sqlite_stat1 row for an empty index, so every nap
+# would re-analyze `nodes`.
+CALIBRATION_INDEX_NAME = "idx_nodes_calibration"
+CALIBRATION_INDEX_WHERE = (
+    "is_current = 1 AND (status IS NULL OR status != 'retracted') AND confidence IS NOT NULL"
+)
+CALIBRATION_INDEX_SQL = (
+    f"CREATE INDEX IF NOT EXISTS {CALIBRATION_INDEX_NAME} "
+    "ON nodes(type, confidence, created_at, is_current, status) "
+    f"WHERE {CALIBRATION_INDEX_WHERE}"
+)
+
 
 def _rung_ready(conn: sqlite3.Connection, target: int, backup_ok: bool) -> bool:
     """Whether migration rung `target` may run right now.
@@ -5419,6 +6083,7 @@ _RUNG_WHAT = {
     9: "NUL write guard on nodes.claim and nodes.recall_summary (#3765)",
     10: "cascade_markers 'resolved' kind (#4075)",
     11: "retract-marker backfill (#4727)",
+    12: "the engramd owner's write ledger table (#5298)",
 }
 
 
@@ -5436,7 +6101,7 @@ def _note_rung_failed(outcome: "dict | None", rung: int, exc: BaseException) -> 
 # pre-migration backup, and engramd_owner's start() gate refuses a store whose
 # user_version is below it (read through this module attribute at call time, never
 # copied). Adding a rung means bumping this single line.
-LATEST_SCHEMA_VERSION = 11
+LATEST_SCHEMA_VERSION = 12
 
 
 # Migration rung of #4075 (the fourth cascade resolution kind). A renumber edits THREE places, as for
@@ -5448,6 +6113,23 @@ CASCADE_RESOLVED_KIND_RUNG = 10
 # Migration rung of #4727 (retract markers for retractions older than the cascade machine). Same
 # three places as above; tests/test_retract_backfill_4727.py ties them together.
 RETRACT_BACKFILL_RUNG = 11
+
+
+# Migration rung of #5298 (the engramd owner's write ledger, engramd_ledger). Same three places as above;
+# tests/test_engramd_write_ledger_5298.py ties them together. The one DDL statement is shared by the rung and
+# the every-start self-heal. No FTS and no index beyond the primary key.
+WRITE_LEDGER_RUNG = 12
+_WRITE_LEDGER_SQL = """
+    CREATE TABLE IF NOT EXISTS owner_write_ledger (
+        method        TEXT NOT NULL,
+        request_id    BLOB NOT NULL,
+        params_digest TEXT NOT NULL,
+        reply         TEXT,
+        verdict       TEXT NOT NULL,
+        committed_at  REAL NOT NULL,
+        PRIMARY KEY (method, request_id)
+    )
+"""
 
 
 def _backfill_pre_machine_retract_markers(conn: sqlite3.Connection) -> "tuple[int, int, int]":
@@ -5690,6 +6372,21 @@ def _apply_embedding_restore_state(conn: sqlite3.Connection, null_count: int) ->
     return False
 
 
+def _record_embedding_restore_state_for_hook(conn: sqlite3.Connection, null_count: int) -> None:
+    """A hook's share of the restore check (#5474): record what is missing, nothing more. A hook ends within
+    seconds, so it never loads the model, starts a thread or takes the lease: a lease left by a process that is
+    gone stops every later process for _REGENERATION_LEASE_STALENESS_SECONDS. A row that already says
+    `embedder-unavailable`, `per-node-failures` or `write-embed-failed` is left as it is: a hook cannot know better,
+    and a running server clears the last one by its first words (`_maybe_clear_write_embed_failed_flag`)."""
+    if null_count > 0:
+        _set_embedding_restore_flag(
+            conn, null_count=null_count, cause="regeneration-pending", respect_lease=True,
+            keep_exact_cause=True,
+        )
+    else:
+        _clear_embedding_restore_flag(conn, respect_lease=True)
+
+
 def _record_restore_detection_failed(conn: sqlite3.Connection, error_class: str) -> None:
     """Best-effort: the durable `detection-failed: <class>` restore flag (null_count=-1 is a SENTINEL, the real
     count is unknown, never zero), so the hooks surface "restore state unknown" instead of silence. Never raises
@@ -5707,7 +6404,8 @@ def _run_db_one_time_setup(
     outcome: "dict | None" = None,
     *,
     via_owner_conn: bool = False,
-) -> bool:
+    setup_wait: str = SETUP_WAIT_SERVER,
+) -> "bool | str":
     """Run the one-shot backfill/migration/DAG-check block for `conn`.
 
     S-2 (#2652): `outcome`, when a dict, is filled as `{"backup": "ok" | "<error text>",
@@ -5736,16 +6434,16 @@ def _run_db_one_time_setup(
     unmarked so the next _get_db() call retries the whole block
     (guard-after-success, not guard-after-attempt).
 
-    Returns: True iff the caller must start the async embedding
-    restore-completeness regeneration thread (#3075 C5 round 2) AFTER
-    releasing _db_setup_lock AND the setup lock directory -- see the
-    "Restore-completeness check" block below and _run_embedding_restore_regeneration's own docstring. False in
-    every other case (no NULL embeddings, or the embedder is unavailable --
-    that last case is handled synchronously, in-line, before this function
-    returns; #345 PR2 retired the separate "disabled by config" case, which
-    used to also return False here). The caller (_get_db()) MUST NOT
-    start that thread while still holding _db_setup_lock -- doing so is
-    exactly the round-1 defect this round fixes.
+    Returns, for the embedding restore check (#3075 C5 round 2, #5474):
+    True -- the caller must start the regeneration thread;
+    _RESTORE_WAIT_FOR_LEASE -- another process holds a fresh lease, so the
+    caller must start the thread that waits and looks again;
+    False -- nothing to start (no NULL embeddings, no embedder, or
+    `setup_wait` is the hook class, which only records the count).
+    Either thread starts only AFTER the caller has released _db_setup_lock
+    AND the setup lock directory: starting it while they are held is
+    exactly the round-1 defect of #3075. See the "Restore-completeness
+    check" block below.
     """
     # Local import (matches this file's established pattern of function-local
     # `import sys` — see e.g. lines 174/779/833). Unconditional at the top of
@@ -5763,6 +6461,7 @@ def _run_db_one_time_setup(
             id              TEXT PRIMARY KEY,
             type            TEXT NOT NULL,
             claim           TEXT,
+            -- Wall clock of the host, which can go back: not a reliable order. See _now and created_before (#4019).
             created_at      TEXT NOT NULL,
 
             -- Evidence-specific
@@ -6059,6 +6758,10 @@ def _run_db_one_time_setup(
         # NULL = Phase-1 proxy applies; "re-executable" | "frozen" = native.
         # No migration of existing rows — Phase-1 proxy covers all NULL cases.
         ("fs_class", "TEXT"),
+        # lifetime: how long the writer says an observation is worth showing
+        # (#5357): "LASTING" | "STATE" | "LOG". NULL = not said (every older row).
+        # Recorded only: recall, confidence and forgetting do not read it.
+        ("lifetime", "TEXT"),
     ]:
         if col not in existing_cols:
             conn.execute(f"ALTER TABLE nodes ADD COLUMN {col} {typedef}")
@@ -6319,6 +7022,8 @@ def _run_db_one_time_setup(
         # being fresh, only on the underlying writes being atomic, which
         # they now are unconditionally. See _set_embedding_restore_flag's
         # own `respect_lease` docstring for the full rationale.
+        # #5474: the same pre-check also picks what a non-hook process does
+        # next: with a fresh lease it waits and looks again.
         if via_owner_conn:
             # S-2 (#2652, design ruling of 2026-12-11): the OWNER runs the count only. It never imports
             # the embedding model (`_embedder.is_available()` imports sentence_transformers), never
@@ -6327,7 +7032,13 @@ def _run_db_one_time_setup(
             # `outcome["null_embeddings"]`). Row 10 stays direct.
             if outcome is not None:
                 outcome["null_embeddings"] = _count_missing_embeddings(conn)
-        elif not _fresh_regeneration_lease_held(conn):
+        elif setup_wait == SETUP_WAIT_HOOK:
+            # #5474: a hook only counts. A fresh lease means nothing at all is written.
+            if not _fresh_regeneration_lease_held(conn):
+                _record_embedding_restore_state_for_hook(conn, _count_missing_embeddings(conn))
+        elif _fresh_regeneration_lease_held(conn):
+            _needs_async_embedding_regen = _RESTORE_WAIT_FOR_LEASE  # #5474: look again later
+        else:
             _needs_async_embedding_regen = _apply_embedding_restore_state(
                 conn, _count_missing_embeddings(conn)
             )
@@ -7373,6 +8084,22 @@ def _run_db_one_time_setup(
                 file=sys.stderr,
             )
 
+    # Migration version 12 (#5298; the number is WRITE_LEDGER_RUNG): the engramd owner's write ledger table.
+    # CREATE ... IF NOT EXISTS, so a crash between it and the version bump re-runs harmlessly.
+    if _rung_ready(conn, WRITE_LEDGER_RUNG, _pre_migration_backup_ok):
+        try:
+            conn.execute(_WRITE_LEDGER_SQL)
+            conn.execute("PRAGMA user_version = 12")
+            conn.commit()
+        except sqlite3.DatabaseError as _migration12_err:
+            _note_rung_failed(outcome, WRITE_LEDGER_RUNG, _migration12_err)
+            conn.rollback()
+            print(
+                f"[_run_db_one_time_setup] migration {WRITE_LEDGER_RUNG} (#5298 owner write ledger) FAILED, will "
+                f"retry on next startup: {_migration12_err!r}",
+                file=sys.stderr,
+            )
+
     # #2732 (A): a rung that landed leaves its new index (or any DDL) with no
     # planner statistics, and the next plain `PRAGMA optimize` -- which every
     # checkpoint runs -- then re-analyzes that WHOLE table under SQLite's
@@ -7438,6 +8165,19 @@ def _run_db_one_time_setup(
             print(
                 "[_run_db_one_time_setup] NUL guard self-heal (#3765) "
                 f"FAILED: {_nul_err!r}",
+                file=sys.stderr,
+            )
+
+    # Self-heal (#5298): at user_version >= the ledger rung the table must exist (the owner refuses every
+    # recording write without it). Re-created every startup, so a dropped table heals.
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= WRITE_LEDGER_RUNG:
+        try:
+            conn.execute(_WRITE_LEDGER_SQL)
+            conn.commit()
+        except sqlite3.DatabaseError as _ledger_err:
+            print(
+                "[_run_db_one_time_setup] write ledger self-heal (#5298) "
+                f"FAILED: {_ledger_err!r}",
                 file=sys.stderr,
             )
 
@@ -7536,8 +8276,8 @@ def _run_db_one_time_setup(
     conn.commit()
 
     # DAG invariant check: source (dependent) should be created at or after
-    # target (dependency). Log warnings for violations (may exist from legacy
-    # reroute operations).
+    # target (dependency), by the rule supersede and retract use (#4019). Log
+    # warnings for violations (may exist from legacy reroute operations).
     try:
         exempt_placeholders = ",".join("?" * len(DAG_EXEMPT_RELATIONS))
         violations = conn.execute(
@@ -7546,7 +8286,7 @@ def _run_db_one_time_setup(
                 FROM edges e
                 JOIN nodes s ON e.source_id = s.id
                 JOIN nodes t ON e.target_id = t.id
-                WHERE s.created_at < t.created_at
+                WHERE {created_before_sql("s", "t")}
                   AND e.relation NOT IN ({exempt_placeholders})
                 LIMIT 5""",
             tuple(DAG_EXEMPT_RELATIONS),
@@ -7561,6 +8301,19 @@ def _run_db_one_time_setup(
                 )
     except Exception:
         pass  # Don't block startup on check failures
+
+    # #4271: after the column additions and the migration ladder, so every column it names exists. Its own
+    # guarded statement: a failed build is one stderr line, `user_version` is not touched, startup goes on
+    # and the next start retries. No matching row yet: no index (see CALIBRATION_INDEX_NAME).
+    try:
+        if conn.execute(f"SELECT 1 FROM nodes WHERE {CALIBRATION_INDEX_WHERE} LIMIT 1").fetchone():
+            conn.execute(CALIBRATION_INDEX_SQL)
+    except sqlite3.Error as _calibration_err:
+        print(
+            f"[_run_db_one_time_setup] index {CALIBRATION_INDEX_NAME} (#4271) FAILED to build, "
+            f"will retry on next startup: {_calibration_err!r}",
+            file=sys.stderr,
+        )
 
     # #3075 C5 round 2: signal the caller (_get_db(), still holding
     # _db_setup_lock at the call site) whether an async embedding
@@ -7580,7 +8333,33 @@ def _run_db_one_time_setup(
 #   owner LIVE, server-class                                         ask `ensure_setup` ONCE; no setup statement here;
 #   owner up but FAILING (ping not Ok, or the ask fails any other way)  no setup here; a store at the current schema
 #       proceeds, a store behind raises. A no-answer is never read as "the owner is old" nor as leave to migrate.
+#   owner socket UNREACHABLE for this user (ping or `ensure_setup` -> Unavailable `permission`, #5164)  the same safe
+#       route as FAILING (no setup, no ask; current proceeds, behind raises), never `direct`: nothing is known about
+#       the owner, which may be live. Only the wording differs (permission words; restarting the owner cannot help).
+# The caller class of `_get_db()` (#5097): an explicit `setup_wait` argument wins, else the process default, else the
+# server class. `EngramClient(setup_wait=...)` makes its class the process default (`_set_process_setup_wait`), so a hook
+# process stays a hook for every later tool call and never asks `ensure_setup` from its first one. A process that never
+# builds a client with a class has no default and is the server class, as before.
+# A "failing" decision (the ping did not succeed, the ask failed other than `down`, a malformed answer; a `permission`
+# failure too, with its kind remembered for the wording) is remembered
+# in-process for SETUP_OWNER_FAILING_CACHE_S per resolved DB path: inside the window nothing is pinged and nothing is
+# asked (a hung owner costs one ping per window, not one per call), but the read-only version probe still runs every
+# time, so a store behind still raises. The hook class pings with SETUP_OWNER_HOOK_PING_S, below every hook's budget.
 SETUP_VIA_OWNER_FLAG_KEY = "setup_via_owner"
+SETUP_OWNER_FAILING_CACHE_S = 30.0
+SETUP_OWNER_HOOK_PING_S = 1.0
+_setup_owner_failing_until: "dict[str, float]" = {}   # resolved DB path -> time.monotonic() expiry
+_setup_owner_failing_kind: "dict[str, str]" = {}      # resolved DB path -> "failing" | "permission" (#5164) | "other_store" (#5297), for the message
+_PROCESS_SETUP_WAIT: "str | None" = None
+
+
+def _set_process_setup_wait(setup_wait: str) -> None:
+    """Make `setup_wait` this process's default caller class for `_get_db()` (#5097). Raises ValueError, and leaves
+    the default as it was, for anything but a class `_acquire_db_setup_lock` knows."""
+    global _PROCESS_SETUP_WAIT
+    if setup_wait not in _SETUP_WAIT_CLASSES:
+        raise ValueError(f"setup_wait must be one of {_SETUP_WAIT_CLASSES!r}, got {setup_wait!r}")
+    _PROCESS_SETUP_WAIT = setup_wait
 SETUP_BESIDE_OWNER_MESSAGE_CHARS = 800
 
 
@@ -7612,19 +8391,29 @@ def _setup_owner_spec():
     )
 
 
-def _classify_owner_for_setup() -> str:
-    """"live" (ping Ok), "down" (ping Unavailable with reason `down`: nothing is listening) or "failing" (anything
-    else, including a client that cannot be loaded or that raises)."""
+def _classify_owner_for_setup(setup_wait: str = SETUP_WAIT_SERVER) -> str:
+    """"live" (ping Ok), "down" (ping Unavailable with reason `down`: nothing is listening), "permission" (ping
+    Unavailable with reason `permission`, #5164: this process cannot reach the owner's socket, so nothing is known about
+    the owner and it must NOT read as `down`), "other_store" (ping Ok, but `_owner_store_identity` does not say the
+    owner serves THIS process's store: another store, no `store_path`, or a path that cannot be compared; #5297) or
+    "failing" (anything else, including a client that cannot be loaded or that raises). The hook class pings with
+    SETUP_OWNER_HOOK_PING_S (#5097); every other class with the spec's `per_call`."""
     try:
         from tools import _owner_read as owner_read
         client = owner_read.import_runtime("engramd_client")
         pinged = client.read(
-            "ping", {}, timeout=_setup_owner_spec().per_call, socket_path=client.socket_path_for_home(DATA_DIR),
+            "ping", {},
+            timeout=SETUP_OWNER_HOOK_PING_S if setup_wait == SETUP_WAIT_HOOK else _setup_owner_spec().per_call,
+            socket_path=client.socket_path_for_home(DATA_DIR),
         )
         if isinstance(pinged, client.Ok):
-            return "live"
+            # The verdict's `detail` holds raw paths and is deliberately dropped: the refusal text never carries it.
+            verdict, _detail = _owner_store_identity(pinged.result)
+            return "live" if verdict == "same" else "other_store"
         if isinstance(pinged, client.Unavailable) and pinged.reason == "down":
             return "down"
+        if isinstance(pinged, client.Unavailable) and pinged.reason == "permission":
+            return "permission"
     except (Exception, SystemExit):
         pass
     return "failing"
@@ -7634,8 +8423,13 @@ def _refuse_beside_owner(text: str) -> "OwnerSetupRefused":
     return OwnerSetupRefused(capped_for_agent(text, DATA_DIR, SETUP_BESIDE_OWNER_MESSAGE_CHARS))
 
 
-def _no_setup_beside_failing_owner(why: str) -> None:
-    """The owner is up but gave no usable answer: this process does NO setup. `PRAGMA user_version` is read through a
+def _no_setup_beside_failing_owner(why: str, kind: str = "failing") -> None:
+    """The owner is up but gave no usable answer (`kind` "failing"), or this process cannot reach the owner's socket
+    (`kind` "permission", #5164), or it serves a different store than this process's, or names none (`kind`
+    "other_store", #5297): this process does NO setup in any case; only the lead sentence, the "beside ..."
+    clause and the remedy differ, because a permission failure says nothing about whether an owner is up and
+    restarting it cannot help, and an owner of another store must be replaced by the right one, not restarted. The
+    `other_store` text carries no path (the identity verdict's detail is never used). `PRAGMA user_version` is read through a
     NEW read-only connection (`mode=ro`, deliberately NOT `immutable`: an immutable open of a file the owner is writing
     can read torn state). At or above LATEST_SCHEMA_VERSION returns (the caller proceeds, and does not mark the path
     done, so the next call decides again); below it raises, naming the owner's failure.
@@ -7647,6 +8441,19 @@ def _no_setup_beside_failing_owner(why: str) -> None:
     Known bound (reviewer-fairy finding 2, 12-12): after an ask TIMEOUT the owner may still be inside its always-run,
     non-versioned self-heals with every rung already bumped. `found >= LATEST` then proceeds, as it should (the schema is
     current and those blocks are idempotent); nothing is marked done, so the next call asks again."""
+    if kind == "permission":
+        from tools import _owner_read as owner_read
+        lead = "this process cannot reach the engramd owner's socket (permission)"
+        beside = "an owner it cannot reach"
+        remedy = owner_read.PERMISSION_REMEDY + "."
+    elif kind == "other_store":
+        lead = "the engramd owner on this home's socket serves a different store, or names none"
+        beside = "an owner of another store"
+        remedy = "Stop that owner and start the owner of this home's store."
+    else:
+        lead = f"the engramd owner is up but did not answer ensure_setup ({why})"
+        beside = "a live owner"
+        remedy = "Check the owner log, then restart the owner."
     try:
         uri = Path(DB_PATH).resolve().as_uri() + "?mode=ro"
         probe = sqlite3.connect(uri, uri=True)
@@ -7656,49 +8463,77 @@ def _no_setup_beside_failing_owner(why: str) -> None:
             probe.close()
     except Exception as exc:
         raise _refuse_beside_owner(
-            f"the engramd owner is up but did not answer ensure_setup ({why}), and the store's schema version "
-            f"could not be read ({type(exc).__name__}). This server does not set up the store beside a live "
-            f"owner. Check the owner log, then restart the owner."
+            f"{lead}, and the store's schema version "
+            f"could not be read ({type(exc).__name__}). This server does not set up the store beside "
+            f"{beside}. {remedy}"
         ) from exc
     if found >= LATEST_SCHEMA_VERSION:
         return
     raise _refuse_beside_owner(
-        f"the engramd owner is up but did not answer ensure_setup ({why}), and the store is at schema version "
-        f"{found} while this server needs {LATEST_SCHEMA_VERSION}. This server does not migrate the store beside a "
-        f"live owner. Check the owner log, then restart the owner."
+        f"{lead}, and the store is at schema version "
+        f"{found} while this server needs {LATEST_SCHEMA_VERSION}. This server does not migrate the store beside "
+        f"{beside}. {remedy}"
     )
 
 
 def _decide_setup_beside_owner(setup_wait: str) -> "tuple[str, dict | None]":
     """The once-per-path decision (flag ON). Returns `(route, answer)`:
-      ("direct", None)    run today's setup (owner down);
+      ("direct", None)    run today's setup (owner down: nothing is listening; never a permission failure, #5164);
       ("skip", None)      a hook beside a live owner: nothing, and the path is not marked;
       ("current", None)   the owner gave no answer but the store is at the current schema: proceed, path not marked;
       ("answered", dict)  the owner's `ensure_setup` answer (state current/migrated, versions at least this server's).
     Raises OwnerSetupRefused (capped, no path) when the store must not be used."""
     from tools import _owner_read as owner_read
 
-    state = _classify_owner_for_setup()
+    def _failing(why: str, kind: str = "failing") -> "tuple[str, None]":
+        # Remember the failing decision BEFORE the probe, which may raise: a behind store must still be cached as
+        # "do not ping again", while the probe itself runs on every call. `kind` "permission" (#5164) takes the same
+        # safe route with its own wording: the owner's socket is unreachable for this process, not "up and failing".
+        _setup_owner_failing_until[_failing_key] = time.monotonic() + SETUP_OWNER_FAILING_CACHE_S
+        _setup_owner_failing_kind[_failing_key] = kind
+        _no_setup_beside_failing_owner(why, kind)
+        return "current", None
+
+    _failing_key = str(Path(DB_PATH).resolve())
+    _until = _setup_owner_failing_until.get(_failing_key)
+    if _until is not None:
+        if time.monotonic() < _until:
+            _no_setup_beside_failing_owner(
+                f"the owner did not answer within the last {SETUP_OWNER_FAILING_CACHE_S:g} s",
+                _setup_owner_failing_kind.get(_failing_key, "failing"),
+            )
+            return "current", None
+        _setup_owner_failing_until.pop(_failing_key, None)
+        _setup_owner_failing_kind.pop(_failing_key, None)
+
+    state = _classify_owner_for_setup(setup_wait)
     if state == "down":
         return "direct", None
     if state == "live" and setup_wait == SETUP_WAIT_HOOK:
         return "skip", None
     if state == "failing":
-        _no_setup_beside_failing_owner("the owner's ping did not succeed")
-        return "current", None
+        return _failing("the owner's ping did not succeed")
+    if state == "permission":
+        return _failing("the owner's ping failed for permission", "permission")
+    if state == "other_store":
+        # #5297: the owner on this home's socket serves another store (or names none): ensure_setup would run on the
+        # wrong store and this one would never be set up or checked. The failing route, never `direct`, with its wording.
+        return _failing("the owner's ping did not name this store", "other_store")
     try:
         answer = owner_read.write(_setup_owner_spec(), "ensure_setup", {})
     except Exception as exc:
         reason = getattr(exc, "owner_reason", None)
         if reason == "down":
             return "direct", None  # it died between the ping and the ask
-        _no_setup_beside_failing_owner(f"reason {reason or 'none'}, commit {getattr(exc, 'owner_commit', None) or 'none'}")
-        return "current", None
+        if reason == "permission":
+            # #5164: the socket became unreachable between the ping and the ask: nothing was sent and nothing is
+            # known about the owner, so the safe route with the permission wording, never `direct`.
+            return _failing("the ensure_setup request failed for permission", "permission")
+        return _failing(f"reason {reason or 'none'}, commit {getattr(exc, 'owner_commit', None) or 'none'}")
     ints = all(isinstance(answer.get(k), int) and not isinstance(answer.get(k), bool)
                for k in ("user_version", "owner_latest_schema_version"))
     if answer.get("state") not in ("current", "migrated", "failed") or not ints:
-        _no_setup_beside_failing_owner("a malformed answer")
-        return "current", None
+        return _failing("a malformed answer")
     if answer["state"] == "failed":
         _at = ("the setup raised after the version bump" if answer["user_version"] >= LATEST_SCHEMA_VERSION
                else f"the store is at schema version {answer['user_version']}, this server needs {LATEST_SCHEMA_VERSION}")
@@ -7716,16 +8551,21 @@ def _decide_setup_beside_owner(setup_wait: str) -> "tuple[str, dict | None]":
     return "answered", answer
 
 
-def _restore_state_from_owner_answer(conn: sqlite3.Connection, answer: dict) -> bool:
+def _restore_state_from_owner_answer(
+    conn: sqlite3.Connection, answer: dict, outcome: "dict | None" = None,
+) -> bool:
     """The restore-completeness work for a store the OWNER set up, on THIS server's own connection, after the decision and
     with no lock held, in today's order: lease check, then `_apply_embedding_restore_state` with the owner's count
     (returns whether the regeneration thread is needed). The owner reports `null_embeddings` (an int) or, when its
     count failed, `null_embeddings_error` (a class name) and no count; a missing count is written as the same
-    `detection-failed: <class>` flag the direct handler writes. Never raises, as the direct block."""
+    `detection-failed: <class>` flag the direct handler writes. A fresh lease sets `outcome["restore_lease_wait"]`,
+    so that the caller starts the thread that looks again (#5474). Never raises, as the direct block."""
     try:
         count = answer.get("null_embeddings")
         if isinstance(count, int) and not isinstance(count, bool):
             if _fresh_regeneration_lease_held(conn):
+                if outcome is not None:
+                    outcome["restore_lease_wait"] = True
                 return False
             return _apply_embedding_restore_state(conn, count)
         name = answer.get("null_embeddings_error")
@@ -7742,7 +8582,522 @@ def _restore_state_from_owner_answer(conn: sqlite3.Connection, answer: dict) -> 
         return False
 
 
-def _get_db(setup_wait: str = SETUP_WAIT_SERVER) -> sqlite3.Connection:
+# ---------------------------------------------------------------------------
+# The connection seam (#5297, unit S-3a of #2652, design decision D2).
+#
+# A tool body opens its own connection through `_get_db`. To run such a body on a connection that
+# someone else owns (the owner process's, in a later phase), a caller LENDS a connection to `_get_db`
+# for the duration of ONE call. Nothing but the cells of tests/test_s3a_connection_seam_5297.py uses
+# this yet; with no provider set, `_get_db` is exactly what it was.
+#
+#   * `lend_connection(provider)` sets a ContextVar and resets its TOKEN in `finally`: per call, not
+#     per thread (owner handler threads are reused, so a provider that outlived its call would leak
+#     into the next request on that thread). A ContextVar is not inherited by a thread the body
+#     itself starts: a `_get_db` made there takes the normal path.
+#   * `_get_db`, with a provider set, returns `provider()` and does nothing else.
+#   * `LentConnection` is the wrapper a lender hands out: `close()` is a no-op, `commit()` is a counted
+#     no-op, `rollback()` raises. `LentConnection.for_read` builds the read lender (see its docstring).
+# ---------------------------------------------------------------------------
+
+_LENT_PROVIDER: "contextvars.ContextVar[Optional[object]]" = contextvars.ContextVar(
+    "engram_lent_connection_provider", default=None
+)
+
+
+@contextlib.contextmanager
+def lend_connection(provider):
+    """Lend a connection to `_get_db` for the duration of the `with` block, in this context only.
+
+    `provider` is a zero-argument callable returning a connection-like object (normally a
+    `LentConnection`); `_get_db()` returns whatever it returns, on every call inside the block.
+    The ContextVar token is reset in `finally`, so an exception in the body cannot leave the
+    provider set for the next call on the same thread."""
+    token = _LENT_PROVIDER.set(provider)
+    try:
+        yield
+    finally:
+        _LENT_PROVIDER.reset(token)
+
+
+# #5438 (S-3b): the same kind of seam for the EMBEDDER. A process with no model (the owner) runs a body
+# on vectors its caller computed: `lend_vectors` sets them for ONE call, and `EmbeddingManager`
+# (`is_available`, `embed`, `embed_batch`) answers from them without loading anything. Same ContextVar
+# rules as `lend_connection`: token reset in `finally`, nests, not inherited by another thread.
+_LENT_VECTORS: "contextvars.ContextVar[Optional[_LentVectors]]" = contextvars.ContextVar(
+    "engram_lent_vectors", default=None
+)
+
+
+class VectorNotLent(RuntimeError):
+    """A body asked for the embedding of a text that was not lent. `.text` is that text; the message
+    does not repeat it."""
+
+    def __init__(self, text):
+        super().__init__("no vector was lent for a text the body asked to embed")
+        self.text = text
+
+
+class LentVectorError(RuntimeError):
+    """The lent vectors cannot answer the request (another model, or a text that is not a string)."""
+
+
+class _LentVectors:
+    def __init__(self, vectors, model: str, available: bool):
+        self.vectors = dict(vectors)
+        self.model = model
+        self.available = bool(available)
+        self.used = False  # True once a lent vector was handed to the body
+
+    def take(self, texts, model_name: str) -> list:
+        """The lent vectors of `texts`, in order; nothing is handed out unless all are there."""
+        if model_name != self.model:
+            raise LentVectorError("the lent vectors are of another embedding model than the one asked for")
+        for text in texts:
+            if not isinstance(text, str):  # before the lookup: an unhashable value must not become a TypeError
+                raise LentVectorError("a text asked to be embedded is not a string")
+            if text not in self.vectors:
+                raise VectorNotLent(text)
+        self.used = True
+        return [list(self.vectors[text]) for text in texts]
+
+
+@contextlib.contextmanager
+def lend_vectors(vectors, model: str, available: bool = True):
+    """Lend `{text: vector}` of `model` to the embedder for the duration of the `with` block, in this
+    context only. `available=False`: the embedder answers as one that is not there. Yields the lent
+    state; its `used` says whether a lent vector was taken."""
+    lent = _LentVectors(vectors, model, available)
+    token = _LENT_VECTORS.set(lent)
+    try:
+        yield lent
+    finally:
+        _LENT_VECTORS.reset(token)
+
+
+def vectors_lent() -> bool:
+    """True inside `lend_vectors`: the body runs on another process's embedder (the owner's case)."""
+    return _LENT_VECTORS.get() is not None
+
+
+# #5297 (U4): in the owner a search never falls back to the pure-Python cosine loop, which no statement deadline
+# can stop. Same ContextVar rules as `lend_connection`: token reset in `finally`, nests, not inherited by another
+# thread. With nothing set, `_semantic_search` is as it was.
+_NO_PYTHON_VECTOR_LOOP: "contextvars.ContextVar[Optional[types.SimpleNamespace]]" = contextvars.ContextVar(
+    "engram_no_python_vector_loop", default=None
+)
+
+
+@contextlib.contextmanager
+def forbid_python_vector_loop():
+    """Inside this block, in this context only, a `_semantic_search` that would start the Python cosine loop raises
+    `SemanticSearchNotRun("vector_index_unavailable")`, `strict` or not. Yields the state: its `refused` is True
+    once that has happened, so a caller sees it even where the exception was caught on the way."""
+    state = types.SimpleNamespace(refused=False)
+    token = _NO_PYTHON_VECTOR_LOOP.set(state)
+    try:
+        yield state
+    finally:
+        _NO_PYTHON_VECTOR_LOOP.reset(token)
+
+
+# ---------------------------------------------------------------------------
+# The owner-write context (#5437, part of #2652)
+# ---------------------------------------------------------------------------
+# While the engramd owner runs a write tool's body, the body's one transaction is not committed yet. So the
+# effects a body has OUTSIDE the store (the cache rebuilds and the enactment reset) are only RECORDED here, and
+# the owner runs them after its COMMIT. The same context tells `_log_edit` and `_utility_reward` to fail the
+# write instead of swallowing a failure. With no context set, every function behaves as before.
+_OWNER_WRITE: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar(
+    "engram_owner_write_post_commit", default=None
+)
+POST_COMMIT_SLOT = "$post"
+
+
+def in_owner_write() -> bool:
+    """True while the engramd owner runs a tool body: the body's transaction is the owner's to commit and to read
+    back."""
+    return _OWNER_WRITE.get() is not None
+
+
+@contextlib.contextmanager
+def owner_write():
+    """Mark this context as an owner write. Yields the list the deferred post-commit calls are appended to, each
+    as `[name, *args]`. Reset in `finally`, per call."""
+    calls: list = []
+    token = _OWNER_WRITE.set(calls)
+    try:
+        yield calls
+    finally:
+        _OWNER_WRITE.reset(token)
+
+
+def _defer_post_commit(name: str, *args) -> "Optional[dict]":
+    """Under an owner write, record the call and return the placeholder a reply carries in its place; else None."""
+    calls = _OWNER_WRITE.get()
+    if calls is None:
+        return None
+    calls.append([name, *args])
+    return {POST_COMMIT_SLOT: len(calls) - 1}
+
+
+class OwnerWriteFailed(RuntimeError):
+    """A step that is best-effort on the direct path failed under an owner write, which fails the whole write.
+    The message is a fixed string: it never carries the underlying exception's text."""
+
+
+class PostCommitLockBusy(RuntimeError):
+    """A file lock a post-commit step needs was still held when the step's wait ran out; the step did not run."""
+
+
+class LentConnectionError(RuntimeError):
+    """Base of the errors a `LentConnection` raises on purpose. Deliberately not a `sqlite3.Error`:
+    a tool body's own `except sqlite3.Error` must not be able to swallow a refusal. (A body's
+    `except Exception` still can; every refusal is therefore also recorded on the wrapper.)"""
+
+
+class LentConnectionRollback(LentConnectionError):
+    """A body called `rollback()` (or left a `with conn:` block on an exception) on a lent
+    connection. The lender owns the transaction; a lent connection never rolls back silently."""
+
+
+class LentConnectionWriteRefused(LentConnectionError):
+    """A statement a lent connection must not run: a write statement on a read lender, any
+    transaction-control statement, or `executescript` (which commits first and then runs)."""
+
+
+_LENT_WRITE_VERBS = frozenset({
+    "INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER",
+    "VACUUM", "ATTACH", "DETACH", "REINDEX", "ANALYZE",
+})
+# Statements that would end or reopen the lender's transaction behind the counted commit and the
+# raising rollback. Refused on every lent connection, read or not.
+_LENT_TXN_VERBS = frozenset({"BEGIN", "COMMIT", "END", "SAVEPOINT", "RELEASE"})
+
+# The read lender's authorizer ALLOWLIST (layer two). `sqlite3.Connection.set_authorizer` calls back
+# at PREPARE time for every action a statement would take, whatever its spelling (quoted, bracketed,
+# commented, CTE-prefixed, fired from a trigger or a view). Allowed: reading, function calls and
+# recursion. Everything else (every INSERT/UPDATE/DELETE/CREATE_*/DROP_*/ALTER_TABLE/ATTACH/DETACH/
+# REINDEX/ANALYZE/TRANSACTION/SAVEPOINT action) is denied by omission.
+_LENT_READ_ACTIONS = frozenset({
+    sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE,
+})
+# PRAGMAs allowed on a read lender, in two shapes. Measured on Python 3.12.10 / SQLite 3.49.1: for
+# SQLITE_PRAGMA the authorizer gets arg1 = the pragma name and arg2 = its argument or assigned value
+# as TEXT, or None when there is none, and `PRAGMA user_version = 5` and `PRAGMA user_version(5)` both
+# arrive as ('user_version', '5'): SQLite does not tell a set from a call, so a pragma with no
+# query-argument form is a read ONLY when arg2 is None.
+#   * no-argument reads: refused if arg2 is not None.
+#   * table-argument reads: arg2 is the table or index NAME the pragma looks at (`table_info(nodes)`),
+#     which is the read itself, so any arg2 is allowed.
+# Anything else is denied, `query_only` in every spelling included. A recording run of every tool
+# body of cell 11 under the real server issued exactly one PRAGMA on the lent connection:
+# `data_version` (no argument); the rest of the list is the introspection set a body may reach for.
+_LENT_READ_PRAGMAS_NO_ARG = frozenset({
+    "user_version", "schema_version", "data_version", "page_count", "page_size", "freelist_count",
+    "database_list",
+})
+_LENT_READ_PRAGMAS_TABLE_ARG = frozenset({
+    "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list",
+})
+
+
+def _lent_read_authorizer(action, arg1, arg2, dbname, source):
+    """The `set_authorizer` callback of a read lender: SQLITE_OK for the allowlist, SQLITE_DENY for
+    everything else (never SQLITE_IGNORE: a refusal must be loud)."""
+    if action in _LENT_READ_ACTIONS:
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA:
+        name = str(arg1 or "").lower()
+        if name in _LENT_READ_PRAGMAS_TABLE_ARG:
+            return sqlite3.SQLITE_OK
+        if name in _LENT_READ_PRAGMAS_NO_ARG and arg2 is None:
+            return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
+_LENT_LEADING_NOISE = re.compile(r"\s+|--[^\n]*(?:\n|$)|/\*.*?\*/|;", re.DOTALL)
+_LENT_FIRST_WORD = re.compile(r"[A-Za-z]+")
+
+
+def _lent_first_keyword(sql) -> str:
+    """The upper-cased first keyword of a statement, after whitespace, comments and stray `;`."""
+    text = str(sql)
+    pos = 0
+    while True:
+        m = _LENT_LEADING_NOISE.match(text, pos)
+        if not m or m.end() == pos:
+            break
+        pos = m.end()
+    m = _LENT_FIRST_WORD.match(text, pos)
+    return m.group(0).upper() if m else ""
+
+
+class _LentCursor:
+    """A cursor of a `LentConnection`: every statement it runs passes the same checks as the
+    connection's own `execute`. Everything else falls through to the real cursor."""
+
+    def __init__(self, lent, cursor):
+        object.__setattr__(self, "_lent", lent)
+        object.__setattr__(self, "_cur", cursor)
+
+    def execute(self, sql, *args, **kwargs):
+        self._lent._check_statement(sql)
+        self._lent._run(self._cur.execute, sql, *args, **kwargs)
+        return self
+
+    def executemany(self, sql, *args, **kwargs):
+        self._lent._check_statement(sql)
+        self._lent._run(self._cur.executemany, sql, *args, **kwargs)
+        return self
+
+    def executescript(self, sql_script):
+        return self._lent.executescript(sql_script)
+
+    @property
+    def connection(self):
+        return self._lent
+
+    def __iter__(self):
+        return iter(self._cur)
+
+    def __next__(self):
+        return next(self._cur)
+
+    def __getattr__(self, name):
+        return getattr(self._cur, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._cur, name, value)
+
+
+class LentConnection:
+    """A connection lent to a tool body by its owner: a wrapper around a real connection.
+
+    Contract (the cells of tests/test_s3a_connection_seam_5297.py):
+      * `close()` is a no-op: the body closes what it was given, the lender owns the real one.
+      * `commit()` is a COUNTED no-op: it adds one to the public `commit_count` and does not end the
+        transaction. The lender commits once, itself.
+      * `rollback()` raises `LentConnectionRollback` (and adds one to `rollback_attempts`); it never
+        succeeds silently. `with conn:` maps to the counted commit on success and to the raising
+        rollback on an exception, never to the real ones.
+      * `execute`, `executemany`, `cursor()` (statements checked), `row_factory` get and set (both go
+        to the real connection through `__getattr__` / `__setattr__`), and every other attribute
+        (`total_changes`, `in_transaction`, ...) keep working and fall through to the real connection.
+      * `executescript` is refused on EVERY lent connection (`LentConnectionWriteRefused`): sqlite3
+        COMMITS first and then runs the script, so it is a write path that would end the lender's
+        transaction. A raw BEGIN/COMMIT/END/SAVEPOINT/RELEASE statement is refused for the same
+        reason, and a raw ROLLBACK statement raises `LentConnectionRollback`.
+      * A READ lender (`LentConnection.for_read`) is guarded by THREE layers; a write is stopped at
+        that statement, and every refusal is appended to the public `refused_writes` list, so a body
+        that swallows the exception is still visible to the lender:
+          1. `PRAGMA query_only=ON` on the real connection (SQLite itself refuses a write).
+          2. `sqlite3.Connection.set_authorizer(_lent_read_authorizer)` on the real connection: an
+             ALLOWLIST at the statement level. Allowed: SQLITE_SELECT, SQLITE_READ, SQLITE_FUNCTION,
+             SQLITE_RECURSIVE, and SQLITE_PRAGMA for the names in `_LENT_READ_PRAGMAS_NO_ARG` (only
+             with no argument) and `_LENT_READ_PRAGMAS_TABLE_ARG`. Everything else is denied: every
+             INSERT/UPDATE/DELETE/CREATE_*/DROP_*/ALTER_TABLE/ATTACH/DETACH/REINDEX/ANALYZE/
+             TRANSACTION/SAVEPOINT action, and every PRAGMA not on the list (`query_only` in any
+             spelling, `journal_mode`, `wal_checkpoint`, `writable_schema`, `locking_mode`, ...). It
+             fires at prepare time on what SQLite parsed, so quoting, bracketing, comments, a CTE
+             prefix or a trigger cannot hide a STATEMENT from it. Incremental blob I/O (`blobopen`)
+             and `deserialize` are not parsed statements: the authorizer never sees them, so the
+             wrapper refuses both by name on a read lender, and `query_only` (layer 1) is what stops
+             a blob write behind that. A denial is raised from `execute` as
+             `LentConnectionWriteRefused` (not a `sqlite3.Error`) and recorded.
+             Measured (Python 3.12.10, SQLite 3.49.1): SQLite does NOT tell a pragma read from a set:
+             `PRAGMA user_version = 5` and `PRAGMA user_version(5)` both reach the authorizer as
+             ('user_version', '5'), and a bare `PRAGMA user_version` as ('user_version', None). So a
+             no-argument pragma is allowed only when arg2 is None, and a table-argument pragma
+             (`table_info(nodes)`: arg2 is the table name) is allowed with any arg2.
+          3. The wrapper's first-keyword verb check (INSERT/UPDATE/DELETE/REPLACE/CREATE/DROP/ALTER/
+             VACUUM/ATTACH/DETACH/REINDEX/ANALYZE, and a PRAGMA with `=`): a cheap, early refusal
+             with a clear message. It is a courtesy, not a guard: it sees only the first keyword
+             and the raw text, and nothing relies on it alone.
+        On a read lender the wrapper also REFUSES `set_authorizer`, `enable_load_extension`,
+        `load_extension`, `backup`, `create_function`, `create_aggregate` and `create_collation`
+        (no tool body in cell 11 uses any of them); a non-read lender forwards them.
+
+    The authorizer is installed on the connection the lender hands to `for_read`, so that connection
+    must be LENDER-OWNED: a read connection the lender dedicates to this purpose. It carries the
+    authorizer (and `query_only`) for as long as it lives, so the owner's write connection must be a
+    different object. The lender's own `commit`/BEGIN on it would also be denied (TRANSACTION).
+
+    BODIES ARE TRUSTED CODE. The pass-through (`__getattr__`, `__setattr__`), the private `_conn`
+    and `object.__setattr__` can still reach the real connection and undo all three layers
+    (`_conn.set_authorizer(None)`, `_conn.execute("PRAGMA query_only=0")`). This guards against a
+    read tool that writes by mistake, not against a body that goes looking; it is not a security
+    boundary."""
+
+    _OWN = frozenset({"_conn", "_read_only", "_savepoint_statements", "_cursor_row_factory", "commit_count",
+                      "rollback_attempts", "refused_writes"})
+
+    def __init__(self, conn, *, read_only: bool = False):
+        object.__setattr__(self, "_conn", conn)
+        object.__setattr__(self, "_read_only", bool(read_only))
+        object.__setattr__(self, "_savepoint_statements", frozenset())
+        object.__setattr__(self, "_cursor_row_factory", None)
+        object.__setattr__(self, "commit_count", 0)
+        object.__setattr__(self, "rollback_attempts", 0)
+        object.__setattr__(self, "refused_writes", [])
+
+    @classmethod
+    def for_read(cls, conn) -> "LentConnection":
+        """The read lender: turns `PRAGMA query_only=ON` on `conn` (layer one), installs the authorizer
+        allowlist on it (layer two), then wraps it with the verb check on (layer three). `conn` must be
+        a connection the lender owns (see the class docstring)."""
+        conn.execute("PRAGMA query_only=ON")
+        conn.set_authorizer(_lent_read_authorizer)
+        return cls(conn, read_only=True)
+
+    @classmethod
+    def for_write(cls, conn, *, savepoints=(), row_factory=None) -> "LentConnection":
+        """The write lender (#5437): the owner holds the transaction, so every rule of the plain lender stands.
+        `savepoints` names the savepoints a body is allowed to open, release and roll back to; only those exact
+        three statements per name pass. Each name is a constant in the lender's code, never caller input.
+        `row_factory` is set on the cursors this lender hands out, leaving the lender's own connection as it is."""
+        lent = cls(conn)
+        allowed = frozenset(
+            statement for name in savepoints
+            for statement in (f"SAVEPOINT {name}", f"RELEASE SAVEPOINT {name}", f"ROLLBACK TO SAVEPOINT {name}"))
+        object.__setattr__(lent, "_savepoint_statements", allowed)
+        object.__setattr__(lent, "_cursor_row_factory", row_factory)
+        return lent
+
+    def _shaped(self, cursor):
+        if self._cursor_row_factory is not None:
+            cursor.row_factory = self._cursor_row_factory
+        return _LentCursor(self, cursor)
+
+    # -- statement checks ---------------------------------------------------
+    def _refusal(self, sql, why) -> "LentConnectionWriteRefused":
+        self.refused_writes.append((str(sql)[:200], why))
+        return LentConnectionWriteRefused(f"{why}: {str(sql)[:120]!r}")
+
+    def _refuse(self, sql, why):
+        raise self._refusal(sql, why)
+
+    def _run(self, fn, sql, *args, **kwargs):
+        """Run `fn(sql, ...)` on the real connection or cursor; an authorizer denial (layer two) is
+        re-raised as the lender's own refusal, so it is not a `sqlite3.Error` a body can swallow."""
+        try:
+            return fn(sql, *args, **kwargs)
+        except sqlite3.DatabaseError as err:
+            if self._read_only and "not authorized" in str(err):
+                raise self._refusal(sql, "denied by the read lender's authorizer") from err
+            raise
+
+    def _refuse_on_read(self, what):
+        if self._read_only:
+            self._refuse(what, f"{what}() is refused on a read-only lent connection")
+
+    def _check_statement(self, sql) -> None:
+        if isinstance(sql, str) and sql in self._savepoint_statements:
+            return
+        verb = _lent_first_keyword(sql)
+        if verb == "ROLLBACK":
+            self.rollback()  # raises
+        if verb in _LENT_TXN_VERBS:
+            self._refuse(sql, "transaction control on a lent connection (the lender owns the transaction)")
+        if not self._read_only:
+            return
+        if verb in _LENT_WRITE_VERBS:
+            self._refuse(sql, f"write statement ({verb}) on a read-only lent connection")
+        if verb == "PRAGMA":
+            text = str(sql)
+            if "=" in text or re.search(r"query_only\s*\(", text, re.IGNORECASE):
+                self._refuse(sql, "PRAGMA assignment on a read-only lent connection")
+
+    # -- the statement surface ----------------------------------------------
+    def execute(self, sql, *args, **kwargs):
+        self._check_statement(sql)
+        return self._shaped(self._run(self._conn.execute, sql, *args, **kwargs))
+
+    def executemany(self, sql, *args, **kwargs):
+        self._check_statement(sql)
+        return self._shaped(self._run(self._conn.executemany, sql, *args, **kwargs))
+
+    def executescript(self, sql_script):
+        self._refuse(sql_script, "executescript commits first, then runs: refused on a lent connection")
+
+    def cursor(self, *args, **kwargs):
+        return self._shaped(self._conn.cursor(*args, **kwargs))
+
+    # -- the transaction surface --------------------------------------------
+    def close(self):
+        return None
+
+    def commit(self):
+        object.__setattr__(self, "commit_count", self.commit_count + 1)
+
+    def rollback(self):
+        object.__setattr__(self, "rollback_attempts", self.rollback_attempts + 1)
+        raise LentConnectionRollback(
+            "rollback() on a lent connection: the lender owns the transaction and a lent connection "
+            "never rolls back silently"
+        )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.commit()
+            return False
+        self.rollback()  # raises LentConnectionRollback; the body's own exception stays as __context__
+        return False
+
+    # -- the hooks that reshape the real connection: refused on a read lender, forwarded otherwise ----
+    def set_authorizer(self, *args, **kwargs):
+        self._refuse_on_read("set_authorizer")
+        return self._conn.set_authorizer(*args, **kwargs)
+
+    def enable_load_extension(self, *args, **kwargs):
+        self._refuse_on_read("enable_load_extension")
+        return self._conn.enable_load_extension(*args, **kwargs)
+
+    def load_extension(self, *args, **kwargs):
+        self._refuse_on_read("load_extension")
+        return self._conn.load_extension(*args, **kwargs)
+
+    def backup(self, *args, **kwargs):
+        self._refuse_on_read("backup")
+        return self._conn.backup(*args, **kwargs)
+
+    def create_function(self, *args, **kwargs):
+        self._refuse_on_read("create_function")
+        return self._conn.create_function(*args, **kwargs)
+
+    def create_aggregate(self, *args, **kwargs):
+        self._refuse_on_read("create_aggregate")
+        return self._conn.create_aggregate(*args, **kwargs)
+
+    def create_collation(self, *args, **kwargs):
+        self._refuse_on_read("create_collation")
+        return self._conn.create_collation(*args, **kwargs)
+
+    # Blob I/O and deserialize are not parsed statements, so the authorizer never sees them (a blob
+    # write bypasses it entirely, and `deserialize` replaces the database image); refused by name here.
+    def blobopen(self, *args, **kwargs):
+        self._refuse_on_read("blobopen")
+        return self._conn.blobopen(*args, **kwargs)
+
+    def deserialize(self, *args, **kwargs):
+        self._refuse_on_read("deserialize")
+        return self._conn.deserialize(*args, **kwargs)
+
+    # -- everything else is the real connection's ---------------------------
+    # (`row_factory` included: `__setattr__` forwards the set, `__getattr__` the get.)
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __setattr__(self, name, value):
+        if name in self._OWN:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._conn, name, value)
+
+
+def _get_db(setup_wait: "str | None" = None) -> sqlite3.Connection:
     """Get a database connection, creating tables if needed.
 
     Fails LOUD if the DB file is missing or seed-empty — the plugin packaging
@@ -7769,11 +9124,25 @@ def _get_db(setup_wait: str = SETUP_WAIT_SERVER) -> sqlite3.Connection:
     active for real user flows.
 
     setup_wait (#3767): which caller class waits for the cross-process setup
-    lock. SETUP_WAIT_SERVER (default) waits up to SETUP_LOCK_SERVER_WAIT_S;
+    lock. SETUP_WAIT_SERVER waits up to SETUP_LOCK_SERVER_WAIT_S;
     SETUP_WAIT_HOOK (harness-budgeted hooks MUST pass it) tries for
     SETUP_LOCK_HOOK_WAIT_S then raises DbSetupLockBusy. Only consulted when
-    this process still has to run the one-time setup.
+    this process still has to run the one-time setup. #5097: None (default)
+    resolves to this process's default caller class
+    (`_set_process_setup_wait`, set by `EngramClient(setup_wait=...)`), else
+    SETUP_WAIT_SERVER; an explicit argument wins over the process default.
+
+    #5474: the class also decides the embedding restore check. A hook only
+    records the count of missing embeddings. Any other process starts the
+    repair thread, or, when another process holds a fresh lease, a thread
+    that waits for it and looks again.
     """
+    # #5297 (S-3a, D2): a lent connection (`lend_connection`) is returned as is, before anything else.
+    _lent_provider = _LENT_PROVIDER.get()
+    if _lent_provider is not None:
+        return _lent_provider()
+    if setup_wait is None:
+        setup_wait = _PROCESS_SETUP_WAIT if _PROCESS_SETUP_WAIT is not None else SETUP_WAIT_SERVER
     bootstrap_mode = _bootstrap_mode()
     if not DB_PATH.exists() and not bootstrap_mode:
         raise RuntimeError(_db_missing_message())
@@ -7892,6 +9261,7 @@ def _get_db(setup_wait: str = SETUP_WAIT_SERVER) -> sqlite3.Connection:
             return False
 
     _needs_async_embedding_regen = False
+    _restore_outcome: dict = {}
     if resolved_db_path not in _db_setup_done_paths or not _schema_present():
         # S-2 (#2652): flag ON, decide ONCE, before either setup lock is taken, whether this process runs the
         # setup itself ("direct": the block below, unchanged) or the live owner does (_decide_setup_beside_owner).
@@ -7908,7 +9278,9 @@ def _get_db(setup_wait: str = SETUP_WAIT_SERVER) -> sqlite3.Connection:
                 raise
         if _route == "answered":
             _db_setup_done_paths.add(resolved_db_path)
-            _needs_async_embedding_regen = _restore_state_from_owner_answer(conn, _owner_answer)
+            _needs_async_embedding_regen = _restore_state_from_owner_answer(
+                conn, _owner_answer, _restore_outcome,
+            )
         elif _route == "direct":
             with _db_setup_lock:
                 if resolved_db_path not in _db_setup_done_paths or not _schema_present():
@@ -7926,7 +9298,9 @@ def _get_db(setup_wait: str = SETUP_WAIT_SERVER) -> sqlite3.Connection:
                             pass
                         raise
                     try:
-                        _needs_async_embedding_regen = _run_db_one_time_setup(conn)
+                        # The class is passed only for a hook; every other class is the default.
+                        _class_arg = {"setup_wait": setup_wait} if setup_wait == SETUP_WAIT_HOOK else {}
+                        _needs_async_embedding_regen = _run_db_one_time_setup(conn, **_class_arg)
                     finally:
                         _release_db_setup_lock(_setup_fd)
                     _db_setup_done_paths.add(resolved_db_path)
@@ -7938,7 +9312,10 @@ def _get_db(setup_wait: str = SETUP_WAIT_SERVER) -> sqlite3.Connection:
     # other concurrent session's DB access for the pass's full duration on a
     # real restore. Mirrors server.py's #276 _prewarm_embeddings shape (a
     # daemon thread started at the end of startup, off the main thread).
-    if _needs_async_embedding_regen:
+    # #5474: the thread that waits for another process's lease starts here too.
+    if _restore_outcome.get("restore_lease_wait") or _needs_async_embedding_regen == _RESTORE_WAIT_FOR_LEASE:
+        _start_restore_lease_wait(resolved_db_path)
+    elif _needs_async_embedding_regen:
         threading.Thread(
             target=_run_embedding_restore_regeneration,
             args=(resolved_db_path,),
@@ -8054,11 +9431,29 @@ def _metadata_dict(raw) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
+CHANGED_CONCURRENTLY_REMEDY = "read the node back, then repeat the call: nothing was written"
+
+
+def changed_concurrently_text(kind: str, node_id: str) -> str:
+    """The error text of the `changed_concurrently` refusal for the node `node_id` (kind: "Node", "Task", ...)."""
+    return (f"{kind} '{node_id}' changed while this call was running "
+            f"(another write got there first). Nothing was changed. "
+            f"Re-read the node and retry.")
+
+
+def changed_concurrently_json(error: str) -> str:
+    """The reply of the `changed_concurrently` refusal, for the error text `error`."""
+    return json.dumps({
+        "error": error,
+        "refusal": "changed_concurrently",
+    })
+
+
 def changed_concurrently_refusal(conn, kind: str, node_id: str, *,
-                                 message: "Optional[str]" = None) -> str:
+                                 message: "Optional[str]" = None, raise_on_lent: bool = False) -> str:
     """Roll back and build the `changed_concurrently` refusal (#4166/#4178).
 
-    The one place this refusal is constructed. Used when a guarded write
+    Its reply is built by `changed_concurrently_json`, the one place that does. Used when a guarded write
     (`UPDATE ... AND metadata IS ?`) matched no row: the node changed between
     this call's read and its write. Rolls back `conn` (the whole call is
     all-or-nothing), then returns the JSON refusal.
@@ -8068,15 +9463,17 @@ def changed_concurrently_refusal(conn, kind: str, node_id: str, *,
     "Task", "Goal", "Lesson", "Evidence node"); a caller whose message differs
     in more than the kind (requote names its own racing writers) passes the
     full text as `message`, used verbatim.
+
+    `raise_on_lent` (#5473): on a connection the owner lent, raise `ChangedConcurrentlyRefused` with the same text
+    instead of returning it, so that the owner answers the reason. The default leaves every other caller as it was.
     """
-    conn.rollback()
-    return json.dumps({
-        "error": message if message is not None else (
-            f"{kind} '{node_id}' changed while this call was running "
-            f"(another write got there first). Nothing was changed. "
-            f"Re-read the node and retry."),
-        "refusal": "changed_concurrently",
-    })
+    error = message if message is not None else changed_concurrently_text(kind, node_id)
+    if raise_on_lent and isinstance(conn, LentConnection):
+        raise ChangedConcurrentlyRefused("changed_concurrently", error, CHANGED_CONCURRENTLY_REMEDY)
+    # A lent connection raises here and records the attempt; its lender rolls the whole call back.
+    with contextlib.suppress(LentConnectionRollback):
+        conn.rollback()
+    return changed_concurrently_json(error)
 
 
 def person_relation(meta) -> str:
@@ -8094,6 +9491,110 @@ def person_relation(meta) -> str:
         if isinstance(v, str) and v.strip():
             return v
     return ""
+
+
+# --- Person name matching (#5287) -------------------------------------------
+# Aliases that are ordinary words never select a person in auto-recall; the
+# `name` field is not filtered. All lower case.
+COMMON_WORD_ALIASES = frozenset({
+    "me", "myself", "self", "i", "you", "we", "us", "it", "he", "she", "they",
+    "them", "him", "her", "my", "user", "human", "agent", "owner", "boss",
+    "assistant", "bot",
+})
+
+# The CJK characters two of which make an alias long enough to count: Han
+# (URO, extension A, compatibility, the two Han-script marks used in names, and
+# planes 2-3, where the later extensions live), Hiragana, Katakana (with the
+# small and halfwidth forms; not the punctuation marks) and Hangul syllables.
+_CJK_ALIAS_CHAR = (
+    "[\u3005\u3007\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff"
+    "\u3041-\u3096\u309d-\u309f"
+    "\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff\uff66-\uff9f\U0001b000-\U0001b16f"
+    "\uac00-\ud7a3]"
+)
+_TWO_CJK_RE = re.compile(_CJK_ALIAS_CHAR + "{2}")
+
+
+def person_alias_counts(alias) -> bool:
+    """True when an alias may select a person in auto-recall: not a common
+    word, and at least 3 characters, or exactly 2 that are both CJK. A single
+    character never counts. The `name` field is not filtered by this."""
+    if alias.lower() in COMMON_WORD_ALIASES:
+        return False
+    return len(alias) >= 3 or _TWO_CJK_RE.fullmatch(alias) is not None
+
+
+# Most name-matched person cards one recall block carries (#5287).
+MAX_NAMED_PERSON_CARDS = 4
+
+
+def person_term_position(term, text_lower):
+    r"""Offset of the first place `term` (a person's name or alias) stands in
+    `text_lower`, or None. `text_lower` is already lower-cased; an empty term
+    matches nothing.
+
+    Plain \b is Unicode-aware and treats CJK characters as \w, so it forms no
+    boundary between a CJK char and an adjacent ASCII term — it silently misses
+    "Lei" in "我见到了Wei昨天" just as much as it misses "王伟" in
+    "我和王伟讨论了" (verified empirically: branching only on term.isascii()
+    still fails the ASCII-glued-to-CJK case, since \b itself is the thing that
+    can't see a CJK-vs-ASCII transition as a boundary). Fix: define "boundary"
+    in ASCII-word terms only — not preceded/followed by an ASCII
+    letter/digit/underscore. This still blocks the "Al" ⊂ "Alex" false positive
+    (both ASCII) while treating any CJK-adjacent position as a valid boundary.
+    """
+    if not term or term.lower() not in text_lower:
+        return None  # no substring, no match: skip building the regex
+    pattern = (r'(?<![A-Za-z0-9_])' + re.escape(term.lower())
+               + r'(?![A-Za-z0-9_])')
+    match = re.search(pattern, text_lower)
+    return None if match is None else match.start()
+
+
+def person_term_matches(term, text_lower) -> bool:
+    """True when `term` stands in `text_lower` (see person_term_position)."""
+    return person_term_position(term, text_lower) is not None
+
+
+def _metadata_replacement(raw) -> "tuple[dict, Optional[str]]":
+    """The dict a write starts from for the metadata blob `raw`, and what replacing it loses: (dict, kind).
+
+    `kind` is None when nothing is lost (a dict, a JSON object in a str, or no blob at all) and otherwise names what
+    the blob was, for `metadata_replaced_text`: "invalid JSON", or "of type <name>" for valid JSON that is not an
+    object (`null` is "of type null") or a value that is not a str.
+    """
+    if isinstance(raw, dict):
+        return raw, None
+    if not raw:
+        return {}, None
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError, RecursionError):
+            tname = "invalid JSON"
+        else:
+            if isinstance(parsed, dict):
+                return parsed, None
+            tname = "null" if parsed is None else type(parsed).__name__
+    else:
+        tname = type(raw).__name__
+    return {}, tname if tname == "invalid JSON" else f"of type {tname}"
+
+
+def metadata_replaced_text(node_id, kind: str, tool: str) -> str:
+    """The warning for a metadata blob of `kind` (see `_metadata_replacement`) replaced on write by `tool`."""
+    return (
+        f"engram: node {node_id} metadata was {kind}, not an object; "
+        f"replaced with a dict on write (tool={tool})"
+    )
+
+
+def report_metadata_replaced(node_id, kind: str, tool: str) -> str:
+    """Say once, on stderr, that a metadata blob of `kind` is replaced; returns the text for the reply's `warnings`.
+    stderr, never stdout: stdout is the MCP channel."""
+    text = metadata_replaced_text(node_id, kind, tool)
+    print(text, file=sys.stderr)
+    return text
 
 
 def _metadata_dict_for_write(raw, node_id, tool) -> "tuple[dict, Optional[str]]":
@@ -8115,30 +9616,18 @@ def _metadata_dict_for_write(raw, node_id, tool) -> "tuple[dict, Optional[str]]"
     The caller adds `warning_text` to its response's `warnings` field when the
     tool has one. stderr, never stdout: stdout is the MCP channel.
     """
-    if isinstance(raw, dict):
-        return raw, None
-    if not raw:
-        return {}, None
-    if isinstance(raw, str):
-        try:
-            parsed = json.loads(raw)
-        except (ValueError, TypeError, RecursionError):
-            tname = "invalid JSON"
-        else:
-            if isinstance(parsed, dict):
-                return parsed, None
-            tname = "null" if parsed is None else type(parsed).__name__
-    else:
-        tname = type(raw).__name__
-    kind = tname if tname == "invalid JSON" else f"of type {tname}"
-    text = (
-        f"engram: node {node_id} metadata was {kind}, not an object; "
-        f"replaced with a dict on write (tool={tool})"
-    )
-    print(text, file=sys.stderr)
-    return {}, text
+    parsed, kind = _metadata_replacement(raw)
+    if kind is None:
+        return parsed, None
+    return parsed, report_metadata_replaced(node_id, kind, tool)
 
 
+# WARNING (#4019): this stamp is the host's wall clock, not an order. A time service can set the clock back or slow it
+# down, so a node created later can carry an earlier stamp. Steps of up to about a second have been measured; a clock
+# set by hand can move further. Do not use `created_at` to decide which of two nodes created close together is older.
+# Within one id prefix the number in the id gives the order: use `created_before`. Across prefixes there is no better
+# record, so the stamps are still compared, and after a clock step that answer can be wrong. `engram_add_edge`,
+# `engram_retype_edge` and `engram-surgical` still compare the stamps for every pair.
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -8225,7 +9714,8 @@ def _sanitize_fts_query(text: str, conn: sqlite3.Connection | None = None) -> Op
     bootstrap), falls back to the legacy whitespace-split + AND behavior so
     callers without DB access still get a valid (if weak) query.
 
-    Returns None if no valid keywords remain (caller should skip FTS).
+    Returns None if no valid keywords remain (caller should skip FTS). Through
+    the fallback, None also means "too many different words".
     """
     if conn is None:
         return _sanitize_fts_query_legacy(text)  # preserved as a fallback
@@ -8261,16 +9751,45 @@ def _sanitize_fts_query(text: str, conn: sqlite3.Connection | None = None) -> Op
     return " OR ".join(pairs)
 
 
+# The keyword fallback ANDs its words, so a hit needs one memory that contains all
+# of them. A text with more distinct words than this gets no keyword search.
+FTS_FALLBACK_MAX_TERMS = 2000
+
+# The characters stripped from a word's ends when the keyword fallback compares
+# words. FTS5's unicode61 must treat each one as a separator, so this is a fixed
+# list: not every Unicode punctuation or symbol character is one.
+FTS_WORD_EDGE_CHARS = string.punctuation + (
+    "\u201c\u201d\u201e\u2018\u2019\u201a"  # curly double and single quotes, low-9 forms
+    "\u00ab\u00bb\u2039\u203a"              # angle quotes, double and single
+    "\u2013\u2014\u2026\u2022"              # en dash, em dash, ellipsis, bullet
+    "\u00a1\u00bf"                          # inverted exclamation and question marks
+)
+
+
 def _sanitize_fts_query_legacy(text: str) -> Optional[str]:
     """Legacy whitespace-split + AND behavior. Kept as fallback for callers
-    without DB access (tests, bootstrap, or engram_idf errors)."""
-    tokens = text.split()
-    quoted = []
-    for t in tokens:
+    without DB access (tests, bootstrap, or engram_idf errors).
+
+    Each word is sent once, in first-seen order and spelling. Two tokens are
+    the same word when they match after dropping `"`, stripping
+    FTS_WORD_EDGE_CHARS from both ends and then lowercasing what is left, only if
+    it is ASCII: FTS5's case table is older than Python's, so lower() can merge
+    two words that FTS5 keeps apart. Returns None for no words, or for more than
+    FTS_FALLBACK_MAX_TERMS distinct words."""
+    terms: dict[str, str] = {}
+    for t in text.split():
         cleaned = t.replace('"', '')
-        if cleaned:
-            quoted.append(f'"{cleaned}"')
-    return ' '.join(quoted) if quoted else None
+        if not cleaned:
+            continue
+        key = cleaned.strip(FTS_WORD_EDGE_CHARS)
+        if key.isascii():
+            key = key.lower()
+        if key in terms:
+            continue
+        terms[key] = f'"{cleaned}"'
+        if len(terms) > FTS_FALLBACK_MAX_TERMS:
+            return None
+    return ' '.join(terms.values()) if terms else None
 
 
 def _get_memory_config() -> dict:
@@ -8320,59 +9839,87 @@ def _write_feeling_nudge(source: str) -> bool:
         return False
 
 
+def _take_feeling_nudge() -> "tuple[Optional[str], Optional[bytes]]":
+    """Take the feeling-nudge marker: (source, the file's bytes) for a valid, unexpired marker; else (None, None).
+
+    Taken in ONE step: the marker is renamed to a new name in the same folder, then that file is read and removed,
+    so of two processes one gets it and the other sees no file. A process that dies between the two leaves a stray
+    `<marker>.taken-*` file that nothing reads.
+
+    Expiry rule: if `current_turn - fired_at_turn > ttl_turns`, the marker is treated as absent, so stale markers
+    cannot bleed across compactions or long idle periods. A damaged marker (not a JSON object, a source that is no
+    string, a turn or lifetime that is no int, bytes that are not UTF-8) is removed and counts as no marker.
+
+    The bytes are for `_put_back_feeling_nudge`: a marker that was expired, of an unknown source or damaged gives
+    none, so it is never put back.
+
+    The turn is read before the marker is touched: a turn that cannot be read raises, and the marker stays."""
+    if not FEELING_NUDGE_MARKER.exists():
+        return None, None
+    current_turn = _get_current_turn()
+    if not isinstance(current_turn, (int, float)):
+        raise TypeError("config.json holds a current_turn that is no number")
+    taken = FEELING_NUDGE_MARKER.with_name(f"{FEELING_NUDGE_MARKER.name}.taken-{os.getpid()}-{_uuid.uuid4().hex[:8]}")
+    try:
+        os.rename(FEELING_NUDGE_MARKER, taken)
+    except OSError:
+        return None, None
+    try:
+        raw = taken.read_bytes()
+    except OSError:
+        return None, None
+    finally:
+        with contextlib.suppress(OSError):
+            taken.unlink()
+    try:
+        marker = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):  # ValueError: bad JSON and bytes that are not UTF-8
+        return None, None
+    if not isinstance(marker, dict):
+        return None, None
+    source = marker.get("source")
+    fired_at_turn = marker.get("fired_at_turn", 0)
+    ttl_turns = marker.get("ttl_turns", FEELING_NUDGE_TTL_TURNS)
+    if not isinstance(source, str) or type(fired_at_turn) is not int or type(ttl_turns) is not int:
+        return None, None
+    if source not in FEELING_NUDGE_SOURCES or (current_turn - fired_at_turn) > ttl_turns:
+        return None, None
+    return source, raw
+
+
+def _put_back_feeling_nudge(raw: bytes) -> None:
+    """Put a taken marker back with the same bytes (its turn and lifetime unchanged), only if no marker is there:
+    a temp file in the same folder, then a hard link to the marker's name, so it is never seen half written and
+    never overwrites a newer one. Never raises. On a filesystem without hard links the nudge is lost, and a log
+    line says so."""
+    temp = FEELING_NUDGE_MARKER.with_name(f"{FEELING_NUDGE_MARKER.name}.put-{os.getpid()}-{_uuid.uuid4().hex[:8]}")
+    try:
+        with open(temp, "xb") as handle:
+            handle.write(raw)
+        try:
+            os.link(temp, FEELING_NUDGE_MARKER)
+        except FileExistsError:
+            pass  # a newer marker is there: it stays
+    except OSError as exc:
+        logging.getLogger(__name__).warning("the feeling nudge could not be put back and is lost (%s)",
+                                            type(exc).__name__)
+    finally:
+        with contextlib.suppress(OSError):
+            temp.unlink()
+
+
 def _read_and_clear_feeling_nudge() -> Optional[str]:
     """Read the feeling-nudge marker and clear it atomically.
 
     Returns the source string ("post_compact" / "nap_checkpoint" /
     "dream_review") if a valid, unexpired marker exists; otherwise None.
+    See `_take_feeling_nudge` for the expiry and damage rules.
 
-    Expiry rule: if `current_turn - fired_at_turn > ttl_turns`, the marker
-    is treated as absent (and removed if present), so stale markers cannot
-    bleed across compactions or long idle periods.
-
-    This is the ONLY path that clears the marker — no other code should
-    delete it. Read-and-clear keeps the trust model simple: each marker
-    can drive at most one feeling report.
+    Apart from `_take_feeling_nudge`, no code removes the marker. Read-and-clear
+    keeps the trust model simple: each marker can drive at most one feeling
+    report.
     """
-    try:
-        if not FEELING_NUDGE_MARKER.exists():
-            return None
-        raw = FEELING_NUDGE_MARKER.read_text(encoding="utf-8")
-        marker = json.loads(raw)
-    except (OSError, json.JSONDecodeError):
-        # Corrupt or unreadable — try to remove so it doesn't fester.
-        try:
-            FEELING_NUDGE_MARKER.unlink()
-        except OSError:
-            pass
-        return None
-
-    source = marker.get("source")
-    fired_at_turn = marker.get("fired_at_turn", 0)
-    ttl_turns = marker.get("ttl_turns", FEELING_NUDGE_TTL_TURNS)
-    current_turn = _get_current_turn()
-
-    if source not in FEELING_NUDGE_SOURCES:
-        try:
-            FEELING_NUDGE_MARKER.unlink()
-        except OSError:
-            pass
-        return None
-
-    # Expiry check (current_turn − fired_at_turn > ttl_turns).
-    if (current_turn - fired_at_turn) > ttl_turns:
-        try:
-            FEELING_NUDGE_MARKER.unlink()
-        except OSError:
-            pass
-        return None
-
-    # Valid + unexpired — clear and return.
-    try:
-        FEELING_NUDGE_MARKER.unlink()
-    except OSError:
-        pass
-    return source
+    return _take_feeling_nudge()[0]
 
 
 def _git_sha_for_file(path: Path) -> Optional[str]:
@@ -8446,247 +9993,101 @@ def _importance_base_for_node(
 # the ONE definition of "not searchable" (Lei 2026-10-08, tracker #2005 §4).
 # Node types in that set are reached by TRAVERSAL (cites edges, engram_inspect,
 # engram_get_subgraph, engram_list), never by SEARCH (FTS or semantic), and they
-# do not consume tier-2 slots -- the tier budget exists purely for search
-# efficiency. Do NOT hand-write ``type != 'evidence'`` elsewhere.
+# take no part in the importance anchor or the searchable count.
+# Do NOT hand-write ``type != 'evidence'`` elsewhere.
 
 
-def _get_tier_threshold(
-    conn: sqlite3.Connection, tier: int, max_nodes: Optional[int] = None
-) -> float:
-    """Compute the importance_score threshold for a visibility tier.
-
-    Instead of a fixed threshold, we compute dynamically based on target
-    node counts. Returns the score at the Nth percentile, where N is the
-    target count for this tier.
-
-    Tier 1 (working memory): RETIRED — tier1_max_nodes config key removed.
-                             Callers use tier=2 instead.
-    Tier 2 (queryable): the importance floor such that about tier2_max_nodes
-                        searchable nodes sit at or above it; nodes below it
-                        count as "faded" (nothing marks, moves or decays them
-                        because of the cap). Callers: _search_nodes (the
-                        auto-surface FILTERS by it), _get_min_queryable_importance,
-                        checkpoint's tier counts, _reflect_impl's scan gate,
-                        _compute_recall_set_continuity, engram_stats (stats and
-                        diagnose) and the server.py shim. engram_query reads the
-                        floor (normalisation anchor and the below_tier_floor
-                        marker) but does NOT filter by it: since #3058 it
-                        searches every current node.
-    Tier 3 (total): no threshold, everything visible
-
-    Only the SEARCHABLE population (_searchable_where_sql: current and not a
-    SEARCH_EXCLUDED_TYPES type, i.e. evidence today) is counted and ranked --
-    excluded types neither consume tier-2 slots nor shift the cutoff.
-
-    max_nodes: optional cap override (default: config ``tier2_max_nodes``).
-    The engram_surface tier A/B comparison passes its test cap here instead
-    of re-implementing this logic.
-    """
-    if tier >= 3:
-        return 0.0  # no filter
-
-    if max_nodes is None:
-        mem = _get_memory_config()
-        # Tier 1 is retired; fall through to tier-2 handling for any legacy callers.
-        max_nodes = mem.get("tier2_max_nodes", DEFAULT_TIER2_MAX_NODES)
-
-    # Count active current searchable nodes
-    total = conn.execute(
+def _count_searchable(conn: sqlite3.Connection) -> int:
+    """Every current note search can reach (_searchable_where_sql): the
+    ``searchable`` count of checkpoint, reflect and diagnose."""
+    return conn.execute(
         f"SELECT COUNT(*) as c FROM nodes WHERE {_searchable_where_sql()}"
     ).fetchone()["c"]
 
-    if total <= max_nodes:
-        return 0.0  # graph is small enough, show everything
 
-    # Find the importance_score cutoff that keeps only the top N nodes
+def _importance_anchor(conn: sqlite3.Connection) -> float:
+    """The anchor that normalises importance in the ranking.
+
+    The smallest positive importance among the N most important searchable
+    notes (all of them when there are at most N), where N is
+    memory.tier2_max_nodes. The setting has this one job: it sets the anchor
+    that normalises importance in the ranking; it limits nothing (#3058, #5501).
+    Notes less important than the anchor are searched and returned like any
+    other: their importance amplifier is smaller, and relevance can still rank
+    them first. Taking the smallest importance of the whole graph instead would
+    change how much importance weighs as the graph grows past N.
+
+    Only the searchable population (_searchable_where_sql: current and not a
+    SEARCH_EXCLUDED_TYPES type, i.e. evidence today) is ranked.
+
+    Returns 1.0 (no-op normalisation) for an empty or degenerate graph rather
+    than dividing by zero. The idx_nodes_importance index makes this O(log n).
+    """
+    max_nodes = _get_memory_config().get("tier2_max_nodes", DEFAULT_TIER2_MAX_NODES)
+    # The importance of the Nth most important searchable note; no row when
+    # there are fewer than N, and then every note is at or above the cutoff.
     row = conn.execute(
         f"""SELECT importance_score FROM nodes
            WHERE {_searchable_where_sql()}
            ORDER BY importance_score DESC
            LIMIT 1 OFFSET ?""",
-        (max_nodes - 1,),
+        # OFFSET takes only a whole number SQLite can hold. min() keeps its
+        # first argument against nan, so 2**62 stays first.
+        (int(min(2**62, max_nodes)) - 1,),
     ).fetchone()
+    cutoff = (row["importance_score"] or 0.0) if row else 0.0
+    row = conn.execute(
+        "SELECT MIN(importance_score) FROM nodes "
+        f"WHERE {_searchable_where_sql()} AND importance_score > 0 "
+        "  AND importance_score >= ?",
+        (max(0.0, cutoff),),
+    ).fetchone()
+    if row is None or row[0] is None or row[0] <= 0:
+        return 1.0
+    return row[0]
 
-    return row["importance_score"] if row else 0.0
 
+def _add_history_row(conn: sqlite3.Connection, timestamp: str, turn: int,
+                     checkpoint_mode: str, metrics: dict) -> None:
+    """Add a checkpoint's row to diagnostic_history; the caller commits.
 
-def _compute_recall_set_continuity(conn: sqlite3.Connection, checkpoint_mode: str) -> dict:
-    """Compute the Recall-Set Continuity metric (v1) for the current checkpoint.
+    ``count_basis`` says what the row's counts range over. A row without the key
+    used the older count.
 
-    Recall-Set Continuity = Jaccard similarity J(A,B) = |A∩B| / |A∪B| between
-    the active-recallable (tier1+tier2 / "searchable") node-ID set at this
-    checkpoint (B, the "current" set) and the set stored at the
-    immediately-prior diagnostic_history row (A, the "prior" set). Tier1 is
-    a verified strict subset of tier2 (see _get_tier_threshold — tier1's
-    percentile threshold is always >= tier2's, i.e. more selective), so
-    "tier1+tier2 membership" reduces to just the tier2-threshold set; no
-    separate tier1 query or literal set-union is needed.
-
-    Called from BOTH the engram_checkpoint wrapper (formerly engram_nap) AND
-    the engram_advance_turn (sleep) wrapper (server.py), at every
-    diagnostic_history checkpoint —
-    NOT from engram_diagnose() itself. engram_diagnose() is its own
-    directly-callable MCP tool ("Use any time" per its docstring), not
-    checkpoint-only, so computing and injecting this here (rather than
-    inside _diagnose_impl) keeps ad-hoc engram_diagnose() calls from
-    carrying a tier2_max_nodes-sized (default DEFAULT_TIER2_MAX_NODES, 10000) node-ID list on every
-    invocation.
-
-    Cadence decision (Borges, the metric's designer, 2026-07-02): the
-    original design intent said "every nap," which the first implementation
-    took literally (nap-only). That was an accidental scope gap, not the
-    intent — "every nap" was shorthand for "every checkpoint." The sleep
-    boundary is in fact the SINGLE MOST MEANINGFUL measurement point:
-    a full day of new writes has displaced older nodes in the importance rank
-    (forgetting is driven by new writes and recalled reads outranking untouched
-    old ones, not by the turn counter itself — verified 2026-08-21:
-    advance_turn only sets the counter and mutates no node row), PLUS the day's
-    consolidation (retract/supersede/dream) — so the Jaccard ACROSS sleep
-    directly answers whether a day's consolidation preserved mental
-    continuity — exactly the question the metric exists to watch. Excluding
-    it would blind the metric to its own primary use case, and it would
-    also break the timeseries daily (every nap immediately following a
-    sleep would show a spurious jaccard=None). Hence: compute at every
-    checkpoint, nap and sleep alike.
-
-    `checkpoint_mode` ("nap" or "advance_turn") is stored alongside the
-    result so downstream readers (health-alerting, the paper) can
-    distinguish the two cases: a big J drop AT a sleep checkpoint is
-    expected and meaningful (consolidation reshaping); a big J drop AT a
-    plain nap checkpoint is the actual alarm (unexpected continuity
-    disruption within a day, no consolidation to explain it). The prior
-    row's mode is also surfaced (`prior_checkpoint_mode`) for the same
-    reason — a nap-to-nap comparison and a sleep-to-nap comparison carry
-    different interpretive weight even when both land on a "nap" current
-    checkpoint.
-
-    Returns a dict meant to be stored verbatim under
-    metrics["recall_set_continuity"] in the new diagnostic_history row:
-        {
-            "checkpoint_mode": str,           # "nap" or "session" (engram_advance_turn) — the
-                                               # literal mode string _checkpoint_internal uses
-            "tier2_ids": [...],               # current tier2 (searchable) node-ID set
-            "set_size": int,
-            "jaccard": float | None,          # None only when undefined (see reason)
-            "prior_snapshot_turn": int | None,
-            "prior_checkpoint_mode": str | None,  # mode of the row diffed against
-            "reason": str | None,             # populated iff jaccard is None
-        }
-
-    Jaccard undefined cases (jaccard is None, never a fabricated 0.0/1.0):
-      - No prior diagnostic_history row exists at all (first-ever checkpoint).
-      - A prior row exists but predates this feature (no
-        recall_set_continuity.tier2_ids key in its metrics blob) — a
-        one-time transition cost for rows written before this metric (or
-        before the sleep-cadence fix) shipped. Once every checkpoint writes
-        the key, the immediately-prior row always has it, so this is not an
-        ongoing steady-state gap — we deliberately do NOT search further
-        back than one row for an older comparable snapshot (that would
-        silently widen the comparison window in a way the "consecutive
-        checkpoints" framing doesn't intend; a fresh None here is more
-        honest than a stale multi-checkpoint-old comparison presented as if
-        it were "the prior").
-
-    Zero-division convention: if BOTH the current and prior sets are empty
-    (|A ∪ B| = 0), jaccard is defined as 1.0 — two empty recall-sets are
-    treated as trivially/maximally continuous (the common Jaccard convention
-    for the degenerate empty/empty case), rather than surfacing None. None
-    is reserved for "there is no prior set to compare against" — a distinct
-    condition from "the sets we DO have happen to both be empty."
-
-    Storage pruning (Borges, colleague review on #1632): `tier2_ids` is
-    ONLY ever read from the immediately-prior row (`ORDER BY id DESC LIMIT
-    1`) — historical rows' tier2_ids are never re-read, only their
-    already-computed `jaccard` is (for the timeseries). Left unpruned,
-    diagnostic_history would carry a full up-to-tier2_max_nodes ID list in
-    EVERY row forever (~15-20KB/row at 1000 IDs, ~150-200KB/row at the
-    DEFAULT_TIER2_MAX_NODES default of 10000, and
-    the table has no pruning). So once THIS checkpoint has diffed against
-    the prior row, we strip `tier2_ids` from that prior row's stored
-    metrics blob (in place, via a targeted UPDATE) — only the newest row
-    ever carries the full ID list at rest. The prior row's `jaccard`,
-    `checkpoint_mode`, etc. are left untouched (still needed for the
-    timeseries); only the now-superfluous ID list is dropped.
+    Older versions stored a full node-id list in the newest row
+    (``recall_set_continuity.tier2_ids``). The list is stripped from the row
+    directly before the new one; every other key of that row stays. Best
+    effort: a failure there never breaks the checkpoint.
     """
-    tier2_threshold = _get_tier_threshold(conn, 2)
-    current_ids = {
-        row["id"] for row in conn.execute(
-            f"SELECT id FROM nodes WHERE {_searchable_where_sql()} "
-            "AND COALESCE(importance_score, 0) >= ?",
-            (tier2_threshold,),
-        ).fetchall()
-    }
-
-    prior_row = conn.execute(
-        "SELECT id, turn, metrics FROM diagnostic_history ORDER BY id DESC LIMIT 1"
-    ).fetchone()
-
-    result: dict = {
-        "checkpoint_mode": checkpoint_mode,
-        "tier2_ids": sorted(current_ids),
-        "set_size": len(current_ids),
-        "jaccard": None,
-        "prior_snapshot_turn": None,
-        "prior_checkpoint_mode": None,
-        "reason": None,
-    }
-
-    if prior_row is None:
-        result["reason"] = "no prior diagnostic_history row — first checkpoint ever"
-        return result
-
     try:
-        prior_metrics = json.loads(prior_row["metrics"])
-    except (TypeError, ValueError):
-        result["reason"] = (
-            "prior diagnostic_history row's metrics blob was not parseable JSON"
-        )
-        return result
-
-    prior_rsc = prior_metrics.get("recall_set_continuity") if isinstance(prior_metrics, dict) else None
-    if not isinstance(prior_rsc, dict) or "tier2_ids" not in prior_rsc:
-        result["reason"] = (
-            "prior diagnostic_history row has no comparable tier2_ids — either "
-            "predates the Recall-Set Continuity metric, or predates the "
-            "sleep-cadence fix (was written by a checkpoint type that didn't "
-            "compute this metric yet), or its tier2_ids were already pruned "
-            "after a later checkpoint diffed against it"
-        )
-        result["prior_snapshot_turn"] = prior_row["turn"]
-        return result
-
-    prior_ids = set(prior_rsc["tier2_ids"])
-    result["prior_snapshot_turn"] = prior_row["turn"]
-    result["prior_checkpoint_mode"] = prior_rsc.get("checkpoint_mode")
-
-    union_size = len(current_ids | prior_ids)
-    if union_size == 0:
-        result["jaccard"] = 1.0
-    else:
-        intersection_size = len(current_ids & prior_ids)
-        result["jaccard"] = round(intersection_size / union_size, 6)
-
-    # Prune the prior row's now-superfluous tier2_ids in place — it has
-    # served its one purpose (this diff) and will never be read again.
-    # Best-effort: pruning failure must never break the checkpoint itself.
-    try:
-        prior_rsc_pruned = dict(prior_rsc)
-        prior_rsc_pruned.pop("tier2_ids", None)
-        prior_metrics["recall_set_continuity"] = prior_rsc_pruned
-        conn.execute(
-            "UPDATE diagnostic_history SET metrics = ? WHERE id = ?",
-            (json.dumps(prior_metrics), prior_row["id"]),
-        )
+        prior = conn.execute(
+            "SELECT id, metrics FROM diagnostic_history ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        stored = json.loads(prior["metrics"]) if prior else None
+        block = stored.get("recall_set_continuity") if isinstance(stored, dict) else None
+        if isinstance(block, dict) and "tier2_ids" in block:
+            del block["tier2_ids"]
+            conn.execute(
+                "UPDATE diagnostic_history SET metrics = ? WHERE id = ?",
+                (json.dumps(stored), prior["id"]),
+            )
     except Exception:
         pass
-
-    return result
+    conn.execute(
+        """INSERT INTO diagnostic_history (timestamp, turn, checkpoint_mode, metrics)
+           VALUES (?, ?, ?, ?)""",
+        (timestamp, turn, checkpoint_mode,
+         json.dumps({**metrics, "count_basis": "all_searchable"})),
+    )
 
 
 def _stamp_new_node(conn: sqlite3.Connection, node_id: str,
                      confidence: float = 0.5, surprise: float = 0.0,
-                     importance_base: float = None) -> "EmbeddingOutcome":
+                     importance_base: float = None, role: "Optional[str]" = None) -> "EmbeddingOutcome":
     """Set importance and compute embedding on a freshly created node.
+
+    `role` (#5473): which block of a lent SET of vector blocks this stamp takes (`PREPARED_ROLES`). It matters only
+    while a set is lent (`prepared_embeddings`); with no set lent it is ignored.
 
     By default, importance_base is derived from confidence/surprise via
     _importance_base_for_node. Pass importance_base explicitly to anchor a
@@ -8712,8 +10113,12 @@ def _stamp_new_node(conn: sqlite3.Connection, node_id: str,
         "UPDATE nodes SET importance_base = ?, importance_score = ?, recall_turn = ? WHERE id = ?",
         (base, score, turn, node_id),
     )
-    # Compute and store embedding (#345 PR3: with in-write revive)
-    outcome = _compute_and_store_embedding_with_revive(conn, node_id)
+    # Compute and store embedding (#345 PR3: with in-write revive). While a set of blocks is lent, the set alone
+    # decides, and a stamp it has no block for is refused: it never embeds.
+    if _PREPARED_BLOCKS.get() is not None:
+        outcome = _store_prepared_embedding(conn, node_id, _prepared_block_for_role(role))
+    else:
+        outcome = _compute_and_store_embedding_with_revive(conn, node_id)
     # Log creation event to edit_history
     row = conn.execute(
         "SELECT type, confidence FROM nodes WHERE id = ?", (node_id,)
@@ -8755,6 +10160,10 @@ def _utility_reward(conn: sqlite3.Connection, node_ids: list[str], action: str) 
         conn, node_ids, action, memory_config=_get_memory_config
     )
     if result.restamp_error:
+        # #5437: under an owner write an error inside the restamp savepoint fails the whole write. A config that
+        # cannot be read fails before the savepoint opens and stays a warning, as on the direct path.
+        if _OWNER_WRITE.get() is not None and result.restamp_error.startswith("restamp:"):
+            raise OwnerWriteFailed("the recall restamp failed inside its savepoint")
         logging.getLogger(__name__).warning(
             "recall_turn restamp not applied for action=%s (%d node(s)): %s",
             action, result.bumped, result.restamp_error,
@@ -8830,9 +10239,21 @@ def _insert_context_edge(conn: sqlite3.Connection, source_id: str, target_id: st
     )
 
 
+def _without_self_id(ids: list, node_id: str) -> list:
+    """`ids` (context_ids / implements_ids) without the id of the node being created (#5524).
+
+    A creator inserts its node before it looks its context ids up, so a guessed next id would pass the existence
+    check. It counts as unknown: no edge, not listed as used, no reward. Call it as soon as `_next_id` has spoken.
+    """
+    return [i for i in ids if i != node_id]
+
+
 def _log_edit(conn: sqlite3.Connection, action: str, node_id: str,
-              node_type: str, details: dict | None = None):
-    """Append an entry to the edit_history audit trail. Best-effort, never raises."""
+              node_type: str, details: dict | None = None, strict: bool = False):
+    """Append an entry to the edit_history audit trail. Best-effort, never raises, except under an owner write
+    (#5437), where a failed insert raises `OwnerWriteFailed` so the whole write rolls back. ``strict=True``
+    (#1824: engram_resolve, whose history row is part of ONE transaction with the edge and the status) makes a
+    failed insert raise on the direct path too."""
     try:
         conn.execute(
             """INSERT INTO edit_history (timestamp, turn, action, node_id, node_type, details)
@@ -8840,8 +10261,12 @@ def _log_edit(conn: sqlite3.Connection, action: str, node_id: str,
             (_now(), _get_current_turn(), action, node_id, node_type,
              json.dumps(details or {})),
         )
-    except Exception:
-        pass  # Never block a mutation for logging failure
+    except Exception as exc:
+        if _OWNER_WRITE.get() is not None:
+            raise OwnerWriteFailed("the audit-log insert failed") from exc
+        if strict:
+            raise
+        # direct path: never block a mutation for logging failure
 
 
 def _backfill_edit_history(conn: sqlite3.Connection):
@@ -8977,20 +10402,29 @@ def _embedding_text_for_node(conn: sqlite3.Connection, node_id: str) -> str:
     if not row:
         return ""
 
-    if row["type"] == "evidence":
-        base = row["source_title"] or ""
-    elif row["type"] == "prediction":
-        base = row["predicted_event"] or row["claim"] or ""
-    elif row["type"] == "feeling_report":
-        base = (row["claim"] or "").removeprefix(_FEELING_REPORT_HEDGE_PREFIX)
+    return _embedding_text_from_fields(
+        row["type"], row["claim"], row["recall_summary"], row["recall_keywords"],
+        source_title=row["source_title"], predicted_event=row["predicted_event"])
+
+
+def _embedding_text_from_fields(node_type: str, claim, recall_summary=None, recall_keywords=None, *,
+                                source_title=None, predicted_event=None) -> str:
+    """The one rule for the text a node's vector is made from, over the node's fields. `_embedding_text_for_node`
+    applies it to a stored row; a caller that has no row yet (the server, before an owner create) applies it to the
+    values the row will hold. `recall_keywords` is the stored JSON string."""
+    if node_type == "evidence":
+        base = source_title or ""
+    elif node_type == "prediction":
+        base = predicted_event or claim or ""
+    elif node_type == "feeling_report":
+        base = (claim or "").removeprefix(_FEELING_REPORT_HEDGE_PREFIX)
     else:
-        base = row["claim"] or ""
+        base = claim or ""
 
-    summary = row["recall_summary"]
-    if summary:
-        base = f"{base}\n{summary}" if base else summary
+    if recall_summary:
+        base = f"{base}\n{recall_summary}" if base else recall_summary
 
-    keywords = _reflect_keywords(row)
+    keywords = _reflect_keywords({"recall_keywords": recall_keywords})
     if keywords:
         keywords_str = " ".join(str(kw) for kw in keywords if kw)
         if keywords_str:
@@ -9179,6 +10613,26 @@ class EmbeddingOutcome(NamedTuple):
 EMBED_REVIVE_COOLDOWN_S = 300
 
 
+def _put_vec_row(conn: sqlite3.Connection, node_id: str, serialized: bytes) -> None:
+    """Put one vector into the `vec_nodes` mirror: add the row if the node has none, else replace it where it is.
+
+    It looks first. A replaced row is an UPDATE, so it stays in its sqlite-vec chunk; a delete and an insert would
+    move it to the newest chunk and so now and then open a chunk or drop one. A new row is an INSERT and nothing
+    else, so a create never prepares an UPDATE. The UPDATE's own count must be exactly 1 (`node_id` is the primary
+    key); any other count raises and nothing is inserted. Every error goes through: no savepoint, no commit, nothing
+    logged. The caller owns all of that. The caller has already written in this transaction, so the write lock is
+    held between the look and the write and nothing can come between them. A count other than 1 is a RuntimeError,
+    never an `sqlite3.OperationalError`: `_store_embedding_vector` swallows that type without a warning."""
+    if conn.execute("SELECT 1 FROM vec_nodes WHERE node_id = ?", (node_id,)).fetchone() is None:
+        conn.execute("INSERT INTO vec_nodes(node_id, embedding) VALUES (?, ?)", (node_id, serialized))
+        return
+    count = conn.execute(
+        "UPDATE vec_nodes SET embedding = ? WHERE node_id = ?", (serialized, node_id),
+    ).rowcount
+    if type(count) is not int or count != 1:
+        raise RuntimeError(f"vec_nodes UPDATE matched {count!r} rows for one node_id; expected exactly 1")
+
+
 def _store_embedding_vector(
     conn: sqlite3.Connection, node_id: str, vector: list,
 ) -> "EmbeddingOutcome":
@@ -9210,15 +10664,12 @@ def _store_embedding_vector(
             status="failed", node_id=node_id, detail=repr(exc), stage="store",
         )
     vec_mirror_ok = True
-    # Mirror into the vec KNN index. vec0 doesn't support UPSERT on
-    # virtual tables, so delete-then-insert handles the rare re-embed.
+    # Mirror into the vec KNN index. A re-embedded row is replaced in place
+    # (see _put_vec_row): it stays in its chunk, so no chunk is opened or
+    # dropped.
     if _VEC_BACKEND_AVAILABLE and _sqlite_vec is not None and len(vector) == 384:
         try:
-            conn.execute("DELETE FROM vec_nodes WHERE node_id = ?", (node_id,))
-            conn.execute(
-                "INSERT INTO vec_nodes(node_id, embedding) VALUES (?, ?)",
-                (node_id, _sqlite_vec.serialize_float32(vector)),
-            )
+            _put_vec_row(conn, node_id, _sqlite_vec.serialize_float32(vector))
         except sqlite3.OperationalError:
             # vec_nodes missing/locked -- the LONG-TOLERATED #3075
             # contract (#3075 C2 explicitly keeps this non-fatal):
@@ -9507,6 +10958,11 @@ def _compute_and_store_embedding_with_revive(
     above. The ONLY two functions that ever called conn.commit() on this
     path were those two helpers -- now gated by this kwarg.
     """
+    # Under an owner create the server already ran the embedder; only the store half is left.
+    prepared = _PREPARED_EMBEDDING.get()
+    if prepared is not None:
+        return _store_prepared_embedding(conn, node_id, prepared)
+
     outcome = _compute_and_store_embedding(conn, node_id)
 
     if outcome.status == "skipped":
@@ -9524,17 +10980,22 @@ def _compute_and_store_embedding_with_revive(
     # no revive is attempted, no cooldown is started, and the flag/message
     # built below must not claim the embedder is down.
     if outcome.stage != "embed":
-        _set_embedding_restore_flag(
-            conn,
-            null_count=_safe_count_missing_embeddings(conn),
-            cause=f"write-embed-failed: {outcome.stage} error: {outcome.detail}",
-            respect_lease=True,
-            commit=False,
-        )
+        _flag_write_embed_failed(conn, outcome)
         return outcome
 
     model_name = _get_embedding_config().get("model", DEFAULT_EMBEDDING_MODEL)
+    final_outcome = _revive_and_retry(model_name, outcome, lambda: _compute_and_store_embedding(conn, node_id))
+    if final_outcome.status == "embedded":
+        _maybe_clear_write_embed_failed_flag(conn)
+    else:
+        _flag_write_embed_failed(conn, final_outcome)
+    return final_outcome
 
+
+def _revive_and_retry(model_name: str, outcome: "EmbeddingOutcome", attempt) -> "EmbeddingOutcome":
+    """The cooldown, the one in-process revive and the one retry that follow an "embed"-stage failure (#345 PR3
+    B2, Rider 1). `attempt()` embeds again. No store access of its own: the direct path passes an attempt that
+    also stores, the server (before an owner create) one that only embeds."""
     # #345 PR3 round 2 (R3): production code does not branch on whether
     # `_embedder` is the real EmbeddingManager or a test double -- any
     # caller-substituted double (tests that replace the whole `_embedder`
@@ -9550,23 +11011,11 @@ def _compute_and_store_embedding_with_revive(
             + timedelta(seconds=EMBED_REVIVE_COOLDOWN_S)
         )
         if now_dt < not_before_dt:
-            final_outcome = outcome._replace(
+            return outcome._replace(
                 revive_attempted_at=cooldown_started,
                 revive_result="cooldown",
                 next_revive_not_before=not_before_dt.isoformat(),
             )
-            _set_embedding_restore_flag(
-                conn,
-                null_count=_safe_count_missing_embeddings(conn),
-                cause=(
-                    f"write-embed-failed: revive {final_outcome.revive_attempted_at} "
-                    f"-> {final_outcome.revive_result}; next revive not before "
-                    f"{final_outcome.next_revive_not_before}"
-                ),
-                respect_lease=True,
-                commit=False,
-            )
-            return final_outcome
         # Cooldown expired on wall-clock time alone -- fall through to a
         # fresh revive attempt below, same as a never-cooled-down model.
 
@@ -9574,16 +11023,14 @@ def _compute_and_store_embedding_with_revive(
     # embed for this node ONCE in the same write (B2).
     revive_attempted_at = _now()
     _embedder.revive(model_name)
-    retry_outcome = _compute_and_store_embedding(conn, node_id)
+    retry_outcome = attempt()
 
     if retry_outcome.status == "embedded":
         _embedder._revive_cooldown.pop(model_name, None)
-        final_outcome = retry_outcome._replace(
+        return retry_outcome._replace(
             revive_attempted_at=revive_attempted_at,
             revive_result="recovered",
         )
-        _maybe_clear_write_embed_failed_flag(conn)
-        return final_outcome
 
     # Still failing (retry_outcome.status in {"failed", "skipped"} -- a
     # skip here would mean the embedder became unavailable mid-revive,
@@ -9593,23 +11040,253 @@ def _compute_and_store_embedding_with_revive(
     next_revive_not_before = (
         datetime.now(timezone.utc) + timedelta(seconds=EMBED_REVIVE_COOLDOWN_S)
     ).isoformat()
-    final_outcome = retry_outcome._replace(
+    return retry_outcome._replace(
         status="failed",
         revive_attempted_at=revive_attempted_at,
         revive_result="still-failing",
         next_revive_not_before=next_revive_not_before,
     )
+
+
+def _flag_write_embed_failed(conn: sqlite3.Connection, outcome: "EmbeddingOutcome") -> None:
+    """Set the restore flag for a write that stored no vector (#345 PR3 B3), in the caller's transaction."""
+    if outcome.revive_result is None:
+        cause = f"write-embed-failed: {outcome.stage} error: {outcome.detail}"
+    else:
+        cause = (
+            f"write-embed-failed: revive {outcome.revive_attempted_at} "
+            f"-> {outcome.revive_result}; next revive not before "
+            f"{outcome.next_revive_not_before}"
+        )
     _set_embedding_restore_flag(
         conn,
         null_count=_safe_count_missing_embeddings(conn),
-        cause=(
-            f"write-embed-failed: revive {revive_attempted_at} -> "
-            f"still-failing; next revive not before {next_revive_not_before}"
-        ),
+        cause=cause,
         respect_lease=True,
         commit=False,
     )
-    return final_outcome
+
+
+# ---------------------------------------------------------------------------
+# A vector computed by another process (part of #2652, unit S-4.3)
+# ---------------------------------------------------------------------------
+# A node the engramd owner creates gets its vector from the server, which has the embedder. The server embeds
+# BEFORE the call (`prepare_write_embedding`, no store access) and sends one block:
+#   {"vector", "text_sha256", "epoch"} | {"failure": {...}} | {"skipped": True}
+# The owner lends that block to the body with `prepared_embedding`; `_stamp_new_node` then stores it instead of
+# embedding, after checking that the vector is of the text the inserted row has and of the store's current model.
+
+#: The `embedding_failure.detail` of a vector the owner could not store: a code, never an exception's text.
+EMBED_STORE_FAILED_CODE = "embedding_store_failed"
+
+_PREPARED_EMBEDDING: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar(
+    "engram_prepared_embedding", default=None
+)
+
+
+class PreparedVectorRefused(RuntimeError):
+    """A named refusal of the whole write: the vector sent with the call does not belong to the row or to the store,
+    or the call itself is one the owner will not run. `reason` / `detail` / `remedy` are fixed strings and carry
+    nothing the caller sent; the one exception is the `detail` of `ChangedConcurrentlyRefused`."""
+
+    def __init__(self, reason: str, detail: str, remedy: str) -> None:
+        super().__init__(detail)
+        self.reason, self.detail, self.remedy = reason, detail, remedy
+
+
+class ChangedConcurrentlyRefused(PreparedVectorRefused):
+    """The refusal `changed_concurrently`, raised (not returned as JSON) on a connection the owner lent: the owner
+    answers its reason, and rolls the whole call back itself. Its `detail` is the text of that refusal, which names
+    the id of the changed row and nothing else: no text of the row, and no other field of the call (the id may be the
+    caller's own `evidence_id`)."""
+
+
+# A SET of blocks, keyed by role, for a call that makes more than one vector (#5473). Lent for the duration of a
+# `with`, in this context only. While a set is lent the set alone decides: a stamp names its role and takes only that
+# role's block, never another role's and never a single block. A stamp with no block for its role, or with no role,
+# is refused by name; it never embeds. An empty set is a set.
+PREPARED_ROLES = ("observation", "evidence", "prediction")
+
+_PREPARED_BLOCKS: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar(
+    "engram_prepared_blocks", default=None
+)
+
+
+def check_prepared_blocks(blocks) -> None:
+    """Raise `PreparedVectorRefused` unless `blocks` is a set that can be lent: a dict whose keys are all in
+    `PREPARED_ROLES` and whose values are each a dict or None. The refusals are fixed strings: nothing the caller
+    sent is repeated. The vectors are not looked at here (`prepared_vector_refusal` does that, before the BEGIN)."""
+    if not isinstance(blocks, dict):
+        raise PreparedVectorRefused(
+            "invalid_blocks", "the vector blocks of the call are not a set keyed by role",
+            "nothing was written: send the blocks as one object with a key per role")
+    for role in blocks:
+        if role not in PREPARED_ROLES:
+            raise PreparedVectorRefused(
+                "unknown_role", "the vector blocks of the call name a role this build does not know",
+                "nothing was written: put the MCP server and the owner on the same build and repeat the call")
+    for block in blocks.values():
+        if block is not None and not isinstance(block, dict):
+            raise PreparedVectorRefused(
+                "invalid_blocks", "a vector block of the call is not an object",
+                "nothing was written: send each block as an object, or leave its role out")
+
+
+@contextlib.contextmanager
+def prepared_embeddings(blocks: "Optional[dict]"):
+    """Lend the SET `blocks` (role -> block) to the stamps of this `with`, in this context only. A set that cannot
+    be lent is refused before anything is lent (`check_prepared_blocks`). None lends nothing, and hides a set lent
+    outside this `with` until it ends."""
+    if blocks is not None:
+        check_prepared_blocks(blocks)
+    token = _PREPARED_BLOCKS.set(blocks)
+    try:
+        yield
+    finally:
+        _PREPARED_BLOCKS.reset(token)
+
+
+def _prepared_block_for_role(role: "Optional[str]") -> dict:
+    """The block the lent set holds for `role`, or a named refusal. Called only while a set is lent."""
+    blocks = _PREPARED_BLOCKS.get()
+    if role is None:
+        raise PreparedVectorRefused(
+            "stamp_names_no_role", "a write inside a set of vector blocks made a vector for a row with no role",
+            "nothing was written: this call has no block for that row; put the MCP server and the owner on the same "
+            "build and repeat the call")
+    if role not in PREPARED_ROLES:
+        raise PreparedVectorRefused(
+            "unknown_role", "a write inside a set of vector blocks named a role this build does not know",
+            "nothing was written: put the MCP server and the owner on the same build and repeat the call")
+    block = blocks.get(role)
+    if block is None:
+        raise PreparedVectorRefused(
+            "no_block_for_role", f"the call has no vector block for its {role} row",
+            "nothing was written: put the MCP server and the owner on the same build and repeat the call")
+    return block
+
+
+@contextlib.contextmanager
+def prepared_embedding(block: "Optional[dict]"):
+    """Lend `block` to `_stamp_new_node` for the duration of the `with`, in this context only. None lends
+    nothing."""
+    token = _PREPARED_EMBEDDING.set(block)
+    try:
+        yield
+    finally:
+        _PREPARED_EMBEDDING.reset(token)
+
+
+def lent_prepared_embedding() -> "Optional[dict]":
+    """The block lent to this context by `prepared_embedding`, or None when none is lent."""
+    return _PREPARED_EMBEDDING.get()
+
+
+def prepared_vector_refusal(vector) -> "Optional[str]":
+    """None for a vector the store can take, else the refusal class: `invalid_params` (not a list of numbers),
+    `bad_dimension`, `non_finite` (NaN, infinity, or beyond the float32 range), or `unusable_norm` (the publish
+    primitive's norm rule: such a row has no KNN distance, and one of them stops semantic search on the store)."""
+    import engram_embedding_publish as publish
+
+    if not isinstance(vector, list):
+        return "invalid_params"
+    if len(vector) != publish.EMBED_DIMENSION:
+        return "bad_dimension"
+    for item in vector:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return "invalid_params"
+        try:
+            if not math.isfinite(item) or abs(item) > publish._FLOAT32_MAX:
+                return "non_finite"
+        except OverflowError:
+            return "non_finite"
+    if not publish._usable_norm(vector):
+        return "unusable_norm"
+    return None
+
+
+def prepare_write_embedding(text: str, row_text: "str | None" = None) -> dict:
+    """The embedder half of `_compute_and_store_embedding_with_revive`: embed `text`, with the same revive, retry
+    and cooldown, and return the block an owner create carries. Opens no store. `row_text`: the part of `text`
+    the row must hold as it is (default: all of it). A `text` that cannot be encoded only in another part is
+    still given to the embedder, so its failure is reported."""
+    import engram_embedding_publish as publish
+
+    try:
+        (text if row_text is None else row_text).encode("utf-8")
+    except UnicodeEncodeError:
+        return {"skipped": True}  # no row can hold this text: the insert will refuse it
+    produced: dict = {}
+
+    def attempt() -> "EmbeddingOutcome":
+        try:
+            epoch = publish.current_epoch()
+            if not _embedder.is_available() or not text:
+                return EmbeddingOutcome(status="skipped", node_id="")
+            vector = _embedder.embed(text, epoch.model)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("embedding computation FAILED before the write: %r", exc)
+            return EmbeddingOutcome(status="failed", node_id="", detail=repr(exc), stage="embed")
+        if not vector:  # same detail text as `_compute_and_store_embedding`
+            logging.getLogger(__name__).warning("embed() returned empty/None before the write")
+            return EmbeddingOutcome(status="failed", node_id="", detail="embed() returned empty/None", stage="embed")
+        produced.update(vector=vector, epoch=epoch)
+        return EmbeddingOutcome(status="embedded", node_id="")
+
+    outcome = attempt()
+    if outcome.status == "failed":
+        model_name = _get_embedding_config().get("model", DEFAULT_EMBEDDING_MODEL)
+        outcome = _revive_and_retry(model_name, outcome, attempt)
+    if outcome.status == "skipped":
+        return {"skipped": True}
+    if outcome.status == "embedded":
+        epoch = produced["epoch"]
+        return {
+            "vector": produced["vector"],
+            "text_sha256": publish.text_sha256(text),
+            "epoch": {"model": epoch.model, "dimension": epoch.dimension, "normalisation": epoch.normalisation},
+        }
+    return {"failure": {
+        "detail": str(outcome.detail or "the embedder was unavailable after the revive"),
+        "revive_attempted_at": outcome.revive_attempted_at,
+        "revive_result": outcome.revive_result,
+        "next_revive_not_before": outcome.next_revive_not_before,
+    }}
+
+
+def _store_prepared_embedding(conn: sqlite3.Connection, node_id: str, block: dict) -> "EmbeddingOutcome":
+    """The store half for a lent block: what `_compute_and_store_embedding_with_revive` does to `conn` for the
+    same outcome. Raises `PreparedVectorRefused` for a vector of another text or model. Does not commit."""
+    import engram_embedding_publish as publish
+
+    if block.get("skipped"):
+        return EmbeddingOutcome(status="skipped", node_id=node_id)
+    failure = block.get("failure")
+    if failure is not None:
+        outcome = EmbeddingOutcome(
+            status="failed", node_id=node_id, stage="embed", detail=failure["detail"],
+            revive_attempted_at=failure["revive_attempted_at"], revive_result=failure["revive_result"],
+            next_revive_not_before=failure["next_revive_not_before"])
+        _flag_write_embed_failed(conn, outcome)
+        return outcome
+    now = publish.current_epoch()
+    if block["epoch"] != {"model": now.model, "dimension": now.dimension, "normalisation": now.normalisation}:
+        raise PreparedVectorRefused(
+            "epoch_changed", "the vector was made by another embedding model or dimension than this store's",
+            "nothing was written: reconnect the MCP server and restart the owner so both read the same embedding "
+            "config, then repeat the call")
+    if publish.text_sha256(_embedding_text_for_node(conn, node_id)) != block["text_sha256"]:
+        raise PreparedVectorRefused(
+            "recipe_changed", "the vector is not of the text of the node as written",
+            "nothing was written: put the MCP server and the owner on the same build and repeat the call, or set "
+            "engramd.creates_via_owner to false in $ENGRAM_HOME/config.json")
+    outcome = _store_embedding_vector(conn, node_id, block["vector"])
+    if outcome.status == "embedded":
+        _maybe_clear_write_embed_failed_flag(conn)
+        return outcome
+    outcome = outcome._replace(detail=EMBED_STORE_FAILED_CODE)
+    _flag_write_embed_failed(conn, outcome)
+    return outcome
 
 
 def _embedding_response_block(outcome: "EmbeddingOutcome") -> dict | None:
@@ -9806,13 +11483,18 @@ def _ensure_embedding_restore_state_table(conn: sqlite3.Connection) -> None:
     table was found to reuse (checked: focus_state is the nearest
     precedent — a dedicated singleton-row table, not a generic KV store —
     and this follows that same shape).
+
+    Under an owner write (#2652) nothing is created: the owner admits no DDL inside a tool's transaction, and its
+    store is already set up. A store without the table then fails the write, loudly, at the INSERT.
     """
+    if in_owner_write():
+        return
     conn.execute(_EMBEDDING_RESTORE_STATE_SCHEMA)
 
 
 def _set_embedding_restore_flag(
     conn: sqlite3.Connection, *, null_count: int, cause: str,
-    respect_lease: bool = False, commit: bool = True,
+    respect_lease: bool = False, commit: bool = True, keep_exact_cause: bool = False,
 ) -> bool:
     """Persist the "DB not fully restored" flag (#3075 C5 round 2).
 
@@ -9869,6 +11551,11 @@ def _set_embedding_restore_flag(
     default `commit=True` preserves every PRE-EXISTING caller (the
     detection site, the lease finalize write, the manual regen script)
     exactly as before.
+
+    #5474: `keep_exact_cause=True` (with `respect_lease=True` only) also
+    leaves a row alone, in the same SQL statement, when its cause is
+    `embedder-unavailable`, `per-node-failures` or `write-embed-failed`;
+    the return is then False.
     """
     _ensure_embedding_restore_state_table(conn)
     if respect_lease:
@@ -9880,8 +11567,15 @@ def _set_embedding_restore_flag(
             "ON CONFLICT(singleton_key) DO UPDATE SET "
             "not_fully_restored=1, null_count=excluded.null_count, "
             "cause=excluded.cause, updated_at=excluded.updated_at "
-            "WHERE embedding_restore_state.cause IS NOT 'regeneration-running' "
-            "   OR embedding_restore_state.updated_at < ?",
+            "WHERE (embedding_restore_state.cause IS NOT 'regeneration-running' "
+            "       OR embedding_restore_state.updated_at < ?)"
+            # The hook's rule, added only for it: the engramd owner runs this statement too, and its authorizer
+            # denies LIKE. A cause starting "per-node-failures" includes the recovered-write wording.
+            + (" AND (embedding_restore_state.cause IS NULL "
+               "      OR (embedding_restore_state.cause IS NOT 'embedder-unavailable' "
+               "          AND embedding_restore_state.cause NOT LIKE 'per-node-failures%' "
+               "          AND embedding_restore_state.cause NOT LIKE 'write-embed-failed%'))"
+               if keep_exact_cause else ""),
             (null_count, cause, _now(), _cutoff),
         )
         if commit:
@@ -9963,8 +11657,23 @@ def _get_embedding_restore_flag(conn: sqlite3.Connection) -> dict:
     "cause": str | None, "updated_at": str | None} — all-clear defaults
     when the table/row doesn't exist yet (a DB that predates this feature,
     or one that has never had a NULL embedding).
+
+    Pure read (part of #2652): runs on ANY connection, including one with
+    `PRAGMA query_only=ON` or a wrapper that refuses write verbs, and issues
+    only SELECT statements. It never creates the table: when the table is
+    absent it returns the all-clear defaults (the same values as "table
+    present, no row"). The writers (`_set_embedding_restore_flag`,
+    `_clear_embedding_restore_flag`, and the owner's setup) keep their own
+    `_ensure_embedding_restore_state_table` call, so the table still comes
+    into existence on the first write. No error is swallowed here: the
+    absent-table case is detected with a SELECT on sqlite_master, not by
+    catching `sqlite3.OperationalError`.
     """
-    _ensure_embedding_restore_state_table(conn)
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'embedding_restore_state' COLLATE NOCASE"
+    ).fetchone() is None:
+        return {"not_fully_restored": False, "null_count": 0, "cause": None, "updated_at": None}
     row = conn.execute(
         "SELECT not_fully_restored, null_count, cause, updated_at "
         "FROM embedding_restore_state WHERE singleton_key = 1"
@@ -10102,7 +11811,7 @@ def _finalize_embedding_restore_flag(
 # safe (NULL-only, idempotent) but wasteful under concurrency: N concurrent
 # MCP sessions / short-lived CLIs each redundantly re-embed the same rows.
 # This section adds a lease so only one pass actually does the work at a
-# time; the rest exit immediately without touching anything.
+# time; the rest touch nothing, wait for the lease and look again (#5474).
 # ---------------------------------------------------------------------------
 
 _REGENERATION_LEASE_STALENESS_SECONDS = 600  # 10 minutes, per Borges's ruling
@@ -10188,8 +11897,8 @@ def _iso_seconds_ago(seconds: int) -> str:
 
 
 def _fresh_regeneration_lease_held(conn: sqlite3.Connection) -> bool:
-    """Read-only check: is a FRESH "regeneration-running" lease currently
-    held by some process (#3077 round 2, closing the PR#3078 round-1
+    """Check, without writing the row: is a FRESH "regeneration-running" lease
+    currently held by some process (#3077 round 2, closing the PR#3078 round-1
     reviewer-fairy's blocker)?
 
     The round-1 lease mechanism (_try_acquire_regeneration_lease) was
@@ -10205,6 +11914,9 @@ def _fresh_regeneration_lease_held(conn: sqlite3.Connection) -> bool:
     functions) before this fix: no crash, no 10-minute wait required —
     just ordinary concurrent session startup while a nontrivial backfill
     is still running on the first session.
+
+    The startup check also uses it to decide that a process must wait and
+    look again (#5474), and the waiting thread polls it.
 
     This function is the shared guard used by every writer that
     STRUCTURALLY NEVER HOLDS THE LEASE ITSELF: the detection site (below)
@@ -10234,6 +11946,92 @@ def _fresh_regeneration_lease_held(conn: sqlite3.Connection) -> bool:
     return row[1] is not None and row[1] >= _cutoff
 
 
+def _regenerate_under_lease(conn: sqlite3.Connection) -> bool:
+    """One repair pass on `conn`, under the lease. False, with nothing done, when another process holds it."""
+    if not _try_acquire_regeneration_lease(conn, null_count=-1):
+        return False  # another process's pass is already in flight (#3077)
+    _reembed_counts = _reembed_null_nodes(conn)
+    _finalize_embedding_restore_flag(conn, _reembed_counts)
+    return True
+
+
+# #5474: a process that meets a fresh lease waits and looks again, instead of skipping the repair for good (the
+# holder may be gone). Returned by _run_db_one_time_setup for "start that thread".
+_RESTORE_WAIT_FOR_LEASE = "wait-for-lease"
+_RESTORE_LEASE_WAIT_POLL_SECONDS = 30.0  # time between two looks
+_RESTORE_LEASE_WAIT_LIMIT = 3            # tries in all, then the flag stays set
+
+
+def _start_restore_lease_wait(db_path: str) -> None:
+    """Start the waiting thread, unless one is already alive for this path. The record lives on `sys`, not in this
+    module, because the client imports engram_core again on each construction."""
+    lock = sys.__dict__.setdefault("_engram_restore_wait_lock", threading.Lock())
+    threads = sys.__dict__.setdefault("_engram_restore_wait_threads", {})
+    with lock:
+        current = threads.get(db_path)
+        if current is not None and current.is_alive():
+            return
+        thread = threading.Thread(
+            target=_wait_for_restore_lease, args=(db_path,), daemon=True,
+            name="engram-embedding-restore-wait",
+        )
+        thread.start()
+        threads[db_path] = thread
+
+
+def _open_for_restore(db_path: str) -> sqlite3.Connection:
+    """The one connection both restore threads open, never the caller's `_get_db()` connection. `mode=rw`: a store
+    that is gone is an error here, never a new empty file."""
+    conn = sqlite3.connect(Path(db_path).as_uri() + "?mode=rw", uri=True, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _wait_for_restore_lease(db_path: str) -> None:
+    """Daemon thread (#5474): wait until the lease is stale or gone, count again, and repair what is missing. While
+    it waits it loads no model and holds no lock, transaction or connection. An error, such as a locked database,
+    uses up one of the tries, and is printed only when the last try ends in one. After an error in the repair itself
+    this process's own lease stays, so the next try waits until that lease is old. Never raises."""
+    error = None
+    for _ in range(_RESTORE_LEASE_WAIT_LIMIT):
+        try:
+            if _wait_once_and_repair(db_path):
+                return
+            error = None
+        except Exception as exc:
+            error = exc
+            time.sleep(_RESTORE_LEASE_WAIT_POLL_SECONDS)
+    if error is not None:
+        print(
+            f"[engram] waiting to repair missing embeddings FAILED: {error!r} — run "
+            f"tools/engram-regenerate-embeddings.py to check/repair.",
+            file=sys.stderr,
+        )
+
+
+def _wait_once_and_repair(db_path: str) -> bool:
+    """One wait and one try. False when another process took the lease first."""
+    while True:
+        conn = _open_for_restore(db_path)
+        try:
+            held = _fresh_regeneration_lease_held(conn)
+        finally:
+            conn.close()
+        if not held:
+            break
+        time.sleep(_RESTORE_LEASE_WAIT_POLL_SECONDS)
+    conn = _open_for_restore(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        _load_vec_extension(conn)
+        # Nothing missing: this clears the flag. No embedder: it says so. Both end the thread.
+        if not _apply_embedding_restore_state(conn, _count_missing_embeddings(conn)):
+            return True
+        return _regenerate_under_lease(conn)
+    finally:
+        conn.close()
+
+
 def _run_embedding_restore_regeneration(db_path: str) -> None:
     """Background (daemon thread) NULL-only re-embed pass for the
     restore-completeness flag (#3075 C5 round 2, Borges's design ruling).
@@ -10253,12 +12051,13 @@ def _run_embedding_restore_regeneration(db_path: str) -> None:
 
     #3077: FIRST attempts to acquire the single-flight lease
     (_try_acquire_regeneration_lease) before doing any work at all. If
-    another process's lease is fresh, this returns IMMEDIATELY — no
+    another process's lease is fresh, this does no work — no
     _reembed_null_nodes call, no embed() calls, the existing lease row is
     left completely untouched. This is what actually eliminates the
-    redundant-compute cost (#3077's whole point) — a thread still gets
-    spawned per process (cheap), but only the lease-holder does the
-    expensive scan-and-embed work.
+    redundant-compute cost (#3077's whole point): only the lease-holder
+    does the expensive scan-and-embed work. #5474: it then starts the
+    thread that waits for that lease and looks again, because the holder
+    may never finish.
 
     On completion: delegates to _finalize_embedding_restore_flag, which
     (round 4) decides clear-vs-set from a FRESH, skip-aware state
@@ -10275,16 +12074,15 @@ def _run_embedding_restore_regeneration(db_path: str) -> None:
     """
     import sys
     try:
-        conn = sqlite3.connect(db_path, timeout=30.0)
+        conn = _open_for_restore(db_path)
         try:
             conn.execute("PRAGMA foreign_keys=ON")
             _load_vec_extension(conn)
-            if not _try_acquire_regeneration_lease(conn, null_count=-1):
-                return  # another process's pass is already in flight (#3077)
-            _reembed_counts = _reembed_null_nodes(conn)
-            _finalize_embedding_restore_flag(conn, _reembed_counts)
+            held_elsewhere = not _regenerate_under_lease(conn)
         finally:
             conn.close()
+        if held_elsewhere:
+            _start_restore_lease_wait(db_path)
     except Exception as exc:
         print(
             f"[engram] async embedding restore-completeness regeneration "
@@ -10464,6 +12262,54 @@ def _next_id(conn: sqlite3.Connection, node_type: str) -> str:
     )
     num = cursor.fetchone()[0]
     return f"{prefix}_{num:04d}"
+
+
+# #4019: "older" between two nodes. The wall clock can be set back between two creations, so a stamp is not an order.
+# Within one id prefix the number is: it comes from one counter (`sequences`, `_next_id`). Across prefixes, or for an
+# id without a plain ASCII number, the stamps decide. After a clock step the two rules together are not one order (a
+# before b before c before a is possible with two prefixes), so they never replace a cycle check. That is why
+# engram_add_edge, where the stamps are the only guard for `subtask_of`, does not use this rule yet.
+def _id_order_key(node_id: str) -> "tuple[str, int] | None":
+    prefix, sep, number = node_id.partition("_")
+    if not prefix or not sep or not (number.isascii() and number.isdigit()):
+        return None
+    return prefix, int(number)
+
+
+def created_before(a_id: str, a_stamp: str, b_id: str, b_stamp: str) -> bool:
+    """True iff node a was created before node b (#4019)."""
+    a_key, b_key = _id_order_key(a_id), _id_order_key(b_id)
+    if a_key and b_key and a_key[0] == b_key[0]:
+        return a_key[1] < b_key[1]
+    return a_stamp < b_stamp
+
+
+def ids_give_the_order(a_id: str, b_id: str) -> bool:
+    """True iff `created_before` decides this pair by the numbers in the ids, not by the stamps."""
+    a_key, b_key = _id_order_key(a_id), _id_order_key(b_id)
+    return bool(a_key and b_key and a_key[0] == b_key[0])
+
+
+def created_before_sql(a: str, b: str) -> str:
+    """`created_before` as a SQL condition on two `nodes` aliases, for the reports that scan every edge."""
+    def prefix(x: str) -> str:
+        return f"substr({x}.id, 1, instr({x}.id, '_'))"
+
+    def number(x: str) -> str:
+        return f"substr({x}.id, instr({x}.id, '_') + 1)"
+
+    def plain(x: str) -> str:
+        return f"instr({x}.id, '_') > 1 AND {number(x)} <> '' AND {number(x)} NOT GLOB '*[^0-9]*'"
+
+    return (f"(CASE WHEN {prefix(a)} = {prefix(b)} AND {plain(a)} AND {plain(b)} "
+            f"THEN CAST({number(a)} AS INTEGER) < CAST({number(b)} AS INTEGER) "
+            f"ELSE {a}.created_at < {b}.created_at END)")
+
+
+# What a refusal that rests on the stamps adds: the reader's way out when the clock is the reason.
+CLOCK_STEP_HINT = ("The ids do not give the order of these two, so their time stamps decided. If the clock of this machine "
+                   "was set back between the two creations, create the replacement again once the clock has passed the "
+                   "older node's stamp: it gets a new stamp.")
 
 
 # Durability verdicts returned by verify_write_durability().
@@ -10657,8 +12503,9 @@ def verify_write_durability(
     return DURABILITY_INDETERMINATE, detail
 
 
-def durability_failure_response(verdict: str, detail: dict, id_field: str,
-                                node_id: str, refs: str) -> dict:
+def durability_failure_response(verdict: str, detail: dict, id_field: str = "",
+                                node_id: str = "", refs: str = "", *,
+                                subject: "Optional[dict]" = None, remedy: str = "") -> dict:
     """Build the caller-facing dict for a non-durable verdict.
 
     Extracted in review of alpha#2236: the three-way branch and its two long
@@ -10668,8 +12515,19 @@ def durability_failure_response(verdict: str, detail: dict, id_field: str,
     duplicated surface from a one-line boolean check to a full branch, which
     is where the next wording tweak would silently drift one copy from the
     other.
+
+    A tool that changes an existing node or edge creates no id to report (#5437): it passes `subject` (the
+    fields that name what it changed, and the values it tried to write) and `remedy` (the text of its retry
+    class, naming its read tool) instead of `id_field`, `node_id` and `refs`.
     """
     indeterminate = verdict == DURABILITY_INDETERMINATE
+    status = "durability_indeterminate" if indeterminate else "failed_not_durable"
+    if subject is not None:
+        lead = (
+            "Write COMMITTED but its durability cannot be confirmed: the read-back after commit does not settle "
+            "whether the change is there." if indeterminate else
+            "Write did not verify as durable on read-back after commit: neither connection shows the change.")
+        return {**subject, "status": status, "durability": detail, "error": f"{lead} {remedy}"}
     if indeterminate:
         error = (
             "Write COMMITTED but its durability cannot be confirmed: the "
@@ -10688,7 +12546,7 @@ def durability_failure_response(verdict: str, detail: dict, id_field: str,
             f"after a partial commit risks a double-write. See alpha#1947, {refs}."
         )
     return {
-        "status": "durability_indeterminate" if indeterminate else "failed_not_durable",
+        "status": status,
         id_field: node_id,
         "durability": detail,
         "error": error,
@@ -11111,6 +12969,18 @@ def _write_binary_backup_from_conn(
         return {"error": str(e)}
 
 
+#: The latest checkpoint snapshot step of this process (engram_lifecycle._SnapshotStep), or None. While it is
+#: unfinished no other one starts (#2652). The tools run on a thread pool: the lock makes the look for an
+#: unfinished step and the start of a new one a single act. It is never held while a step is waited for.
+_snapshot_step = None
+_snapshot_step_lock = threading.Lock()
+
+#: One advance at a time (engram_lifecycle._AdvanceHold): held from before the capture until the counter and
+#: the log line are written. ``_advances_completed`` counts the holds that moved the counter.
+_advance_lock = threading.Lock()
+_advances_completed = 0
+
+
 def _maybe_run_daily_git_gc(data_dir: "Path") -> dict:
     """Run `git gc` at most once per calendar day to compact loose objects.
 
@@ -11193,18 +13063,7 @@ def _maybe_run_daily_git_gc(data_dir: "Path") -> dict:
             stdout, stderr = proc.communicate(timeout=GIT_GC_TIMEOUT)
             returncode = proc.returncode
         except subprocess.TimeoutExpired:
-            try:
-                if os.name == "nt":
-                    proc.send_signal(signal.CTRL_BREAK_EVENT)
-                else:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except (ProcessLookupError, OSError):
-                pass  # process (or group) already gone — nothing left to kill
-            proc.kill()  # make sure the immediate process itself is reaped too
-            try:
-                proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass  # best-effort cleanup — don't hang the caller on a stuck reap
+            _kill_process_group(proc)
             return {"error": f"git gc timed out after {GIT_GC_TIMEOUT}s"}
         except OSError as e:
             return {"error": str(e)}
@@ -11322,11 +13181,22 @@ def _capture_async_snapshot(conn: sqlite3.Connection, turn: int, seq: int, sw) -
     return None, label, detail
 
 
+def _degraded_marker_present() -> bool:
+    """True when the store is marked degraded (#786). A marker that cannot be read counts as absent."""
+    try:
+        import engram_walguard as _wg
+        return _wg.read_degraded_marker(DATA_DIR) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _commit_snapshot(
     conn: sqlite3.Connection,
     message: str,
     mode: str,
     skip_checkpoint: bool = False,
+    turn: "int | None" = None,
+    commit_later: "list | None" = None,
 ) -> dict:
     """Durable snapshot dispatch (#1673).
 
@@ -11334,6 +13204,16 @@ def _commit_snapshot(
     snapshot is captured synchronously (the durability boundary) and the slow
     iterdump→knowledge.sql + git commit/push is enqueued to the serialized snapshot
     worker, moving the ~87% turn-advance cost off the hot path.
+
+    A snapshot has two phases (#2652): the CAPTURE, and the COMMIT PHASE (queue the job; on the sync path
+    stage, commit, push). With ``commit_later`` None both run here, which is what the emergency and recovery
+    dumps want. A checkpoint passes a list: the commit phase is appended to it as a callable that returns the
+    finished result, and the caller runs it after the turn counter and the session-log line. A path that
+    captured nothing appends nothing. ``turn`` is the turn the snapshot belongs to (an advance passes the
+    target turn, before the counter moves); None means the current turn. No ``git gc`` runs here.
+
+    When the per-turn copy RETURNS an error, the sync path still runs and the result names that first failure
+    as ``capture_error``. Whether the checkpoint counts as backed up is ``engram_lifecycle._backup_ok``'s call.
 
     The delicate cases stay on the proven SYNCHRONOUS path (_commit_snapshot_sync):
       - mode == "emergency": the walguard #786 dump must secure data inline before
@@ -11353,7 +13233,8 @@ def _commit_snapshot(
     owner_refusal = None
     if mode != "emergency" and not degraded:
         refusal_out: dict = {}
-        async_result = _commit_snapshot_async(conn, message, mode, skip_checkpoint, _refusal_out=refusal_out)
+        async_result = _commit_snapshot_async(conn, message, mode, skip_checkpoint, _refusal_out=refusal_out,
+                                              turn=turn, commit_later=commit_later)
         if async_result is not None:
             return async_result
         # async unavailable or capture failed → fall through; durability preserved sync.
@@ -11361,8 +13242,15 @@ def _commit_snapshot(
         # (one CRITICAL line, no dump, no ladder) without asking again: a second request to an owner that just
         # timed out would double the stall, and a refusal is not a durability gap the sync path could fill.
         owner_refusal = refusal_out.get("refusal")
+        capture_error = refusal_out.get("capture_error")
+    else:
+        capture_error = None
 
-    result = _commit_snapshot_sync(conn, message, mode, skip_checkpoint, _owner_refusal=owner_refusal)
+    result = _commit_snapshot_sync(conn, message, mode, skip_checkpoint, _owner_refusal=owner_refusal,
+                                   commit_later=commit_later)
+    # The sync fallback may well succeed; the per-turn copy still failed, and the reply says so.
+    if capture_error and isinstance(result, dict):
+        result["capture_error"] = capture_error
     # R3 on the sync path too: an emergency/degraded/fallback checkpoint should still
     # surface the async worker's backlog loudly (a git history that silently stops
     # advancing is a false-in-the-graph failure). Best-effort; never blocks the commit.
@@ -11444,6 +13332,8 @@ def _commit_snapshot_async(
     mode: str,
     skip_checkpoint: bool,
     _refusal_out: Optional[dict] = None,
+    turn: "int | None" = None,
+    commit_later: "list | None" = None,
 ) -> Optional[dict]:
     """#1673 async path. Returns the result dict on success, or None to signal the
     caller to fall back to the synchronous path (git unavailable / worker cannot
@@ -11454,7 +13344,9 @@ def _commit_snapshot_async(
       2. Per-turn fsync'd immutable binary snapshot (R1/R2), keyed (turn, seq).
       3. Release read-mark; WAL RESTART checkpoint (unchanged skip rules).
       4. Daily coarse binary ladder (_write_binary_backup), unchanged.
-      5. Durably enqueue + fsync the async commit job; return only after the fsync.
+    COMMIT PHASE (run here, or by the caller when ``commit_later`` is a list; see ``_commit_snapshot``):
+      5. Durably enqueue + fsync the async commit job; ``enqueued_turn``, ``enqueued_seq`` and
+         ``snapshot_lag`` are filled then.
     The worker then regenerates knowledge.sql + graph_snapshot.md from the captured
     immutable snapshot and commits/pushes them (R5: it never touches the live WAL).
 
@@ -11483,7 +13375,8 @@ def _commit_snapshot_async(
         print(f"[engram] snapshot worker unavailable, using sync commit: {e}", file=sys.stderr)
         return None
 
-    turn = _get_current_turn()
+    if turn is None:
+        turn = _get_current_turn()
 
     # 1. #786 read-mark on conn — a real-page read forces a genuine WAL read mark so
     #    the capture sees a consistent committed view (identical discipline to the
@@ -11540,11 +13433,16 @@ def _commit_snapshot_async(
     # If the sync capture failed, we have NOT secured this turn — fall back to sync
     # so durability is not silently dropped.
     if capture.get("error"):
+        if _refusal_out is not None:
+            _refusal_out["capture_error"] = f"per-turn snapshot failed: {capture['error']}"
         return None
 
     # 3b. WAL RESTART checkpoint (same skip rules; no sync dump ⇒ no _dump_error gate).
+    # The marker is read again here: it may have appeared during the capture (#2652).
     wal_warning = None
-    if not skip_checkpoint:
+    if not skip_checkpoint and _degraded_marker_present():
+        wal_warning = "wal_checkpoint skipped: the store is marked degraded"
+    elif not skip_checkpoint:
         try:
             conn.execute("PRAGMA wal_checkpoint(RESTART)")
         except Exception as e:
@@ -11559,35 +13457,14 @@ def _commit_snapshot_async(
     else:
         _db_backup_result = _write_binary_backup(str(DB_PATH), DATA_DIR / "db-backup")
 
-    # 4b. Daily git gc (best-effort, once per calendar day) — see
-    #     _maybe_run_daily_git_gc's docstring for why this is needed: loose
-    #     objects carry no delta compression until packed by gc.
-    #     This runs on the main thread while the snapshot worker thread may be
-    #     mid `git add`/`git commit` from a prior job — a considered decision,
-    #     not an oversight: probed empirically (#2048 review) with concurrent
-    #     add/commit interleaved against gc, zero errors, clean `git fsck`,
-    #     consistent with git relying on its own on-disk lock files (.git/index.lock
-    #     etc.) plus gc.pruneExpire's default 2-week grace window, which keeps gc
-    #     from pruning an object the worker's commit is still in the middle of
-    #     using.
-    _git_gc_result = _maybe_run_daily_git_gc(DATA_DIR)
-
-    # 5. Durably enqueue the async commit job (fsync'd inside enqueue_job) — the tool
-    #    returns only after this, honoring the "return after enqueue + fsync" guarantee.
-    _sw.enqueue_job(turn, seq, message, mode, captured_at=capture.get("captured_at"))
-
     result = {
         "async": True,
         # git_committed is intentionally None here: the commit is pending in the
         # worker. The only programmatic reader of git_committed is the walguard
         # emergency path, which always takes the sync branch.
         "git_committed": None,
-        "enqueued_turn": turn,
-        "enqueued_seq": seq,
         "binary_backup": capture,
         "db_backup": _db_backup_result,
-        "git_gc": _git_gc_result,
-        "snapshot_lag": _sw.compute_snapshot_lag(),
         "read_mark": _read_mark,
         "snapshot_path": _snapshot_path,
     }
@@ -11597,6 +13474,17 @@ def _commit_snapshot_async(
         result["read_mark_release_error"] = _read_mark_release_error
     if wal_warning:
         result["wal_warning"] = wal_warning
+
+    def _queue() -> dict:
+        # 5. Durably enqueue the async commit job (fsync'd inside enqueue_job), only after that fsync does
+        #    this return.
+        _sw.enqueue_job(turn, seq, message, mode, captured_at=capture.get("captured_at"))
+        result.update(enqueued_turn=turn, enqueued_seq=seq, snapshot_lag=_sw.compute_snapshot_lag())
+        return result
+
+    if commit_later is None:
+        return _queue()
+    commit_later.append(_queue)
     return result
 
 
@@ -11606,6 +13494,7 @@ def _commit_snapshot_sync(
     mode: str,
     skip_checkpoint: bool = False,
     _owner_refusal: "Optional[tuple]" = None,
+    commit_later: "list | None" = None,
 ) -> dict:
     """Synchronous snapshot + git commit (the pre-#1673 path, kept as the emergency
     and fallback carrier). Generate the markdown snapshot, write it, and commit ~/.engram/.git ($ENGRAM_HOME).
@@ -11660,6 +13549,9 @@ def _commit_snapshot_sync(
     "emergency"`` and a degraded marker stay on the direct path. ``_owner_refusal`` is the async path's refusal
     handed over by ``_commit_snapshot`` (reported here without a second request). Every result dict that
     reaches the dump carries ``snapshot_path``.
+
+    Capture (snapshot markdown, dump, split, daily copy, WAL checkpoint) runs here. The commit phase,
+    ``_commit_dump_files``, runs here too unless ``commit_later`` is a list (see ``_commit_snapshot``).
 
     Args:
         conn: Live database connection.
@@ -11842,12 +13734,6 @@ def _commit_snapshot_sync(
             import shutil as _shutil_c
             _shutil_c.rmtree(_owner_snap_dir, ignore_errors=True)
 
-    # 2c. Daily git gc (best-effort, once per calendar day) — see
-    #     _maybe_run_daily_git_gc's docstring: loose objects carry no delta
-    #     compression until packed by gc, and our object counts never trip
-    #     git gc --auto's own threshold.
-    _git_gc_result = _maybe_run_daily_git_gc(DATA_DIR)
-
     # 3 (was 2). Flush WAL into the main db file so the next nap starts clean.
     # Runs AFTER dump_stripped — see ordering note above (#786 Option A).
     # Skipped entirely when skip_checkpoint=True (degraded-marker override or
@@ -11856,7 +13742,10 @@ def _commit_snapshot_sync(
     # before we reach here, but _dump_error being set signals the failed backup;
     # conservative choice: skip WAL compaction on a failed nap backup).
     wal_warning = None
-    if not skip_checkpoint and _dump_error is None:
+    if not skip_checkpoint and _degraded_marker_present():
+        # Read again: the marker may have appeared during the dump (#2652).
+        wal_warning = "wal_checkpoint skipped: the store is marked degraded"
+    elif not skip_checkpoint and _dump_error is None:
         try:
             conn.execute("PRAGMA wal_checkpoint(RESTART)")
         except Exception as e:
@@ -11872,15 +13761,13 @@ def _commit_snapshot_sync(
     # but invisible to the agent reading the nap/sleep response (the class-5
     # silent-failure mode this PR eliminates).
     # Keys: sql_dump (stats from dump_stripped), sql_dump_error (if dump failed),
-    #       db_backup (result from _write_binary_backup — path/bytes/pruned or skipped/error),
-    #       git_gc (result from _maybe_run_daily_git_gc — ran/skipped/error).
+    #       db_backup (result from _write_binary_backup — path/bytes/pruned or skipped/error).
     _dump_fields: dict = {}
     if _dump_stats is not None:
         _dump_fields["sql_dump"] = _dump_stats
     if _dump_error is not None:
         _dump_fields["sql_dump_error"] = _dump_error
     _dump_fields["db_backup"] = _db_backup_result
-    _dump_fields["git_gc"] = _git_gc_result
     # B-2 (#5063): which path took the checkpoint's snapshot, on every return path after this point.
     _dump_fields["snapshot_path"] = _snapshot_path
     # #3222: read-mark outcome rides on every return path after this point.
@@ -11908,6 +13795,27 @@ def _commit_snapshot_sync(
             _dump_error = f"{type(e).__name__}: {e}"
             _dump_fields["sql_dump_error"] = _dump_error
 
+    dump_ok = _dump_stats is not None and _dump_error is None
+    if commit_later is None:
+        return _commit_dump_files(message, mode, _dump_fields, dump_ok, wal_warning)
+
+    result = {"git_committed": None, **_dump_fields}
+    if wal_warning:
+        result["wal_warning"] = wal_warning
+
+    def _commit() -> dict:
+        result.update(_commit_dump_files(message, mode, _dump_fields, dump_ok, wal_warning))
+        return result
+
+    commit_later.append(_commit)
+    return result
+
+
+def _commit_dump_files(
+    message: str, mode: str, _dump_fields: dict, dump_ok: bool, wal_warning: "str | None"
+) -> dict:
+    """The sync path's commit phase: stage the explicit file set, commit, push. ``dump_ok``: this run's dump
+    and split both succeeded. Returns the snapshot's result dict, ``_dump_fields`` included."""
     # 3. Stage explicit files only (never `git add .` — would pull in backups,
     #    daemon sockets, etc.)
     files_to_stage = []
@@ -11916,7 +13824,7 @@ def _commit_snapshot_sync(
             files_to_stage.append(fname)
     # The dump is staged as its parts (stage_split_dump, below), never as the single knowledge.sql (#5017). Only
     # when this run's dump AND split both succeeded: after a failure the old parts stay as committed.
-    _split_ready = _dump_stats is not None and _dump_error is None and (DATA_DIR / "knowledge.sql.d").is_dir()
+    _split_ready = dump_ok and (DATA_DIR / "knowledge.sql.d").is_dir()
     # Stage diary directory contents (identity-critical, added 2026-04-14)
     diary_dir = DATA_DIR / "diary"
     if diary_dir.is_dir():
@@ -11993,7 +13901,7 @@ def _commit_snapshot_sync(
             "layout_commit_sha": _layout_sha,
             "files_committed": files_to_stage,
             "commit_message": _eb_layout.LAYOUT_COMMIT_SUBJECT,
-            "remote_push": "success" if _push.returncode == 0 else f"failed: {_push.stderr.strip()[:200]}",
+            "remote_push": _remote_push_text(_push),
             **_dump_fields,
             **({"wal_warning": wal_warning} if wal_warning else {}),
         }
@@ -12042,10 +13950,7 @@ def _commit_snapshot_sync(
     # Also wires up the upstream tracking ref on the first successful push if it's
     # missing, so `git status -sb` can report backlog instead of staying silent (#2046).
     push_result = _push_head_ensuring_upstream()
-    if push_result.returncode == 0:
-        result["remote_push"] = "success"
-    else:
-        result["remote_push"] = f"failed: {push_result.stderr.strip()[:200]}"
+    result["remote_push"] = _remote_push_text(push_result)
 
     return result
 
@@ -12349,20 +14254,43 @@ _KNN_MAX_ROUNDS = 4
 _KNN_MAX_K = 4096
 
 
+# #5453: the value of the `semantic_search` reply field, the one copy every reply shape uses.
+SEMANTIC_SEARCH_FAILED_NOTE = "failed; only keywords were searched"
+# #5297: the same field when the owner could not use the vector index for this call. The words are true for every
+# way there: the extension not loaded, the index not built, switched off, or its query failed.
+SEMANTIC_SEARCH_NO_INDEX_NOTE = "not run: the vector index could not be used for this call; only keywords were searched"
+
+
+class SemanticSearchNotRun(RuntimeError):
+    """A strict `_semantic_search` did not run to its end. `.reason` is one of `embedder_unavailable`,
+    `nothing_to_embed`, `no_query_vector`, `search_failed`; neither it nor the message holds the query text or
+    another exception's text.
+
+    `vector_index_unavailable` (#5297) is raised whether or not the search was strict, and only inside
+    `forbid_python_vector_loop`: the vector index could not be used for this call (not loaded, not built, switched
+    off, or its query failed) and the Python loop may not run here."""
+
+    def __init__(self, reason: str):
+        super().__init__(f"semantic search did not run: {reason}")
+        self.reason = reason
+
+
 def _semantic_search(
     conn: sqlite3.Connection,
     query_text: str,
     top_k: int = 10,
     min_similarity: float = 0.3,
     type_filter: set = None,
-    importance_threshold: float = 0.0,
     include_superseded: bool = False,
+    *,
+    strict: bool = False,
+    query_vector: Optional[list[float]] = None,
 ) -> list[dict]:
     """Search nodes by embedding similarity.
 
     Fast path: sqlite-vec vec0 KNN on the vec_nodes virtual table
     (SIMD cosine distance). Joined back to nodes for metadata + filtered
-    by is_current, importance_threshold, type_filter, min_similarity.
+    by is_current, type_filter, min_similarity. There is no importance floor.
     KNN is applied before filtering, so overfetch (top_k * OVERFETCH) to
     allow post-filtering without starving the result set, and widen the
     overfetch (bounded) when the filters still leave fewer than top_k.
@@ -12375,16 +14303,26 @@ def _semantic_search(
     they were never valid (defense-in-depth, mirrors PR #280 FTS-side filter).
 
     Returns list of {"id", "type", "claim", "similarity", ...} sorted by
-    similarity descending. Falls back to empty list on any error.
+    similarity descending. Falls back to empty list on any error, unless
+    `strict`: then a search that did not run raises SemanticSearchNotRun.
+
+    query_vector: a vector the caller already computed. When given, it is
+    searched with as it is and no embedder method is called.
     """
     try:
-        emb_config = _get_embedding_config()
-        if not _embedder.is_available():
-            return []
+        precomputed = query_vector is not None
+        if not precomputed:
+            emb_config = _get_embedding_config()
+            if not _embedder.is_available():
+                if strict:
+                    raise SemanticSearchNotRun("embedder_unavailable")
+                return []
 
-        model_name = emb_config.get("model", DEFAULT_EMBEDDING_MODEL)
-        query_vector = _embedder.embed(query_text, model_name)
+            model_name = emb_config.get("model", DEFAULT_EMBEDDING_MODEL)
+            query_vector = _embedder.embed(query_text, model_name)
         if not query_vector:
+            if strict:
+                raise SemanticSearchNotRun("no_query_vector" if query_text else "nothing_to_embed")
             return []
 
         # ── Fast path: sqlite-vec KNN ──────────────────────────────────────
@@ -12392,7 +14330,7 @@ def _semantic_search(
             try:
                 # vec0 has no metadata column to pre-filter on (a type/current
                 # column would need a vec_nodes schema migration), so the KNN
-                # runs BEFORE the is_current / importance / type filters.
+                # runs BEFORE the is_current / type filters.
                 # Fetch k = max(top_k*4, 40) first, then WIDEN (x4 per round, at
                 # most _KNN_MAX_ROUNDS rounds, k capped at _KNN_MAX_K) while the
                 # filters left fewer than top_k results AND the KNN still has
@@ -12436,19 +14374,18 @@ def _semantic_search(
                             where_parts.append("is_current = 1")
                         where_parts.append("(status IS NULL OR status != 'retracted')")
                         where_parts.append(_not_search_excluded_sql())
-                        where_parts.append("COALESCE(importance_score, 0) >= ?")
                         where_clause = " AND ".join(where_parts)
                         meta_rows = conn.execute(
                             f"SELECT id, type, claim, confidence, quote_type, importance_score "
                             f"FROM nodes WHERE {where_clause}",
-                            ids + [importance_threshold],
+                            ids,
                         ).fetchall()
                         meta = {r["id"]: r for r in meta_rows}
 
                         for node_id, sim in keep:
                             r = meta.get(node_id)
                             if r is None:
-                                continue  # filtered out (non-current / retracted / excluded type / below threshold)
+                                continue  # filtered out (non-current / retracted / excluded type)
                             if type_filter and r["type"] not in type_filter:
                                 continue
                             scored.append({
@@ -12478,6 +14415,11 @@ def _semantic_search(
                 pass  # fall through to Python cosine
 
         # ── Slow path: pure-Python O(N) cosine (legacy fallback) ──────────
+        # #5297: every way into the loop passes here. In the owner it is refused.
+        no_loop = _NO_PYTHON_VECTOR_LOOP.get()
+        if no_loop is not None:
+            no_loop.refused = True
+            raise SemanticSearchNotRun("vector_index_unavailable")
         # When include_superseded=False: require is_current=1 (excludes both
         # superseded and retracted). When include_superseded=True: allow
         # superseded but always exclude retracted (defense-in-depth).
@@ -12487,8 +14429,7 @@ def _semantic_search(
                      FROM nodes
                      WHERE (status IS NULL OR status != 'retracted')
                      AND embedding IS NOT NULL
-                     AND {excluded}
-                     AND COALESCE(importance_score, 0) >= ?"""
+                     AND {excluded}"""
         else:
             sql = """SELECT id, type, claim, confidence, is_current, embedding,
                             importance_score, quote_type
@@ -12496,10 +14437,9 @@ def _semantic_search(
                      WHERE is_current = 1
                      AND (status IS NULL OR status != 'retracted')
                      AND embedding IS NOT NULL
-                     AND {excluded}
-                     AND COALESCE(importance_score, 0) >= ?"""
+                     AND {excluded}"""
         rows = conn.execute(
-            sql.format(excluded=_not_search_excluded_sql()), (importance_threshold,)
+            sql.format(excluded=_not_search_excluded_sql())
         ).fetchall()
 
         scored = []
@@ -12510,7 +14450,10 @@ def _semantic_search(
                 node_vector = json.loads(r["embedding"])
             except (json.JSONDecodeError, TypeError):
                 continue
-            sim = _embedder.cosine_similarity(query_vector, node_vector)
+            # With a precomputed vector, take the static method off the
+            # class: the embedder instance is not used at all.
+            cosine = (EmbeddingManager if precomputed else _embedder).cosine_similarity
+            sim = cosine(query_vector, node_vector)
             if sim >= min_similarity:
                 scored.append({
                     "id": r["id"],
@@ -12523,18 +14466,66 @@ def _semantic_search(
 
         scored.sort(key=lambda x: x["similarity"], reverse=True)
         return scored[:top_k]
+    except (VectorNotLent, LentVectorError):
+        raise  # #5438: a missing lent vector is not an empty search result
+    except SemanticSearchNotRun:
+        raise  # raised above with its own reason; the catch-all must not re-wrap it
     except Exception as e:
-        logging.warning("_semantic_search failed: %s", e)
+        # Type only: the message can hold the query text.
+        logging.warning("_semantic_search failed (%s)", type(e).__name__)
+        if strict:
+            raise SemanticSearchNotRun("search_failed") from None
         return []
+
+
+def _similarity_probe_vector(claim: str) -> Optional[list[float]]:
+    """The vector `_similar_existing_matches` searches with for `claim`.
+
+    None when the embedder is unavailable, returns nothing, or raises: the
+    similarity search is advisory, so it then runs on keywords only. The one
+    exception that passes through, as in `_semantic_search`: VectorNotLent and
+    LentVectorError, because a missing lent vector is not an empty result.
+    """
+    try:
+        if not _embedder.is_available():
+            return None
+        model_name = _get_embedding_config().get("model", DEFAULT_EMBEDDING_MODEL)
+        return _embedder.embed(claim, model_name) or None
+    except (VectorNotLent, LentVectorError):
+        raise  # #5438: a missing lent vector is not an empty search result
+    except Exception as e:
+        # Type only: the message can hold the claim.
+        logging.warning("_similarity_probe_vector failed (%s)", type(e).__name__)
+        return None
+
+
+# #5473: why the similarity search did not run to its end. All but the last are the reasons
+# `SemanticSearchNotRun` documents; `keyword_search_failed` is the keyword half's.
+# The helper is given its vector, so a missing or loading embedder shows as `no_query_vector`;
+# `embedder_unavailable` and `nothing_to_embed` are kept so that every documented reason has a place.
+SIMILAR_NOT_RUN_REASONS: frozenset = frozenset({
+    "embedder_unavailable",
+    "nothing_to_embed",
+    "no_query_vector",
+    "vector_index_unavailable",
+    "search_failed",
+    "keyword_search_failed",
+})
+
+# #5473: the two reasons only the owner's add-observation read gives, for a list that is short or empty because the
+# search ran out of its own time, or because the whole reply was too large to send. Never a reason of the helper.
+SIMILAR_READ_ONLY_REASONS: frozenset = frozenset({"deadline", "too_large"})
 
 
 def _similar_existing_matches(
     conn: sqlite3.Connection,
     claim: str,
     *,
+    probe_vector: Optional[list[float]],
     type_filter: set[str],
     extra_columns: tuple[str, ...] = (),
     extra_metadata_keys: tuple[str, ...] = (),
+    outcome: Optional[dict] = None,
 ) -> list[dict]:
     """Return advisory similar-existing matches via FTS + semantic complement.
 
@@ -12542,17 +14533,22 @@ def _similar_existing_matches(
     the new node is inserted, so the new node doesn't match itself. The
     returned records are advisory (non-blocking): a non-empty list surfaces
     as a similar_existing action_hint nudging the agent to dedupe, but the
-    insert proceeds regardless. Best-effort: any exception returns an
-    empty list rather than blocking creation.
+    insert proceeds regardless. Best-effort: a failure never raises and never
+    blocks creation.
+
+    This function never embeds: the semantic half searches with the
+    `probe_vector` it is given, so it can run where there is no embedder.
 
     Both paths share the type_filter and apply NO importance floor (#3058):
-    an old near-duplicate below the tier-2 floor must still be found, so the
-    FTS path has no importance clause and the semantic path passes
-    importance_threshold=0.0. Uniform across observation and lesson callers.
+    an old near-duplicate of low importance must still be found, so the
+    FTS path has no importance clause and _semantic_search has none either.
+    Uniform across observation and lesson callers.
 
     Args:
         conn: sqlite connection.
         claim: claim text to scan against.
+        probe_vector: the claim's vector from `_similarity_probe_vector`,
+            or None for keyword matching only. Required.
         type_filter: node types to include (e.g. {"lesson"} or
             {"observation_factual", "observation_predictive"}).
         extra_columns: `nodes` table columns to include in each returned
@@ -12560,103 +14556,146 @@ def _similar_existing_matches(
         extra_metadata_keys: JSON keys to pull from each node's metadata
             blob and include in each returned record (e.g.
             ("scaffolding_nudge",) for lessons).
+        outcome: when given, a dict the function fills with what it did, so
+            an empty list can be told apart from a search that did not look
+            (#5473). `ran` is `full`, `keywords` (only the keyword half ran),
+            `semantic` (only the semantic half ran) or `none`. `reason` is None
+            when `full`, else one of SIMILAR_NOT_RUN_REASONS; when both halves
+            failed it is the semantic half's. It is right on every return path.
+            `full` means that both halves ran, not that every note could be found:
+            a note without a vector is out of reach of the semantic half.
 
     Returns:
-        List of dicts with keys {id, claim, confidence, match_type} plus
-        `similarity` on semantic matches, plus any requested
-        extra_columns / extra_metadata_keys. Empty list on any failure
-        (FTS syntax error, semantic backend unavailable, exception).
+        A plain list of dicts with keys {id, claim, confidence, match_type}
+        plus `similarity` on semantic matches, plus any requested
+        extra_columns / extra_metadata_keys. A half that failed adds none of
+        its matches (the other half's are kept); a claim with no searchable
+        words is not a failure.
     """
+    def _say(ran: str, reason: Optional[str]) -> None:
+        if outcome is not None:
+            outcome["ran"] = ran
+            outcome["reason"] = reason
+
     if not type_filter:
+        _say("full", None)  # nothing was asked for
         return []
-    matches: list[dict] = []
+    _say("none", "search_failed")  # what a path that forgets to say more would mean
     try:
         # FTS keyword search. No importance floor (#3058; see docstring).
+        kw_matches: list[dict] = []
         fts_ids: set[str] = set()
+        keyword_failed = False
         fts_query = _sanitize_fts_query(claim, conn)
-        try:
-            if not fts_query:
-                raise sqlite3.OperationalError("empty FTS query")
-            type_placeholders = ", ".join(["?"] * len(type_filter))
-            extra_col_select = (
-                ", " + ", ".join(f"n.{c}" for c in extra_columns)
-                if extra_columns else ""
-            )
-            meta_col_select = ", n.metadata" if extra_metadata_keys else ""
-            fts_sql = (
-                "SELECT n.id, n.type, n.claim, n.confidence, "
-                "n.is_current, n.importance_score"
-                f"{extra_col_select}{meta_col_select} "
-                "FROM nodes_fts fts "
-                "JOIN nodes n ON n.rowid = fts.rowid "
-                f"WHERE nodes_fts MATCH ? AND n.is_current = 1 "
-                f"AND {_not_search_excluded_sql('n')} "
-                f"AND n.type IN ({type_placeholders}) "
-                "ORDER BY rank "
-                "LIMIT 5"
-            )
-            params = (fts_query, *tuple(type_filter))
-            for r in conn.execute(fts_sql, params).fetchall():
-                rec = {
-                    "id": r["id"],
-                    "claim": r["claim"],
-                    "confidence": r["confidence"],
-                    "match_type": "keyword",
-                }
-                for col in extra_columns:
-                    rec[col] = r[col]
-                if extra_metadata_keys:
-                    meta = _metadata_dict(r["metadata"])
-                    for key in extra_metadata_keys:
-                        rec[key] = meta.get(key, "")
-                matches.append(rec)
-                fts_ids.add(r["id"])
-        except sqlite3.OperationalError:
-            pass  # FTS syntax error; semantic complement still runs
+        if fts_query:  # no searchable words: nothing to look for, not a failure
+            try:
+                type_placeholders = ", ".join(["?"] * len(type_filter))
+                extra_col_select = (
+                    ", " + ", ".join(f"n.{c}" for c in extra_columns)
+                    if extra_columns else ""
+                )
+                meta_col_select = ", n.metadata" if extra_metadata_keys else ""
+                fts_sql = (
+                    "SELECT n.id, n.type, n.claim, n.confidence, "
+                    "n.is_current, n.importance_score"
+                    f"{extra_col_select}{meta_col_select} "
+                    "FROM nodes_fts fts "
+                    "JOIN nodes n ON n.rowid = fts.rowid "
+                    f"WHERE nodes_fts MATCH ? AND n.is_current = 1 "
+                    f"AND {_not_search_excluded_sql('n')} "
+                    f"AND n.type IN ({type_placeholders}) "
+                    "ORDER BY rank "
+                    "LIMIT 5"
+                )
+                params = (fts_query, *tuple(type_filter))
+                for r in conn.execute(fts_sql, params).fetchall():
+                    rec = {
+                        "id": r["id"],
+                        "claim": r["claim"],
+                        "confidence": r["confidence"],
+                        "match_type": "keyword",
+                    }
+                    for col in extra_columns:
+                        rec[col] = r[col]
+                    if extra_metadata_keys:
+                        meta = _metadata_dict(r["metadata"])
+                        for key in extra_metadata_keys:
+                            rec[key] = meta.get(key, "")
+                    kw_matches.append(rec)
+                    fts_ids.add(r["id"])
+            except sqlite3.Error as e:
+                # Type only: the message can hold the query, which holds the claim.
+                logging.warning(
+                    "_similar_existing_matches: keyword search failed (%s)", type(e).__name__)
+                keyword_failed = True
+                kw_matches, fts_ids = [], set()  # a half that failed adds nothing
 
         # Semantic complement. _semantic_search returns standardized
         # records (no per-caller column augmentation), so extras come
         # from a per-match SELECT against `nodes`.
-        if _embedder.is_available():
-            _th = _get_thresholds_config()
-            sem_results = _semantic_search(
-                conn, claim,
-                top_k=int(_th["dedup_top_k"]),
-                min_similarity=float(_th["dedup_min_similarity"]),
-                type_filter=type_filter,
-                importance_threshold=0.0,
-            )
-            extras_cols: list[str] = list(extra_columns)
-            if extra_metadata_keys:
-                extras_cols.append("metadata")
-            extras_select = ", ".join(extras_cols) if extras_cols else None
-            for s in sem_results:
-                if s["id"] in fts_ids:
-                    continue
-                rec = {
-                    "id": s["id"],
-                    "claim": s["claim"],
-                    "confidence": s.get("confidence"),
-                    "match_type": "semantic",
-                    "similarity": s.get("similarity"),
-                }
-                if extras_select:
-                    row = conn.execute(
-                        f"SELECT {extras_select} FROM nodes WHERE id = ?",
-                        (s["id"],),
-                    ).fetchone()
-                    if row:
-                        for col in extra_columns:
-                            rec[col] = row[col]
-                        if extra_metadata_keys:
-                            meta = _metadata_dict(row["metadata"])
-                            for key in extra_metadata_keys:
-                                rec[key] = meta.get(key, "")
-                matches.append(rec)
+        sem_matches: list[dict] = []
+        sem_reason: Optional[str] = None
+        if probe_vector is None:
+            sem_reason = "no_query_vector"
+        else:
+            try:
+                _th = _get_thresholds_config()
+                sem_results = _semantic_search(
+                    conn, claim,
+                    top_k=int(_th["dedup_top_k"]),
+                    min_similarity=float(_th["dedup_min_similarity"]),
+                    type_filter=type_filter,
+                    strict=True,
+                    query_vector=probe_vector,
+                )
+                extras_cols: list[str] = list(extra_columns)
+                if extra_metadata_keys:
+                    extras_cols.append("metadata")
+                extras_select = ", ".join(extras_cols) if extras_cols else None
+                for s in sem_results:
+                    if s["id"] in fts_ids:
+                        continue
+                    rec = {
+                        "id": s["id"],
+                        "claim": s["claim"],
+                        "confidence": s.get("confidence"),
+                        "match_type": "semantic",
+                        "similarity": s.get("similarity"),
+                    }
+                    if extras_select:
+                        row = conn.execute(
+                            f"SELECT {extras_select} FROM nodes WHERE id = ?",
+                            (s["id"],),
+                        ).fetchone()
+                        if row:
+                            for col in extra_columns:
+                                rec[col] = row[col]
+                            if extra_metadata_keys:
+                                meta = _metadata_dict(row["metadata"])
+                                for key in extra_metadata_keys:
+                                    rec[key] = meta.get(key, "")
+                    sem_matches.append(rec)
+            except SemanticSearchNotRun as e:
+                sem_reason = e.reason if e.reason in SIMILAR_NOT_RUN_REASONS else "search_failed"
+                sem_matches = []
+            except Exception as e:
+                logging.warning(
+                    "_similar_existing_matches: semantic half failed (%s)", type(e).__name__)
+                sem_reason = "search_failed"
+                sem_matches = []  # a half that failed adds nothing, not even the part it had
     except Exception as e:
-        logging.warning("_similar_existing_matches failed: %s", e)
+        logging.warning("_similar_existing_matches failed (%s)", type(e).__name__)
+        _say("none", "search_failed")
         return []
-    return matches
+    if keyword_failed and sem_reason:
+        _say("none", sem_reason)
+    elif keyword_failed:
+        _say("semantic", "keyword_search_failed")
+    elif sem_reason:
+        _say("keywords", sem_reason)
+    else:
+        _say("full", None)
+    return kw_matches + sem_matches
 
 
 # Keys stripped from similar_existing / similar_existing_lessons entries
@@ -13029,6 +15068,27 @@ def _recompute_premise_ids(conn: sqlite3.Connection, node_id: str) -> list:
     ]
 
 
+#: The reasons a recompute skips a node, by code. Two of them carry a value as stored in the row.
+CONFIDENCE_SKIP_CODES = ("no_formula", "no_quote_type", "no_premises", "no_premise_confidence")
+
+
+def confidence_skip_reason(code: str, ntype=None, quote_type=None) -> str:
+    """The sentence for one skip code. The ONE place the sentences are written (#5437: the owner stores the code
+    and rebuilds the sentence with the values read from the store)."""
+    if code == "no_formula":
+        return (f"type '{ntype}' has no runtime creation-time confidence formula "
+                f"to recompute from (see CONFIDENCE_RECOMPUTABLE_TYPES)")
+    if code == "no_quote_type":
+        return (f"observation has no usable quote_type "
+                f"({quote_type!r}) — nothing to recompute from")
+    if code == "no_premises":
+        return "derivation has no derives_from premises"
+    if code == "no_premise_confidence":
+        return ("no derives_from premise carries a confidence — "
+                "_compute_confidence would answer from its bare default")
+    raise KeyError(code)
+
+
 def _recompute_node_confidence(conn: sqlite3.Connection, node_id: str,
                                *, write: bool = True) -> dict:
     """Recompute one existing node's confidence from its own stored formula
@@ -13075,10 +15135,7 @@ def _recompute_node_confidence(conn: sqlite3.Connection, node_id: str,
                 "changed": False, "disposition": "skipped", "reason": reason}
 
     if ntype not in CONFIDENCE_RECOMPUTABLE_TYPES:
-        return _skip(
-            f"type '{ntype}' has no runtime creation-time confidence formula "
-            f"to recompute from (see CONFIDENCE_RECOMPUTABLE_TYPES)"
-        )
+        return _skip(confidence_skip_reason("no_formula", ntype))
 
     meta = _metadata_dict(row["metadata"])
 
@@ -13092,10 +15149,7 @@ def _recompute_node_confidence(conn: sqlite3.Connection, node_id: str,
             # unrecognised, and would then answer from the supporting_ids
             # branch (or the bare 0.5 default) — a derivation-shaped number
             # silently stamped on an observation.
-            return _skip(
-                f"observation has no usable quote_type "
-                f"({qt!r}) — nothing to recompute from"
-            )
+            return _skip(confidence_skip_reason("no_quote_type", quote_type=qt))
         new = _compute_confidence(
             conn, ntype,
             quote_type=qt,
@@ -13117,7 +15171,7 @@ def _recompute_node_confidence(conn: sqlite3.Connection, node_id: str,
         # while the edge was deferred (0.833 -> 0.833, changed: []).
         premise_ids = _recompute_premise_ids(conn, node_id)
         if not premise_ids:
-            return _skip("derivation has no derives_from premises")
+            return _skip(confidence_skip_reason("no_premises"))
         have_conf = conn.execute(
             "SELECT COUNT(*) AS c FROM nodes "
             f"WHERE confidence IS NOT NULL AND id IN "
@@ -13125,10 +15179,7 @@ def _recompute_node_confidence(conn: sqlite3.Connection, node_id: str,
             tuple(premise_ids),
         ).fetchone()["c"]
         if not have_conf:
-            return _skip(
-                "no derives_from premise carries a confidence — "
-                "_compute_confidence would answer from its bare default"
-            )
+            return _skip(confidence_skip_reason("no_premise_confidence"))
         new = _compute_confidence(
             conn, ntype,
             supporting_ids=premise_ids,
@@ -13209,6 +15260,7 @@ def _incident_index_lock(path: str):
         expired=_incident_lock_expired,
         log_wait=None,
         holder_payload=f"{os.getpid()} incident-index\n".encode("ascii"),
+        acl_check=None,
     ))
     try:
         yield
@@ -13255,6 +15307,9 @@ def _rebuild_incidents_cache() -> dict:
     budget raises IncidentIndexLockTimeout, an unusable lock directory raises
     IncidentIndexLockUnusable, as the cache's other write errors do.
     """
+    deferred = _defer_post_commit("incidents")
+    if deferred is not None:
+        return deferred
     conn = _get_db()
     try:
         rows = conn.execute(
@@ -13263,7 +15318,8 @@ def _rebuild_incidents_cache() -> dict:
                FROM edges e
                JOIN nodes n ON n.id = e.target_id
                WHERE e.relation = 'exemplifies' AND n.type = 'lesson'
-                 AND n.is_current = 1"""
+                 AND n.is_current = 1
+               ORDER BY e.id"""
         ).fetchall()
 
         index: dict[str, dict] = {}
@@ -13310,6 +15366,9 @@ def _rebuild_cornerstone_anchors_cache() -> dict:
 
     Idempotent; returns a summary dict with counts.
     """
+    deferred = _defer_post_commit("anchors")
+    if deferred is not None:
+        return deferred
     conn = _get_db()
     try:
         rows = conn.execute(
@@ -13393,6 +15452,9 @@ def _rebuild_principle_triggers() -> dict:
     Idempotent full rewrite; returns a summary dict; never raises past the
     connection (callers wrap best-effort).
     """
+    deferred = _defer_post_commit("triggers")
+    if deferred is not None:
+        return deferred
     conn = _get_db()
     try:
         index: dict[str, list[dict]] = {}
@@ -13570,7 +15632,35 @@ def _with_state_lock(lock_path, fn):
             pass
 
 
-def _reset_principle_enactments(principle_id: str) -> None:
+def _with_state_lock_until(lock_path, fn, until: float):
+    """`_with_state_lock` with a bounded wait, for the owner's post-commit reset (#5437): if the lock is still
+    held at `until` (time.monotonic()), `fn` is not run and PostCommitLockBusy is raised. A lock that cannot be
+    set up degrades to running `fn` unlocked, as there."""
+    fd = None
+    try:
+        try:
+            import fcntl
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= until:
+                        raise PostCommitLockBusy(f"{lock_path} is held") from None
+                    time.sleep(0.02)
+        except PostCommitLockBusy:
+            raise
+        except Exception as exc:
+            print(f"[engram _with_state_lock_until] flock degraded to UNLOCKED ({lock_path}): "
+                  f"{type(exc).__name__}", file=sys.stderr)
+        return fn()
+    finally:
+        if fd is not None:
+            os.close(fd)  # closing the descriptor releases the flock
+
+
+def _reset_principle_enactments(principle_id: str, *, lock_deadline: "Optional[float]" = None) -> None:
     """Reset enactments to 0 for principle_id in principle-trigger-state.json
     (#1698 slice 3 §3 — "registering a NEW exemplar/incident against the
     principle resets enactments to 0 (full strength)").
@@ -13600,6 +15690,8 @@ def _reset_principle_enactments(principle_id: str) -> None:
     use #1709's shape (this call site is not on the render-decision path, so
     blocking briefly here is safe).
     """
+    if _defer_post_commit("reset", principle_id) is not None:
+        return
     path = os.path.join(DATA_DIR, "principle-trigger-state.json")
     lock_path = path + ".lock"
 
@@ -13637,7 +15729,10 @@ def _reset_principle_enactments(principle_id: str) -> None:
         except OSError:
             pass
 
-    _with_state_lock(lock_path, _do_reset)
+    if lock_deadline is None:
+        _with_state_lock(lock_path, _do_reset)
+    else:
+        _with_state_lock_until(lock_path, _do_reset, lock_deadline)
 
 
 # ---------------------------------------------------------------------------
@@ -15332,7 +17427,10 @@ def _create_derivation(
     if block is not None:
         return (block, None)
 
-    structure_warnings = _validate_reasoning_structure(conn, reasoning_type, supporting_ids)
+    # Under an owner write the reply's warnings are computed after the commit (`engram_tool_writes`), so they are
+    # not walked here, with the write lock held.
+    structure_warnings = [] if in_owner_write() else _validate_reasoning_structure(conn, reasoning_type,
+                                                                                  supporting_ids)
 
     confidence = _compute_confidence(
         conn, "derivation", supporting_ids=supporting_ids,
@@ -15405,7 +17503,7 @@ def _create_derivation(
 
     ctx_used: list = []
     if context_ids:
-        for cid in context_ids:
+        for cid in _without_self_id(context_ids, node_id):
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
             if exists:
                 try:

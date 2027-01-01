@@ -55,7 +55,7 @@ HOOK_DIR = SRC_ENGRAM / "hooks" / "claude"
 HOOK_NAME = "engram-nap-compact-backstop-stop.py"
 TOOL_PATH = SRC_ENGRAM / "tools" / "compact-request.py"
 
-SESSION = "sess-4012"
+SESSION = "4012aaaa-1b2c-4d3e-8f40-5a6b7c8d9e0f"
 HEADER_TS = "2026-10-21T10:00:00"  # the nap header's own form: naive, UTC
 CHECKPOINT_EPOCH = datetime(2026, 10, 21, 10, 0, 0, tzinfo=timezone.utc).timestamp()
 ARC = "Built the backstop today.\nSecond line of the arc."
@@ -279,6 +279,18 @@ def test_b2b_success_path_writes_nothing_to_stdout_and_one_stderr_line(tmp_path)
     assert done.returncode == 0 and request(home) is not None
     assert done.stdout == ""
     assert done.stderr.splitlines() == ["nap backstop: compaction requested"]
+
+
+def test_b2c_real_tool_with_no_loop_marker_records_a_refusal_for_the_missing_wake(tmp_path):
+    """part of #4426: the backstop cannot arm a wake, so on a seat with no loop marker the real tool refuses
+    (exit 3) and the hook records it; no compaction request is written."""
+    home = make_home(tmp_path, loop=False)
+    done = real_stop(home)
+    assert done.returncode == 0, done.stderr
+    assert request(home) is None
+    rec = backstop_last(home)
+    assert rec["outcome"] == "refused" and rec["exit_code"] == 3
+    assert rec["reason"].startswith("compact-request: refused: no wake declared"), rec["reason"]
 
 
 # ---------------------------------------------------------------------------
@@ -657,13 +669,27 @@ def test_m1_a_new_state_file_is_not_forced_to_0600(tmp_path, stub_plugin):
 # C2  compact-request.py without --backup-ok
 # ---------------------------------------------------------------------------
 
-def run_tool(home: Path, *args: str) -> subprocess.CompletedProcess:
+def run_tool(home: Path, *args: str, session: str = SESSION) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["ENGRAM_HOME"] = str(home)
     return subprocess.run(
-        [sys.executable, str(TOOL_PATH), "--session", SESSION, *args],
+        [sys.executable, str(TOOL_PATH), "--session", session, *args],
         capture_output=True, text=True, env=env, timeout=60,
     )
+
+
+@pytest.mark.parametrize("wake", [(), ("--wake-armed-at", "10:01Z", "--wake-for", "10:06Z")], ids=["no-flags", "flags"])
+@pytest.mark.parametrize("typed", [SESSION[:8], SESSION.upper(), "<your session id>"], ids=["shortened", "upper-case", "placeholder"])
+def test_a_mistyped_id_leaves_the_request_to_the_backstop(tmp_path, typed, wake):
+    """The tool as the nap skill runs it, then the Stop hook of the same turn: the hook takes any written
+    request as done, and the mod uses only one with the session's own id."""
+    home = make_home(tmp_path)
+    done = run_tool(home, *wake, session=typed)
+    assert done.returncode == 3 and request(home) is None, done.stderr
+    stopped = real_stop(home)
+    assert stopped.returncode == 0, stopped.stderr
+    assert request(home)["session_id"] == SESSION
+    assert backstop_last(home)["outcome"] == "written"
 
 
 def test_c2_omitted_flag_with_a_valid_record_proceeds(tmp_path):

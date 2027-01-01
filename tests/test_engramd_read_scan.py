@@ -486,7 +486,9 @@ _LINE_KEY = _re.compile(r":\d+$")
 # #3742: the focused-ids read gained ORDER BY focused_at (087e3f55... -> 8fd6a2ad...); a SQL
 # change legitimately moves its own key.
 # #3824 (U12): the first tools/ template (33b71137...), tools/reconcile_lesson_demotions.py:find_candidates.
-# #3862 (U14): the second, tools/cohort_dispatch.py:_fetch_nodes (6b8a8373...), the registry's one json_each form.
+# #3862 (U14): the second, tools/cohort_dispatch.py:_fetch_nodes (6b8a8373... -> cb5935e7... when #5510 added the
+# status and resolved_by columns to its SELECT list; a SQL change legitimately moves its own key), the registry's one
+# json_each form.
 # #3879 (U16): the three regenerate-embeddings reads: the NULL count (f0cd101d...), the NULL id list (605333c4...)
 # and the per-node embedding-text row (99da5d73...), sites tools/engram-regenerate-embeddings.py:_owner_*.
 # #3880 (U17): the dream master CLI's four statements, tools/dream_master_batch.py (safety row, the two coverage
@@ -505,7 +507,11 @@ _LINE_KEY = _re.compile(r":\d+$")
 # #2652 (unit 02): the store tool's two typed reads, tools/store_read.py:read_ids (the person-node fairy's
 # id population, 23ce2be5...) and :read_axiom_count (first-session's seed-empty count, 5ee7819d...).
 # #4616: the model-switch read's keyset-paged whole-graph read, tools/model_switch_read.py:fetch_nodes (73de74c4...).
+# #5473: the recall-summaries tool's node read, server.py:_summaries_node_rows (6501ba38...).
+# #2474: the dead-evidence audit's read, tools/inspect_raw.py:read_audit_rows (26346124...).
 _FROZEN_TEMPLATE_KEYS = frozenset({
+    "26346124bed20d2d72b78c19dff76e287bab83524e08ecffd936b21c24c72f65",
+    "6501ba386be546ebe2fbe7ad82a73cc378c811db286c73b2aba166a400a947a8",
     "73de74c4aad9014d7752a64207a73e615cfc75f43c27b2e211be956f8a575503",
     "25c988d6449b53650b086cf16e62444881dde4258eefc476a78f1b701e23f857",
     "e5aee28773313230ff17dbfd6c63e0aa5c529e4b37742f8789dd577915695c22",
@@ -531,7 +537,7 @@ _FROZEN_TEMPLATE_KEYS = frozenset({
     "dc7290f0179bba722b17491571d6a68c5b113e0626d9af887f5b782da09e9ea7",
     "d1307e3a9b89504f39d0a1d8d166c8537d1cda8e676008c74309aa5a7c83e762",
     "3f93aa0253bf488bb49c711fe84f003f891e319b7d1ff110806fbfb50abeb035",
-    "6b8a8373e14ff561366c89e57e0e982e4d416d952e467ae44ef2e13e9eb0cd42",
+    "cb5935e76c58d8a97dfed2b72ec5c0028f39f3258d47ef6dc3eaa5a46a350cda",
     "33b7113738f7310b25d3b9c6e109b18c3a790ba8c54879c25e8a774757703e3e",
     "8fd6a2adcab8ffb85efcf1e3b22c7433632f94a0d820c60cf37d4ba22ebd154e",
     "0280b9b584a3522d55be45f09ec258c28ec2d8b8e0e3cf80267097f593c71462",

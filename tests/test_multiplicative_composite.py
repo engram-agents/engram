@@ -1,10 +1,10 @@
 """Tests for the multiplicative-amplifier composite formula (user-calibrated defaults, 2026-05-19).
 
 Covers:
-  1. _get_min_queryable_importance returns actual min from populated graph
-  2. _get_min_queryable_importance returns 1.0 on empty graph (no div-by-zero)
-  3. _get_min_queryable_importance excludes nodes with importance_score = 0
-  4. _get_min_queryable_importance excludes retracted (is_current = 0) nodes
+  1. _importance_anchor returns actual min from populated graph
+  2. _importance_anchor returns 1.0 on empty graph (no div-by-zero)
+  3. _importance_anchor excludes nodes with importance_score = 0
+  4. _importance_anchor excludes retracted (is_current = 0) nodes
   5. composite = relevance × (1 + IMP_BETA×1) when util=0 and imp=min (floor case)
   6. utility=1 → util_amp = 1 + UTIL_BETA = 1.10
   7. high-importance node → imp_amp scales correctly via normalization
@@ -69,7 +69,7 @@ def _add_obs(server, claim: str, quoted_text: str = "test quote") -> str:
 
 
 # ---------------------------------------------------------------------------
-# Tests 1–4: _get_min_queryable_importance helper
+# Tests 1–4: _importance_anchor helper
 # ---------------------------------------------------------------------------
 
 
@@ -88,7 +88,7 @@ def test_min_queryable_importance_returns_actual_min():
             "VALUES ('ax_0002', 'axiom', 'test axiom 2', 1.0, 1, 0.7, '2026-01-01T00:00:00')"
         )
         conn.commit()
-        result = server._get_min_queryable_importance(conn)
+        result = server.core._importance_anchor(conn)
     finally:
         conn.close()
 
@@ -102,7 +102,7 @@ def test_min_queryable_importance_handles_empty_graph():
     server = fresh_server()
     conn = fresh_conn(server)
     try:
-        result = server._get_min_queryable_importance(conn)
+        result = server.core._importance_anchor(conn)
     finally:
         conn.close()
 
@@ -122,7 +122,7 @@ def test_min_queryable_importance_excludes_zero_importance():
             "VALUES ('ax_0001', 'axiom', 'zero importance', 1.0, 1, 0.0, '2026-01-01T00:00:00')"
         )
         conn.commit()
-        result = server._get_min_queryable_importance(conn)
+        result = server.core._importance_anchor(conn)
     finally:
         conn.close()
 
@@ -147,7 +147,7 @@ def test_min_queryable_importance_excludes_retracted():
             "VALUES ('ax_0002', 'axiom', 'current', 1.0, 1, 1.5, '2026-01-01T00:00:00')"
         )
         conn.commit()
-        result = server._get_min_queryable_importance(conn)
+        result = server.core._importance_anchor(conn)
     finally:
         conn.close()
 
@@ -179,7 +179,7 @@ def test_composite_zero_utility_zero_importance_floor_equals_relevance_times_flo
         ).fetchone()
         assert (row["utility_score"] or 0.0) == 0.0, "Expected 0.0 utility for fresh node"
         imp = row["importance_score"] or 0.0
-        min_imp = server._get_min_queryable_importance(conn)
+        min_imp = server.core._importance_anchor(conn)
     finally:
         conn.close()
 
@@ -259,7 +259,7 @@ def test_composite_cornerstone_amp():
         conn.execute("UPDATE nodes SET importance_score = 1.0 WHERE id = ?", (low_nid,))
         conn.execute("UPDATE nodes SET importance_score = 10.0 WHERE id = ?", (high_nid,))
         conn.commit()
-        min_imp = server._get_min_queryable_importance(conn)
+        min_imp = server.core._importance_anchor(conn)
         imp_norm = 1.0 / min_imp
     finally:
         conn.close()
@@ -309,7 +309,7 @@ def test_composite_no_branching_on_utility_disabled():
         # Set a non-trivial importance so imp_amp > 1.
         conn.execute("UPDATE nodes SET importance_score = 2.0 WHERE id = ?", (nid,))
         conn.commit()
-        min_imp = server._get_min_queryable_importance(conn)
+        min_imp = server.core._importance_anchor(conn)
     finally:
         conn.close()
 
@@ -468,14 +468,10 @@ def test_composite_relevance_dominates_when_amps_are_unity():
         )
 
 
-def test_min_queryable_importance_respects_tier2_threshold_when_positive():
-    """When tier2_threshold > 0, the helper returns the min OF nodes above the threshold.
-
-    Round-2 fix (PR #218 fairy review): the original implementation queried
-    the GLOBAL min, ignoring the tier-2 filter that `_search_nodes` actually
-    applies. On a graph where tier2_threshold rises (post-cap), cornerstone
-    amp would have run away. Helper now bounds the query by the tier-2
-    threshold so the normalization anchor matches the queryable subset.
+def test_anchor_over_the_limit_is_the_nth_importance():
+    """Over the limit the anchor is the Nth note's importance, not the graph's
+    smallest (PR #218 fairy review: a global minimum would inflate the
+    cornerstone amp as the graph grows).
     """
     server = fresh_server()
     conn = server._get_db()
@@ -495,17 +491,10 @@ def test_min_queryable_importance_respects_tier2_threshold_when_positive():
     )
     conn.commit()
 
-    # Force a positive tier2_threshold by stubbing the helper for this test.
-    # We bypass _get_tier_threshold and verify the SQL filter uses our value.
-    original = server.core._get_tier_threshold
-    server.core._get_tier_threshold = lambda c, tier: 0.8 if tier == 2 else 0.0
-    try:
-        result = server._get_min_queryable_importance(conn)
-    finally:
-        server.core._get_tier_threshold = original
+    server.core._get_memory_config = lambda: {"decay_base": 1.014, "current_turn": 0, "tier2_max_nodes": 3}
+    result = server.core._importance_anchor(conn)
 
-    # With threshold=0.8, only ob_0003/0004/0005 qualify (imp >= 0.8).
-    # Min among those = 1.0.
+    # The three most important notes are ob_0003/0004/0005; the third has 1.0.
     assert abs(result - 1.0) < 1e-9, (
-        f"Expected min above tier-2 threshold (0.8) = 1.0, got {result}"
+        f"Expected the 3rd note's importance = 1.0, got {result}"
     )

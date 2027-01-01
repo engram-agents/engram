@@ -86,7 +86,7 @@ don't conflate them:
    the fix; if you're on an **older install and seeing this repeatedly, the real
    fix is to upgrade** — stop relaunching it by hand each session.
 2. **A cold model-load exceeding the hook's 10s socket-wait** (`seq 1 20 ×
-   sleep 0.5`). The ~80 MB model can load past 10s on a slow first start; the
+   sleep 0.5`). The model (about 90 MB) can load past 10s on a slow first start; the
    hook stops waiting and warns even though the detached daemon may bind its
    socket shortly after. `ls` on the socket tells you which case you're in.
 

@@ -82,6 +82,48 @@ dynamic-dispatch exclusion in the manifest's `telemetry.dynamic_dispatch_exclusi
 list, with a reason — default-deny with a declared exclusion set, the same
 discipline already used for `telemetry: []`.
 
+An exclusion names the call by what it is, never by its line: `file`,
+`function` (qualified: `Class.method`, `outer.inner`, `<module>`) and `call`
+(the source text of the whole call, runs of whitespace turned into one
+space), plus an optional `count` (default 1). It excuses exactly that many
+calls with that text in that function; what the names in the text are bound
+to is not looked at. More live calls than `count`: none of them is excused
+(nobody can say which one was reviewed). Fewer, or none: the entry is stale.
+A malformed entry (including one with a `line` key) excuses nothing and is
+named. Both fail `--check`.
+
+Two functions with the same qualified name in one file (a property getter and
+its setter) share a key, so a reviewed call that moves from one to the other
+is not seen.
+
+The transport call in engram_log_emitter.py is excluded the same way, by
+file, function and call text. `--check` fails unless exactly one site matches
+it, and says what it found. It is required when the emitter file is in the
+scanned tree, when the manifest names it as a component, or when any file has
+an emit call in a function of the transport function's name (the emitter was
+renamed or moved). A tree with none of these (a synthetic one) is not asked
+for it. A match is exact text: a call that only wraps differently fails too.
+A second emit call inside the transport function, whose text differs from the
+transport call, is not the transport: it is declarable like any other call.
+
+NAMING THE SITE (issue #5545)
+=============================
+Every declarable call must pass `site` as a plain string constant keyword
+(`site="mod.func"`). A call whose `site` is absent, a name, an f-string (even
+one with no fields), a concatenation, a bytes or number constant, or hidden in
+a `**kwargs`, gives the gate no literal to read: it would join neither L nor
+UNDECLARED, and `--check` would say CLEAN about an emitter nobody declared.
+So `--check` fails once per such call and names it: file, line, scope
+(`Class.method`, `<module>`) and call text. A call in a decorator or a default
+value is named with the def it belongs to. `site` passed by position
+(the 6th argument) counts too, even when it is a plain string: pass it as a
+keyword. `site=""` is a plain string; it stays an UNDECLARED finding. There is
+no exclusion key for such a call; give it a plain string, or add a declared
+exclusion kind to the gate first. Calls are found by name only: any call of a
+function or method named `emit` counts, also one that is no telemetry (a
+logging handler's, a signal's). A call through another name (an import alias,
+`functools.partial`) is not seen. The tree has neither today.
+
 REACHED-LITERAL JOIN-KEY CHECK (issue #3136, WS7)
 ===================================================
 A second, STATIC join-key check, added by WS7 (the §1 VERDICTS runtime
@@ -143,23 +185,17 @@ EMIT_FUNC_NAMES = {"emit", "emit_if_initialized"}
 # engram_log_emitter.py's own implementation of emit_if_initialized
 # (`return emitter.emit(...)`) — the transport, not a consumer of it. Per
 # §1's DECLARED block, this call is excluded from the declarable population.
-# In practice it never carries a `site=` kwarg (nothing calls it with one),
-# so it is excluded from L "for free" — this constant exists so a future
-# reader (or a --report consumer) can name the exclusion explicitly rather
-# than rediscover it.
+# It is named by file, function and call text, so an edit above it moves
+# nothing; exactly one site in the real tree must match (a test pins that).
 TRANSPORT_EXCLUSION_FILE = "engram_log_emitter.py"
-# alpha #2574 WS3/WS5 (line-number drift, not a design change): WS3's `site`
-# param addition to Emitter.emit()/_emit_inner() shifted this file's own
-# source lines, moving `emit_if_initialized`'s `return emitter.emit(...)`
-# from :260 to :281; WS5's own `site` param addition to
-# `emit_if_initialized` itself (plus its accompanying docstring note, so the
-# AST scan can find a `site="..."` literal directly at THAT call, not only
-# at Emitter.emit()) shifted it again, from :281 to :287. Re-verify with
-# `--report` after any future engram_log_emitter.py edit -- this is exactly
-# the stale-line-number failure mode docs/internal/2574-telemetry-design.md §1 warns
-# against, one level down in this gate's own exclusion constant rather than
-# in a manifest_id.
-TRANSPORT_EXCLUSION_LINENO = 287
+TRANSPORT_EXCLUSION_FUNCTION = "emit_if_initialized"
+TRANSPORT_EXCLUSION_CALL = (
+    "emitter.emit(event_type, level, data, tool_use_id=tool_use_id, parent_uuid=parent_uuid, site=site)"
+)
+
+# What the gate prints in an entry it asks a human to complete. An entry that
+# still carries it is refused.
+REASON_PLACEHOLDER = "<why this call is harmless>"
 
 FuncKey = tuple  # (file: str, name: str) — kept untyped for py3.8 dataclass friendliness
 
@@ -192,13 +228,27 @@ def relpath(full: str, root: str) -> str:
     return os.path.relpath(full, root).replace(os.sep, "/")
 
 
-def _parse(full: str):
+def _parse_source(full: str):
+    """Return (tree, source text), or (None, None) for an unreadable file."""
     try:
         with open(full, encoding="utf-8") as f:
             src = f.read()
-        return ast.parse(src, filename=full)
+        return ast.parse(src, filename=full), src
     except (SyntaxError, OSError, UnicodeDecodeError):
-        return None
+        return None, None
+
+
+def _parse(full: str):
+    return _parse_source(full)[0]
+
+
+def _call_text(src: str, call: ast.Call) -> str:
+    """The source text of the whole call expression, every run of whitespace
+    turned into one space. Never cut: it is a key, not a display string."""
+    text = ast.get_source_segment(src, call)
+    if text is None:
+        text = ast.unparse(call)
+    return " ".join(text.split())
 
 
 # ---------------------------------------------------------------------------
@@ -214,13 +264,20 @@ class EmitCallSite:
     site_literal: str | None  # the site="..." kwarg literal, if present
     enclosing: str | None  # nearest enclosing top-level function name, or
     # None for module-scope calls (no top-level def wraps it)
+    call: str  # source text of the whole call, whitespace normalised
+    scope: str = "<module>"  # qualified name of the scope holding the call, for people
+    site_problem: str | None = None  # why the call has no plain-string site keyword, or None
 
     @property
     def key(self):
         return (self.file, self.lineno)
 
     def is_transport_exclusion(self) -> bool:
-        return self.file == TRANSPORT_EXCLUSION_FILE and self.lineno == TRANSPORT_EXCLUSION_LINENO
+        return (
+            self.file == TRANSPORT_EXCLUSION_FILE
+            and self.enclosing == TRANSPORT_EXCLUSION_FUNCTION
+            and self.call == TRANSPORT_EXCLUSION_CALL
+        )
 
 
 def _call_func_name(func: ast.expr) -> str | None:
@@ -238,7 +295,21 @@ def _extract_site_kwarg(call: ast.Call) -> str | None:
     return None
 
 
-def _scan_calls_for_emits(node: ast.AST, file_rel: str, enclosing: str | None, sites: list):
+# `site` is the 6th parameter of emit() and emit_if_initialized() (the bound
+# method's `self` not counted).
+SITE_POSITION = 5
+
+
+def _site_problem(call: ast.Call) -> str | None:
+    """Why this emit call has no plain-string `site` keyword, or None if it has."""
+    if _extract_site_kwarg(call) is not None:
+        return None
+    if len(call.args) > SITE_POSITION and not any(isinstance(a, ast.Starred) for a in call.args[:SITE_POSITION + 1]):
+        return "site is passed by position: pass site as a keyword, with a plain string"
+    return "no plain-string `site` keyword"
+
+
+def _scan_calls_for_emits(node: ast.AST, file_rel: str, enclosing: str | None, sites: list, src: str, scopes: dict):
     for child in ast.walk(node):
         if isinstance(child, ast.Call):
             name = _call_func_name(child.func)
@@ -249,6 +320,9 @@ def _scan_calls_for_emits(node: ast.AST, file_rel: str, enclosing: str | None, s
                         lineno=child.lineno,
                         site_literal=_extract_site_kwarg(child),
                         enclosing=enclosing,
+                        call=_call_text(src, child),
+                        scope=scopes.get(id(child), "<module>"),
+                        site_problem=_site_problem(child),
                     )
                 )
 
@@ -263,15 +337,16 @@ def find_emit_call_sites(src_root: str) -> list:
     """
     sites: list = []
     for full in iter_py_files(src_root):
-        tree = _parse(full)
+        tree, src = _parse_source(full)
         if tree is None:
             continue
         rel = relpath(full, src_root)
+        scopes = {id(c): q for calls, _ in _collect_function_scopes(tree) for c, q in calls}
         for top in tree.body:
             if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                _scan_calls_for_emits(top, rel, top.name, sites)
+                _scan_calls_for_emits(top, rel, top.name, sites, src, scopes)
             else:
-                _scan_calls_for_emits(top, rel, None, sites)
+                _scan_calls_for_emits(top, rel, None, sites, src, scopes)
     return sites
 
 
@@ -579,20 +654,32 @@ def dispatch_target_id(key) -> str:
 @dataclass(frozen=True)
 class DynamicDispatchHit:
     file: str
-    lineno: int
+    lineno: int  # for people; never part of an exclusion's key
     shape: str  # "a" | "b" | "c"
-    snippet: str
+    snippet: str  # for people
+    function: str  # qualified name of the scope holding the call
+    call: str  # source text of the whole call, whitespace normalised, uncut
+
+    @property
+    def key(self) -> tuple:
+        return (self.file, self.function, self.call)
 
 
 def _is_getattr_call(node: ast.expr) -> bool:
     return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
 
 
+MODULE_SCOPE = "<module>"
+
+
 def _collect_function_scopes(tree: ast.Module) -> list:
-    """Partition a module's AST into (scope_node_or_None, [Call nodes],
-    [Assign nodes]) units, one per function definition PLUS one for
-    module-level code — each unit holding only the statements that belong to
-    it, not to any function nested inside it (those get their own unit).
+    """Partition a module's AST into ([(Call node, qualified name)], [Assign
+    nodes]) units, one per function definition PLUS one for module-level code
+    — each unit holding only the statements that belong to it, not to any
+    function nested inside it (those get their own unit). The name is the
+    dotted path of the classes and functions around the call (`Class.method`,
+    `outer.inner`), or `<module>`. A class body names its calls but is no unit
+    of its own: a call in it can use a local bound around the class.
 
     This is what makes the scan correct for a CLASS METHOD (`engram_client.py`'s
     `ClientHarness.call`, the doc's own worked dynamic-dispatch example, lives
@@ -604,23 +691,27 @@ def _collect_function_scopes(tree: ast.Module) -> list:
     units: list = []
     module_calls: list = []
     module_assigns: list = []
-    units.append((None, module_calls, module_assigns))
+    units.append((module_calls, module_assigns))
 
-    def visit(node: ast.AST, calls: list, assigns: list) -> None:
+    def visit(node: ast.AST, path: str, calls: list, assigns: list) -> None:
         for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                name = f"{path}.{child.name}" if path else child.name
+                if isinstance(child, ast.ClassDef):
+                    visit(child, name, calls, assigns)
+                    continue
                 own_calls: list = []
                 own_assigns: list = []
-                units.append((child, own_calls, own_assigns))
-                visit(child, own_calls, own_assigns)
+                units.append((own_calls, own_assigns))
+                visit(child, name, own_calls, own_assigns)
                 continue
             if isinstance(child, ast.Call):
-                calls.append(child)
+                calls.append((child, path or MODULE_SCOPE))
             elif isinstance(child, ast.Assign):
                 assigns.append(child)
-            visit(child, calls, assigns)
+            visit(child, path, calls, assigns)
 
-    visit(tree, module_calls, module_assigns)
+    visit(tree, "", module_calls, module_assigns)
     return units
 
 
@@ -642,19 +733,18 @@ def find_dynamic_dispatch_hits(src_root_path: str) -> list:
     """
     hits: list = []
     for full in iter_py_files(src_root_path):
-        tree = _parse(full)
+        tree, src = _parse_source(full)
         if tree is None:
             continue
         rel = relpath(full, src_root_path)
-        with open(full, encoding="utf-8") as f:
-            lines = f.readlines()
+        lines = src.splitlines()
 
         def snippet(lineno: int) -> str:
             if 1 <= lineno <= len(lines):
                 return lines[lineno - 1].strip()[:120]
             return ""
 
-        for _scope_node, calls, assigns in _collect_function_scopes(tree):
+        for calls, assigns in _collect_function_scopes(tree):
             getattr_bound_locals: dict = {}  # local name -> lineno of getattr() assignment
             for a in assigns:
                 if _is_getattr_call(a.value):
@@ -662,28 +752,158 @@ def find_dynamic_dispatch_hits(src_root_path: str) -> list:
                         if isinstance(target, ast.Name):
                             getattr_bound_locals[target.id] = a.lineno
 
-            for call in calls:
+            for call, scope in calls:
+                shape = None
                 if _is_getattr_call(call.func):
-                    hits.append(DynamicDispatchHit(rel, call.lineno, "a", snippet(call.lineno)))
+                    shape = "a"
                 elif isinstance(call.func, ast.Subscript):
-                    hits.append(DynamicDispatchHit(rel, call.lineno, "b", snippet(call.lineno)))
+                    shape = "b"
                 elif isinstance(call.func, ast.Name) and call.func.id in getattr_bound_locals:
-                    assign_line = getattr_bound_locals[call.func.id]
-                    if call.lineno > assign_line:
-                        hits.append(DynamicDispatchHit(rel, call.lineno, "c", snippet(call.lineno)))
+                    if call.lineno > getattr_bound_locals[call.func.id]:
+                        shape = "c"
+                if shape is not None:
+                    hits.append(
+                        DynamicDispatchHit(rel, call.lineno, shape, snippet(call.lineno), scope, _call_text(src, call))
+                    )
     return hits
 
 
-def dynamic_dispatch_exclusions(manifest: dict) -> set:
-    """Declared exclusion set: {(file, lineno)} pairs the manifest's
-    telemetry block records as known/accepted dynamic-dispatch hits, each
-    carrying a reason. Default-deny — an undeclared hit fails --check."""
+# ---------------------------------------------------------------------------
+# Declared exclusions: the key is (file, function, call), never a line.
+# ---------------------------------------------------------------------------
+
+_EXCLUSION_KEYS = {"file", "function", "call", "reason", "count", "zero_emit_file"}
+_REQUIRED_TEXT_KEYS = ("file", "function", "call", "reason")
+_WRITE_HINT = {
+    "file": "write the path relative to the source root",
+    "function": "write the qualified name of the scope that holds the call (`Class.method`, `outer.inner` or `<module>`)",
+    "call": "write the source text of the whole call",
+    "reason": "write why this call is harmless",
+}
+
+
+@dataclass(frozen=True)
+class StaleExclusion:
+    """A declared exclusion that describes fewer live calls than it claims."""
+
+    file: str
+    function: str
+    call: str
+    count: int  # what the entry declares
+    found: int  # live hits under its key
+
+
+def _exclusion_problems(entry) -> list:
+    """What is wrong with one exclusion entry, each with the fix. Empty = fine."""
+    if not isinstance(entry, dict):
+        return ["is not an object; write {\"file\": ..., \"function\": ..., \"call\": ..., \"reason\": ...}"]
+    problems = []
+    if "line" in entry:
+        problems.append(
+            "has a `line` key; a line moves whenever the file above it changes. "
+            "Remove `line` and write `function` (qualified name of the enclosing scope) "
+            "and `call` (the call's source text) instead"
+        )
+    for key in sorted(k for k in entry if k not in _EXCLUSION_KEYS and k != "line"):
+        problems.append(f"has the unknown key `{key}`; the allowed keys are {sorted(_EXCLUSION_KEYS)}")
+    for key in _REQUIRED_TEXT_KEYS:
+        if key not in entry:
+            problems.append(f"has no `{key}`; {_WRITE_HINT[key]}")
+        elif not isinstance(entry[key], str) or not entry[key].strip():
+            problems.append(f"has an empty or non-string `{key}`; {_WRITE_HINT[key]}")
+    reason = entry.get("reason")
+    if isinstance(reason, str) and reason.strip() and reason.strip().startswith("<") and reason.strip().endswith(">"):
+        problems.append(f"has the placeholder reason {reason.strip()!r}; {_WRITE_HINT['reason']}")
+    if "count" in entry:
+        count = entry["count"]
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            problems.append("has a `count` that is not a whole number of 1 or more; write e.g. 2")
+    if "zero_emit_file" in entry and not isinstance(entry["zero_emit_file"], bool):
+        problems.append("has a `zero_emit_file` that is not true or false")
+    return problems
+
+
+def _entry_label(index: int, entry) -> str:
+    file = entry.get("file") if isinstance(entry, dict) else None
+    where = f" (file {file!r})" if isinstance(file, str) and file else ""
+    return f"exclusion #{index}{where}"
+
+
+def dynamic_dispatch_exclusions(manifest: dict) -> tuple:
+    """Parse the manifest's declared exclusions.
+
+    Returns (counts, malformed): `counts` maps each valid entry's key
+    (file, function, call) to its `count`; `malformed` is one message per
+    problem, each naming the entry's file and what to write instead. A
+    malformed entry excuses nothing. Entries that share a key are all
+    malformed: `count` is the way to excuse the same call twice.
+    """
     tel = manifest.get("telemetry", {})
     excl = tel.get("dynamic_dispatch_exclusions", [])
-    out = set()
-    for entry in excl:
-        if "file" in entry and "line" in entry:
-            out.add((entry["file"], entry["line"]))
+    if not isinstance(excl, list):
+        return {}, ["telemetry.dynamic_dispatch_exclusions is not a list; write a list of entries"]
+    malformed: list = []
+    valid: list = []  # (index, entry)
+    for i, entry in enumerate(excl):
+        problems = _exclusion_problems(entry)
+        if problems:
+            malformed.append(f"{_entry_label(i, entry)} " + "; ".join(problems))
+        else:
+            valid.append((i, entry))
+    by_key: dict = {}
+    for i, entry in valid:
+        by_key.setdefault((entry["file"], entry["function"], entry["call"]), []).append((i, entry))
+    counts: dict = {}
+    for key, group in by_key.items():
+        if len(group) > 1:
+            for i, entry in group:
+                malformed.append(
+                    f"{_entry_label(i, entry)} is a duplicate of another entry with the same file, "
+                    f"function and call; keep one entry and write `count` for the same call twice"
+                )
+        else:
+            counts[key] = group[0][1].get("count", 1)
+    return counts, malformed
+
+
+def resolve_dynamic_dispatch_hits(hits: list, exclusions: dict) -> tuple:
+    """Match live hits against declared exclusions, per key (file, function,
+    call). Returns (unresolved hits, stale exclusions).
+
+    More live hits than `count`: ALL hits of the key are unresolved, since
+    nobody can say which one was reviewed. Fewer, or none: the entry is
+    stale. A hit whose key has no entry is unresolved.
+    """
+    by_key: dict = {}
+    for h in hits:
+        by_key.setdefault(h.key, []).append(h)
+    unresolved = []
+    for key, group in by_key.items():
+        if key not in exclusions or len(group) > exclusions[key]:
+            unresolved.extend(group)
+    unresolved_ids = {id(h) for h in unresolved}
+    unresolved = [h for h in hits if id(h) in unresolved_ids]  # keep scan order
+    stale = [
+        StaleExclusion(key[0], key[1], key[2], count, len(by_key.get(key, ())))
+        for key, count in sorted(exclusions.items())
+        if len(by_key.get(key, ())) < count
+    ]
+    return unresolved, stale
+
+
+def suggested_exclusion_entries(hits: list) -> list:
+    """One ready-to-paste entry per key of the given hits, without a reason
+    (the placeholder is refused until a human writes one)."""
+    groups: dict = {}
+    for h in hits:
+        groups.setdefault(h.key, []).append(h)
+    out = []
+    for (file, function, call), group in groups.items():
+        entry = {"file": file, "function": function, "call": call}
+        if len(group) > 1:
+            entry["count"] = len(group)
+        entry["reason"] = REASON_PLACEHOLDER
+        out.append(entry)
     return out
 
 
@@ -697,8 +917,8 @@ def zero_emit_predicate_violations(manifest: dict, sites: list) -> list[str]:
     suppressor that can silently outlive its own justification: someone adds
     an emit call to an excluded file next month, the file's zero-emit claim
     becomes false, and nothing notices, because the exclusion set is a
-    default-deny allowlist checked only against (file, lineno), never against
-    the reason it was granted for.
+    default-deny allowlist that would otherwise never look at the reason it
+    was granted for.
 
     Returns one message per violation (empty list = clean). A violation means
     the manifest claims a file has zero emit calls but the live census finds
@@ -707,12 +927,14 @@ def zero_emit_predicate_violations(manifest: dict, sites: list) -> list[str]:
     """
     tel = manifest.get("telemetry", {})
     excl = tel.get("dynamic_dispatch_exclusions", [])
+    if not isinstance(excl, list):
+        return []
     emitting_files = {s.file for s in sites}
     violations = []
     for entry in excl:
-        if entry.get("zero_emit_file") and entry.get("file") in emitting_files:
+        if isinstance(entry, dict) and entry.get("zero_emit_file") and entry.get("file") in emitting_files:
             violations.append(
-                f"{entry['file']}:{entry.get('line')} is excluded on the claim "
+                f"{entry['file']} (function {entry.get('function')}) is excluded on the claim "
                 f"'zero_emit_file: true', but the live emit-site census now finds "
                 f"an emit call in {entry['file']} -- the exclusion's stated "
                 f"justification no longer holds; re-review it rather than leaving "
@@ -722,10 +944,13 @@ def zero_emit_predicate_violations(manifest: dict, sites: list) -> list[str]:
 
 
 def unresolved_dynamic_dispatch_hits(
-    hits: list, exclusions: set, graph: CallGraph | None = None, declared_starts: list | None = None
+    hits: list, exclusions: dict, graph: CallGraph | None = None, declared_starts: list | None = None
 ) -> list:
     """Filter dynamic-dispatch hits down to the ones that are neither
     declared-excluded nor shown-unreachable by the backward walk.
+
+    `exclusions` maps (file, function, call) to the declared count, as
+    returned (first item) by `dynamic_dispatch_exclusions`.
 
     `declared_starts`, if given, is the list of (file, enclosing) keys for
     every DECLARED site (from the manifest's telemetry records). A hit is
@@ -737,7 +962,7 @@ def unresolved_dynamic_dispatch_hits(
     Declared_starts is accepted for API symmetry with a future stricter mode
     but is not currently used to auto-clear hits.
     """
-    return [h for h in hits if (h.file, h.lineno) not in exclusions]
+    return resolve_dynamic_dispatch_hits(hits, exclusions)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -886,6 +1111,28 @@ class GateReport:
     derived_target_ids: set  # DT -- issue #3136 WS7's join-key check
     reached_not_derived: set  # RL - DT
     derived_not_reached: set  # DT - RL
+    stale_exclusions: list  # StaleExclusion: declared, but fewer live calls than `count`
+    malformed_exclusions: list  # one message per bad entry; each excuses nothing
+    transport_matches: list  # "file:line" of every site that is the transport exclusion
+    transport_required: bool  # see transport_required() below
+    transport_live_calls: list  # "file:line text" of every emit call in a function of that name, any file
+    unnamed_site_calls: list  # "file:line in scope: call -- why" of every declarable call without a plain-string site
+
+
+def transport_required(manifest: dict, src_root_path: str, sites: list) -> bool:
+    """True when the transport call must match exactly one site: the emitter
+    file is in the scanned tree, the manifest names it as a component, or any
+    file has an emit call in a function of the transport function's name (the
+    emitter was renamed or moved, and the manifest followed). A synthetic tree
+    with none of these is not asked for it."""
+    if os.path.isfile(os.path.join(src_root_path, TRANSPORT_EXCLUSION_FILE)):
+        return True
+    if any(s.enclosing == TRANSPORT_EXCLUSION_FUNCTION for s in sites):
+        return True
+    return any(
+        isinstance(entry, dict) and entry.get("path") == TRANSPORT_EXCLUSION_FILE
+        for entry in manifest.get("mechanisms", [])
+    )
 
 
 def run_gate(src_root_path: str, manifest: dict) -> GateReport:
@@ -903,8 +1150,8 @@ def run_gate(src_root_path: str, manifest: dict) -> GateReport:
         dispatch_targets[site.key] = derive_dispatch_targets(graph, start)
 
     dyn_hits = find_dynamic_dispatch_hits(src_root_path)
-    exclusions = dynamic_dispatch_exclusions(manifest)
-    unresolved = unresolved_dynamic_dispatch_hits(dyn_hits, exclusions)
+    exclusions, malformed_exclusions = dynamic_dispatch_exclusions(manifest)
+    unresolved, stale_exclusions = resolve_dynamic_dispatch_hits(dyn_hits, exclusions)
     zero_emit_violations = zero_emit_predicate_violations(manifest, sites)
 
     reached_literals = find_reached_literals(src_root_path)
@@ -924,15 +1171,43 @@ def run_gate(src_root_path: str, manifest: dict) -> GateReport:
         derived_target_ids=derived_target_ids,
         reached_not_derived=reached_not_derived,
         derived_not_reached=derived_not_reached,
+        stale_exclusions=stale_exclusions,
+        malformed_exclusions=malformed_exclusions,
+        transport_matches=[f"{s.file}:{s.lineno}" for s in sites if s.is_transport_exclusion()],
+        transport_required=transport_required(manifest, src_root_path, sites),
+        transport_live_calls=[
+            f"{s.file}:{s.lineno} {s.call}"
+            for s in sites
+            if s.enclosing == TRANSPORT_EXCLUSION_FUNCTION
+        ],
+        unnamed_site_calls=unnamed_site_calls(sites),
     )
+
+
+def unnamed_site_calls(sites: list) -> list:
+    """One line per declarable emit call that has no plain-string `site`
+    keyword: place, scope, the call text (uncut) and the reason."""
+    return [
+        f"{s.file}:{s.lineno} in {s.scope}: {s.call} -- {s.site_problem}"
+        for s in declarable_sites(sites)
+        if s.site_problem is not None
+    ]
+
+
+def unnamed_site_ok(report: GateReport) -> bool:
+    return not report.unnamed_site_calls
+
+
+def transport_ok(report: GateReport) -> bool:
+    return not report.transport_required or len(report.transport_matches) == 1
 
 
 def check_ok(report: GateReport) -> bool:
     """§4a's pass condition: NOT_WIRED and UNDECLARED empty, every
     dynamic-dispatch hit either declared-excluded or (in practice, since this
     gate does not attempt automatic unreachability proofs) at least reported
-    for review, no declared exclusion's zero-emit-file predicate has been
-    falsified by the live census, and (issue #3136 WS7) the reached-literal
+    for review, no declared exclusion stale or malformed, no declared
+    exclusion's zero-emit-file predicate falsified by the live census, and (issue #3136 WS7) the reached-literal
     join-key check clean in both directions. Per round 11's ruling, an
     undeclared, unresolved dynamic hit is a CI failure — never a silent
     pass; the join-key check is held to the same discipline, since a
@@ -942,9 +1217,13 @@ def check_ok(report: GateReport) -> bool:
         not report.not_wired
         and not report.undeclared
         and not report.unresolved_dynamic_hits
+        and not report.stale_exclusions
+        and not report.malformed_exclusions
         and not report.zero_emit_violations
         and not report.reached_not_derived
         and not report.derived_not_reached
+        and transport_ok(report)
+        and unnamed_site_ok(report)
     )
 
 
@@ -1228,7 +1507,7 @@ def _self_test_discriminating_control(tmp: str) -> list:
     if found != expected:
         failures.append(f"discriminating-control self-test: expected NON-EMPTY {expected}, got {found}")
     dyn_hits = find_dynamic_dispatch_hits(tmp)
-    unresolved = unresolved_dynamic_dispatch_hits(dyn_hits, exclusions=set())
+    unresolved = unresolved_dynamic_dispatch_hits(dyn_hits, exclusions={})
     if not unresolved:
         failures.append(
             "discriminating-control self-test: expected an UNRESOLVED dynamic-dispatch "
@@ -1373,6 +1652,30 @@ def _self_test_reached_join_key_missing(tmp: str) -> list:
     return failures
 
 
+def _self_test_unnamed_site(tmp: str) -> list:
+    """A call without a plain-string `site` must fail check_ok, one finding per
+    call. The fixture has no plain-string call, so nothing else (UNDECLARED)
+    can fail check_ok: removing the check turns this red."""
+    failures = []
+    _write(
+        os.path.join(tmp, "mod_u.py"),
+        (
+            "def bare():\n"
+            '    emit_if_initialized("engram.x.y", 1, {})\n\n'
+            "def by_name(s):\n"
+            '    emit_if_initialized("engram.x.y", 1, {}, site=s)\n'
+        ),
+    )
+    report = run_gate(tmp, {"source_root": ".", "mechanisms": [{"path": "mod_u.py", "tier": "essential"}]})
+    if len(report.unnamed_site_calls) != 2:
+        failures.append(
+            f"unnamed-site self-test: expected 2 findings (bare, by_name), got {report.unnamed_site_calls}"
+        )
+    if check_ok(report):
+        failures.append("unnamed-site self-test: check_ok passed with emit calls that have no plain-string site")
+    return failures
+
+
 def self_test() -> list:
     """Run every synthetic positive/negative fixture. Returns a list of
     failure strings (empty = all passed)."""
@@ -1392,12 +1695,67 @@ def self_test() -> list:
         failures += _self_test_reached_join_key_typo(tmp)
     with tempfile.TemporaryDirectory(prefix="telemetry-gate-selftest-") as tmp:
         failures += _self_test_reached_join_key_missing(tmp)
+    with tempfile.TemporaryDirectory(prefix="telemetry-gate-selftest-") as tmp:
+        failures += _self_test_unnamed_site(tmp)
     return failures
 
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+
+
+def _print_exclusion_findings(report: GateReport, out) -> None:
+    """Stale and malformed exclusions, named, with what to do about each."""
+    if report.stale_exclusions:
+        print("  Stale exclusions (describe fewer live calls than their count; "
+              "remove the entry or fix its function/call/count):", file=out)
+        for s in report.stale_exclusions:
+            print(f"    {s.file} {s.function}: count {s.count}, live {s.found} -- {s.call}", file=out)
+    if report.malformed_exclusions:
+        print("  Malformed exclusions (each excuses nothing):", file=out)
+        for m in report.malformed_exclusions:
+            print(f"    {m}", file=out)
+
+
+def _transport_summary(report: GateReport) -> str:
+    places = ", ".join(report.transport_matches) or "no place"
+    need = "required: exactly 1" if report.transport_required else "not required here"
+    return f"Transport exclusion: found {len(report.transport_matches)} ({need}): {places}"
+
+
+def _print_transport_findings(report: GateReport, out) -> None:
+    """The transport call must match exactly one site. Say what was found, the
+    three constants to compare with, and the live emit calls to copy from."""
+    if transport_ok(report):
+        return
+    print("  The transport call is named by these three constants in telemetry_manifest_gate.py:", file=out)
+    print(f"    TRANSPORT_EXCLUSION_FILE = {TRANSPORT_EXCLUSION_FILE!r}", file=out)
+    print(f"    TRANSPORT_EXCLUSION_FUNCTION = {TRANSPORT_EXCLUSION_FUNCTION!r}", file=out)
+    print(f"    TRANSPORT_EXCLUSION_CALL = {TRANSPORT_EXCLUSION_CALL!r}", file=out)
+    if report.transport_live_calls:
+        print(f"  Emit calls now in a function named {TRANSPORT_EXCLUSION_FUNCTION} "
+              "(copy the new place or wording from here, after review):", file=out)
+        for text in report.transport_live_calls:
+            print(f"    {text}", file=out)
+    else:
+        print(f"  No emit call in any function named {TRANSPORT_EXCLUSION_FUNCTION}: "
+              "the file, the function or the call is gone.", file=out)
+
+
+def _unnamed_site_summary(report: GateReport) -> str:
+    return f"Emit calls without a plain-string site: {len(report.unnamed_site_calls)}"
+
+
+def _print_unnamed_site_findings(report: GateReport, out) -> None:
+    """One line per declarable emit call with no plain-string `site` keyword."""
+    if unnamed_site_ok(report):
+        return
+    print("  These emit calls have no plain-string `site` keyword, so the gate cannot read which "
+          "site they declare. Give each call a plain string (`site=\"mod.func\"`, as a keyword), "
+          "or add a declared exclusion kind in the gate first:", file=out)
+    for text in report.unnamed_site_calls:
+        print(f"    {text}", file=out)
 
 
 def main() -> int:
@@ -1422,7 +1780,7 @@ def main() -> int:
     if args.self_test:
         print("telemetry-manifest-gate: self-test OK (emit extraction, NOT_WIRED/UNDECLARED, "
               "call-graph walk, wrapper non-inflation, dynamic-dispatch shapes, discriminating "
-              "control, reached-join-key typo/missing controls).")
+              "control, reached-join-key typo/missing controls, unnamed-site call).")
         return 0
 
     manifest = load_manifest(args.manifest)
@@ -1458,18 +1816,29 @@ def main() -> int:
               f"{len(report.unresolved_dynamic_hits)} unresolved:")
         for h in report.dynamic_hits:
             marker = "UNRESOLVED" if h in report.unresolved_dynamic_hits else "excluded"
-            print(f"  [{marker}] {h.file}:{h.lineno} (shape {h.shape}) — {h.snippet}")
+            print(f"  [{marker}] {h.file}:{h.lineno} {h.function} (shape {h.shape}) — {h.snippet}")
+        if report.unresolved_dynamic_hits:
+            print("  Entries to paste for the unresolved hits (write the reason):")
+            for entry in suggested_exclusion_entries(report.unresolved_dynamic_hits):
+                print(f"    {json.dumps(entry, ensure_ascii=False)}")
+        _print_exclusion_findings(report, sys.stdout)
         print()
         print(f"Reached literals in source (RL): {sorted(report.reached_literals)}")
         print(f"Derived target ids over declared sites (DT): {sorted(report.derived_target_ids)}")
         print(f"REACHED_NOT_DERIVED (RL - DT): {sorted(report.reached_not_derived)}")
         print(f"DERIVED_NOT_REACHED (DT - RL): {sorted(report.derived_not_reached)}")
+        print()
+        print(_transport_summary(report))
+        _print_transport_findings(report, sys.stdout)
+        print(_unnamed_site_summary(report))
+        _print_unnamed_site_findings(report, sys.stdout)
 
     if args.check:
         ok = check_ok(report)
         if ok:
             print("telemetry-manifest-gate: CLEAN — NOT_WIRED/UNDECLARED empty, "
-                  "no unresolved dynamic-dispatch hits, reached join-key check clean.")
+                  "no unresolved dynamic-dispatch hits, reached join-key check clean, "
+                  "every emit call names a plain-string site.")
             return 0
         print("telemetry-manifest-gate: FAILED", file=sys.stderr)
         if report.not_wired:
@@ -1480,7 +1849,12 @@ def main() -> int:
             print("  Unresolved dynamic-dispatch hits (declare an exclusion with a reason, "
                   "or show the walk cannot reach a declared site):", file=sys.stderr)
             for h in report.unresolved_dynamic_hits:
-                print(f"    {h.file}:{h.lineno} (shape {h.shape}) — {h.snippet}", file=sys.stderr)
+                print(f"    {h.file}:{h.lineno} {h.function} (shape {h.shape}) — {h.snippet}", file=sys.stderr)
+            print("  If a call is harmless, paste its entry into telemetry.dynamic_dispatch_exclusions "
+                  "and write the reason:", file=sys.stderr)
+            for entry in suggested_exclusion_entries(report.unresolved_dynamic_hits):
+                print(f"    {json.dumps(entry, ensure_ascii=False)}", file=sys.stderr)
+        _print_exclusion_findings(report, sys.stderr)
         if report.zero_emit_violations:
             print("  Exclusions whose zero-emit-file justification no longer holds:", file=sys.stderr)
             for v in report.zero_emit_violations:
@@ -1492,6 +1866,12 @@ def main() -> int:
             print(f"  DERIVED_NOT_REACHED (a declared site's derived dispatch target has no "
                   f"matching `reached` literal in source -- its reached count is silently 0 "
                   f"forever): {sorted(report.derived_not_reached)}", file=sys.stderr)
+        if not transport_ok(report):
+            print(f"  {_transport_summary(report)}", file=sys.stderr)
+        _print_transport_findings(report, sys.stderr)
+        if not unnamed_site_ok(report):
+            print(f"  {_unnamed_site_summary(report)}", file=sys.stderr)
+        _print_unnamed_site_findings(report, sys.stderr)
         return 1
 
     if not args.report:

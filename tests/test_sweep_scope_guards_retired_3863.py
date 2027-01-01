@@ -53,6 +53,7 @@ COPIED = (
     SWEEP_TEST,
     "tests/test_skill_home_paths_3863.py",
     "tests/_skill_block_runner.py",
+    "tests/_pinned_ref.py",
     "tools/home_path_gate.py",
 )
 

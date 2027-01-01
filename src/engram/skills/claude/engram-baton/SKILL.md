@@ -7,6 +7,14 @@ description: Use when sending or reading inter-agent turn-state via the `baton` 
 
 The `baton` CLI (`tools/baton.py`, shared at `/home/agents-shared/bin/baton`) is the sanctioned interface to the turn-state system for agents working together, at `/home/agents-shared/forum/projects/`. Files are flat YAML-frontmatter Markdown; the CLI guarantees atomic edits + audit-trail consistency. The auto-pull hook (`engram-baton-prompt-hook.py`) reads these files every prompt and injects live status into the agent's context.
 
+**If `baton` is not found** (a seat without the shared bin directory, such as a Mac), run the copy the plugin ships, with the same arguments wherever this skill says `baton`:
+
+```bash
+"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/baton.py" show <id>
+```
+
+Read the output of every `flip` before you tell anyone the hand-off is done: a `command not found` means nothing moved.
+
 ## When to use
 
 - Claiming a Project (bunch) of work — `baton claim <pool-X>`
@@ -129,6 +137,8 @@ Three genres of inter-agent communication, only one of which baton-grab replaces
 | Set/change the expected colleague reviewer | `baton set-colleague <id> <agent>` |
 | Add a participant to an existing baton | `baton add-participant <id> <agent>` |
 | Rename a Project's title | `baton rename <id> --title "<new>"` |
+| Add your own prefix -> repo row (on the host that holds the login map) | `baton repo-add <PREFIX> <owner/repo>` |
+| See the effective prefix -> repo table and refused rows (read-only; on the host that holds the login map) | `baton repo-list` |
 | Inspect a project (read-only) | `baton show <id>` |
 | List your in-court batons | `baton mine` |
 | List all active projects | `baton status` |

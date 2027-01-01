@@ -1,93 +1,43 @@
 """Memory tier 1 is retired (#1220); the viz and the handbook must not show it (#1636).
 
 Contract:
-C1. graph.js has no "Tier 1 (working" text; each of the two tier-label sites
-    (the ``tierLabel`` / ``tierColor`` consts) has no ``tier === 1`` branch and
-    still yields Tier 2 (searchable) / Tier 3 (archive) with the existing
-    colours; ``tierCounts`` is ``{2: 0, 3: 0}``; the stats panel emits exactly
-    two tier rows (Tier 2 (search), Tier 3 (archive)) and none for tier 1.
+C1. graph.js has no "Tier 1 (working" text.  The viewer's tier labels and
+    computeTiers are gone altogether (#5501); test_limit_anchor_only_5501.py
+    pins that.
 C2. Handbook section 5 (docs/handbook/01-substrate.md) has no ``tier1_max_nodes``
-    and no "Tier 1 (working memory" text, says tier 1 is retired (#1220) and
-    that two tiers remain; the ``_get_tier_threshold()`` bullet names
+    and no "Tier 1 (working memory" text, says tier 1 is retired (#1220), that
+    tier2_max_nodes only sets the ranking's importance anchor and that every
+    current note is searched (#5501); the ``_importance_anchor()`` bullet names
     tier2_max_nodes only; the config-keys line and key-constants line no longer
     list tier 1.
-C3. ``computeTiers`` never assigns tier 1, so the removed UI cannot become
-    reachable again.
+C3. graph.css dims the label and status ring of a superseded or retracted note
+    with its circle (#5501; the removed tier code used to do it): the label at
+    the circle's opacity, the ring no brighter, neither !important, so the
+    subgraph dimming still wins.
 
 Not touched (same word, other concepts): the retrieval-pipeline Tier 1, the
 recall-summary Tier 1, trust tiers, edge tiers.  These are source-text cells.
 """
 import re
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 GRAPH_JS = (ROOT / "src/engram/viz/static/graph.js").read_text(encoding="utf-8")
+GRAPH_CSS = (ROOT / "src/engram/viz/static/graph.css").read_text(encoding="utf-8")
 HANDBOOK = (ROOT / "docs/handbook/01-substrate.md").read_text(encoding="utf-8")
 
 
-def _label_sites():
-    """(tierLabel line, tierColor line) for each of the two label sites."""
-    labels = re.findall(r"^[ \t]*const tierLabel = .*$", GRAPH_JS, re.M)
-    colors = re.findall(r"^[ \t]*const tierColor = .*$", GRAPH_JS, re.M)
-    assert len(labels) == 2 and len(colors) == 2, (labels, colors)
-    return list(zip(labels, colors))
-
-
-def _stats_block():
-    i = GRAPH_JS.index("const tierCounts")
-    j = GRAPH_JS.index("// Edge relation counts", i)
-    return GRAPH_JS[i:j]
-
-
 def _section5():
-    m = re.search(r"## \*\*5\. Memory Tiers.*?(?=\n---\n)", HANDBOOK, re.S)
+    m = re.search(r"## \*\*5\. Importance Decay.*?(?=\n---\n)", HANDBOOK, re.S)
     assert m, "section 5 not found"
     return m.group(0)
-
-
-def _compute_tiers():
-    i = GRAPH_JS.index("function computeTiers")
-    return GRAPH_JS[i:GRAPH_JS.index("\n}\n", i)]
 
 
 # ---- C1 ----
 def test_c1_no_tier1_working_text():
     assert "Tier 1 (working" not in GRAPH_JS
-
-
-@pytest.mark.parametrize("site", [0, 1])
-def test_c1_label_site_has_only_tiers_2_and_3(site):
-    label, color = _label_sites()[site]
-    assert "tier === 1" not in label and "tier === 1" not in color
-    assert "Tier 2 (searchable)" in label and "Tier 3 (archive)" in label
-    assert "#f0ad4e" in color and "#e05252" in color
-    assert "#5cb85c" not in color
-
-
-@pytest.mark.parametrize("site", [0, 1])
-def test_c1_label_site_maps_tier2_to_searchable_and_tier3_to_archive(site):
-    # The cell above only checks both strings are present; a mutant that gives tier 2 the
-    # Tier 3 label (or swaps the colours) would pass it. Pin the mapping itself.
-    label, color = _label_sites()[site]
-    assert re.search(r"tier === 2 \? 'Tier 2 \(searchable\)' : 'Tier 3 \(archive\)'", label), label
-    assert re.search(r"tier === 2 \? '#f0ad4e' : '#e05252'", color), color
-
-
-def test_c1_tiercounts_has_no_tier1_key():
-    assert re.search(r"const tierCounts = \{2: 0, 3: 0\};", GRAPH_JS)
-
-
-def test_c1_stats_panel_has_exactly_two_tier_rows():
-    block = _stats_block()
-    rows = re.findall(r'<div class="stat-row">.*?</div>', block)
-    assert len(rows) == 2, rows
-    assert "Tier 2 (search)" in rows[0] and "tierCounts[2]" in rows[0]
-    assert "Tier 3 (archive)" in rows[1] and "tierCounts[3]" in rows[1]
-    assert "tierCounts[1]" not in block
 
 
 # ---- C2 ----
@@ -99,15 +49,16 @@ def test_c2_no_tier1_working_memory_text():
     assert "Tier 1 (working memory" not in _section5()
 
 
-def test_c2_says_retired_and_two_tiers():
+def test_c2_says_retired_and_only_an_anchor():
     s = _section5()
     assert "#1220" in s and "retired" in s
-    assert "searchable" in s and "archive" in s
-    assert "Two-tier" in s or "two tiers" in s.lower()
+    assert "sets the anchor that normalises importance in the ranking; it limits nothing" in s
+    assert "search every current node" in s
+    assert "Two-tier" not in s and "queryable" not in s
 
 
-def test_c2_threshold_bullet_names_tier2_only():
-    bullet = next(l for l in _section5().splitlines() if "`_get_tier_threshold()`" in l)
+def test_c2_anchor_bullet_names_the_key():
+    bullet = next(l for l in _section5().splitlines() if l.startswith("- `_importance_anchor()`"))
     assert "tier2_max_nodes" in bullet
     assert "tier1" not in bullet.lower()
 
@@ -119,33 +70,22 @@ def test_c2_config_keys_line_has_no_tier1():
 
 def test_c2_key_constants_line_has_no_tier1_max():
     line = next(l for l in _section5().splitlines() if l.startswith("**key constants**"))
-    assert "Tier 2 max nodes 1000" in line
+    assert "`tier2_max_nodes` default 10000 " in line
     assert "Tier 1 max" not in line
 
 
 # ---- C3 ----
-def test_c3_compute_tiers_never_assigns_tier1():
-    body = _compute_tiers()
-    assert "tierMap" in body
-    assert not re.search(r"tierMap\s*(\[[^\]]*\]|\.\w+)?\s*=\s*1\b(?!\.)", body)
-    assert not re.search(r"\]\s*=\s*1\s*[;\n]", body)
+
+def _opacity(selector):
+    m = re.search(rf"(?<![^\s,}}]){re.escape(selector)}(?=\s*[,{{])[^{{}}]*\{{([^}}]*)\}}", GRAPH_CSS)
+    assert m, f"no rule for {selector}"
+    value = re.search(r"(?<![\w-])opacity:\s*([\d.]+)\s*([^;}]*)", m.group(1))
+    assert value and "!important" not in value.group(2), (selector, m.group(1))
+    return float(value.group(1))
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed: the behavioural C3 cell is skipped")
-def test_c3_compute_tiers_returns_only_tiers_2_and_3_when_run():
-    """The source-text cell above only sees a literal `= 1`; an indirect value or an
-    Object.assign would pass it. Run the real function on 1500 nodes (some not current)
-    and assert the set of tiers it returns is exactly {2, 3}."""
-    js = (
-        "const src = require('fs').readFileSync(process.argv[1], 'utf8');"
-        "const i = src.indexOf('function computeTiers');"
-        "const fn = src.slice(i, src.indexOf('\\n}\\n', i) + 3);"
-        "const TIER2_MAX = 1000;"
-        "const nodes = [];"
-        "for (let k = 0; k < 1500; k++) nodes.push({id: 'n' + k, is_current: k % 7 !== 0, importance_score: (k * 37) % 1000});"
-        "const m = (new Function('TIER2_MAX', fn + '; return computeTiers;'))(TIER2_MAX)(nodes);"
-        "console.log(JSON.stringify([...new Set(Object.values(m))].sort()));"
-    )
-    out = subprocess.run(["node", "-e", js, str(ROOT / "src/engram/viz/static/graph.js")],
-                         capture_output=True, text=True, check=True).stdout.strip()
-    assert out == "[2,3]", out
+@pytest.mark.parametrize("state", ["superseded", "retracted"])
+def test_c3_label_and_ring_are_dimmed_with_the_circle(state):
+    circle = _opacity(f".node-circle.{state}")
+    assert _opacity(f".node-circle.{state} ~ .node-label") == circle
+    assert _opacity(f".node-circle.{state} ~ .status-ring") <= circle

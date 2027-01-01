@@ -67,10 +67,11 @@ RESTAMP_ACTIONS = frozenset({
 
 DEFAULT_DECAY_BASE = 1.014
 DEFAULT_IMPORTANCE_BASE = 0.5
-# The one shipped default of memory.tier2_max_nodes (#3058). Defined HERE, not in
-# engram_core, only because engram_core imports this module (a core import here
-# would be circular); engram_core re-exports it as DEFAULT_TIER2_MAX_NODES and
-# every other reader uses that name.
+# The one shipped default of memory.tier2_max_nodes (#3058). The setting sets the
+# anchor that normalises importance in the ranking; it limits nothing (#5501).
+# Defined HERE, not in engram_core, only because engram_core imports this module (a
+# core import here would be circular); engram_core re-exports it as
+# DEFAULT_TIER2_MAX_NODES and every other reader uses that name.
 DEFAULT_TIER2_MAX_NODES = 10000
 
 

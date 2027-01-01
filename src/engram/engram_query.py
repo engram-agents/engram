@@ -22,9 +22,14 @@ with _query_pattern_impl, not to family H).
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import functools
 import json
+import logging
 import math
 import os
+import re
 import sqlite3
 import time
 from collections import deque
@@ -313,6 +318,22 @@ def _pattern_contradiction_obsolescence_ready(
     return candidates[:top_k]
 
 
+def _open_question_rows(conn) -> list:
+    """(id, claim) of the questions `open_question_answerable` searches from, in its order."""
+    # #1860: widened from status='open' alone -- a partially_resolved question
+    # already has some evidence landed, making it the MOST likely to have a
+    # derivation chain nearby, not less. The prior open-only filter silently
+    # admitted a near-empty candidate set on graphs where most live questions
+    # sit at partially_resolved, and the fairy reported that as "clean" rather
+    # than "out of scope" -- see #1860 for the false-completeness failure mode.
+    return conn.execute(
+        "SELECT id, claim FROM nodes "
+        "WHERE type='question' AND is_current=1 "
+        "AND status IN ('open', 'partially_resolved') "
+        "ORDER BY id DESC LIMIT 200"
+    ).fetchall()
+
+
 def _pattern_open_question_answerable(
     conn, preset_params: dict, **_filters
 ) -> list[dict]:
@@ -330,18 +351,7 @@ def _pattern_open_question_answerable(
     top_k = int(preset_params.get("top_k", 15))
     min_conf = float(preset_params.get("min_confidence", 0.0))
 
-    # #1860: widened from status='open' alone -- a partially_resolved question
-    # already has some evidence landed, making it the MOST likely to have a
-    # derivation chain nearby, not less. The prior open-only filter silently
-    # admitted a near-empty candidate set on graphs where most live questions
-    # sit at partially_resolved, and the fairy reported that as "clean" rather
-    # than "out of scope" -- see #1860 for the false-completeness failure mode.
-    questions = conn.execute(
-        "SELECT id, claim FROM nodes "
-        "WHERE type='question' AND is_current=1 "
-        "AND status IN ('open', 'partially_resolved') "
-        "ORDER BY id DESC LIMIT 200"
-    ).fetchall()
+    questions = _open_question_rows(conn)
 
     candidates: list[dict] = []
     for q_id, q_claim in questions:
@@ -354,7 +364,6 @@ def _pattern_open_question_answerable(
             conn, q_claim, top_k=5,
             min_similarity=threshold,
             type_filter={"derivation"},
-            importance_threshold=0.0,
         )
         # min_confidence is a CB-only predicate (#2252 stage 1.7): ask "is
         # this claim-bearing" before applying the threshold, rather than
@@ -387,8 +396,9 @@ def _pattern_open_question_answerable(
                 for m in matches[1:]
             ],
             "suggested_action": (
-                f"Inspect {best['id']} and consider engram_resolve({q_id}, "
-                f"claim=..., supporting_ids='{best['id']}', ...) if it answers the question."
+                f"Inspect {best['id']} and, if it answers the question, wire it with "
+                f"engram_resolve(target_id='{q_id}', resolving_node_id='{best['id']}', "
+                f"coverage='full' if it settles the whole question or 'partial' if it answers only a part)."
             ),
         })
 
@@ -407,12 +417,30 @@ def _pattern_open_question_answerable(
 _PROTECTION_EDGE_DEGREE_FLOOR = 2
 
 
-def _load_protection_surfaces() -> tuple[str, set[str]]:
+# A node id cited in prose: two lowercase letters, "_", digits, taken whole. It
+# may not continue a longer token (a letter or digit, with or without one "_",
+# directly before it), so Markdown underscore emphasis still counts. Not
+# engram_ids.NODE_ID_RE: its word boundaries miss an id followed by a letter or
+# underscore, or wrapped in underscores.
+_CITED_NODE_ID = re.compile(r"(?<![A-Za-z0-9])(?<![A-Za-z0-9]_)[a-z]{2}_[0-9]+")
+
+
+def _skills_root() -> Path:
+    """The plugin's skill files: `$CLAUDE_PLUGIN_ROOT/skills` when that is a directory, else `skills/` beside this
+    module (the plugin root when installed, `src/engram` in a source checkout). The second holds in the engramd
+    owner, whose service environment does not set the variable."""
+    plugin_root = os.environ.get("CLAUDE_PLUGIN_ROOT", "")
+    if plugin_root and (Path(plugin_root) / "skills").is_dir():
+        return Path(plugin_root) / "skills"
+    return Path(__file__).resolve().parent / "skills"
+
+
+def _load_protection_surfaces() -> tuple[set[str], set[str]]:
     """Read the auto-load / external-doc protection surfaces ONCE per scan.
 
-    Returns (doc_text, registry_ids): the concatenated text of the read-time-load
-    surfaces a node id can be cited in (warm-briefing.md, CLAUDE.md, skill files
-    under the plugin bundle's skills/), and the set of principle ids registered in
+    Returns (cited_ids, registry_ids): the node ids cited in the read-time-load
+    surfaces (warm-briefing.md, CLAUDE.md, skill files under the plugin bundle's
+    skills/), matched as whole ids, and the set of principle ids registered in
     principle_triggers.json. Degrades gracefully — a missing file/dir contributes
     nothing rather than raising, matching principle_coverage's side-effect-free
     contract. Same surfaces engram_stats.principle_coverage consults, kept as a
@@ -435,15 +463,13 @@ def _load_protection_surfaces() -> tuple[str, set[str]]:
     except Exception:
         pass
     try:
-        plugin_root = os.environ.get("CLAUDE_PLUGIN_ROOT", "")
-        if plugin_root:
-            skills_root = Path(plugin_root) / "skills"
-            if skills_root.is_dir():
-                for md in skills_root.rglob("*.md"):
-                    try:
-                        doc_text_parts.append(md.read_text(errors="replace"))
-                    except Exception:
-                        continue
+        skills_root = _skills_root()
+        if skills_root.is_dir():
+            for md in skills_root.rglob("*.md"):
+                try:
+                    doc_text_parts.append(md.read_text(errors="replace"))
+                except Exception:
+                    continue
     except Exception:
         pass
 
@@ -462,11 +488,12 @@ def _load_protection_surfaces() -> tuple[str, set[str]]:
     except (FileNotFoundError, json.JSONDecodeError, AttributeError, TypeError):
         pass
 
-    return "".join(doc_text_parts), registry_ids
+    # Newline join: an id ending one file must not fuse with the next file.
+    return set(_CITED_NODE_ID.findall("\n".join(doc_text_parts))), registry_ids
 
 
 def _visible_protection_channels(
-    conn, node_id: str, meta: dict, doc_text: str, registry_ids: set[str]
+    conn, node_id: str, meta: dict, cited_ids: set[str], registry_ids: set[str]
 ) -> list[str]:
     """Which protection channels keep this node live, if any (forum #275).
 
@@ -483,9 +510,9 @@ def _visible_protection_channels(
         is load-bearing: a lesson's tripwire lives on the *lesson*, while an
         exemplar observation scanned separately would look unprotected without
         it — the exact tripwire-protected-lesson miss forum #275 documents.
-      - doc_cited: the node id appears in an auto-load surface (warm-briefing,
-        CLAUDE.md, skill files) or the principle_triggers registry — read-time
-        load-protected.
+      - doc_cited: the node id is cited, as a whole id, in an auto-load surface
+        (warm-briefing, CLAUDE.md, skill files) or is in the principle_triggers
+        registry — read-time load-protected.
       - edge_degree: live in+out edge-degree (to/from non-retracted nodes) at or
         above the floor — traversal-reachable via get_subgraph / derivation chains.
     """
@@ -494,7 +521,7 @@ def _visible_protection_channels(
         return ["situation_pattern"]
 
     # Channel 2 — auto-load / external-doc citation (in-memory, cheap).
-    if node_id in registry_ids or (doc_text and node_id in doc_text):
+    if node_id in registry_ids or node_id in cited_ids:
         return ["doc_cited"]
 
     # Channel 1b — owning-lesson situation_pattern (node -> lesson via
@@ -526,16 +553,43 @@ def _visible_protection_channels(
     return []
 
 
+# Category-3 pool (addresses #5316). Types that can never be a finding, and, per
+# type, the statuses that close a node. A status not listed here (NULL included)
+# counts as open, so an unknown status is returned rather than hidden.
+# Open on purpose: a supported conjecture is a standing claim that can go stale
+# like a derivation; an inconclusive one and anything partially_resolved are
+# still unsettled. A paused goal is excluded too: its status stays open and the
+# pause is metadata.lifecycle_state.
+_STALE_EXCLUDED_TYPES = ("cornerstone", "feeling_report", "definition", "axiom")
+_STALE_CLOSED_STATUSES: dict[str, tuple[str, ...]] = {
+    "task": ("done",),
+    "question": ("resolved",),
+    "contradiction": ("resolved",),
+    "prediction": ("confirmed", "partially_confirmed", "refuted",
+                   "partially_refuted"),
+    "conjecture": ("refuted",),
+    "goal": ("achieved", "abandoned"),
+    "goal_tension": ("resolved",),
+}
+
+
 def _pattern_stale_load_bearing(
     conn, preset_params: dict, **_filters
 ) -> list[dict]:
-    """High-importance, low-recall non-cornerstone nodes — re-engagement candidates.
+    """High-importance, low-recall live nodes — re-engagement candidates.
 
     Heuristic score: inflation_gap = importance_base * decay_base^current_turn
     - importance_score. This measures how far behind the decay curve a node is
     — i.e., how long since it was last recalled. Nodes with a large gap were
     once important (high base) and haven't been re-recalled in many turns.
-    Cornerstones and feeling_reports are excluded.
+
+    Every current node above the importance floor is ranked by gap, except
+    the types in _STALE_EXCLUDED_TYPES, nodes closed per
+    _STALE_CLOSED_STATUSES and paused goals (metadata.lifecycle_state).
+
+    Type share: no type takes more than ceil(top_k / 3) places while a node of
+    another type is waiting. Places the shares leave empty are filled with the
+    best remaining candidates of any type.
 
     Protection-channel floor (forum #275): a high-gap node is only a genuine
     erosion candidate if it has NO visible protection channel
@@ -543,13 +597,13 @@ def _pattern_stale_load_bearing(
     citation, or edge-traversal has a large gap for a benign reason — its
     importance_score never inflated because those channels don't count as
     deliberate recall — so flagging it is a false alarm (forum #275). Protected
-    nodes are filtered out BEFORE the top_k cut so they don't crowd out real
-    candidates.
+    nodes take no place, and only nodes about to take one are checked.
 
     Returns: list of {id, type, claim, score, importance_base, inflation_gap,
-    recall_count, suggested_action}.
+    recall_count, suggested_action}, by score descending, then id.
     """
     top_k = int(preset_params.get("top_k", 15))
+    share = math.ceil(top_k / 3)
     importance_floor = 0.7  # gates on importance_base (time-invariant)
 
     mem = core._get_memory_config()
@@ -557,58 +611,82 @@ def _pattern_stale_load_bearing(
     decay_base = mem.get("decay_base", 1.014)
 
     # Read the protection surfaces once for the whole scan (not per candidate).
-    doc_text, registry_ids = _load_protection_surfaces()
+    cited_ids, registry_ids = _load_protection_surfaces()
 
-    # Pre-sort heuristic: fetch top 200 by importance_base DESC, then re-sort
-    # by inflation_gap. A node with lower base but very old recall_turn could
-    # have a larger gap and be cut here — accepted as approximation cost since
-    # the final ranking is by gap and the pool is wide enough (200) to catch
-    # typical cases. If empirical signal shows misses, raise the limit.
-    rows = conn.execute(
-        "SELECT id, type, claim, importance_base, importance_score, recall_count, metadata, "
-        "predicted_event "
+    sql = (
+        "SELECT id, type, claim, importance_base, importance_score, recall_count, "
+        "metadata, predicted_event "
         "FROM nodes "
         "WHERE is_current=1 "
-        "AND type NOT IN ('cornerstone', 'feeling_report') "
+        f"AND type NOT IN ({','.join('?' * len(_STALE_EXCLUDED_TYPES))}) "
         "AND COALESCE(importance_base, 0) > ? "
-        "ORDER BY importance_base DESC LIMIT 200",
-        (importance_floor,),
-    ).fetchall()
+    )
+    args: list = [*_STALE_EXCLUDED_TYPES, importance_floor]
+    for ntype, statuses in _STALE_CLOSED_STATUSES.items():
+        # COALESCE: a bare `status IN (...)` is NULL for a NULL status, and
+        # NOT NULL would drop the row.
+        marks = ",".join("?" * len(statuses))
+        sql += f"AND NOT (type = ? AND COALESCE(status, '') IN ({marks})) "
+        args += [ntype, *statuses]
+
+    ranked = []
+    for row in conn.execute(sql, args).fetchall():
+        # engram_deactivate_goal leaves status alone; the pause is in metadata.
+        if (row[1] == "goal"
+                and core._metadata_dict(row[6]).get("lifecycle_state") == "paused"):
+            continue
+        imp_base = row[3] or 0.0
+        imp_score = row[4] or imp_base  # if never recalled, score equals base
+        gap = imp_base * (decay_base ** current_turn) - imp_score
+        ranked.append((round(gap, 3), row[0], row))
+    ranked.sort(key=lambda r: (-r[0], r[1]))
+
+    def unprotected(row) -> bool:
+        meta = core._metadata_dict(row[6])
+        return not _visible_protection_channels(
+            conn, row[0], meta, cited_ids, registry_ids)
+
+    selected: list = []
+    taken: dict[str, int] = {}
+    waiting: list = []  # over their type's share; protection not yet checked
+    for entry in ranked:
+        if len(selected) >= top_k:
+            break
+        row = entry[2]
+        if taken.get(row[1], 0) >= share:
+            waiting.append(entry)
+        elif unprotected(row):
+            selected.append(entry)
+            taken[row[1]] = taken.get(row[1], 0) + 1
+    for entry in waiting:
+        if len(selected) >= top_k:
+            break
+        if unprotected(entry[2]):
+            selected.append(entry)
+    selected.sort(key=lambda r: (-r[0], r[1]))
 
     candidates: list[dict] = []
-    for nid, ntype, claim, imp_base, imp_score, recalls, meta_json, predicted_event in rows:
+    for score, nid, row in selected:
+        _, ntype, claim, imp_base, _, recalls, _, predicted_event = row
         # A prediction keeps its text in predicted_event (claim is NULL, #2328/#4793).
         claim = _tier1_fallback_text(
             {"type": ntype, "claim": claim, "predicted_event": predicted_event}
         ) or claim
-        meta = core._metadata_dict(meta_json)
-        # Protection-channel floor: skip nodes kept live by any channel other
-        # than deliberate recall — their inflation gap is benign, not erosion.
-        if _visible_protection_channels(conn, nid, meta, doc_text, registry_ids):
-            continue
-
-        recalls = recalls or 0
-        imp_base = imp_base or 0.0
-        imp_score = imp_score or imp_base  # if never recalled, score equals base
-        imp_if_now = imp_base * (decay_base ** current_turn)
-        gap = imp_if_now - imp_score  # how far behind the inflation curve
-        score = gap
         candidates.append({
             "id": nid,
             "type": ntype,
             "claim": (claim[:160] + "...") if claim and len(claim) > 160 else claim,
-            "score": round(score, 3),
-            "importance_base": round(imp_base, 3),
-            "inflation_gap": round(gap, 3),
-            "recall_count": recalls,
+            "score": score,
+            "importance_base": round(imp_base or 0.0, 3),
+            "inflation_gap": score,
+            "recall_count": recalls or 0,
             "suggested_action": (
                 f"Re-engage with {nid} (engram_inspect) or supersede if outdated. "
                 f"High importance_base + large inflation gap suggests load-bearing-but-cold."
             ),
         })
 
-    candidates.sort(key=lambda c: c["score"], reverse=True)
-    return candidates[:top_k]
+    return candidates
 
 
 # Outgoing-anchor rule of _pattern_cornerstone_candidate (#3912, #4194, #3806):
@@ -848,14 +926,13 @@ def _pattern_tainted_still_valid(
         # taint is stored.
         if core._is_claim_bearing(ntype) and conf is not None and conf < min_conf:
             continue  # drop: claim-bearing and genuinely below threshold
-        conf = conf or 0  # display/score coercion, applied only after the filter decision
         tainted_by, _ = core._classify_pending_markers(conn, nid)
         candidates.append({
             "id": nid,
             "type": ntype,
             "claim": (claim[:160] + "...") if claim and len(claim) > 160 else claim,
-            "score": round(conf, 3),
-            "confidence": round(conf, 3),
+            "score": round(conf or 0, 3),
+            "confidence": None if conf is None else round(conf, 3),
             "tainted_by": tainted_by,
             "suggested_action": (
                 f"Inspect {nid} and its tainted_by={tainted_by}: if the substantive "
@@ -866,6 +943,17 @@ def _pattern_tainted_still_valid(
 
     candidates.sort(key=lambda c: c["score"], reverse=True)
     return candidates[:top_k]
+
+
+def _recent_resolution_rows(conn) -> list:
+    """(resolver_id, resolved_id, resolver claim) of the resolutions `recent_resolution_echo` searches from, in
+    its order."""
+    return conn.execute(
+        "SELECT e.source_id, e.target_id, n.claim "
+        "FROM edges e JOIN nodes n ON n.id = e.source_id "
+        "WHERE e.relation='resolves' AND n.is_current=1 "
+        "ORDER BY n.created_at DESC LIMIT 30"
+    ).fetchall()
 
 
 def _pattern_recent_resolution_echo(
@@ -886,12 +974,7 @@ def _pattern_recent_resolution_echo(
     threshold = float(preset_params.get("cosine_threshold", 0.50))
     top_k = int(preset_params.get("top_k", 15))
 
-    recent_resolutions = conn.execute(
-        "SELECT e.source_id, e.target_id, n.claim "
-        "FROM edges e JOIN nodes n ON n.id = e.source_id "
-        "WHERE e.relation='resolves' AND n.is_current=1 "
-        "ORDER BY n.created_at DESC LIMIT 30"
-    ).fetchall()
+    recent_resolutions = _recent_resolution_rows(conn)
 
     candidates: list[dict] = []
     seen_questions: set[str] = set()
@@ -904,7 +987,6 @@ def _pattern_recent_resolution_echo(
             conn, resolution_claim, top_k=5,
             min_similarity=threshold,
             type_filter={"question"},
-            importance_threshold=0.0,
         )
         for m in matches:
             if m["id"] == resolved_id or m["id"] in seen_questions:
@@ -930,7 +1012,8 @@ def _pattern_recent_resolution_echo(
                 },
                 "suggested_action": (
                     f"Inspect resolver {resolver_id} and consider whether the "
-                    f"same logical chain applies: engram_resolve({m['id']}, ...)."
+                    f"same logical chain applies: engram_resolve(target_id='{m['id']}', "
+                    f"resolving_node_id='<the resolver>', coverage='full' or 'partial')."
                 ),
             })
 
@@ -948,53 +1031,39 @@ PATTERN_QUERY_REGISTRY: dict[str, callable] = {
 }
 
 
+# #5438: what each pattern that embeds will ask the embedder for, in the body's order. The owner has no model, so it
+# names these to its caller (`_pattern_texts`). Each list reads the rows through the helper its body reads them through.
+
+
+def _texts_open_question_answerable(conn) -> list[str]:
+    return [claim for _, claim in _open_question_rows(conn) if claim]
+
+
+def _texts_recent_resolution_echo(conn) -> list[str]:
+    return [claim for _, _, claim in _recent_resolution_rows(conn) if claim]
+
+
+# #5438: inside the owner the calibration line waits until the owner knows the call is answered (the searches swallow
+# the deadline's interrupt, so a body that will be refused can run to its end).
+_HELD_TELEMETRY: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar(
+    "engram_held_pattern_telemetry", default=None
+)
+
+
+@contextlib.contextmanager
+def hold_pattern_telemetry(into: list):
+    """Inside this block `_query_pattern_impl` appends the write of its calibration line to `into` instead of doing
+    it; the caller runs the writes of a call it answers."""
+    token = _HELD_TELEMETRY.set(into)
+    try:
+        yield
+    finally:
+        _HELD_TELEMETRY.reset(token)
+
+
 # ---------------------------------------------------------------------------
 # C-local helpers
 # ---------------------------------------------------------------------------
-
-def _get_min_queryable_importance(
-    conn: sqlite3.Connection,
-    tier2_threshold: Optional[float] = None,
-) -> float:
-    """Lowest importance_score among currently-queryable nodes.
-
-    Used as the normalization anchor for the importance amplifier in the
-    composite formula. Adapts to graph state — when the graph grows past
-    tier_2_max_nodes, the tier-2 threshold rises and this helper rises
-    with it, because the auto-surface (`_search_nodes` with the default
-    apply_tier_floor=True) filters candidates by
-    `importance_score >= tier2_threshold`. The "queryable" subset is
-    bounded below by that filter; using the global graph min as the
-    normalization anchor would over-amplify cornerstones once the floor
-    moves up.
-
-    #3058: engram_query now returns below-floor nodes too, but the anchor is
-    deliberately kept at the floor, so two above-floor nodes keep the same
-    relative order (same anchor, same score) for query and surface. Pool
-    membership can still differ: below-floor FTS rows take FTS-cap slots,
-    and a below-floor node has an importance amplifier smaller than any
-    above-floor node but can outrank one on relevance.
-
-    Returns 1.0 (no-op normalization) for an empty or degenerate graph
-    rather than dividing by zero. The idx_nodes_importance index makes
-    this O(log n).
-
-    Callers that already have tier2_threshold in scope (e.g. _search_nodes)
-    should pass it explicitly to avoid a redundant _get_tier_threshold
-    round-trip.
-    """
-    if tier2_threshold is None:
-        tier2_threshold = core._get_tier_threshold(conn, 2)
-    row = conn.execute(
-        "SELECT MIN(importance_score) FROM nodes "
-        f"WHERE {core._searchable_where_sql()} AND importance_score > 0 "
-        "  AND importance_score >= ?",
-        (max(0.0, tier2_threshold),),
-    ).fetchone()
-    if row is None or row[0] is None or row[0] <= 0:
-        return 1.0
-    return row[0]
-
 
 def _refresh_recall(conn: sqlite3.Connection, node_ids: list[str]):
     """Re-stamp recalled nodes with current turn's importance.
@@ -1731,20 +1800,12 @@ def _search_nodes(
     embed_query: str | None = None,
     *,
     return_debug: bool = False,
-    apply_tier_floor: bool = True,
 ) -> dict:
     """Pure FTS5 + semantic search.  No side effects (no refresh, no neighbor expansion).
 
-    apply_tier_floor (#3058): True (default, the auto-surface) drops every
-    candidate whose importance_score is below the tier-2 floor, in both the
-    FTS loop and the semantic call. False (deliberate recall, engram_query)
-    searches every current node; results strictly below the floor then carry
-    ``below_tier_floor=True`` (no key at all when at/above the floor or when
-    the floor is 0). The importance normalisation anchor stays at the floor
-    either way, so the relative order of two above-floor nodes does not
-    depend on this flag. Pool membership does: below-floor FTS rows take
-    FTS-cap slots, and below-floor nodes can outrank above-floor ones on
-    relevance.
+    Every current searchable node is searched, whatever its importance
+    (#3058, #5501). memory.tier2_max_nodes sets the anchor that normalises
+    importance in the ranking (core._importance_anchor); it limits nothing.
 
     Args:
         query: the FTS5 keyword query (also used as semantic query when
@@ -1764,7 +1825,8 @@ def _search_nodes(
         results: list of node dicts (from _node_to_dict) with match_type/similarity added
         keyword_matches: count of FTS hits
         semantic_matches: count of semantic-only hits
-        semantic_available: bool
+        semantic_available: bool; False also when the search was asked for and
+            did not run (keyword-only ranking then, #5453)
         debug: (only present when return_debug=True) intermediate ranking signals
 
     Three-tier ranking pipeline (Lei 2026-05-19 architecture) with special-type
@@ -1772,7 +1834,7 @@ def _search_nodes(
 
         TIER 1 — Raw retrieval (FTS + semantic, lossy floors only)
             ── FTS5 keyword search: BM25-ranked, capped at (top_k × TIER1_MULTIPLIER)//2,
-               post-filtered for type/superseded/confidence/tier2.
+               post-filtered for type/superseded/confidence.
             ── Semantic search: cosine-similarity-ranked, min_similarity =
                FTS_SIM_FLOOR (0.30), overfetch to max(top_k × TIER1_MULTIPLIER, 100).
             ── Merge: FTS hits first, then semantic-only; FTS hits get
@@ -1817,7 +1879,6 @@ def _search_nodes(
     # Default embed_query to query if not explicitly provided (backward compat).
     effective_embed_query = embed_query if embed_query is not None else query
     type_filter = _parse_type_filter(types)
-    tier2_threshold = core._get_tier_threshold(conn, 2)
 
     # --- Debug signal capture (pre-search) ---
     # Collected here, populated incrementally, assembled at return.
@@ -1894,9 +1955,6 @@ def _search_nodes(
             is_cb = core._is_claim_bearing(r["type"])
             if is_cb and r["confidence"] is not None and r["confidence"] < min_confidence:
                 continue
-            if (apply_tier_floor and tier2_threshold > 0
-                    and (r["importance_score"] or 0) < tier2_threshold):
-                continue
             fts_results.append(r)
             fts_ids.add(r["id"])
             # Cap FTS at half of pool_size so semantic results retain real estate
@@ -1926,19 +1984,26 @@ def _search_nodes(
     # search results. Used to apply the floor + multiplicative bump (alpha
     # #207/#208) when merging FTS hits with semantic hits.
     sim_lookup: dict[str, float] = {}
-    semantic_available = use_semantic and core._embedder.is_available()
-    if semantic_available:
+    search_ran = False
+    failed_reason: str | None = None
+    if use_semantic and core._embedder.is_available():
         # Overfetch semantic so FTS-hit similarities (if above floor) are
         # available for the bump computation. min_similarity=FTS_SIM_FLOOR
         # naturally drops "truly unrelated" candidates so we don't waste rows.
-        sem_results = core._semantic_search(
-            conn, effective_embed_query,
-            top_k=max(top_k * core.TIER1_MULTIPLIER, 100),
-            min_similarity=core.FTS_SIM_FLOOR,
-            type_filter=type_filter,
-            importance_threshold=tier2_threshold if apply_tier_floor else 0.0,
-            include_superseded=include_superseded,
-        )
+        try:
+            sem_results = core._semantic_search(
+                conn, effective_embed_query,
+                top_k=max(top_k * core.TIER1_MULTIPLIER, 100),
+                min_similarity=core.FTS_SIM_FLOOR,
+                type_filter=type_filter,
+                include_superseded=include_superseded,
+                strict=True,
+            )
+        except core.SemanticSearchNotRun as exc:
+            failed_reason = exc.reason
+            sem_results = []
+        else:
+            search_ran = True
         if return_debug:
             _dbg_semantic_candidate_count = len(sem_results)
         for s in sem_results:
@@ -1965,9 +2030,9 @@ def _search_nodes(
             continue
         seen.add(r["id"])
         bm25_rank = r["rank"]  # negative float, more-negative = better
-        node_sim = sim_lookup.get(r["id"]) if semantic_available else None
+        node_sim = sim_lookup.get(r["id"]) if search_ran else None
 
-        if semantic_available:
+        if search_ran:
             if node_sim is None or node_sim < core.FTS_SIM_FLOOR:
                 # Semantic says off-topic — drop regardless of FTS strength
                 continue
@@ -2105,8 +2170,7 @@ def _search_nodes(
     # Then SORT + CUT to top_k × TIER2_MULTIPLIER (= 40 default).
     # _composite is NOT popped here — Tier 3 MMR pass needs it.
     # _composite + _embedding stripped after Tier 3 completes.
-    min_queryable_imp = _get_min_queryable_importance(conn, tier2_threshold=tier2_threshold)
-    imp_norm_factor = 1.0 / min_queryable_imp
+    imp_norm_factor = 1.0 / core._importance_anchor(conn)
     for node in output:
         rel = node.pop("_relevance", 0.5) or 0.0
         util = node.get("utility_score", 0) or 0.0
@@ -2163,13 +2227,6 @@ def _search_nodes(
         if node["id"] not in generic_ids:
             output.append(node)
 
-    # #3058: deliberate recall reaches below-floor nodes; mark them so the
-    # caller can tell. Absent (not False) at/above the floor or with no floor.
-    if not apply_tier_floor and tier2_threshold > 0:
-        for node in output:
-            if (node.get("importance_score") or 0) < tier2_threshold:
-                node["below_tier_floor"] = True
-
     # keyword_matches counts post-floor (after the sim<FTS_SIM_FLOOR drop)
     # so callers see the actual contributing FTS pool, not the pre-floor
     # candidate count. Pre-floor count is in `debug.fts_candidate_count`.
@@ -2178,8 +2235,15 @@ def _search_nodes(
         "results": output,
         "keyword_matches": kw_post_floor,
         "semantic_matches": len(semantic_only),
-        "semantic_available": core._embedder.is_available(),
+        "semantic_available": failed_reason is None and core._embedder.is_available(),
     }
+
+    # #5453: a FAILED search is said in the reply. An empty text (`nothing_to_embed`) or an embedder that is
+    # not there is no failure. The key is absent otherwise.
+    if failed_reason in ("no_query_vector", "search_failed", "vector_index_unavailable"):
+        base_result["semantic_search_failed"] = True
+    if failed_reason == "vector_index_unavailable":  # #5297: the owner's search says its own cause
+        base_result["semantic_search_note"] = core.SEMANTIC_SEARCH_NO_INDEX_NOTE
 
     if return_debug:
         # Build per_result list in the same order as output (post-sort).
@@ -2565,8 +2629,6 @@ def _build_tiered_results(
             else:
                 entry = {"id": node_id, "confidence": confidence}
         entry.update(person_fields)
-        if node.get("below_tier_floor"):
-            entry["below_tier_floor"] = True  # #3058
         tiered.append(entry)
     return tiered
 
@@ -2606,6 +2668,64 @@ def _surface_signals(row: dict) -> dict:
     return {name: row.get(key) for name, key in _SURFACE_SIGNAL_ROW_KEYS.items()}
 
 
+def _named_persons(conn, query: str) -> "tuple[list[dict], int]":
+    """Current person nodes whose name or alias stands in `query` (#5287).
+
+    Returns (cards, overflow): at most core.MAX_NAMED_PERSON_CARDS dicts
+    {id, name, pronouns, relation}, ordered by each person's earliest match in
+    the query, and the count of the named persons beyond that cap. The
+    self-anchor is excluded. An alias counts only if core.person_alias_counts
+    says so; the name counts at any length. trust_tier is never read.
+    Fail-open: a failure gives ([], 0), never a broken recall.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT id, metadata FROM nodes "
+            "WHERE type = 'person' AND is_current = 1"
+        ).fetchall()
+        text_lower = query.lower()
+        found = []
+        for row in rows:
+            meta = core._metadata_dict(row["metadata"])
+            if meta.get("is_self"):
+                continue
+            name = meta.get("name")
+            name = name.strip() if isinstance(name, str) else ""
+            vocab = [name]
+            aliases = meta.get("aliases")
+            if isinstance(aliases, list):
+                for alias in aliases:
+                    if not isinstance(alias, str):
+                        continue
+                    alias = alias.strip()
+                    if core.person_alias_counts(alias):
+                        vocab.append(alias)
+            positions = [core.person_term_position(t, text_lower) for t in vocab]
+            positions = [p for p in positions if p is not None]
+            if not positions:
+                continue
+            pronouns = meta.get("pronouns")
+            found.append((min(positions), row["id"], {
+                "id": row["id"],
+                "name": name or row["id"],
+                "pronouns": pronouns if isinstance(pronouns, str) else "",
+                "relation": core.person_relation(meta),
+            }))
+        found.sort(key=lambda item: item[:2])
+        cards = [item[2] for item in found[:core.MAX_NAMED_PERSON_CARDS]]
+        return cards, len(found) - len(cards)
+    except Exception:
+        logging.getLogger(__name__).debug(
+            "named-person scan failed", exc_info=True)
+        return [], 0
+
+
+def _note_failed_search(reply: dict, search: dict) -> None:
+    """Add `semantic_search` to `reply` iff `_search_nodes` reported a failed semantic search (#5453)."""
+    if search.get("semantic_search_failed"):
+        reply["semantic_search"] = search.get("semantic_search_note", core.SEMANTIC_SEARCH_FAILED_NOTE)
+
+
 def _surface_impl(
     query: str,
     top_k: int = 10,
@@ -2635,6 +2755,8 @@ def _surface_impl(
                                embed_query=embed_query)
         _surface_elapsed_ms = int((time.perf_counter() - t0) * 1000)
         results = search["results"]
+        # #5287: persons NAMED in the query, independent of the search above.
+        named_persons, named_overflow = _named_persons(conn, query)
 
         if not results:
             no_match: dict = {
@@ -2642,6 +2764,10 @@ def _surface_impl(
                 "match_count": 0,
                 "message": "No matching nodes found in the knowledge graph.",
             }
+            if named_persons:
+                no_match["named_persons"] = named_persons
+            if named_overflow:
+                no_match["named_persons_overflow"] = named_overflow
             if _surface_elapsed_ms > 500:
                 no_match["_surface_latency_ms"] = _surface_elapsed_ms
                 no_match["_surface_warning"] = (
@@ -2649,6 +2775,7 @@ def _surface_impl(
                     "For faster results, retry with semantic=false (FTS-only). "
                     "Issue #819: p95=4.3s tail is under investigation."
                 )
+            _note_failed_search(no_match, search)
             return json.dumps(no_match)
 
         # Query embedding for the render-layer's prompt-similarity decay
@@ -2670,6 +2797,8 @@ def _surface_impl(
                 model_name = core._get_embedding_config().get("model", core.DEFAULT_EMBEDDING_MODEL)
                 effective_embed_query = embed_query if embed_query is not None else query
                 query_embedding = core._embedder.embed(effective_embed_query, model_name)
+            except (core.VectorNotLent, core.LentVectorError):
+                raise  # #5438
             except Exception:
                 query_embedding = None
 
@@ -2735,7 +2864,12 @@ def _surface_impl(
                         entry["special_moments"] = _moments
                         entry["special_moment_cursor"] = engram_moment_cursor.read_cursor(_pmeta.get("special_moment_cursor"))
                 special.append(entry)
-        special = special[:3]
+        # #5287: a carded person is not listed twice; dropped BEFORE the
+        # slice so another special can take the slot. An entry carrying special
+        # moments stays: the hook renders and rotates the moment from it.
+        carded_ids = {p["id"] for p in named_persons}
+        special = [e for e in special
+                   if e["id"] not in carded_ids or e.get("special_moments")][:3]
 
         # --- Top claims (MMR-ordered, non-special) ---
         # Historically this block re-sorted claim_nodes by raw confidence-desc
@@ -2897,77 +3031,17 @@ def _surface_impl(
             },
             "hint": "Use engram_inspect(node_id) for full detail on a specific node, or engram_get_subgraph(node_id) for full evidence chain.",
         }
+        _note_failed_search(summary, search)
+        if named_persons:
+            summary["named_persons"] = named_persons
+        if named_overflow:
+            summary["named_persons_overflow"] = named_overflow
         if stale_count:
             summary["issues"]["stale_nodes"] = stale_count
         if tainted_count:
             summary["issues"]["tainted_nodes"] = tainted_count
         if warned_nodes:
             summary["issues"]["warnings_by_id"] = warned_nodes
-
-        # --- Tier A/B comparison (ob_NNNN, the keyword-recognition-signal conjecture) ---
-        test_config = mem.get("test")
-        if test_config and test_config.get("enabled"):
-            test_max = test_config.get("tier2_max_nodes", core.DEFAULT_TIER2_MAX_NODES)
-            # Test threshold comes from the SAME function as the real one (with
-            # the test cap as a parameter), so the two can never disagree about
-            # which population is counted. total_current is the searchable
-            # population (evidence excluded) -- the "total_searchable" below.
-            total_current = conn.execute(
-                f"SELECT COUNT(*) as c FROM nodes WHERE {core._searchable_where_sql()}"
-            ).fetchone()["c"]
-            test_threshold = core._get_tier_threshold(conn, 2, max_nodes=test_max)
-
-            # Check which base results would be excluded by test config
-            tier2_threshold_base = core._get_tier_threshold(conn, 2)
-            surviving_ids = set()
-            excluded = []
-            for n in results:
-                imp = n.get("importance_score", 0) or 0
-                if imp < test_threshold:
-                    excluded.append(n)
-                else:
-                    surviving_ids.add(n["id"])
-
-            # For each excluded node, check 1-hop reachability from surviving nodes
-            excluded_details = []
-            for n in excluded:
-                neighbors = _get_neighbors(conn, n["id"])
-                reachable_via = [
-                    nb["neighbor_id"] for nb in neighbors
-                    if nb["neighbor_id"] in surviving_ids
-                ]
-                excluded_details.append({
-                    "id": n["id"],
-                    "type": n.get("type", ""),
-                    "claim": (n.get("claim") or "")[:100],
-                    "importance_score": round(n.get("importance_score", 0) or 0, 4),
-                    "reachable_via": reachable_via[:3],
-                })
-
-            reachable_count = sum(1 for e in excluded_details if e["reachable_via"])
-            summary["tier_ab"] = {
-                "base": {
-                    "tier2_max_nodes": mem.get("tier2_max_nodes", core.DEFAULT_TIER2_MAX_NODES),
-                    "threshold": round(tier2_threshold_base, 4),
-                    "total_searchable": total_current,
-                },
-                "test": {
-                    "tier2_max_nodes": test_max,
-                    "threshold": round(test_threshold, 4),
-                    "total_searchable": min(total_current, test_max),
-                },
-                "results_excluded_by_test": len(excluded_details),
-                "excluded_but_reachable": reachable_count,
-                "excluded_and_orphaned": len(excluded_details) - reachable_count,
-                "excluded_details": excluded_details,
-                "interpretation": (
-                    f"Of {len(results)} results, {len(excluded_details)} would be excluded "
-                    f"by test config (tier2={test_max}). "
-                    f"{reachable_count} of those are reachable via 1-hop graph links "
-                    f"from surviving results (recallable through thinking chains). "
-                    f"{len(excluded_details) - reachable_count} would be truly lost."
-                ),
-            }
 
         if _surface_elapsed_ms > 500:
             summary["_surface_latency_ms"] = _surface_elapsed_ms
@@ -3132,7 +3206,6 @@ def _query_impl(
             conn, query, types=types, min_confidence=min_confidence,
             include_superseded=include_superseded, top_k=top_k,
             return_debug=return_debug,
-            apply_tier_floor=False,  # #3058: deliberate recall searches every node
         )
 
         # Enrich results with neighbors (needed for both debug + tiered paths:
@@ -3152,9 +3225,7 @@ def _query_impl(
             # popped unconditionally either way (see node.pop("metadata", ...)
             # below). Note return_debug=True result rows DO gain two additive
             # fields, `composite_score` (#3458) and `ranked` (#3551), both set in
-            # _search_nodes, plus `below_tier_floor` (#3058, only on results
-            # strictly below the auto-surface floor);
-            # `debug.per_result` is unchanged.
+            # _search_nodes; `debug.per_result` is unchanged.
             # trust_tier needs no extraction here — it's already a raw
             # column carried through by _node_to_dict unconditionally.
             if not return_debug and node.get("type") == "person":
@@ -3242,6 +3313,7 @@ def _query_impl(
                     else "No matching nodes found in the knowledge graph."
                 ),
             }
+            _note_failed_search(response_body, search)
             if "debug" in search:
                 response_body["debug"] = search["debug"]
             if excluded_note:
@@ -3269,6 +3341,7 @@ def _query_impl(
             "query": query,
             "total_matches": len(output),
         }
+        _note_failed_search(tiered_body, search)
         if excluded_note:
             tiered_body["note"] = excluded_note
         if not refresh_recall:
@@ -3852,26 +3925,13 @@ def _list_impl(
     return json.dumps(core._strip_agent_facing(response))
 
 
-def _query_pattern_impl(
-    pattern_name: str,
-    preset: str = "balanced",
+def _pattern_params(
+    preset: str,
     cosine_threshold_override: float = -1.0,
     top_k_override: int = -1,
     min_confidence_override: float = -1.0,
-    summary_top_k: int = 3,
-) -> str:
-    """Impl for engram_query_pattern — callable with named kwargs for in-server callers."""
-    if pattern_name not in PATTERN_QUERY_REGISTRY:
-        return json.dumps({
-            "error": f"Unknown pattern_name '{pattern_name}'. "
-                     f"Registered: {sorted(PATTERN_QUERY_REGISTRY.keys())}.",
-        })
-    if preset not in PATTERN_QUERY_PRESETS:
-        return json.dumps({
-            "error": f"Unknown preset '{preset}'. "
-                     f"Available: {sorted(PATTERN_QUERY_PRESETS.keys())}.",
-        })
-
+) -> dict:
+    """The effective parameters of a pattern call: the preset's, with the overrides that are >= 0."""
     params = dict(PATTERN_QUERY_PRESETS[preset])
     if cosine_threshold_override >= 0:
         params["cosine_threshold"] = cosine_threshold_override
@@ -3879,19 +3939,37 @@ def _query_pattern_impl(
         params["top_k"] = top_k_override
     if min_confidence_override >= 0:
         params["min_confidence"] = min_confidence_override
+    return params
 
-    conn = core._get_db()
-    try:
-        impl = PATTERN_QUERY_REGISTRY[pattern_name]
-        candidates = impl(conn, params)
-    finally:
-        conn.close()
 
-    # Telemetry log: internal eval surface — preserved verbatim (the KnowQL-inspired design discipline).
-    # The tier transformation applies to the agent-facing return shape only.
-    _pattern_telemetry_log(pattern_name, preset,
-                            {"params_used": params}, candidates)
+# #5438: the patterns that search by embedding, the ones `_pattern_texts` has a list for. #5297: in the owner these
+# need the vector index.
+EMBEDDING_PATTERNS = frozenset({"open_question_answerable", "recent_resolution_echo"})
 
+
+def _pattern_texts(
+    conn,
+    pattern_name: str,
+    preset: str = "balanced",
+    cosine_threshold_override: float = -1.0,
+    top_k_override: int = -1,
+    min_confidence_override: float = -1.0,
+    summary_top_k: int = 3,
+) -> list[str]:
+    """The texts the body of `pattern_name` asks the embedder for. Takes the named arguments of
+    `_query_pattern_impl`; no list depends on them but the name. KeyError for a pattern without a list."""
+    # Each list is called by name: the telemetry gate follows a call by name, and cannot follow one through a table.
+    if pattern_name in EMBEDDING_PATTERNS:
+        if pattern_name == "open_question_answerable":
+            return _texts_open_question_answerable(conn)
+        if pattern_name == "recent_resolution_echo":
+            return _texts_recent_resolution_echo(conn)
+    raise KeyError(pattern_name)
+
+
+def _emit_pattern_usage_event(pattern_name: str, preset: str, result_count: int) -> None:
+    """The one `engram.tool.engram_call` event and outcome record of an `engram_query_pattern` call. Called by
+    `_query_pattern_impl`, or by the server when the body ran in the owner."""
     # --- engram.tool.engram_call event (DESIGN.md §4.2) ---
     # engram_query_pattern has no free-text query; query_text_len is the
     # pattern_name length as a proxy. source_class_filter and type_filter
@@ -3909,7 +3987,7 @@ def _query_pattern_impl(
             data={
                 "tool_name": "engram_query_pattern",
                 "query_text_len": len(pattern_name),
-                "result_count": len(candidates),
+                "result_count": result_count,
                 "type_filter": None,
                 "source_class_filter": None,
                 "pattern_name": pattern_name,
@@ -3938,10 +4016,66 @@ def _query_pattern_impl(
         except Exception:
             pass
 
+
+def _with_stored_confidence(conn, candidates: list[dict]) -> list[dict]:
+    """The candidates for display: one whose pattern did not select `confidence` gets the node's stored value, so a
+    null in the answer means that the node has none (#5413). The pattern's own rows are not changed."""
+    ids = [c["id"] for c in candidates if "confidence" not in c]
+    if not ids:
+        return candidates
+    marks = ",".join("?" * len(ids))
+    stored = dict(conn.execute(f"SELECT id, confidence FROM nodes WHERE id IN ({marks})", ids).fetchall())
+    return [c if "confidence" in c else {**c, "confidence": stored.get(c["id"])} for c in candidates]
+
+
+def _query_pattern_impl(
+    pattern_name: str,
+    preset: str = "balanced",
+    cosine_threshold_override: float = -1.0,
+    top_k_override: int = -1,
+    min_confidence_override: float = -1.0,
+    summary_top_k: int = 3,
+) -> str:
+    """Impl for engram_query_pattern — callable with named kwargs for in-server callers."""
+    if pattern_name not in PATTERN_QUERY_REGISTRY:
+        return json.dumps({
+            "error": f"Unknown pattern_name '{pattern_name}'. "
+                     f"Registered: {sorted(PATTERN_QUERY_REGISTRY.keys())}.",
+        })
+    if preset not in PATTERN_QUERY_PRESETS:
+        return json.dumps({
+            "error": f"Unknown preset '{preset}'. "
+                     f"Available: {sorted(PATTERN_QUERY_PRESETS.keys())}.",
+        })
+
+    params = _pattern_params(preset, cosine_threshold_override, top_k_override, min_confidence_override)
+
+    conn = core._get_db()
+    try:
+        impl = PATTERN_QUERY_REGISTRY[pattern_name]
+        candidates = impl(conn, params)
+        shown = _with_stored_confidence(conn, candidates)
+    finally:
+        conn.close()
+
+    # Telemetry log: internal eval surface — preserved verbatim (the KnowQL-inspired design discipline).
+    # The tier transformation applies to the agent-facing return shape only.
+    log = functools.partial(_pattern_telemetry_log, pattern_name, preset,
+                            {"params_used": params}, candidates)
+    held = _HELD_TELEMETRY.get()
+    if held is None:
+        log()
+    else:
+        held.append(log)
+
+    # In the owner (vectors lent) the server emits the event: only the server process runs the emitter.
+    if not core.vectors_lent():
+        _emit_pattern_usage_event(pattern_name, preset, len(candidates))
+
     # Apply tiered render after pattern-internal ranking is complete.
     # Clamp summary_top_k to [0, len(candidates)].
     effective_top_k = max(0, min(summary_top_k, len(candidates)))
-    tiered = _build_tiered_results(candidates, effective_top_k)
+    tiered = _build_tiered_results(shown, effective_top_k)
 
     return json.dumps(core._strip_agent_facing({
         "pattern_name": pattern_name,

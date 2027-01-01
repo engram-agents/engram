@@ -58,7 +58,10 @@ from typing import Any, Optional
 
 # forum_api.py sits beside this file in the plugin tree and in the shared-bin flat copies; it owns
 # the layer's engram_home() (see its docstring), so a direct import of this module finds it too.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Appended, not inserted first: this folder holds forum.py, which would hide
+# the src/forum package from every later import in the process (#4471).
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parent))
 from forum_api import (  # noqa: E402
     ForumRedirectError,
     auth_failure_line,
@@ -113,7 +116,20 @@ def _read_loop_mode() -> Optional[dict]:
     Absent = this agent is not in a self-paced loop right now (idle, unless a
     held baton says otherwise). A malformed marker is treated as absent rather
     than crashing the publish — status auto-derivation must never break a wake.
+
+    NO owner check, on purpose (#5368): the question is whether the SEAT is in a loop. The read is
+    engram_loop_marker's: a link at the path is not followed (absent) and a FIFO never blocks.
     """
+    try:
+        _pkg_root = str(Path(__file__).resolve().parent.parent)
+        if _pkg_root not in sys.path:
+            sys.path.append(_pkg_root)
+        import engram_loop_marker
+
+        look = engram_loop_marker.Look(LOOP_MODE_PATH)
+        return look.data if look.kind == "ok" else None
+    except Exception:  # noqa: BLE001 - without the shared module: the earlier read
+        pass
     try:
         with open(LOOP_MODE_PATH, encoding="utf-8") as fh:
             data = json.load(fh)

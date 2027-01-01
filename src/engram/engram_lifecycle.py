@@ -27,6 +27,8 @@ import datetime
 import json
 import os
 import sys
+import threading
+import time
 import zoneinfo
 from pathlib import Path
 
@@ -69,6 +71,32 @@ _REFLECT_TOP_N = {
     "retracted_nodes": 3,
     "open_predictions": 3,
 }
+# `summary` key -> the report list it counts. Every one of these lists can be cut
+# in the reply (by _REFLECT_TOP_N; some by a query LIMIT first), so the summary
+# holds the true total and `summary.listed` the number of entries shown.
+_REFLECT_SUMMARY_LISTS = {
+    "contradictions": "unresolved_contradictions",
+    "open_questions": "open_questions",
+    "active_goals": "active_goals",
+    "goal_tensions": "unresolved_goal_tensions",
+    "open_conjectures": "open_conjectures",
+    "overdue_predictions": "overdue_predictions",
+    "weakly_grounded": "weakly_grounded",
+    "thin_support": "thin_support_derivations",
+    "sources_to_review": "same_source_review",
+    "uncited_observations": "uncited_observations",
+    "tainted_nodes": "tainted_nodes",
+    "stale_nodes": "stale_nodes",
+    "retracted_nodes": "retracted_nodes",
+    "support_lost_nodes": "support_lost_nodes",
+    "support_lost_cleared": "support_lost_cleared",
+    "support_lost_marked": "support_lost_marked",
+    "recent_feeling_reports": "recent_feeling_reports",
+}
+_UNCITED_MEANING = (
+    "observations no derivation has used as a premise yet; this is normal, "
+    "and says nothing about their evidence"
+)
 _REFLECT_FIELD_MAX = 200
 _REFLECT_ACTIONS_MAX = 5
 _REFLECT_TRUNC_FIELDS = {
@@ -278,13 +306,186 @@ def _index_lacks_stats_on_nonempty_table(conn) -> bool:
     return False
 
 
+#: The longest a checkpoint waits for the snapshot step (seconds). The design asks for ten times the slowest
+#: step measured on a real-size store, with a floor of 60. The slowest capture measured on a full-size copy of
+#: a store was 1.8 s, so the floor holds.
+SNAPSHOT_STEP_TIMEOUT_S = 60
+
+
+def _failed_step(reason: str) -> dict:
+    """The reply of a step with no result to report: nothing in it counts as a backup."""
+    return {"git_committed": False, "reason": reason}
+
+
+class _SnapshotStep:
+    """One snapshot: the capture on its own thread and DB connection, then the commit phase.
+
+    The commit phase runs exactly once, after the turn counter and the session-log line: the checkpoint
+    calls ``commit_if_captured`` there. If the capture has not finished by then, this thread runs the
+    commit phase itself when it ends. The thread cannot be killed; ``finished`` stays False until the
+    commit phase has ended (``done`` is set there), and no second snapshot starts before that."""
+
+    def __init__(self, message: str, mode: str, turn: int) -> None:
+        self.turn = turn
+        self.started = time.monotonic()
+        self.finished = False
+        self.done = threading.Event()  # set where ``finished`` becomes True
+        self.result: dict = {}
+        self._lock = threading.Lock()
+        self._captured = False
+        self._commit_wanted = False
+        self._commit_phases: list = []
+        self.thread = threading.Thread(
+            target=self._capture, args=(message, mode), name="engram-snapshot-step", daemon=True)
+        self.thread.start()
+
+    def _capture(self, message: str, mode: str) -> None:
+        try:
+            conn = core._get_db()
+            try:
+                self.result = core._commit_snapshot(
+                    conn, message, mode, turn=self.turn, commit_later=self._commit_phases)
+            finally:
+                conn.close()
+        except BaseException as exc:  # whatever happens, the hand-over below must run
+            self.result = _failed_step(f"snapshot failed: {type(exc).__name__}: {exc}")
+        with self._lock:
+            self._captured = True
+            commit_here = self._commit_wanted
+        if commit_here:
+            self._commit()
+
+    def _commit(self) -> None:
+        try:
+            for phase in self._commit_phases:
+                self.result = phase()
+        except Exception as exc:  # noqa: BLE001 - reported, never stops the checkpoint
+            print(f"engram checkpoint: snapshot commit phase failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+            self.result = {**self.result, "git_committed": False,
+                           "commit_error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            self.finished = True
+            self.done.set()
+
+    def commit_if_captured(self) -> bool:
+        """Run the commit phase now and return True, or leave it to the capture thread and return False."""
+        with self._lock:
+            if not self._captured:
+                self._commit_wanted = True
+                return False
+        self._commit()
+        return True
+
+
+def _start_snapshot_step(message: str, mode: str, turn: int) -> "tuple[_SnapshotStep, bool]":
+    """Start a step and wait for it. Returns ``(step, True)``, or ``(earlier step, False)`` when nothing was
+    started.
+
+    An earlier step that is not finished and younger than the bound is waited for, until it reaches that age;
+    an older one is stuck and is not waited for. The wait and the new step share one deadline, the bound
+    counted from here. The wait is on ``done``, not on the thread: the commit phase can run on the other
+    caller's thread after the capture thread has ended. No lock is held while waiting, so look again after it."""
+    deadline = time.monotonic() + SNAPSHOT_STEP_TIMEOUT_S
+    while True:
+        with core._snapshot_step_lock:
+            step = core._snapshot_step
+            if step is None or step.finished:
+                step = core._snapshot_step = _SnapshotStep(message, mode, turn)
+                break
+            wait = min(step.started + SNAPSHOT_STEP_TIMEOUT_S, deadline) - time.monotonic()
+        if wait <= 0:
+            return step, False
+        step.done.wait(wait)
+    step.thread.join(max(0.0, deadline - time.monotonic()))
+    return step, True
+
+
+class _AdvanceHold:
+    """One advance call's claim on the turn (#2652): two calls that overlap give one advance.
+
+    Built before the call reads the turn; ``lock`` then waits for any advance in progress and says whether
+    this call may still advance. It may not when another one moved the counter meanwhile: the count of
+    completed holds covers a call that read the turn after the counter was written but before the other call
+    was done. An advance that failed counts for nothing."""
+
+    def __init__(self) -> None:
+        self.advanced = False
+        self._held = False
+        self._seen = core._advances_completed
+
+    def lock(self, turn_read: int) -> bool:
+        core._advance_lock.acquire()
+        self._held = True
+        return core._advances_completed == self._seen and core._get_current_turn() == turn_read
+
+    def release(self) -> None:
+        if self._held:
+            if self.advanced:
+                core._advances_completed += 1
+            self._held = False
+            core._advance_lock.release()
+
+
+def _already_advanced_reply(turn: "int | None" = None, reason: "str | None" = None) -> dict:
+    """What an advance call answers when another advance moved the turn. Not an error: the turn is where it
+    asked. With no arguments: the second of two overlapping calls in this process, which did no work."""
+    if turn is None:
+        turn = core._get_current_turn()
+    return {
+        "turn_advanced": False,
+        "status": "already_at_target",
+        "current_turn": turn,
+        "reason": reason or f"another advance, made while this call was waiting, already moved the turn to "
+                            f"{turn}. This call advanced nothing, wrote nothing and took no snapshot.",
+    }
+
+
+def _moved_during_snapshot_reply(turn: int, version_control: dict) -> dict:
+    """The answer when another PROCESS moved the turn while this call was taking its snapshot (#2652). It
+    claims a snapshot only when the capture is complete on disk."""
+    reason = (f"another advance moved the turn to {turn} during this call's snapshot step. "
+              "This call advanced nothing and wrote no turn counter and no session-log line. ")
+    if _capture_ok(version_control):
+        reason += "A snapshot was taken."
+        if version_control.get("commit_error"):
+            reason += f" Its commit phase failed: {version_control['commit_error']}."
+    else:
+        detail = (version_control.get("reason") or version_control.get("sql_dump_error")
+                  or (version_control.get("binary_backup") or {}).get("error") or "the capture failed")
+        reason += f"It has no finished snapshot to show: {detail}."
+    return _already_advanced_reply(turn, reason)
+
+
+def _capture_ok(version_control: dict) -> bool:
+    """A complete capture of the database: the per-turn snapshot (``binary_backup``, async path) or the full
+    SQL dump (``sql_dump`` without ``sql_dump_error``, sync path)."""
+    snapshot = version_control.get("binary_backup")
+    if snapshot is not None:
+        return "error" not in snapshot
+    return "sql_dump" in version_control and "sql_dump_error" not in version_control
+
+
+def _run_git_gc(result_dict: dict) -> None:
+    """The daily ``git gc``, once per checkpoint and after everything else, so it delays nothing (#2652)."""
+    version_control = result_dict.get("version_control")
+    if version_control is not None and core._git_available:
+        version_control["git_gc"] = core._maybe_run_daily_git_gc(core.DATA_DIR)
+
+
 def _backup_ok(version_control: dict | None) -> bool:
-    """The backup verdict, defined once: neither ``db_backup`` nor ``binary_backup`` carries an
-    ``"error"`` key. A skipped or fresh write is healthy; only an error is not. The engram-nap
-    skill's Step 3 and ``compact-request.py`` read this verdict from ``compact/last-checkpoint.json``
-    instead of restating the rule."""
+    """The backup verdict, defined once: True only when THIS checkpoint left a complete capture of the
+    database on disk AND the daily copy did not fail.
+
+    The capture is what ``_capture_ok`` accepts. The daily copy (``db_backup``) is healthy when
+    written or skipped because today's file exists. It needs positive evidence: a missing key is never
+    success, whatever caused it (git unavailable, a failed, timed-out or still-running step). The
+    engram-nap skill's Step 3 and ``compact-request.py`` read this verdict from
+    ``compact/last-checkpoint.json`` instead of restating the rule."""
     vc = version_control or {}
-    return all("error" not in (vc.get(key) or {}) for key in ("db_backup", "binary_backup"))
+    daily = vc.get("db_backup")
+    if not isinstance(daily, dict) or "error" in daily:
+        return False
+    return _capture_ok(vc)
 
 
 def _write_last_checkpoint_record(checkpoint_at: str, session_id, version_control) -> None:
@@ -310,6 +511,8 @@ def _write_last_checkpoint_record(checkpoint_at: str, session_id, version_contro
             snapshot_backlog = {"status": "unreadable", "line": _bl_line, "lines": [_bl_line], "set_aside": []}
         directory = core.DATA_DIR / "compact"
         directory.mkdir(parents=True, exist_ok=True)
+        # A commit phase that raised: the verdict stays (the capture is on disk), and the skill prints this.
+        commit_error = (version_control or {}).get("commit_error")
         engram_config_io.write_config_json(
             directory / "last-checkpoint.json",
             {
@@ -317,6 +520,7 @@ def _write_last_checkpoint_record(checkpoint_at: str, session_id, version_contro
                 "session_id": session_id if isinstance(session_id, str) else None,
                 "backup_ok": _backup_ok(version_control),
                 "snapshot_backlog": snapshot_backlog,
+                **({"commit_error": commit_error} if commit_error else {}),
             },
         )
     except Exception as exc:  # noqa: BLE001 - never fails the checkpoint
@@ -324,11 +528,23 @@ def _write_last_checkpoint_record(checkpoint_at: str, session_id, version_contro
               file=sys.stderr)
 
 
-def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> str:
+def _checkpoint_internal(message: str, advance_turn: bool, session_id=None,
+                         advance: "_AdvanceHold | None" = None) -> str:
     """Internal checkpoint logic shared by engram_checkpoint (formerly
     engram_nap) and engram_advance_turn.
 
-    Computes graph stats, appends to session_log, snapshots + commits.
+    ``advance`` (from ``_advance_turn_impl``) makes overlapping advance calls give one advance: the second
+    waits, then returns ``turn_advanced: false`` having written nothing. That covers one process. Another
+    process is caught by reading the turn again just before the counter is written: if it moved, this call
+    writes no counter and no log line, commits what it captured, and returns ``turn_advanced: false``. A
+    window of a few lines between that read and the write stays open.
+
+    Order (#2652): graph stats; snapshot capture (bounded, own thread; first a wait for an earlier step that is
+    younger than the bound); turn counter; session-log line;
+    the snapshot's commit phase; health snapshot; planner statistics. The server.py wrappers then add the
+    diagnosis and its row, and run ``git gc`` last. A process that dies in the capture leaves the counter
+    where it was, so calling again is safe. A failed or timed-out capture never stops the advance.
+
     If advance_turn is True, increments the global turn counter (subsequent
     writes/recalls are then stamped at a correspondingly higher
     importance_score). If False, leaves the turn counter alone (nap mode) and
@@ -349,15 +565,14 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> s
     mem = core._get_memory_config()
     old_turn = mem.get("current_turn", 0)
 
-    if advance_turn:
-        new_turn = old_turn + 1
-        try:
-            core._set_current_turn(new_turn)
-        except engram_config_io.ConfigMissingError as exc:
-            # #1989: loud, named, process alive; str(exc), never a repr wrapper.
-            return json.dumps({"error": str(exc)})
-    else:
-        new_turn = old_turn  # no advancement
+    new_turn = old_turn + 1 if advance_turn else old_turn
+    # Held until the counter and the log line are written; _advance_turn_impl releases it on any other exit.
+    may_advance = advance is None or advance.lock(old_turn)
+    if advance_turn and not core.CONFIG_PATH.exists():
+        # #1989: loud, named, process alive; refused before the snapshot, so nothing is captured.
+        return json.dumps({"error": str(engram_config_io.ConfigMissingError(core.CONFIG_PATH))})
+    if not may_advance:
+        return json.dumps(_already_advanced_reply())
 
     conn = core._get_db()
     try:
@@ -384,15 +599,9 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> s
             for r in new_nodes
         ]
 
-        # Memory tier stats (two-tier: queryable vs faded; tier-1 retired)
-        t2 = core._get_tier_threshold(conn, 2)
-        # queryable = the SEARCHABLE population only (evidence excluded,
-        # core.SEARCH_EXCLUDED_TYPES); "total" in the log line counts every current node.
-        tier2_count = conn.execute(
-            f"SELECT COUNT(*) as c FROM nodes WHERE {core._searchable_where_sql()} "
-            "AND COALESCE(importance_score, 0) >= ?",
-            (t2,),
-        ).fetchone()["c"]
+        # "total" in the log line counts every current node; "searchable" leaves
+        # out the types search never reaches (evidence).
+        searchable_count = core._count_searchable(conn)
 
         # Append to session log
         now = core._now()
@@ -407,26 +616,69 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> s
             f"**New nodes ({len(new_node_summary)}):**\n{new_nodes_text}\n\n"
             f"**Graph totals:** {current_count} current nodes ({node_count} total), {edge_count} edges\n"
             f"**By type:** {', '.join(f'{t}: {c}' for t, c in sorted(type_counts.items()))}\n"
-            f"**Memory tiers:** queryable={tier2_count}, total={current_count}\n"
+            f"**Memory:** searchable={searchable_count}, total={current_count}\n"
             f"\n---\n"
         )
 
-        # Create or append to log file
-        if not core.LOG_PATH.exists():
-            core.LOG_PATH.write_text("# KG Memory Session Log\n\n---\n", encoding="utf-8")
-        with open(core.LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(log_entry)
+        # Snapshot first (#2652): capture only, bounded. The turn is passed in, because the counter still
+        # holds the old one here.
+        step, started = _start_snapshot_step(message, mode, new_turn)
+        captured = False
+        moved_to = None  # the turn another process left, when it advanced during the snapshot
+        try:
+            if advance_turn:
+                # Read again: the snapshot took time, and another process may have advanced. A read that
+                # fails raises here, so nothing stale is written. An absent config is left to the writer,
+                # which refuses it.
+                if core.CONFIG_PATH.exists():
+                    turn_now = core._get_current_turn()
+                    if turn_now != old_turn:
+                        moved_to = turn_now
+                if moved_to is None:
+                    try:
+                        core._set_current_turn(new_turn)
+                        if advance is not None:
+                            advance.advanced = True
+                    except engram_config_io.ConfigMissingError as exc:
+                        return json.dumps({"error": str(exc)})
 
-        # Snapshot + git commit (durable version-controlled record + restore point)
-        # Best-effort: never raises. If git is unavailable, the checkpoint still
-        # succeeds and the version_control field reports why.
-        version_control = core._commit_snapshot(conn, message, mode)
+            # Create or append to log file. After the counter, so a header never names a turn that
+            # did not happen.
+            if moved_to is None:
+                if not core.LOG_PATH.exists():
+                    core.LOG_PATH.write_text("# KG Memory Session Log\n\n---\n", encoding="utf-8")
+                with open(core.LOG_PATH, "a", encoding="utf-8") as f:
+                    f.write(log_entry)
+        finally:
+            if advance is not None:
+                advance.release()  # before the commit phase
+            # The commit phase: git records the new counter and the log line. It also runs when the
+            # counter or the log could not be written: what was captured is committed.
+            if started:
+                captured = step.commit_if_captured()
+
+        # Best-effort, never raises: the reply's version_control says what happened.
+        if not started:
+            age = time.monotonic() - step.started
+            # A restart is advised only for a stuck step, one that has passed the bound.
+            advice = ("a restart of the server clears it" if age >= SNAPSHOT_STEP_TIMEOUT_S
+                      else f"this call's {SNAPSHOT_STEP_TIMEOUT_S} s ran out waiting for snapshots")
+            version_control = _failed_step(
+                f"previous snapshot still running: it belongs to turn {step.turn}, running for "
+                f"{age:.0f} s; {advice}")
+        elif captured:
+            version_control = step.result
+        else:
+            version_control = _failed_step(f"snapshot: timed out after {SNAPSHOT_STEP_TIMEOUT_S} s")
+
+        if moved_to is not None:  # no health snapshot; the wrapper adds no row and runs no gc
+            return json.dumps(_moved_during_snapshot_reply(moved_to, version_control))
 
         # Health-score engine snapshot (engram-alpha#1991 PR2) — piggybacked
         # on this exact call site because this is "where the graph is
-        # already checkpointed and committed" (design doc §4.4): the
-        # knowledge.sql dump + git commit just above has already happened,
-        # so `conn` reflects a fresh, already-durable state.
+        # already checkpointed" (design doc §4.4). It reads the turn from
+        # the config, so it must stay after the counter. After a snapshot
+        # that timed out, this state is not yet backed up.
         #
         # checkpoint_mode mapping: this function's own two modes are "nap"
         # (advance_turn=False) and "session" (advance_turn=True). "nap" maps
@@ -445,7 +697,7 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> s
         # fires, which the design doc explicitly calls worse than leaving it
         # unwired and reporting the gap.
         #
-        # Best-effort, mirrors core._commit_snapshot's own posture just above:
+        # Best-effort, mirrors the snapshot step's own posture above:
         # a health-snapshot failure must never break the underlying nap/
         # advance_turn checkpoint tool it's piggybacked onto.
         _health_checkpoint_mode = "nap" if mode == "nap" else "post_dream"
@@ -640,9 +892,9 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> s
                 "total_edges": edge_count,
                 "by_type": type_counts,
             },
-            "memory_tiers": {
-                "tier2_queryable": tier2_count,
-                "tier3_total": current_count,
+            "memory_counts": {
+                "searchable": searchable_count,
+                "total_current": current_count,
                 "decay_base": mem.get("decay_base", 1.014),
             },
             "health_snapshot": health_snapshot_summary,
@@ -688,7 +940,11 @@ def _nap_impl(message: str, session_id=None) -> str:
 
 def _advance_turn_impl(message: str) -> str:
     """Impl for engram_advance_turn — callable with named kwargs for in-server callers."""
-    return _checkpoint_internal(message, advance_turn=True)
+    advance = _AdvanceHold()  # before the turn is read
+    try:
+        return _checkpoint_internal(message, advance_turn=True, advance=advance)
+    finally:
+        advance.release()
 
 
 # ---------------------------------------------------------------------------
@@ -698,9 +954,12 @@ def _advance_turn_impl(message: str) -> str:
 def _slim_reflect_briefing(report: dict) -> dict:
     """Trim a full reflect report to ~5KB pre-dream briefing size.
 
-    - Always preserves `summary`, `memory_tiers`, `recommended_actions`.
+    - Always preserves `summary`, `memory_counts`, `recommended_actions`.
     - Drops list categories with zero items (counts remain in `summary`).
     - Truncates each list to `_REFLECT_TOP_N[key]` with a `truncated` marker.
+      A list's `total` is its `summary` count where it has one, so a list that a
+      query LIMIT already cut still says how many there are.
+    - Adds `summary.listed`: the number of entries shown, per summary key.
     - Shortens long string fields (claim/question/reason/etc) to _REFLECT_FIELD_MAX chars (currently 200).
     """
     def trunc_str(s):
@@ -719,10 +978,17 @@ def _slim_reflect_briefing(report: dict) -> dict:
     out = {}
     if "summary" in report:
         out["summary"] = report["summary"]
-    if "memory_tiers" in report:
-        out["memory_tiers"] = report["memory_tiers"]
+    if "memory_counts" in report:
+        out["memory_counts"] = report["memory_counts"]
     if "feeling_report_nudge" in report:
         out["feeling_report_nudge"] = report["feeling_report_nudge"]
+
+    summary = report.get("summary", {})
+    totals = {
+        name: summary[skey]
+        for skey, name in _REFLECT_SUMMARY_LISTS.items() if skey in summary
+    }
+    shown_counts = {}
 
     for key in _REFLECT_LIST_ORDER:
         v = report.get(key)
@@ -730,18 +996,31 @@ def _slim_reflect_briefing(report: dict) -> dict:
             continue
         n = _REFLECT_TOP_N.get(key, 5)
         slimmed = [trunc_entry(e) for e in v[:n]]
-        if len(v) > n:
+        shown_counts[key] = len(slimmed)
+        total = totals.get(key, len(v))
+        if total > len(slimmed):
             out[key] = {
                 "shown": slimmed,
-                "total": len(v),
-                "truncated": len(v) - n,
+                "total": total,
+                "truncated": total - len(slimmed),
                 "hint": (
-                    f"Showing top {n} of {len(v)}; use engram_query "
+                    f"Showing top {len(slimmed)} of {total}; use engram_query "
                     "or engram_inspect to drill into the rest."
                 ),
             }
         else:
             out[key] = slimmed
+        if key == "uncited_observations":
+            out["uncited_observations_note"] = _UNCITED_MEANING
+
+    if "summary" in out:
+        out["summary"] = {
+            **summary,
+            "listed": {
+                skey: shown_counts.get(name, 0)
+                for skey, name in _REFLECT_SUMMARY_LISTS.items() if skey in summary
+            },
+        }
 
     if "recommended_actions" in report:
         actions = report["recommended_actions"]
@@ -771,9 +1050,6 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
     conn = core._get_db()
     try:
         report = {}
-
-        # Gate reflect sub-scans on tier-2 (queryable) threshold; tier-1 is retired.
-        t2 = core._get_tier_threshold(conn, 2)
 
         # 1. Unresolved contradictions (unsettled: active and partially resolved)
         # LOW-VOLUME: source-swap description → recall_summary with claim fallback.
@@ -820,6 +1096,7 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
         overdue = conn.execute(
             """SELECT id, predicted_event, resolution_timeframe, status FROM nodes
                WHERE type = 'prediction' AND status IN ('open', 'partially_resolved')
+               AND is_current = 1
                AND resolution_timeframe IS NOT NULL AND resolution_timeframe < ?""",
             (now_str,),
         ).fetchall()
@@ -832,6 +1109,7 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
         open_preds = conn.execute(
             """SELECT id, predicted_event, resolution_timeframe, status FROM nodes
                WHERE type = 'prediction' AND status IN ('open', 'partially_resolved')
+               AND is_current = 1
                AND (resolution_timeframe IS NULL OR resolution_timeframe >= ?)""",
             (now_str,),
         ).fetchall()
@@ -964,14 +1242,17 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
         #     human word fit at write time)
         #   - different_context: ctx_claude_md_sha differs from current SHA,
         #     candidates for longitudinal cross-context comparison
+        _feeling_where = "type = 'feeling_report' AND is_current = 1 AND status = 'active'"
         recent_feelings = conn.execute(
-            """SELECT id, claim, reported_state, trigger_text, categorical_tag,
+            f"""SELECT id, claim, reported_state, trigger_text, categorical_tag,
                       nudge_source, ctx_claude_md_sha, ctx_turn, created_at
                FROM nodes
-               WHERE type = 'feeling_report' AND is_current = 1
-                 AND status = 'active'
+               WHERE {_feeling_where}
                ORDER BY id DESC LIMIT 5"""
         ).fetchall()
+        feeling_total = conn.execute(
+            f"SELECT COUNT(*) as c FROM nodes WHERE {_feeling_where}"
+        ).fetchone()["c"]
         current_claude_sha = core._git_sha_for_file(
             Path(os.environ.get(
                 "CLAUDE_PROJECT_DIR",
@@ -1000,20 +1281,24 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
             })
         report["recent_feeling_reports"] = recent_feeling_reports
 
-        # 5. Weakly-grounded nodes (low confidence, in queryable memory)
+        # 5. Weakly-grounded nodes (low confidence, any importance)
         # HIGH-VOLUME: tiered by importance_score DESC. Top summary_top_k get
         # summary-style (claim from recall_summary OR claim); remainder get
         # keyword-style (keywords from recall_keywords; no "claim" key).
+        _weak_where = (
+            "is_current = 1 AND confidence IS NOT NULL "
+            "AND confidence < 0.5 AND type NOT IN ('evidence', 'contradiction', 'question')"
+        )
         weak = conn.execute(
-            """SELECT id, type, claim, recall_summary, recall_keywords,
+            f"""SELECT id, type, claim, recall_summary, recall_keywords,
                       confidence, COALESCE(importance_score, 0) AS imp
                FROM nodes
-               WHERE is_current = 1 AND confidence IS NOT NULL
-               AND confidence < 0.5 AND type NOT IN ('evidence', 'contradiction', 'question')
-               AND COALESCE(importance_score, 0) >= ?
-               ORDER BY imp DESC, confidence ASC LIMIT 10""",
-            (t2,),
+               WHERE {_weak_where}
+               ORDER BY imp DESC, confidence ASC LIMIT 10"""
         ).fetchall()
+        weak_total = conn.execute(
+            f"SELECT COUNT(*) as c FROM nodes WHERE {_weak_where}"
+        ).fetchone()["c"]
         weakly_grounded = []
         for i, w in enumerate(weak):
             if i < summary_top_k:
@@ -1032,7 +1317,7 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
                 weakly_grounded.append(entry)
         report["weakly_grounded"] = weakly_grounded
 
-        # 6. Single-source derivations (in queryable memory)
+        # 6. Single-source derivations
         # HIGH-VOLUME: tiered by importance_score DESC. Top summary_top_k get
         # summary-style; remainder get keyword-style.
         derivations = conn.execute(
@@ -1040,9 +1325,7 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
                       COALESCE(importance_score, 0) AS imp
                FROM nodes
                WHERE type = 'derivation' AND is_current = 1
-               AND COALESCE(importance_score, 0) >= ?
-               ORDER BY imp DESC, id ASC""",
-            (t2,),
+               ORDER BY imp DESC, id ASC"""
         ).fetchall()
         # Filter to thin-support (support_count <= 1), preserving importance order.
         thin_support_candidates = []
@@ -1085,14 +1368,15 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
                 thin_support.append(entry)
         report["thin_support_derivations"] = thin_support
 
-        # 7. Same-source observation tension check (in queryable memory)
+        # 7. Same-source observation tension check
+        # The reply shows only the first entries of this list, so the source
+        # with the most important observation comes first, then by evidence_id.
         evidence_with_multiple = conn.execute(
             """SELECT evidence_id, COUNT(*) as obs_count FROM nodes
                WHERE type IN ('observation_factual', 'observation_predictive')
                AND is_current = 1 AND evidence_id IS NOT NULL
-               AND COALESCE(importance_score, 0) >= ?
-               GROUP BY evidence_id HAVING obs_count >= 2""",
-            (t2,),
+               GROUP BY evidence_id HAVING obs_count >= 2
+               ORDER BY MAX(COALESCE(importance_score, 0)) DESC, evidence_id""",
         ).fetchall()
 
         same_source_tensions = []
@@ -1107,7 +1391,7 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
             )
         report["same_source_review"] = same_source_tensions
 
-        # 8. Uncited observations (in queryable memory, not referenced by any derivation)
+        # 8. Uncited observations (not referenced by any derivation)
         # HIGH-VOLUME: tiered by importance_score DESC. Top summary_top_k get
         # summary-style; remainder get keyword-style.
         # #2252 W6: prediction-pairing exemption unified into a shared helper
@@ -1115,6 +1399,14 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
         # here and in engram_stats.py with a hardcoded 'supported_by' literal
         # before the pairing edge split to `predicted_by`.
         _pred_pairing_sql, _pred_pairing_params = core.prediction_pairing_exemption_sql("n.id")
+        # #5325: the "no derivation or theory cites it" test is one shared
+        # helper that joins the source node on its primary key, not an id list.
+        _cited_sql, _cited_params = core.no_citing_derivation_sql("n.id")
+        _uncited_where = f"""n.type IN ('observation_factual', 'observation_predictive')
+               AND n.is_current = 1
+               AND {_cited_sql}
+               AND {_pred_pairing_sql}"""
+        _uncited_params = (*_cited_params, *_pred_pairing_params)
         uncited = conn.execute(
             # #2252 Stage 1.0b: relation set here is citation-coverage
             # (CITATION_SUPPORT_RELATIONS), NOT cascade — deliberately
@@ -1123,19 +1415,15 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
             f"""SELECT n.id, n.claim, n.recall_summary, n.recall_keywords,
                       n.confidence, COALESCE(n.importance_score, 0) AS imp
                FROM nodes n
-               WHERE n.type IN ('observation_factual', 'observation_predictive')
-               AND n.is_current = 1
-               AND COALESCE(n.importance_score, 0) >= ?
-               AND NOT EXISTS (
-                   SELECT 1 FROM edges e
-                   WHERE e.target_id = n.id AND e.relation IN ({_CITATION_SUPPORT_PLACEHOLDERS})
-                   AND e.source_id IN (SELECT id FROM nodes WHERE type IN ('derivation', 'theory'))
-               )
-               AND {_pred_pairing_sql}
+               WHERE {_uncited_where}
                ORDER BY imp DESC, n.id ASC
                LIMIT 15""",
-            (t2, *_CITATION_SUPPORT_RELATIONS_SORTED, *_pred_pairing_params),
+            _uncited_params,
         ).fetchall()
+        uncited_total = conn.execute(
+            f"SELECT COUNT(*) as c FROM nodes n WHERE {_uncited_where}",
+            _uncited_params,
+        ).fetchone()["c"]
         uncited_observations = []
         for i, u in enumerate(uncited):
             if i < summary_top_k:
@@ -1319,40 +1607,22 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
         if support_lost_changed_any:
             conn.commit()
 
-        # Summary counts (two-tier: queryable vs faded; tier-1 retired)
+        # Summary counts
         total_current = conn.execute(
             "SELECT COUNT(*) as c FROM nodes WHERE is_current = 1"
         ).fetchone()["c"]
-        # tier2_queryable = the SEARCHABLE population only (evidence excluded,
-        # core.SEARCH_EXCLUDED_TYPES); total_current above counts every current node.
-        tier2_count = conn.execute(
-            f"SELECT COUNT(*) as c FROM nodes WHERE {core._searchable_where_sql()} "
-            "AND COALESCE(importance_score, 0) >= ?",
-            (t2,),
-        ).fetchone()["c"]
-
         report["summary"] = {
-            "contradictions": len(report["unresolved_contradictions"]),
-            "open_questions": len(report["open_questions"]),
-            "active_goals": len(report["active_goals"]),
-            "goal_tensions": len(report["unresolved_goal_tensions"]),
-            "open_conjectures": len(report["open_conjectures"]),
-            "overdue_predictions": len(report["overdue_predictions"]),
-            "weakly_grounded": len(report["weakly_grounded"]),
-            "thin_support": len(report["thin_support_derivations"]),
-            "sources_to_review": len(report["same_source_review"]),
-            "uncited_observations": len(report["uncited_observations"]),
-            "tainted_nodes": len(report["tainted_nodes"]),
-            "stale_nodes": len(report["stale_nodes"]),
-            "retracted_nodes": len(report["retracted_nodes"]),
-            "support_lost_nodes": len(report["support_lost_nodes"]),
-            "support_lost_cleared": len(report["support_lost_cleared"]),
-            "support_lost_marked": len(report["support_lost_marked"]),
-            "recent_feeling_reports": len(report["recent_feeling_reports"]),
+            skey: len(report[name]) for skey, name in _REFLECT_SUMMARY_LISTS.items()
         }
-        report["memory_tiers"] = {
-            "tier2_queryable": tier2_count,
-            "tier3_total": total_current,
+        # The lists with a query LIMIT: their length is the cap, so count them.
+        report["summary"].update(
+            uncited_observations=uncited_total,
+            weakly_grounded=weak_total,
+            recent_feeling_reports=feeling_total,
+        )
+        report["memory_counts"] = {
+            "searchable": core._count_searchable(conn),
+            "total_current": total_current,
             "current_turn": core._get_current_turn(),
         }
 
@@ -1395,7 +1665,10 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
         if report["same_source_review"]:
             actions.append("Audit same-source observations — verify you extracted balanced, representative claims from each source.")
         if report["uncited_observations"]:
-            actions.append("Integrate uncited observations — consider whether they support or challenge existing derivations.")
+            actions.append(
+                f"Integrate uncited observations ({_UNCITED_MEANING}) — consider whether "
+                "they support or challenge existing derivations."
+            )
         if report["tainted_nodes"]:
             actions.append("Review tainted nodes — these depend on retracted nodes and may need correction or re-derivation from clean sources.")
         if report["stale_nodes"]:

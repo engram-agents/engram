@@ -488,13 +488,27 @@ def drowsiness_level(pct: float, thresholds: dict) -> str:
     return "needs a nap"
 
 
-def format_drowsiness(usage: dict) -> str:
+def _another_sessions_loop(session_id) -> bool:
+    """True only when the loop marker is certainly another session's (#5368). Any failure: False."""
+    try:
+        from _hooklib import another_sessions_loop
+
+        return another_sessions_loop(ENGRAM_HOME, LOOP_MARKER_PATH, session_id) is not None
+    except Exception:
+        return False
+
+
+def format_drowsiness(usage: dict, session_id: str | None = None) -> str:
     """Generate drowsiness banner. Returns the banner line(s).
 
     Per cj_NNNN conjecture + the maintainer's design: hide raw percentages
     below the urgent threshold; show level words instead. At or above
     urgent, render the raw percentage so the agent has the calibration
     signal exactly when it's structurally warranted.
+
+    ``session_id`` is the id from the hook's stdin payload, or None. A marker that
+    is certainly another session's (#5368) is not this session's loop: the
+    ordinary banner renders.
 
     In loop mode ($ENGRAM_HOME/loop-mode.json present), at urgent the agent
     is instructed to capture the COMPLETED burst — the one that just ended,
@@ -544,7 +558,7 @@ def format_drowsiness(usage: dict) -> str:
     thresholds = _load_drowsiness_thresholds(mode)
     urgent = pct >= thresholds["urgent_at_or_above"]
 
-    loop_mode = os.path.exists(LOOP_MARKER_PATH)
+    loop_mode = os.path.exists(LOOP_MARKER_PATH) and not _another_sessions_loop(session_id)
 
     if loop_mode:
         # Loop mode: at urgent, instruct capture of the COMPLETED burst (the

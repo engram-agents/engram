@@ -34,6 +34,9 @@ own record ``compact/last-checkpoint.json`` supplies the verdict) only when ALL 
      AND recorded in ``backstop-last.json`` as a refused attempt for the Stop's own session, so the
      #4350 surface shows it once to that session. An other-session record is not written there.
 
+On a seat with no loop marker the tool refuses without a declared wake, so the backstop records a refusal
+there until the nap's Step 9 arms one (part of #4426).
+
 Every rider (warm-briefing anchor, non-empty arc, briefing mtime at or after the checkpoint, the
 backup verdict) stays in ``compact-request.py``; none is restated here. This hook never reads or
 writes knowledge.db.

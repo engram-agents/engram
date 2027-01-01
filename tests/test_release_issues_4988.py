@@ -122,7 +122,9 @@ def _run_block(tmp_path, *, mode, body="", title="A title", commits="a message",
     ("warn", "Addresses at release: #5", "T", "msg", False, False, 0, ""),                                   # clean passes
     ("fail", "Addresses at release: #5", "T", "msg", False, False, 0, ""),                                   # clean passes in fail mode too
     ("warn", "Closes #5", "T", "msg", False, False, 0, "::warning::"),                                       # a keyword warns, passes
-    ("fail", "Closes #5", "T", "msg", False, False, 1, "::error::closing keyword"),                          # a keyword fails in fail mode
+    ("fail", "Closes #5", "T", "msg", False, False, 1, "::error::release_issues.py check: this PR names its issues"),  # a keyword fails in fail mode, under a summary that does not name only keywords
+    ("fail", "Part of #5. Addresses at release: #5", "T", "msg", False, False, 1, "not at the start of a line"),     # a mid-line trailer fails in fail mode (#5250)
+    ("warn", "Part of #5. Addresses at release: #5", "T", "msg", False, False, 0, "::warning::release_issues.py check: this PR names its issues"),  # ... and only warns in warn mode
     ("fail", "x", "-x", "msg", False, False, 0, ""),                                                  # a dash-leading one-word title is a value, not an option (the --title= form)
     ("fail", "x", "-fixes #3", "msg", False, False, 1, "title"),                                      # a title that starts with a dash is read, not taken for an option
     ("fail", "x", "T", "fix: it\n\nFixes #7", False, False, 1, "commit 1"),                                  # a commit message is read

@@ -45,6 +45,8 @@ from pathlib import Path
 
 import pytest
 
+from _pinned_ref import show_at_ref
+
 from _fake_owner import SnapshotOwner
 from _owner_platform import requires_linux_owner
 
@@ -349,11 +351,8 @@ def test_t2d_flag_on_and_flag_off_write_the_same_dump(sandbox):
 @pytest.fixture(scope="module")
 def dev_script(tmp_path_factory):
     """The script at 1e4f42ff, run from a scratch tree where `<tools>/../engram_backup.py` resolves."""
-    try:
-        text = subprocess.run(["git", "show", f"{DEV_COMMIT}:{DEV_SCRIPT_REL}"], cwd=str(REPO_ROOT),
-                              capture_output=True, text=True, check=True).stdout
-    except (subprocess.CalledProcessError, OSError) as exc:
-        pytest.skip(f"the dev commit {DEV_COMMIT} is not reachable in this checkout: {exc}")
+    text = show_at_ref(REPO_ROOT, DEV_COMMIT, DEV_SCRIPT_REL,
+                       pinned_by="tests/test_fix_git_backup_owner_snapshot_2652.py::DEV_COMMIT")
     root = tmp_path_factory.mktemp("devtree")
     (root / "tools").mkdir()
     script = root / "tools" / "engram-fix-git-backup.sh"

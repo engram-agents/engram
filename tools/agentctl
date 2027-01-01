@@ -1204,6 +1204,49 @@ _codex_remote_resume_bypass_error() {
     printf '%s\n' "       A new full-access thread uses -d without -c." >&2
 }
 
+# Pinned Codex CLI global-option grammar consulted by
+# _codex_remote_resume_bypass_requested.  Last verified against Codex CLI
+# 0.175.0 (`codex --help`).  The resume guard fails open on an option it does
+# not recognise: a new Codex global option must not make every legitimate
+# resume look like a bypass request, so an unknown option only ends the scan
+# (allow).  That makes this list security-relevant, not cosmetic: a new
+# value-taking option missing here could swallow the `resume` word or leave a
+# later -d unseen.  tests/test_agentctl_session_args.py therefore compares
+# these pinned lists with `codex --help` whenever a Codex binary is on PATH
+# and fails when the grammar drifts, so the pin is updated deliberately.
+_CODEX_RESUME_GUARD_PINNED_VERSION="0.175.0"
+_CODEX_BYPASS_OPTION="--dangerously-bypass-approvals-and-sandbox"
+# Hidden aliases from Codex CLI rust-v0.175.0
+# (codex-rs/utils/cli/src/shared_options.rs).  `codex --help` does not show
+# them, so they are kept out of the `--help` drift comparison.  `--yolo` is an
+# alias of `--dangerously-bypass-approvals-and-sandbox`; `--not-so-yolo` is an
+# alias of the value-free `--approve-for-me` flag.
+_CODEX_HIDDEN_BYPASS_ALIASES=(--yolo)
+_CODEX_HIDDEN_FLAG_ALIASES=(--not-so-yolo)
+# Options that consume the next argv word as their value.
+_CODEX_GLOBAL_VALUE_OPTIONS=(--config --enable --disable --remote --remote-auth-token-env --model --local-provider --profile --sandbox --cd --add-dir --ask-for-approval --env -c -m -p -s -C -a)
+# Options that accept one or more image paths (bare words, not flags).
+_CODEX_GLOBAL_IMAGE_OPTIONS=(--image -i)
+# Options that take no value.
+_CODEX_GLOBAL_FLAG_OPTIONS=(--strict-config --oss --cloud --approve-for-me --dangerously-bypass-hook-trust --worktree --search --no-alt-screen --no-daemon)
+# Help/version: never a resume request.
+_CODEX_GLOBAL_INFO_OPTIONS=(-h --help -V --version)
+
+# True when $1 is the bypass flag or one of its hidden aliases.
+_codex_is_bypass_option() {
+    local arg="$1"
+    local option
+    if [[ "$arg" == "$_CODEX_BYPASS_OPTION" ]]; then
+        return 0
+    fi
+    for option in "${_CODEX_HIDDEN_BYPASS_ALIASES[@]}"; do
+        if [[ "$arg" == "$option" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Return success only when a Codex argv contains both an explicit `resume`
 # subcommand and the exact bypass flag.  Codex permits global options before
 # its subcommand, so this walks its documented global-option grammar rather
@@ -1214,7 +1257,8 @@ _codex_remote_resume_bypass_requested() {
     local saw_bypass=0
     local consume_value=0
     local consuming_images=0
-    local arg
+    local matched=0
+    local arg option
 
     while [[ $# -gt 0 ]]; do
         arg="$1"
@@ -1235,44 +1279,89 @@ _codex_remote_resume_bypass_requested() {
             consuming_images=0
         fi
 
-        case "$arg" in
-            --)
+        if [[ "$arg" == "--" ]]; then
+            return 1
+        fi
+
+        if [[ "$arg" == "resume" ]]; then
+            # After the subcommand, the bypass is a flag unless an
+            # explicit separator makes it prompt text.  The `--` stop must be
+            # checked before the bypass match so `resume -- <bypass>` stays
+            # allowed prompt text.
+            if [[ $saw_bypass -eq 1 ]]; then
+                return 0
+            fi
+            for arg in "$@"; do
+                [[ "$arg" == "--" ]] && return 1
+                _codex_is_bypass_option "$arg" && return 0
+            done
+            return 1
+        fi
+
+        if _codex_is_bypass_option "$arg"; then
+            saw_bypass=1
+            continue
+        fi
+
+        for option in "${_CODEX_GLOBAL_INFO_OPTIONS[@]}"; do
+            if [[ "$arg" == "$option" ]]; then
                 return 1
-                ;;
-            resume)
-                # After the subcommand, the bypass is a flag unless an
-                # explicit separator makes it prompt text.
-                if [[ $saw_bypass -eq 1 ]]; then
-                    return 0
-                fi
-                for arg in "$@"; do
-                    [[ "$arg" == "--" ]] && return 1
-                    [[ "$arg" == "--dangerously-bypass-approvals-and-sandbox" ]] && return 0
-                done
-                return 1
-                ;;
-            --dangerously-bypass-approvals-and-sandbox)
-                saw_bypass=1
-                ;;
-            --config|--enable|--disable|--remote|--remote-auth-token-env|--model|--local-provider|--profile|--sandbox|--cd|--add-dir|--ask-for-approval|-c|-m|-p|-s|-C|-a)
-                consume_value=1
-                ;;
-            --image|-i)
+            fi
+        done
+
+        matched=0
+        for option in "${_CODEX_GLOBAL_FLAG_OPTIONS[@]}" "${_CODEX_HIDDEN_FLAG_ALIASES[@]}"; do
+            if [[ "$arg" == "$option" ]]; then
+                matched=1
+                break
+            fi
+        done
+        if [[ $matched -eq 1 ]]; then
+            continue
+        fi
+
+        for option in "${_CODEX_GLOBAL_IMAGE_OPTIONS[@]}"; do
+            if [[ "$arg" == "$option" ]]; then
                 consuming_images=1
-                ;;
-            --config=*|--enable=*|--disable=*|--remote=*|--remote-auth-token-env=*|--model=*|--local-provider=*|--profile=*|--sandbox=*|--cd=*|--add-dir=*|--ask-for-approval=*|--image=*|-c?*|-i?*|-m?*|-p?*|-s?*|-C?*|-a?*)
-                : # Attached or equals-form global option value.
-                ;;
-            --strict-config|--oss|--approve-for-me|--dangerously-bypass-hook-trust|--worktree|--search|--no-alt-screen|--no-daemon)
-                : # Value-free global option.
-                ;;
-            -h|--help|-V|--version)
-                return 1
-                ;;
-            *)
-                return 1
-                ;;
-        esac
+                matched=1
+                break
+            fi
+            if [[ "$option" == --* ]]; then
+                if [[ "$arg" == "$option="* ]]; then
+                    matched=1
+                    break
+                fi
+            elif [[ "$arg" == "$option"?* ]]; then
+                matched=1
+                break
+            fi
+        done
+        if [[ $matched -eq 1 ]]; then
+            continue
+        fi
+
+        for option in "${_CODEX_GLOBAL_VALUE_OPTIONS[@]}"; do
+            if [[ "$arg" == "$option" ]]; then
+                consume_value=1
+                matched=1
+                break
+            fi
+            if [[ "$option" == --* ]]; then
+                if [[ "$arg" == "$option="* ]]; then
+                    matched=1
+                    break
+                fi
+            elif [[ "$arg" == "$option"?* ]]; then
+                matched=1
+                break
+            fi
+        done
+        if [[ $matched -eq 1 ]]; then
+            continue
+        fi
+
+        # Unknown option or positional argument: fail open (allow).
+        return 1
     done
     return 1
 }
@@ -3652,6 +3741,36 @@ cmd__expand_session_args() {
     _expand_session_args "$platform" "$agent_name" "$@"
 }
 
+# ---------- internal verb: __codex-resume-guard-pin ----------
+# Not listed in user-facing help (internal verb, invoked programmatically).
+# Usage: agentctl __codex-resume-guard-pin
+# Prints the Codex global-option grammar the resume guard is pinned to, one
+# `<category> <option>` record per line, for the drift test that compares the
+# pin with `codex --help` when a Codex binary is present.  No side effects.
+cmd__codex_resume_guard_pin() {
+    local option
+    printf 'version %s\n' "$_CODEX_RESUME_GUARD_PINNED_VERSION"
+    printf 'bypass %s\n' "$_CODEX_BYPASS_OPTION"
+    for option in "${_CODEX_GLOBAL_VALUE_OPTIONS[@]}"; do
+        printf 'value %s\n' "$option"
+    done
+    for option in "${_CODEX_GLOBAL_IMAGE_OPTIONS[@]}"; do
+        printf 'image %s\n' "$option"
+    done
+    for option in "${_CODEX_GLOBAL_FLAG_OPTIONS[@]}"; do
+        printf 'flag %s\n' "$option"
+    done
+    for option in "${_CODEX_HIDDEN_BYPASS_ALIASES[@]}"; do
+        printf 'hidden-bypass %s\n' "$option"
+    done
+    for option in "${_CODEX_HIDDEN_FLAG_ALIASES[@]}"; do
+        printf 'hidden-flag %s\n' "$option"
+    done
+    for option in "${_CODEX_GLOBAL_INFO_OPTIONS[@]}"; do
+        printf 'info %s\n' "$option"
+    done
+}
+
 # Not listed in user-facing help (internal verb, invoked programmatically).
 # Usage: agentctl __require-viz-operator <caller-name>
 # Exercises _require_viz_operator directly — no sudo, no real users, no
@@ -3833,6 +3952,7 @@ case "$SUBCMD" in
     help|--help|-h) cmd_help ;;
     __codex-managed-session) cmd__codex_managed_session "$@" ;;
     __expand-session-args) cmd__expand_session_args "$@" ;;
+    __codex-resume-guard-pin) cmd__codex_resume_guard_pin "$@" ;;
     __session-prologue) cmd__session_prologue "$@" ;;
     __scope-exec) cmd__scope_exec "$@" ;;
     __scope-stop) cmd__scope_stop "$@" ;;

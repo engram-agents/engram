@@ -72,7 +72,16 @@ Phase 3 additions
 -----------------
   - Platform profiles (src/build/packaging/platforms/): loaded at build time and baked
     into the bundle root as ``platform.json`` (read-only runtime fact).
-  - --target claude-code|codex (default: claude-code = today's behavior).
+  - --target claude-code|codex|antigravity (default: claude-code = today's
+    behavior).  Each target has its own arm in TARGET_EMITTERS; an unknown one
+    is refused.
+    For antigravity: emits .antigravity-plugin/plugin.json, mcp_config.json and
+    a root hooks.json that wires the model record hook (manifest entries with a
+    "targets" list ship only there); the profile's "exclude" list drops agents,
+    output styles and
+    hooks/hooks.json, and its "unavailable_names" table (names the
+    harness's documentation does not list as its own) puts a note on
+    skills.
     For codex: emits .codex-plugin/plugin.json, hooks.json references
     the profile's plugin_root_env (CLAUDE_PLUGIN_ROOT — Codex injects this
     variable natively), and the MCP config is emitted as a plain JSON object.
@@ -88,8 +97,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import unicodedata
 from datetime import datetime, timezone
 from typing import Any, NoReturn
 
@@ -340,6 +351,151 @@ def bake_platform_json(plugin_root: str, profile: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# profile exclude list
+# ---------------------------------------------------------------------------
+
+
+# The one build-generated file an exclude entry can name; it is not a manifest
+# mechanism, so the generation step asks for it by this path.
+HOOKS_JSON_PATH = "hooks/hooks.json"
+
+
+def _is_excluded(path: str, exclude: list[str]) -> bool:
+    """True if a bundle path falls under an exclude entry.
+
+    An entry ending in "/" is a directory prefix; any other entry names one
+    path (or that directory's contents), so a cut-off name matches nothing.
+    """
+    return any(
+        path.startswith(e) if e.endswith("/") else path == e or path.startswith(e + "/")
+        for e in exclude
+    )
+
+
+def apply_exclude(
+    manifest: dict[str, Any],
+    entries: list[dict[str, Any]],
+    exclude: list[str],
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Drop excluded entries; return ``(kept, excluded manifest paths)``.
+
+    An entry is matched on its manifest path and on its bundle destination.
+    Every exclude entry must match something in the whole manifest (any tier)
+    or HOOKS_JSON_PATH, so a typo cannot silently ship what it meant to drop.
+    """
+    def paths(entry: dict[str, Any]) -> tuple[str, str]:
+        return entry["path"], entry.get("dest", entry["path"])
+
+    known = {p for entry in manifest.get("mechanisms", []) for p in paths(entry)}
+    known.add(HOOKS_JSON_PATH)
+    for item in exclude:
+        if not any(_is_excluded(p, [item]) for p in known):
+            _die(f"Platform profile exclude entry {item!r} matches nothing")
+
+    kept: list[dict[str, Any]] = []
+    dropped: set[str] = set()
+    for entry in entries:
+        if any(_is_excluded(p, exclude) for p in paths(entry)):
+            dropped.add(entry["path"])
+        else:
+            kept.append(entry)
+    return kept, dropped
+
+
+# ---------------------------------------------------------------------------
+# manifest "targets": an entry that ships in some targets only
+# ---------------------------------------------------------------------------
+
+
+def apply_targets(
+    manifest: dict[str, Any],
+    entries: list[dict[str, Any]],
+    target: str,
+) -> list[dict[str, Any]]:
+    """Drop the entries whose ``targets`` list does not name ``target``.
+
+    No ``targets`` field means every target.  Every declared value in the whole
+    manifest (any tier) is checked, so a misspelt name is an error and cannot
+    silently drop a file.
+    """
+    for entry in manifest.get("mechanisms", []):
+        if "targets" not in entry:
+            continue
+        names = entry["targets"]
+        if (
+            not isinstance(names, list)
+            or not names
+            or any(n not in TARGET_EMITTERS for n in names)
+        ):
+            _die(
+                f"Manifest entry {entry['path']!r} has a bad targets value {names!r}: "
+                f"it must be a non-empty list of {', '.join(sorted(TARGET_EMITTERS))}"
+            )
+    return [e for e in entries if target in e.get("targets", [target])]
+
+
+# ---------------------------------------------------------------------------
+# skill notes for names a harness's documentation does not list as its own
+# ---------------------------------------------------------------------------
+
+
+def find_unavailable_names(text: str, table: list[Any]) -> list[str]:
+    """Return the names from ``table`` that ``text`` uses, in table order.
+
+    A table item is a name, or ``{"name": ..., "tool_only": true}`` for a name
+    that is also an ordinary word: that one counts only in backticks, or
+    followed by "(" or "tool".
+    """
+    found: list[str] = []
+    for item in table:
+        tool_only = isinstance(item, dict) and bool(item.get("tool_only"))
+        name = item["name"] if isinstance(item, dict) else item
+        word = re.escape(name)
+        if tool_only:
+            pattern = rf"`{word}[`(]|(?<![\w.]){word}(?:\(|[ -]tool\b)"
+        elif name.startswith("/"):
+            # a slash command, not a piece of a file path
+            pattern = rf"(?<![\w./~-]){word}(?![\w/-]|\.\w)"
+        else:
+            head = r"(?<!\w)" if re.match(r"\w", name[0]) else ""
+            tail = r"(?!\w)" if re.match(r"\w", name[-1]) else ""
+            pattern = head + word + tail
+        if re.search(pattern, text):
+            found.append(name)
+    return found
+
+
+def add_skill_notes(skills_root: str, table: list[Any]) -> int:
+    """Put one note line after the frontmatter of each SKILL.md that matches.
+
+    Returns the number of skills noted.
+    """
+    noted = 0
+    for skill_name in sorted(os.listdir(skills_root)):
+        path = os.path.join(skills_root, skill_name, "SKILL.md")
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8", newline="") as f:
+            text = f.read()
+        names = find_unavailable_names(text, table)
+        if not names:
+            continue
+        frontmatter = re.match(r"---\n.*?\n---\n", text, re.S)
+        if frontmatter is None:
+            _die(f"skills/{skill_name}/SKILL.md has no frontmatter to put a note after")
+        end = frontmatter.end()
+        note = (
+            "> Written for Claude Code. This harness's documentation does not list "
+            "these names as its own: "
+            f"{', '.join(names)}.\n"
+        )
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(text[:end] + note + text[end:])
+        noted += 1
+    return noted
+
+
+# ---------------------------------------------------------------------------
 # identity-axis helpers
 # ---------------------------------------------------------------------------
 
@@ -348,8 +504,10 @@ def select_shippables_with_identity(
     manifest: dict[str, Any],
     tier: str,
     identity: str,
+    target: str = "claude-code",
 ) -> list[dict[str, Any]]:
-    """Return shippable entries, filtering identity_coupled when identity=foreign.
+    """Return shippable entries, filtering identity_coupled when identity=foreign
+    and entries whose ``targets`` list does not name ``target``.
 
     Extends select_shippables with the identity axis:
       - identity=self (default): no additional filtering (today's behavior).
@@ -364,13 +522,15 @@ def select_shippables_with_identity(
         Passed through to select_shippables.
     identity:
         "self" or "foreign".
+    target:
+        The platform target (see :func:`apply_targets`).
 
     Returns
     -------
     list[dict]
         Filtered shippable entries.
     """
-    entries = select_shippables(manifest, tier)
+    entries = apply_targets(manifest, select_shippables(manifest, tier), target)
     if identity == "foreign":
         entries = [e for e in entries if not e.get("identity_coupled")]
     return entries
@@ -478,7 +638,7 @@ def emit_codex_mcp_json(
         "command": f"${{{root_env}}}/launch-engram-server.sh",
         "args": [],
     }
-    if engram_home:
+    if engram_home is not None:
         server_entry["env"] = {"ENGRAM_HOME": engram_home}
 
     mcp_config = {"mcpServers": {"engram": server_entry}}
@@ -497,7 +657,8 @@ def rewrite_hooks_for_codex(
     """Rewrite hook commands to use the codex profile's plugin_root_env.
 
     Replaces ${CLAUDE_PLUGIN_ROOT} with ${<plugin_root_env>} in all hook
-    commands, and prepends ENGRAM_HOME=<path> if engram_home is given.
+    commands.  If engram_home is given, a command that has no ENGRAM_HOME= of
+    its own gets ENGRAM_HOME=<path> in front, with the path quoted for ``sh``.
 
     With codex.json correctly setting plugin_root_env = "CLAUDE_PLUGIN_ROOT",
     this function becomes a no-op for the variable substitution (replacing
@@ -526,8 +687,8 @@ def rewrite_hooks_for_codex(
         # Replace plugin root env reference
         cmd = cmd.replace(old_root, new_root)
         # Prepend ENGRAM_HOME if requested and not already present
-        if engram_home and "ENGRAM_HOME=" not in cmd:
-            cmd = f"ENGRAM_HOME={engram_home} {cmd}"
+        if engram_home is not None and "ENGRAM_HOME=" not in cmd:
+            cmd = f"ENGRAM_HOME={shlex.quote(engram_home)} {cmd}"
         return cmd
 
     import copy
@@ -733,6 +894,216 @@ def _emit_codex_agent_toml(
     with open(dest_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
         f.write("\n")
+
+
+# ---------------------------------------------------------------------------
+# antigravity-specific emission helpers
+# ---------------------------------------------------------------------------
+
+
+ANTIGRAVITY_SCHEMA = "https://antigravity.google/schemas/v1/plugin.json"
+
+ANTIGRAVITY_RECORD_HOOK = "engram-agy-model-record.py"
+ANTIGRAVITY_CONTEXT_HOOK = "engram-agy-context.py"
+
+
+def antigravity_hook_command(script: str, engram_home: str | None, *args: str) -> str:
+    """One Antigravity hook's command.
+
+    The vendor runs a hook command through ``sh`` from the plugin root, so the
+    script path is relative.  ``-B`` because the plugin folder is read-only.
+    The vendor promises ``env`` to MCP servers only, so a custom home is put in
+    the command too, or a hook would use another home than the one the server
+    writes to.  ``args`` are fixed words of this build, not quoted.
+    """
+    command = " ".join([f'"{PYTHON_SUBSTITUTION_VALUE}" -B ./hooks/{script}', *args])
+    if engram_home is not None:
+        command = f"ENGRAM_HOME={shlex.quote(engram_home)} {command}"
+    return command
+
+
+def _antigravity_context_hooks(engram_home: str | None) -> dict[str, Any]:
+    """The two context events.  Their handlers sit directly under the event key:
+    the vendor ignores a matcher there.  Each timeout is above the adapter's own
+    deadline for the event."""
+    return {
+        event: [
+            {
+                "type": "command",
+                "command": antigravity_hook_command(ANTIGRAVITY_CONTEXT_HOOK, engram_home, event),
+                "timeout": timeout,
+            }
+        ]
+        for event, timeout in (("SessionStart", 55), ("PreInvocation", 20))
+    }
+
+
+def check_pinned_home(engram_home: str | None) -> None:
+    """Refuse a ``--engram-home`` that a hook could not use at run time.
+
+    The path is used as it is given: ``~`` and ``$NAME`` are not expanded.
+    """
+    if engram_home is None:
+        return
+    if (
+        not engram_home
+        or not os.path.isabs(engram_home)
+        # Cs: a byte that is not UTF-8 arrives as a lone surrogate.
+        or any(unicodedata.category(c) in ("Cc", "Cs") for c in engram_home)
+    ):
+        _die(
+            f"--engram-home {engram_home!r} is refused for this target: it must be "
+            f"a non-empty absolute path in valid UTF-8, without control characters"
+        )
+
+
+def _command_strings(node: Any):
+    """Every string under a ``command`` key, at any depth."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "command" and isinstance(value, str):
+                yield value
+            else:
+                yield from _command_strings(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _command_strings(value)
+
+
+def check_native_hooks(plugin_root: str, hooks_rel: str) -> list[str]:
+    """The hooks.json gate for the vendor's native shape.
+
+    Returns the sorted ``hooks/<file>`` names that a command refers to and the
+    bundle does not hold.  A file that names no hook script at all is refused:
+    a gate that finds nothing to check must not pass.
+    """
+    with open(os.path.join(plugin_root, hooks_rel), encoding="utf-8") as f:
+        data = json.load(f)
+    referenced = {
+        m.group(1)
+        for command in _command_strings(data)
+        for m in HOOK_REF_RE.finditer(command)
+    }
+    if not referenced:
+        _die(f"{hooks_rel} consistency check failed: it names no hook script")
+    return sorted(
+        name for name in referenced
+        if not os.path.exists(os.path.join(plugin_root, "hooks", name))
+    )
+
+
+def _write_json(path: str, data: dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+
+
+# ---------------------------------------------------------------------------
+# per-target manifest arms
+# ---------------------------------------------------------------------------
+#
+# Each arm writes its target's manifest and MCP config and returns the paths to
+# record as copied.  build_plugin() refuses a target that has no arm here.
+
+
+def _emit_claude_code_target(
+    plugin_root: str,
+    repo_root: str,
+    profile: dict[str, Any],
+    plugin_data: dict[str, Any],
+    engram_home: str | None,
+) -> list[str]:
+    # Source: src/build/packaging/mcp.json → destination: .mcp.json at plugin root
+    shutil.copy2(
+        os.path.join(repo_root, "src", "build", "packaging", "mcp.json"),
+        os.path.join(plugin_root, ".mcp.json"),
+    )
+    return ["packaging/mcp.json"]
+
+
+def _emit_codex_target(
+    plugin_root: str,
+    repo_root: str,
+    profile: dict[str, Any],
+    plugin_data: dict[str, Any],
+    engram_home: str | None,
+) -> list[str]:
+    # Codex: emit .codex-plugin/plugin.json instead of a raw .mcp.json copy
+    _log("  (codex) emitting .codex-plugin/plugin.json")
+    emit_codex_plugin_json(
+        plugin_root, repo_root, profile,
+        build_version=plugin_data["version"], plugin_data=plugin_data,
+    )
+    _log("  (codex) emitting .mcp.json (no ${CLAUDE_PLUGIN_ROOT})")
+    emit_codex_mcp_json(plugin_root, repo_root, profile, engram_home)
+    return [".codex-plugin/plugin.json", ".mcp.json"]
+
+
+def _emit_antigravity_target(
+    plugin_root: str,
+    repo_root: str,
+    profile: dict[str, Any],
+    plugin_data: dict[str, Any],
+    engram_home: str | None,
+) -> list[str]:
+    manifest_rel = profile["plugin_manifest"]
+    mcp_rel = profile["mcp_config"]
+
+    # The vendor schema allows no extra keys.
+    _log(f"  (antigravity) emitting {manifest_rel}")
+    _write_json(
+        os.path.join(plugin_root, manifest_rel),
+        {
+            "$schema": ANTIGRAVITY_SCHEMA,
+            "name": plugin_data.get("name", "engram"),
+            "version": plugin_data["version"],
+            "description": plugin_data.get("description", ""),
+        },
+    )
+
+    # The vendor expands ${PLUGIN_ROOT} in args, not in command.
+    server: dict[str, Any] = {
+        "command": "bash",
+        "args": [f"${{{profile['plugin_root_env']}}}/launch-engram-server.sh"],
+    }
+    if engram_home:
+        server["env"] = {"ENGRAM_HOME": engram_home}
+    _log(f"  (antigravity) emitting {mcp_rel}")
+    _write_json(os.path.join(plugin_root, mcp_rel), {"mcpServers": {"engram": server}})
+
+    hooks_rel = profile["hooks_config"]
+    _log(f"  (antigravity) emitting {hooks_rel}")
+    _write_json(
+        os.path.join(plugin_root, hooks_rel),
+        {
+            "engram-model-record": {
+                "PostToolUse": [
+                    {
+                        "matcher": "call_mcp_tool|mcp_.*",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": antigravity_hook_command(
+                                    ANTIGRAVITY_RECORD_HOOK, engram_home
+                                ),
+                                "timeout": 10,
+                            }
+                        ],
+                    }
+                ]
+            },
+            "engram-context": _antigravity_context_hooks(engram_home),
+        },
+    )
+    return [manifest_rel, mcp_rel, hooks_rel]
+
+
+TARGET_EMITTERS = {
+    "claude-code": _emit_claude_code_target,
+    "codex": _emit_codex_target,
+    "antigravity": _emit_antigravity_target,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -1073,7 +1444,7 @@ def build_plugin(
 
     Mirrors build-plugin.sh sections 1–7 exactly for the claude-code target.
     Phase 3 additions:
-      - target: "claude-code" (default, today's behavior) or "codex"
+      - target: "claude-code" (default, today's behavior), "codex" or "antigravity"
       - identity: "self" (default) or "foreign" (drops identity_coupled entries)
       - engram_home: optional ENGRAM_HOME path for foreign/codex bundles
 
@@ -1088,7 +1459,8 @@ def build_plugin(
     manifest:
         Pre-loaded manifest dict (optional; loaded from repo_root if None).
     target:
-        Platform target: "claude-code" or "codex".
+        Platform target: "claude-code", "codex" or "antigravity". Any other
+        value raises before the output directory is touched.
     identity:
         Identity scope: "self" (today) or "foreign" (drops identity_coupled).
     engram_home:
@@ -1124,8 +1496,17 @@ def build_plugin(
     build_stamp, build_stamp_source = resolve_build_stamp()
     build_version = compute_build_version(repo_root, base_version, stamp=build_stamp)
 
+    # One arm per target; refuse before anything is cleaned or written.
+    emit_target = TARGET_EMITTERS.get(target)
+    if emit_target is None:
+        _die(f"Unknown target {target!r}; known: {', '.join(sorted(TARGET_EMITTERS))}")
+    if target in ("antigravity", "codex"):
+        check_pinned_home(engram_home)
+
     # Load platform profile
     profile = load_platform_profile(repo_root, target)
+    exclude = profile.get("exclude", [])
+    hooks_config_excluded = _is_excluded(HOOKS_JSON_PATH, exclude)
 
     chosen_rank_str = tier
     tier_rank_val = {"essential": 0, "convenience": 1, "dev": 2}.get(tier, -1)
@@ -1137,9 +1518,13 @@ def build_plugin(
     )
 
     # Build shipping set (with identity axis filtering)
-    shipped_entries = select_shippables_with_identity(manifest, tier, identity)
+    shipped_entries = select_shippables_with_identity(manifest, tier, identity, target)
+    shipped_entries, excluded_paths = apply_exclude(manifest, shipped_entries, exclude)
     ship_set = _build_ship_set(shipped_entries)
     entries_by_path = _entries_by_path(shipped_entries)
+
+    def skip_reason(key: str) -> str:
+        return "excluded by platform profile" if key in excluded_paths else "tier-filtered"
 
     # ── Clean and create plugin root ─────────────────────────────────────────
 
@@ -1193,21 +1578,9 @@ def build_plugin(
         f.write("\n")
     copied_paths.append("plugin.json")
 
-    if target == "codex":
-        # Codex: emit .codex-plugin/plugin.json instead of a raw .mcp.json copy
-        _log("  (codex) emitting .codex-plugin/plugin.json")
-        emit_codex_plugin_json(plugin_root, repo_root, profile, build_version=build_version, plugin_data=plugin_data)
-        _log("  (codex) emitting .mcp.json (no ${CLAUDE_PLUGIN_ROOT})")
-        emit_codex_mcp_json(plugin_root, repo_root, profile, engram_home)
-        copied_paths.append(".codex-plugin/plugin.json")
-        copied_paths.append(".mcp.json")
-    else:
-        # claude-code: Source: src/build/packaging/mcp.json → destination: .mcp.json at plugin root
-        shutil.copy2(
-            os.path.join(repo_root, "src", "build", "packaging", "mcp.json"),
-            os.path.join(plugin_root, ".mcp.json"),
-        )
-        copied_paths.append("packaging/mcp.json")
+    copied_paths.extend(
+        emit_target(plugin_root, repo_root, profile, plugin_data, engram_home)
+    )
 
     # Bake platform.json into bundle root
     _log(f"  Baking platform.json (platform={target!r})")
@@ -1219,47 +1592,48 @@ def build_plugin(
     _log("Copying hooks → plugin hooks/ (manifest-filtered)")
     os.makedirs(os.path.join(plugin_root, "hooks"), exist_ok=True)
 
-    _log(f"Filtering hooks.json for tier={tier}")
+    if not hooks_config_excluded:
+        _log(f"Filtering hooks.json for tier={tier}")
 
-    # Read source hooks.json
-    src_hooks_path = os.path.join(repo_root, source_root, "hooks", "hooks.json")
-    with open(src_hooks_path, encoding="utf-8") as f:
-        hooks_data = json.load(f)
+        # Read source hooks.json
+        src_hooks_path = os.path.join(repo_root, source_root, "hooks", "hooks.json")
+        with open(src_hooks_path, encoding="utf-8") as f:
+            hooks_data = json.load(f)
 
-    # Filter (tier + identity axis)
-    filtered_hooks = filter_hooks_json(hooks_data, ship_set)
+        # Filter (tier + identity axis)
+        filtered_hooks = filter_hooks_json(hooks_data, ship_set)
 
-    # For codex target: rewrite commands to use profile's plugin_root_env
-    if target == "codex":
-        _log(
-            f"  (codex) rewriting hook commands: "
-            f"${{CLAUDE_PLUGIN_ROOT}} → ${{{profile.get('plugin_root_env', 'CLAUDE_PLUGIN_ROOT')}}}"
+        # For codex target: rewrite commands to use profile's plugin_root_env
+        if target == "codex":
+            _log(
+                f"  (codex) rewriting hook commands: "
+                f"${{CLAUDE_PLUGIN_ROOT}} → ${{{profile.get('plugin_root_env', 'CLAUDE_PLUGIN_ROOT')}}}"
+            )
+            filtered_hooks = rewrite_hooks_for_codex(filtered_hooks, profile, engram_home)
+
+        # Count stats for logging (mirrors bash script output)
+        kept, dropped = _count_filter_stats(hooks_data, filtered_hooks, ship_set)
+
+        # Write filtered hooks.json — substitute {{PYTHON}} -> the pinned venv
+        # python (same token/value as start-engram-daemon.sh below) so every
+        # hook invokes the interpreter the plugin is actually developed and
+        # tested against, not whatever bare `python3` happens to resolve to on
+        # the host (e.g. macOS's CLT-bundled 3.9.6, too old for hooks using
+        # PEP 604 union-type annotations — see #hooks-bare-python3-crash).
+        dest_hooks_json = os.path.join(plugin_root, "hooks", "hooks.json")
+        hooks_json_text = json.dumps(filtered_hooks, indent=2) + "\n"
+        hooks_json_text = hooks_json_text.replace(
+            PYTHON_SUBSTITUTION_TARGET, PYTHON_SUBSTITUTION_VALUE
         )
-        filtered_hooks = rewrite_hooks_for_codex(filtered_hooks, profile, engram_home)
+        with open(dest_hooks_json, "w", encoding="utf-8") as f:
+            f.write(hooks_json_text)
 
-    # Count stats for logging (mirrors bash script output)
-    kept, dropped = _count_filter_stats(hooks_data, filtered_hooks, ship_set)
+        print(
+            f"[build-plugin] hooks.json filtered: {kept} entries kept, "
+            f"{dropped} dropped (tier/MA excluded)"
+        )
 
-    # Write filtered hooks.json — substitute {{PYTHON}} -> the pinned venv
-    # python (same token/value as start-engram-daemon.sh below) so every
-    # hook invokes the interpreter the plugin is actually developed and
-    # tested against, not whatever bare `python3` happens to resolve to on
-    # the host (e.g. macOS's CLT-bundled 3.9.6, too old for hooks using
-    # PEP 604 union-type annotations — see #hooks-bare-python3-crash).
-    dest_hooks_json = os.path.join(plugin_root, "hooks", "hooks.json")
-    hooks_json_text = json.dumps(filtered_hooks, indent=2) + "\n"
-    hooks_json_text = hooks_json_text.replace(
-        PYTHON_SUBSTITUTION_TARGET, PYTHON_SUBSTITUTION_VALUE
-    )
-    with open(dest_hooks_json, "w", encoding="utf-8") as f:
-        f.write(hooks_json_text)
-
-    print(
-        f"[build-plugin] hooks.json filtered: {kept} entries kept, "
-        f"{dropped} dropped (tier/MA excluded)"
-    )
-
-    copied_paths.append("hooks/hooks.json")
+        copied_paths.append("hooks/hooks.json")
 
     # Copy hook scripts filtered through the manifest predicate
     hooks_dir = os.path.join(repo_root, source_root, "hooks", "claude")
@@ -1284,7 +1658,7 @@ def build_plugin(
             copied_paths.append(manifest_key)
             _log(f"  {manifest_key} -> {dest_path}")
         else:
-            _log(f"  (tier-filtered) {manifest_key}")
+            _log(f"  ({skip_reason(manifest_key)}) {manifest_key}")
 
     # Substitute {{PYTHON}} → $HOME/.engram/venv/bin/python3 in start-engram-daemon.sh
     daemon_sh = os.path.join(plugin_root, "hooks", "start-engram-daemon.sh")
@@ -1329,7 +1703,12 @@ def build_plugin(
             copied_paths.append(manifest_key)
             _log(f"  {manifest_key} -> {dest_path}")
         else:
-            _log(f"  (tier-filtered) {manifest_key}")
+            _log(f"  ({skip_reason(manifest_key)}) {manifest_key}")
+
+    table = profile.get("unavailable_names")
+    if table:
+        noted = add_skill_notes(os.path.join(plugin_root, profile["skills_dir"]), table)
+        _log(f"  Noted unavailable names on {noted} skill(s)")
 
     # ── 5. Agents — manifest-filtered ────────────────────────────────────────
 
@@ -1372,7 +1751,7 @@ def build_plugin(
                 _log(f"  {manifest_key} -> {dest_path}")
             copied_paths.append(manifest_key)
         else:
-            _log(f"  (tier-filtered) {manifest_key}")
+            _log(f"  ({skip_reason(manifest_key)}) {manifest_key}")
 
     # ── 6. Output styles — manifest-filtered ─────────────────────────────────
 
@@ -1397,47 +1776,66 @@ def build_plugin(
             copied_paths.append(manifest_key)
             _log(f"  {manifest_key} -> {dest_path}")
         else:
-            _log(f"  (tier-filtered) {manifest_key}")
+            _log(f"  ({skip_reason(manifest_key)}) {manifest_key}")
 
     # ── 6b. hooks.json ↔ shipped-files consistency gate ──────────────────────
 
-    _log("Checking hooks.json ↔ shipped-files consistency (all-or-nothing)")
-    missing = check_hooks_consistency(plugin_root)
-    if missing:
-        import sys
-        print(
-            "[build-plugin] ERROR: built hooks.json references hook file(s) that are "
-            "MISSING from the plugin:",
-            file=sys.stderr,
+    # An excluded directory is not left behind empty.
+    for item in exclude:
+        leftover = os.path.join(plugin_root, item)
+        if item.endswith("/") and os.path.isdir(leftover) and not os.listdir(leftover):
+            os.rmdir(leftover)
+
+    if hooks_config_excluded:
+        _log(
+            f"hooks.json consistency check skipped: the {target} profile "
+            f"excludes {HOOKS_JSON_PATH}"
         )
-        for f in sorted(missing):
-            print(f"[build-plugin]   MISSING: hooks/{f}", file=sys.stderr)
-        print(
-            "[build-plugin] The hooks.json filter step should have dropped these entries.",
-            file=sys.stderr,
+    else:
+        _log("Checking hooks.json ↔ shipped-files consistency (all-or-nothing)")
+        missing = check_hooks_consistency(plugin_root)
+        if missing:
+            import sys
+            print(
+                "[build-plugin] ERROR: built hooks.json references hook file(s) that are "
+                "MISSING from the plugin:",
+                file=sys.stderr,
+            )
+            for f in sorted(missing):
+                print(f"[build-plugin]   MISSING: hooks/{f}", file=sys.stderr)
+            print(
+                "[build-plugin] The hooks.json filter step should have dropped these entries.",
+                file=sys.stderr,
+            )
+            print(
+                "[build-plugin] Check the filtering logic in build-plugin.sh step 3.",
+                file=sys.stderr,
+            )
+            raise RuntimeError(
+                f"hooks.json consistency check failed: missing {missing}"
+            )
+
+        n_referenced = len(
+            set(
+                m.group(1)
+                for groups in json.loads(
+                    open(os.path.join(plugin_root, "hooks", "hooks.json")).read()
+                ).get("hooks", {}).values()
+                for group in groups
+                for entry in group.get("hooks", [])
+                for m in HOOK_REF_RE.finditer(entry.get("command", ""))
+            )
         )
-        print(
-            "[build-plugin] Check the filtering logic in build-plugin.sh step 3.",
-            file=sys.stderr,
-        )
-        raise RuntimeError(
-            f"hooks.json consistency check failed: missing {missing}"
+        _log(
+            f"hooks.json ↔ shipped-files: OK ({n_referenced} referenced, all present)"
         )
 
-    n_referenced = len(
-        set(
-            m.group(1)
-            for groups in json.loads(
-                open(os.path.join(plugin_root, "hooks", "hooks.json")).read()
-            ).get("hooks", {}).values()
-            for group in groups
-            for entry in group.get("hooks", [])
-            for m in HOOK_REF_RE.finditer(entry.get("command", ""))
-        )
-    )
-    _log(
-        f"hooks.json ↔ shipped-files: OK ({n_referenced} referenced, all present)"
-    )
+    if target == "antigravity":
+        hooks_rel = profile["hooks_config"]
+        missing = check_native_hooks(plugin_root, hooks_rel)
+        if missing:
+            _die(f"{hooks_rel} consistency check failed: missing hook file(s) {missing}")
+        _log(f"{hooks_rel} ↔ shipped-files: OK")
 
     # ── 6c. Declared-vs-copied reconciliation gate ───────────────────────────
     # Historically (#1962), every one of the seven copy sections dispatched by
@@ -1480,6 +1878,10 @@ def build_plugin(
         "build_stamp": build_stamp,
         "build_stamp_source": build_stamp_source,
     }
+    # #5318: the sha segment of the one build_version (7 or more characters, "g"-prefixed when all digits).
+    build_commit = build_version.rsplit(".", 1)[-1]
+    if build_commit != "unknown":
+        build_manifest["build_commit"] = build_commit
     with open(build_manifest_path, "w", encoding="utf-8") as f:
         json.dump(build_manifest, f, indent=2)
         f.write("\n")
@@ -1532,10 +1934,15 @@ def build_plugin(
 
     _log("")
     _log("To verify manifest JSON:")
-    _log(f"  python3 -c \"import json; json.load(open('{plugin_root}/plugin.json'))\" && echo OK")
-    _log(f"  python3 -c \"import json; json.load(open('{plugin_root}/.mcp.json'))\" && echo OK")
-    _log(f"  python3 -c \"import json; json.load(open('{plugin_root}/hooks/hooks.json'))\" && echo OK")
-    _log(f"  python3 -c \"import json; json.load(open('{plugin_root}/.engram-build-manifest.json'))\" && echo OK")
+    for rel in (
+        "plugin.json",
+        ".mcp.json",
+        "mcp_config.json",
+        "hooks/hooks.json",
+        ".engram-build-manifest.json",
+    ):
+        if os.path.isfile(os.path.join(plugin_root, rel)):
+            _log(f"  python3 -c \"import json; json.load(open('{plugin_root}/{rel}'))\" && echo OK")
 
     return copied_paths
 

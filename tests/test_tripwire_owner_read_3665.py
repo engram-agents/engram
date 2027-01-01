@@ -47,6 +47,7 @@ import pytest
 
 from _owner_platform import requires_linux_owner
 from _fake_owner import FakeOwner, registered_sql, statement_of
+from _pinned_ref import show_at_ref
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _SRC_ENGRAM = str(REPO_ROOT / "src" / "engram")
@@ -77,7 +78,9 @@ BLOCK_CMD = "echo tripwirepat blockpat zebrafoo"
 DAEMON_RESULT = {"match_count": 1, "top_claims": [{"id": "ob_0001", "recall_summary": "stub recall line"}]}
 
 # #4029: in-process hook/tools loads run inside this window (sys.path / sys.modules restored).
-pytestmark = pytest.mark.usefixtures("isolate_hook_loads")
+from _copied_store import copied_store  # noqa: E402,F401
+
+pytestmark = pytest.mark.usefixtures("isolate_hook_loads", "copied_store")
 
 
 # --- fixtures / helpers --------------------------------------------------------------
@@ -184,6 +187,9 @@ def load_hook(home: Path, monkeypatch, path: Path = _HOOK_PATH):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     mod._query_recall_daemon = lambda q, top_k=5: DAEMON_RESULT
+    # #3945: the hook refuses only on a harness that can deny, and the source tree has no platform.json
+    # (detect_harness() gives None): let None deny. The unmodified base hook does not read this.
+    mod.DENY_HARNESSES = (None,)
     return mod
 
 
@@ -205,7 +211,11 @@ class Run:
 
 
 def payload(cmd: str) -> dict:
-    return {"session_id": "s-3665", "transcript_path": "", "tool_name": "Bash", "tool_input": {"command": cmd}}
+    base = {"session_id": "s-3665", "transcript_path": ""}
+    if cmd == BLOCK_CMD:  # #3945: only an ENGRAM call with a payload_json object can be refused
+        return {**base, "tool_name": "mcp__engram__engram_query",
+                "tool_input": {"payload_json": json.dumps({"q": cmd})}}
+    return {**base, "tool_name": "Bash", "tool_input": {"command": cmd}}
 
 
 def run_main(mod, cmd: str = FULL_CMD) -> Run:
@@ -255,6 +265,14 @@ def _strip_times(obj):
     return obj
 
 
+def _recall_memory(value: dict) -> dict:
+    """What a mind has been shown, without the times: the same for the old seat-wide file and
+    for the memory of one mind (engram 5368)."""
+    if "recent_ids" in value or "recent_term_sets" in value:
+        return {"terms": value.get("recent_term_sets", []), "ids": value.get("recent_ids", [])}
+    return {"terms": [terms for _, terms in value["terms"]], "ids": [nid for _, nid in value["ids"]]}
+
+
 def snapshot(home: Path) -> dict:
     """Every state/ledger file under home (names and contents), time fields stripped."""
     snap = {}
@@ -262,6 +280,11 @@ def snapshot(home: Path) -> dict:
         rel = p.relative_to(home).as_posix()
         if not p.is_file() or rel.split("/")[0] in ("run", "logs", "telemetry") or rel in _KEEP \
                 or rel.startswith("knowledge.db") or rel.endswith(".lock"):  # logs/telemetry: #2652 fire records
+            continue
+        if rel == "in-turn-recall-state.json" or rel.endswith("/main/in-turn-recall.json"):
+            snap["recall-memory"] = _recall_memory(json.loads(p.read_text()))
+            continue
+        if rel.startswith("state/"):  # the rest of the state folder (engram 5368)
             continue
         text = p.read_text(errors="replace").replace(str(home), "<HOME>")
         key = re.sub(r"\d+-\d+\.txt$", "N-N.txt", rel)
@@ -1138,20 +1161,17 @@ def test_c0_every_off_state_is_one_outcome_and_never_touches_the_client(state, c
 
 
 def _base_hook_source():
-    r = subprocess.run(["git", "show", f"{BASE_REF}:src/engram/hooks/claude/engram-lesson-tripwire-hook.py"],
-                       capture_output=True, text=True, cwd=str(REPO_ROOT))
-    return r.stdout if r.returncode == 0 and r.stdout else None
+    return show_at_ref(REPO_ROOT, BASE_REF, "src/engram/hooks/claude/engram-lesson-tripwire-hook.py",
+                       pinned_by="tests/test_tripwire_owner_read_3665.py::BASE_REF")
 
 
 @pytest.mark.parametrize("cmd", [FULL_CMD, BLOCK_CMD, "echo nothing"], ids=["fire", "deny", "silent"])
 def test_c0_flag_off_equals_the_unmodified_hook_byte_for_byte(cmd, home, monkeypatch, tmp_path):
     """The flag-OFF hook against the UNMODIFIED hook (`git show df0f3660:<path>`, loaded
     from a copy in this hook's own directory so its imports resolve): same stdout, stderr,
-    state and ledgers on the same store. Skips when the base object is not in the clone.
-    Mutation: any behavioural change on the OFF path -> red."""
+    state and ledgers on the same store. Fails in a full clone when the base object is missing;
+    skips in a shallow clone. Mutation: any behavioural change on the OFF path -> red."""
     src = _base_hook_source()
-    if src is None:
-        pytest.skip(f"base commit {BASE_REF} not available in this clone")
     make_store(home)
     root = flattened_root(tmp_path)
     base = root / "hooks" / "engram-lesson-tripwire-hook.py"
@@ -1164,7 +1184,18 @@ def test_c0_flag_off_equals_the_unmodified_hook_byte_for_byte(cmd, home, monkeyp
     mod_new = load_hook(home, monkeypatch)
     reset_state(home)
     new = run_main(mod_new, cmd)
-    assert (new.stdout, new.stderr, snapshot(home)) == (old.stdout, old.stderr, old_snap)
+    new_snap = snapshot(home)
+    if cmd == BLOCK_CMD:
+        # #3945 changed the refusal's text and writes ledger rows for a denied call: what stays the
+        # same as the base is the decision, the lesson named, stderr and every other state file.
+        assert old.denied and new.denied
+        assert "ls_0003" in old.stdout and "ls_0003" in new.stdout
+        rows = new_snap.pop("lesson-prevention-ledger.jsonl")
+        assert sorted(r["lesson_id"] for r in rows) == ["ls_0002", "ls_0003"]
+        assert all(r["denied"] is True for r in rows)
+        assert (new.stderr, new_snap) == (old.stderr, old_snap)
+        return
+    assert (new.stdout, new.stderr, new_snap) == (old.stdout, old.stderr, old_snap)
 
 
 def test_c0_the_client_is_never_imported_in_a_flag_off_process(home, tmp_path):

@@ -50,7 +50,14 @@ if _SRC_ENGRAM not in sys.path:
 import engram_backup  # noqa: E402
 import engram_core  # noqa: E402
 import engramd_client as ec  # noqa: E402
+import engramd_ledger as lg
 import engramd_owner as eo  # noqa: E402
+from _s41_harness import EXPECTED as TOOL_WRITE_NAMES  # the fourteen tool writes (#5437), by name
+from _s42_harness import EXPECTED as FOCUS_WRITE_NAMES  # the six focus writes (#5449), by name
+
+from _copied_store import copied_store  # noqa: E402,F401
+
+pytestmark = pytest.mark.usefixtures("copied_store")
 
 MODEL = "all-MiniLM-L6-v2"
 DIM = 384
@@ -331,7 +338,7 @@ def test_the_dimension_constant_is_the_one_the_server_stores():
 
 def test_the_closed_write_set_is_exactly_the_four_ops():
     assert eo.WRITE_METHODS == frozenset({"use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen",
-                                          "cascade_unblock_start", "cascade_unblock_end", "publish_prepared_embeddings", "ensure_setup"})  # #4421; #4651
+                                          "cascade_unblock_start", "cascade_unblock_end", "publish_prepared_embeddings", "ensure_setup"}) | TOOL_WRITE_NAMES | FOCUS_WRITE_NAMES | {"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict", "engram_add_axiom", "engram_add_definition", "engram_add_goal", "engram_derive", "engram_add_trust_signal", "engram_add_person", "engram_add_cornerstone", "engram_add_task", "engram_report_feeling", "engram_set_recall_summaries"}  # #4421; #4651; S-4.3
 
 
 @requires_linux_owner
@@ -341,7 +348,7 @@ def test_both_new_ops_are_in_the_table_classified_write_and_the_read_set_is_unch
     assert owner._method_kinds["finish_embedding_regen"] == "write"
     assert {m for m, k in owner._method_kinds.items() if k == "write"} == set(eo.WRITE_METHODS)
     assert {m for m, k in owner._method_kinds.items() if k == "read"} == {
-        "ping", "snapshot", "read", "df", "chain", "confidence_by_type", "cascade_unblock_get", "user_version", "store_class"}  # cascade_unblock_get: #4421; user_version: #2652 row 43; store_class: #5098
+        "ping", "snapshot", "read", "df", "chain", "confidence_by_type", "cascade_unblock_get", "cascade_unblock_pending_count", "user_version", "store_class"} | set(eo.TOOL_READ_METHODS) | set(eo.INTERNAL_READ_METHODS)  # the four pure-read tool methods: #5297; cascade_unblock_get: #4421; user_version: #2652 row 43; store_class: #5098; the owner's own reads: #5473
 
 
 @requires_linux_owner
@@ -370,7 +377,8 @@ def test_importing_the_owner_does_not_import_core_or_backup_and_works_in_the_fla
     src = Path(_SRC_ENGRAM)
     for name in ["engramd_owner.py", "engramd_client.py", "engramd_read_registry.py", "engram_pidfile.py", "engram_walguard.py",
                  "engram_regular_io.py", "engram_restamp.py", "engram_config_io.py", "engram_moment_cursor.py",
-                 "engram_home_resolver.py", "engram_checkpoint_log.py"]:
+                 "engram_home_resolver.py", "engram_checkpoint_log.py", "engramd_ledger.py",
+                 "engram_build_identity.py"]:
         shutil.copy2(src / name, flat / name)
     other = tmp_path / "elsewhere"
     other.mkdir()
@@ -828,7 +836,7 @@ def test_vec_mirror_only_the_changed_rows_are_mirrored_with_serialize_float32_by
         assert (r["filled"], r["skipped_not_null"], r["skipped_not_current_or_missing"]) == (2, 1, 1)
         assert r["vec_mirrored"] is True
         rows = _vec_rows(db)
-        assert rows["e001"] == [struct_serializer(vec(0))]  # DELETE + INSERT replaced the stale row
+        assert rows["e001"] == [struct_serializer(vec(0))]  # the stale row was replaced
         assert rows["e003"] == [struct_serializer(vec(3))]
         assert rows["e002"] == [b"untouched"]  # a skipped row is never mirrored (nor touched)
         assert "nope" not in rows
@@ -1017,6 +1025,11 @@ FILL_STATEMENTS = {
     "COMMIT",
     "PRAGMA busy_timeout",
     "PRAGMA busy_timeout = ?",
+    # the write ledger (#5298): the lookup, the row in the op's transaction, the read-back, the verdict commit
+    "SELECT params_digest, reply, verdict FROM owner_write_ledger WHERE method = ? AND request_id = x?",
+    "INSERT INTO owner_write_ledger (method, request_id, params_digest, reply, verdict, committed_at) VALUES (?, x?, ?, ?, ?, ?)",
+    "SELECT ? FROM owner_write_ledger WHERE method = ? AND request_id = x?",
+    "UPDATE owner_write_ledger SET reply = ?, verdict = ? WHERE method = ? AND request_id = x?",
 }
 
 
@@ -1040,6 +1053,12 @@ FILL_MEASURED_TUPLES = {
     (sqlite3.SQLITE_READ, "nodes", "embedding", "main", None),
     (sqlite3.SQLITE_SELECT, None, None, None, None),
     (sqlite3.SQLITE_TRANSACTION, "COMMIT", None, None, None),
+    # the write ledger row and its verdict update (#5298)
+    (sqlite3.SQLITE_INSERT, "owner_write_ledger", None, "main", None),
+    (sqlite3.SQLITE_UPDATE, "owner_write_ledger", "reply", "main", None),
+    (sqlite3.SQLITE_UPDATE, "owner_write_ledger", "verdict", "main", None),
+    (sqlite3.SQLITE_READ, "owner_write_ledger", "method", "main", None),
+    (sqlite3.SQLITE_READ, "owner_write_ledger", "request_id", "main", None),
 }
 
 
@@ -1069,13 +1088,13 @@ def test_authorizer_measurement_one_real_fill_touches_exactly_the_measured_tuple
     assert set(calls) == FILL_MEASURED_TUPLES, set(calls) ^ FILL_MEASURED_TUPLES
     assert not [c for c in calls if c[4] is not None]  # no trigger or view fired: the admitted set is empty
     for c in calls:
-        assert eo._fill_embeddings_allows(*c) is True, c
+        assert eo._fill_embeddings_allows(*c) is True or lg.admits(*c), c
 
 
 def test_fill_allowlist_admits_exactly_what_it_needs_and_nothing_else():
     A = eo._fill_embeddings_allows
     for t in FILL_MEASURED_TUPLES:
-        assert A(*t) is True, t
+        assert A(*t) is True or lg.admits(*t), t
     sp = eo.FILL_EMBEDDINGS_VEC_SAVEPOINT
     assert sp == "engram_fill_vec"
     ok = [
@@ -1878,6 +1897,13 @@ def test_a_guard_without_a_vec_predicate_never_admits_them_even_in_a_phase():
     assert g.authorizer(*MAX_FUNCTION) == sqlite3.SQLITE_DENY
 
 
+class _NoRowCursor:
+    """What a fake connection answers: the mirror's look at `vec_nodes` finds no row."""
+
+    def fetchone(self):
+        return None
+
+
 def test_the_vec_phase_is_open_only_around_the_mirror_and_closed_on_success_and_on_failure():
     seen: list = []
 
@@ -1889,6 +1915,7 @@ def test_the_vec_phase_is_open_only_around_the_mirror_and_closed_on_success_and_
             seen.append((sql.split()[0], g.vec_phase))
             if self.fail and sql.startswith("INSERT"):
                 raise sqlite3.OperationalError("vec0 constructor error")
+            return _NoRowCursor()
 
     for fail in (False, True):
         seen.clear()
@@ -1909,6 +1936,7 @@ def test_a_denied_vec_statement_still_degrades_to_vec_mirrored_false_and_closes_
             if sql.startswith("INSERT"):
                 assert g.authorizer(sqlite3.SQLITE_INSERT, "nodes", None, "main", None) == sqlite3.SQLITE_DENY
                 raise sqlite3.OperationalError("not authorized")
+            return _NoRowCursor()
 
     assert eo.EngramdOwner._fill_vec_mirror(None, Conn(), g, [("n1", "[0.5]", [0.5])], lambda v: b"x") is False
     assert g.denials == [] and g.vec_phase is False  # the degrade drops the denials recorded since the savepoint

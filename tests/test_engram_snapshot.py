@@ -500,13 +500,15 @@ class TestForumSnapshot:
         assert result["content_hash"] == actual_sha
 
     def test_forum_snapshot_idempotent(self, tmp_path):
-        """Snapshotting the same thread twice → one file, same hash."""
+        """The same thread, read twice at the same recorded time, gives one file and one hash."""
         engram_home = tmp_path / "engram"
         evidence_archive = tmp_path / "archive"
         snap = _load_snapshot(engram_home, evidence_archive)
 
         fake_forum = self._make_fake_forum_mod()
-        with mock.patch.dict(sys.modules, {"forum": fake_forum}):
+        with mock.patch.dict(sys.modules, {"forum": fake_forum}), mock.patch.object(
+            snap, "_now_utc_iso", return_value="2026-06-21T12:00:00Z"
+        ):
             result1 = snap._snapshot_forum(119, {}, "borges")
             result2 = snap._snapshot_forum(119, {}, "borges")
 
@@ -517,6 +519,30 @@ class TestForumSnapshot:
         bucket = evidence_archive / sha[:2]
         files = list(bucket.glob(f"{sha}.*"))
         assert len(files) == 1
+
+    def test_forum_snapshot_later_capture_is_a_new_file(self, tmp_path):
+        """The capture time is part of the archived text: a later read is a new file."""
+        engram_home = tmp_path / "engram"
+        evidence_archive = tmp_path / "archive"
+        snap = _load_snapshot(engram_home, evidence_archive)
+
+        first_time = "2026-06-21T12:00:00Z"
+        later_time = "2026-06-21T12:00:01Z"
+        fake_forum = self._make_fake_forum_mod()
+        with mock.patch.dict(sys.modules, {"forum": fake_forum}):
+            with mock.patch.object(snap, "_now_utc_iso", return_value=first_time):
+                result1 = snap._snapshot_forum(119, {}, "borges")
+            with mock.patch.object(snap, "_now_utc_iso", return_value=later_time):
+                result2 = snap._snapshot_forum(119, {}, "borges")
+
+        assert result1["content_hash"] != result2["content_hash"]
+
+        path1 = Path(result1["file_url"][len("file://"):])
+        path2 = Path(result2["file_url"][len("file://"):])
+        assert path1.exists()
+        assert path2.exists()
+        assert first_time in path1.read_text()
+        assert later_time in path2.read_text()
 
 
 # ============================================================================

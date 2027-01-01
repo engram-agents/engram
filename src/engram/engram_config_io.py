@@ -59,6 +59,10 @@ def _fg():
 
 # Newest backups kept by ``write_engram_config`` (#1989).
 BACKUP_KEEP = 7
+
+# How many backup names ``write_engram_config`` tries when a concurrent writer takes the
+# one it chose (#4721 item 1).
+BACKUP_NAME_ATTEMPTS = 16
 # Lost-key names listed in a ConfigShrinkError message (the rest are counted).
 SHRINK_NAMES_SHOWN = 20
 
@@ -178,20 +182,30 @@ class ConfigMissingError(FileNotFoundError):
     def __init__(self, path):
         self.path = Path(path)
         q = shlex.quote(str(self.path))
-        backups = backup_paths(self.path)
-        infix = self.path.name + _fg().STAMPED_BACKUP_INFIX
+        try:
+            infix = self.path.name + _fg().STAMPED_BACKUP_INFIX
+            backups = backup_paths(self.path)
+        except ImportError as exc:
+            # #4721 item 2: a layout without engram_file_guard must still get the recovery
+            # text below, not a ModuleNotFoundError in its place.
+            infix, backups, guard_error = None, None, f"{type(exc).__name__}: {exc}"
         lead = (f"{self.path}: config.json is missing while knowledge.db exists; "
                 if (self.path.parent / "knowledge.db").exists() else f"{self.path}: config.json is missing; ")
         parts = [lead + "refusing to create it from empty (the turn counter would restart and "
                  "self_lineage would be blank)."]
-        if backups:
+        if backups is None:
+            parts.append(f"No backups could be listed (engram_file_guard could not be imported: {guard_error}); "
+                         f"look in {shlex.quote(str(self.path.parent))} for files whose names start "
+                         f"with {shlex.quote(self.path.name)} and a backup stamp, and check the data "
+                         "dir's git history.")
+        elif backups:
             parts.append("Backups beside it, newest first:")
             for b in reversed(backups):
                 label = backup_candidate_label(b)
                 parts.append(f"  {shlex.quote(str(b))}  [{b.name[len(infix):]}]" + (f"  {label}" if label else ""))
         else:
             parts.append(f"No backup was found beside it (they are named "
-                         f"{shlex.quote(self.path.name + _fg().STAMPED_BACKUP_INFIX)}<UTC stamp>); "
+                         f"{shlex.quote(infix)}<UTC stamp>); "
                          "check the data dir's git history.")
         parts.append("The user decides which backup to restore: the newest may itself be a regenerated "
                      "default from before this fix, and restoring it sets whatever self_lineage it holds.")
@@ -548,7 +562,17 @@ def write_engram_config(path, data, *, allow_key_loss: bool = False):
     tree passes it, and it logs the lost key names to stderr.
 
     A changed file is first copied to ``<name>.engram-backup.<UTC stamp>[-n]``
-    (engram_file_guard's helpers); if that copy raises, nothing is written.  The
+    (engram_file_guard's helpers); if that copy raises, nothing is written.  A
+    name taken by a concurrent writer in the same second is chosen again, up to
+    BACKUP_NAME_ATTEMPTS times (#4721 item 1); the file itself stays
+    last-writer-wins, as before #1989.  There is no lock across a caller's read
+    and this replace: the shrink check re-reads the file here and compares
+    top-level key NAMES only, so a stale caller that drops a top-level key
+    another writer added is refused, but a changed value or anything below the
+    top level can be lost (and a top-level key added in the short window between
+    this call's read and its replace).  That holds for any two interleaved
+    writers, in the same second or not; the earlier state is in the later
+    writer's backup.  The
     backup keeps the source's mode and ACL, deliberately: a less-permissive copy
     is a recovery trap for a group-sharing seat.  (The ACL could be stripped and
     was deliberately not.)  Costs: retention is a confidentiality bound (anything
@@ -583,8 +607,18 @@ def write_engram_config(path, data, *, allow_key_loss: bool = False):
                 return None
         except OSError:
             pass
-        backup = _next_backup(path)
-        _fg().copy_exclusive(path, backup)  # raises -> nothing written
+        # #4721 item 1: another writer in the same second can take the chosen name between
+        # _next_backup and the publish (copy_exclusive never overwrites, it raises
+        # FileExistsError).  Choose again, a bounded number of times; any other error, or
+        # the last collision, raises with nothing written.
+        for attempt in range(BACKUP_NAME_ATTEMPTS):
+            backup = _next_backup(path)
+            try:
+                _fg().copy_exclusive(path, backup)
+                break
+            except FileExistsError:
+                if attempt == BACKUP_NAME_ATTEMPTS - 1:
+                    raise
     write_config_json(path, data)
     if backup is not None:
         _prune_backups(path)

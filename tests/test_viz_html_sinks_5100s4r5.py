@@ -76,7 +76,7 @@ WALKED.update({
 
 _GRAPH_CFG = w.Cfg(
     safe_calls=C({"escHtml"}),
-    safe_vars=C({"lines", "tierColor", "tierLabel", "conf", "taintedHtml", "staleHtml", "replStr"}),
+    safe_vars=C({"lines", "conf", "taintedHtml", "staleHtml", "replStr"}),
     accepted=(
         ('detail-label">${label}', "label",
          "`field(label, ...)`: every call passes a string literal, or the one template "
@@ -92,8 +92,6 @@ _GRAPH_CFG = w.Cfg(
         ('edge-legend-row', "color", "a colour from EDGE_STYLE (the server's own schema)"),
         ('<span>${rel}</span>', "rel", "a relation name from EDGE_STYLE (the server's own "
                                        "schema), not an edge of the file"),
-        ('Tier 2 (search)', "tierCounts[2]", "a count this page computed itself: a number"),
-        ('Tier 2 (search)', "tierCounts[3]", "a count this page computed itself: a number"),
     ),
     min_sinks=30)
 

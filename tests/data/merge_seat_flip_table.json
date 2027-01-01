@@ -1,0 +1,201 @@
+{
+ "about": "Drift table for umwelt.baton_rules, a copy of two rules of the forum (is_pr_baton from its _is_pr_shaped; is_merge_seat_flip from its _is_maintainer_flip, whole body, sentinel branch first). Read by test_baton_rules.py. The owner of the binding keeps a byte-identical file next to the forum's own copy.",
+ "merge_seat_flip": {
+  "holder": "hh",
+  "colleague": "cc",
+  "author": "aa",
+  "other": "oo",
+  "human_resident": "hu",
+  "note": "is_sentinel(name) is true only for the human_resident name. colleague_set / author_set false means the argument is the empty string.",
+  "rows": [
+   {
+    "target": "holder",
+    "colleague_set": true,
+    "author_set": true,
+    "expected": false
+   },
+   {
+    "target": "holder",
+    "colleague_set": true,
+    "author_set": false,
+    "expected": false
+   },
+   {
+    "target": "holder",
+    "colleague_set": false,
+    "author_set": true,
+    "expected": false
+   },
+   {
+    "target": "holder",
+    "colleague_set": false,
+    "author_set": false,
+    "expected": false
+   },
+   {
+    "target": "colleague",
+    "colleague_set": true,
+    "author_set": true,
+    "expected": false
+   },
+   {
+    "target": "colleague",
+    "colleague_set": true,
+    "author_set": false,
+    "expected": false
+   },
+   {
+    "target": "author",
+    "colleague_set": true,
+    "author_set": true,
+    "expected": false
+   },
+   {
+    "target": "author",
+    "colleague_set": false,
+    "author_set": true,
+    "expected": false
+   },
+   {
+    "target": "other",
+    "colleague_set": true,
+    "author_set": true,
+    "expected": true
+   },
+   {
+    "target": "other",
+    "colleague_set": true,
+    "author_set": false,
+    "expected": true
+   },
+   {
+    "target": "other",
+    "colleague_set": false,
+    "author_set": true,
+    "expected": true
+   },
+   {
+    "target": "other",
+    "colleague_set": false,
+    "author_set": false,
+    "expected": true
+   },
+   {
+    "target": "human",
+    "colleague_set": true,
+    "author_set": true,
+    "expected": true
+   },
+   {
+    "target": "human",
+    "colleague_set": true,
+    "author_set": false,
+    "expected": true
+   },
+   {
+    "target": "human",
+    "colleague_set": false,
+    "author_set": true,
+    "expected": true
+   },
+   {
+    "target": "human",
+    "colleague_set": false,
+    "author_set": false,
+    "expected": true
+   }
+  ]
+ },
+ "is_pr_baton": [
+  {
+   "baton_id": "PR-5",
+   "anchor": "pr/acme/widgets/5",
+   "expected": true,
+   "why": "pr anchor on a PR-shaped id"
+  },
+  {
+   "baton_id": "pool-x",
+   "anchor": "pr/acme/widgets/7",
+   "expected": true,
+   "why": "a pr anchor decides whatever the id looks like"
+  },
+  {
+   "baton_id": "PR-5",
+   "anchor": "project/3",
+   "expected": false,
+   "why": "a project anchor decides: a bunch, whatever the id looks like"
+  },
+  {
+   "baton_id": "PR-5",
+   "anchor": "project/acme/3",
+   "expected": false,
+   "why": "owner-qualified project anchor is a bunch"
+  },
+  {
+   "baton_id": "bunch-a",
+   "anchor": "project/3",
+   "expected": false,
+   "why": "project anchor on a plain id"
+  },
+  {
+   "baton_id": "PR-5",
+   "anchor": "",
+   "expected": true,
+   "why": "no anchor, PR-shaped id"
+  },
+  {
+   "baton_id": "UMWELT-PR-925",
+   "anchor": "",
+   "expected": true,
+   "why": "no anchor, prefixed PR-shaped id"
+  },
+  {
+   "baton_id": "pr-5",
+   "anchor": "",
+   "expected": true,
+   "why": "no anchor, id is upper-cased before matching"
+  },
+  {
+   "baton_id": "pool-x",
+   "anchor": "",
+   "expected": false,
+   "why": "no anchor, pool- prefix is a bunch"
+  },
+  {
+   "baton_id": "pool-PR-5",
+   "anchor": "",
+   "expected": false,
+   "why": "pool- prefix wins over a PR-shaped remainder"
+  },
+  {
+   "baton_id": "Pool-pr-5",
+   "anchor": "",
+   "expected": false,
+   "why": "pool- prefix is case-insensitive"
+  },
+  {
+   "baton_id": "X-1",
+   "anchor": "",
+   "expected": false,
+   "why": "no anchor, not PR-shaped"
+  },
+  {
+   "baton_id": "PR-5",
+   "anchor": "garbage",
+   "expected": true,
+   "why": "an unparseable anchor falls back to the id"
+  },
+  {
+   "baton_id": "pool-x",
+   "anchor": "garbage",
+   "expected": false,
+   "why": "an unparseable anchor falls back to the id (pool)"
+  },
+  {
+   "baton_id": "pool-x",
+   "anchor": "pr/9",
+   "expected": true,
+   "why": "an unqualified pr anchor still parses as a PR anchor"
+  }
+ ]
+}

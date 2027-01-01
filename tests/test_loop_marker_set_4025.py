@@ -17,10 +17,11 @@ CONTRACT (each clause is a test below; written before the helper):
   H5  only KEY changes; the other keys are equal and keep their order.
   H6  missing marker / invalid JSON / non-object top level / empty KEY / unparseable
       JSON-VALUE: nonzero exit, a one-line stderr message, original bytes untouched, no
-      stray temp file.  The helper never creates a marker.
+      stray temp file.  Setting a key never creates a marker (only ``start`` does; a marker
+      it creates has the mode and ACL a ``cat >`` there would give).
   H7  runs from a flattened deployed tree (``CLAUDE_PLUGIN_ROOT`` unset, ``python3 -I``)
       and from the source layout.
-  H8  a symlinked marker is REPLACED, never followed.
+  H8  a symlinked marker is REFUSED, never read [engram 5431].
   H9  success prints exactly one stdout line ``loop_marker_set: <KEY> set``, exit 0.
   H10 a relative ENGRAM_HOME is refused with the resolver's error; marker untouched.
   H11 the SKILL.md recipes run AS PRINTED (only ``<new state>`` substituted).
@@ -73,11 +74,16 @@ def _run(args, home, helper=HELPER, env=None, isolated=True):
                           text=True, timeout=60, cwd=str(home))
 
 
+def _listing(home):
+    """The directory's names apart from the tool's lock directory, which stays by design."""
+    return sorted(n for n in os.listdir(home) if n != "loop-mode.lockdir")
+
+
 def _flatten(dest: Path) -> Path:
     """A plugin-root-shaped tree: tools/ and the core modules side by side (the deployed layout)."""
     (dest / "tools").mkdir(parents=True)
     for rel in ("tools/loop_marker_set.py", "tools/__init__.py", "tools/_owner_read.py",
-                "engram_config_io.py", "engram_regular_io.py"):
+                "engram_config_io.py", "engram_regular_io.py", "engram_loop_marker.py"):
         shutil.copy(SRC / rel, dest / rel)
     return dest
 
@@ -120,6 +126,53 @@ def test_h2_default_acl_group_entry_survives(tmp_path):
     r = _run(["--string", "state", "new"], home)
     assert r.returncode == 0, r.stderr
     assert group_entry() == before
+
+
+# --- a marker that ``start`` creates is readable by the same people as one ``cat >`` creates ---
+
+def _start_and_cat(home):
+    """(marker made by ``start``, file made by ``cat >``) in the same directory."""
+    env = _env(home)
+    subprocess.run(["bash", "-c", 'echo "{}" | cat > "$1"', "bash", str(home / "by-cat")], env=env,
+                   check=True, timeout=60)
+    r = subprocess.run([sys.executable, "-I", str(HELPER), "start"], env=env, input="{}",
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    return home / "loop-mode.json", home / "by-cat"
+
+
+@pytest.mark.parametrize("umask", [0o000, 0o007, 0o022, 0o077], ids=oct)
+def test_h1_a_new_marker_has_the_mode_of_a_cat_redirect(tmp_path, umask):
+    home = tmp_path / "eg"
+    home.mkdir()
+    old = os.umask(umask)
+    try:
+        marker, by_cat = _start_and_cat(home)
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(marker.stat().st_mode) == stat.S_IMODE(by_cat.stat().st_mode) == 0o666 & ~umask
+
+
+def test_h2_a_new_marker_takes_the_default_acl_as_a_cat_redirect_does(tmp_path):
+    if shutil.which("setfacl") is None or shutil.which("getfacl") is None:
+        pytest.skip("setfacl/getfacl not installed: cannot build a default-ACL directory")
+    home = tmp_path / "eg"
+    home.mkdir()
+    p = subprocess.run(["setfacl", "-d", "-m", "g::rw", str(home)], capture_output=True, text=True)
+    if p.returncode != 0:
+        pytest.skip(f"setfacl refused on this filesystem: {p.stderr.strip()}")
+    old = os.umask(0o077)  # the default ACL, not the umask, must decide
+    try:
+        marker, by_cat = _start_and_cat(home)
+    finally:
+        os.umask(old)
+
+    def acl(path):
+        out = subprocess.run(["getfacl", "-cp", str(path)], capture_output=True, text=True).stdout
+        return out.split()
+
+    assert "group::rw-" in acl(marker), acl(marker)
+    assert acl(marker) == acl(by_cat)
 
 
 # --- H3 / H5 / H9: values, only-KEY-changes, success line --------------------------------
@@ -175,7 +228,26 @@ def test_h3_non_finite_json_value_is_refused(tmp_path):
         assert r.returncode != 0 and r.stdout == "", bad
         assert len(r.stderr.strip().splitlines()) == 1 and r.stderr.startswith("loop_marker_set:"), r.stderr
         assert marker.read_bytes() == before
-    assert sorted(os.listdir(home)) == ["loop-mode.json"]
+    assert _listing(home) == ["loop-mode.json"]
+
+
+@pytest.mark.parametrize("verb", [["state", '"x"'], ["start"]], ids=["set", "start"])
+def test_h6_a_write_that_fails_leaves_the_old_bytes_and_no_temporary_file(tmp_path, verb):
+    home = tmp_path / "eg"
+    marker = _seed(home)
+    before = marker.read_bytes()
+    code = ("import errno, os, runpy, sys\n"
+            "def replace(*a, **k):\n"
+            "    raise OSError(errno.EIO, 'replace failed')\n"
+            "os.replace = replace\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+    r = subprocess.run([sys.executable, "-I", "-c", code, str(HELPER), *verb], env=_env(home),
+                       input='{"kind": "loop"}', capture_output=True, text=True, timeout=60, cwd=str(home))
+    assert r.returncode == 1 and r.stdout == "", (r.stdout, r.stderr)
+    assert r.stderr.startswith("loop_marker_set: could not write ") and "replace failed" in r.stderr, r.stderr
+    assert marker.read_bytes() == before
+    assert _listing(home) == ["loop-mode.json"], "a temporary file was left behind"
 
 
 # --- H4: no jq -------------------------------------------------------------------------
@@ -199,7 +271,7 @@ def _assert_refused(r, home, before_listing, before_bytes, marker):
     assert r.stdout == ""
     assert len(r.stderr.strip().splitlines()) == 1, r.stderr
     assert r.stderr.startswith("loop_marker_set:"), r.stderr
-    assert sorted(os.listdir(home)) == before_listing, "stray file left behind"
+    assert _listing(home) == before_listing, "stray file left behind"
     if before_bytes is not None:
         assert marker.read_bytes() == before_bytes
 
@@ -270,9 +342,10 @@ def test_h7_helper_reached_through_a_symlink_still_finds_its_package_root(tmp_pa
     assert json.loads(marker.read_text())["state"] == "x"
 
 
-# --- H8: symlinked marker is replaced, not followed -----------------------------------
+# --- H8: symlinked marker is refused, never read --------------------------------------
 
-def test_h8_symlinked_marker_is_replaced_and_target_untouched(tmp_path):
+def test_h8_symlinked_marker_is_refused_and_target_untouched(tmp_path):
+    # Removed-test: tests/test_loop_marker_set_4025.py::test_h8_symlinked_marker_is_replaced_and_target_untouched -- renamed to test_h8_symlinked_marker_is_refused_and_target_untouched: the link is refused (#5431)
     home = tmp_path / "eg"
     home.mkdir()
     target = tmp_path / "victim.json"
@@ -280,27 +353,22 @@ def test_h8_symlinked_marker_is_replaced_and_target_untouched(tmp_path):
     original = target.read_bytes()
     (home / "loop-mode.json").symlink_to(target)
     r = _run(["state", '"x"'], home)
-    # The helper may refuse or replace; what it must never do is write through the link.
+    assert r.returncode == 1 and r.stderr.startswith("loop_marker_set:"), r.stderr
     assert target.read_bytes() == original
-    if r.returncode == 0:
-        marker = home / "loop-mode.json"
-        assert not marker.is_symlink()
-        assert json.loads(marker.read_text())["state"] == "x"
+    assert (home / "loop-mode.json").is_symlink()
 
 
-def test_h8_replaced_link_carries_the_targets_other_keys(tmp_path):
+def test_h8_a_link_is_not_read_so_no_copy_of_its_target_appears(tmp_path):
+    # Removed-test: tests/test_loop_marker_set_4025.py::test_h8_replaced_link_carries_the_targets_other_keys -- renamed to test_h8_a_link_is_not_read_so_no_copy_of_its_target_appears: copying the target was the defect (#5431)
     home = tmp_path / "eg"
     home.mkdir()
     target = tmp_path / "victim.json"
     target.write_text(json.dumps(SEED) + "\n", encoding="utf-8")
     (home / "loop-mode.json").symlink_to(target)
     r = _run(["state", '"x"'], home)
-    assert r.returncode == 0, r.stderr
-    marker = home / "loop-mode.json"
-    assert not marker.is_symlink() and marker.is_file()
-    expect = dict(SEED)
-    expect["state"] = "x"
-    assert json.loads(marker.read_text()) == expect
+    assert r.returncode == 1, r.stdout
+    assert _listing(home) == ["loop-mode.json"]
+    assert os.readlink(home / "loop-mode.json") == str(target)
 
 
 # --- H10: relative ENGRAM_HOME --------------------------------------------------------
@@ -323,12 +391,16 @@ def test_h10_relative_engram_home_is_refused(tmp_path):
 _FENCE = re.compile(r"^(?P<ind>[ \t]*)```(?P<lang>[A-Za-z0-9_-]*)[ \t]*\n(?P<body>.*?)^(?P=ind)```[ \t]*$", re.M | re.S)
 
 
+_SET_RECIPE = re.compile(r'loop_marker_set\.py"\s+(?:cadence_seconds|--string)\b')
+
+
 def _recipe_blocks():
+    """The recipes that SET a key; the verb blocks are run in test_loop_marker_owner_5368.py."""
     import textwrap
     text = LOOP_SKILL.read_text(encoding="utf-8")
     out = []
     for m in _FENCE.finditer(text):
-        if m.group("lang") == "bash" and "loop_marker_set.py" in m.group("body"):
+        if m.group("lang") == "bash" and _SET_RECIPE.search(m.group("body")):
             out.append(textwrap.dedent(m.group("body")))
     return out
 
@@ -374,7 +446,7 @@ def test_h11_recipes_run_as_printed(tmp_path, layout):
     expect["state"] = "iter 4 done"
     assert data == expect and type(data["cadence_seconds"]) is int
     assert os.listdir(cwd) == []
-    assert sorted(p for p in os.listdir(home) if p != "marketplace") == ["loop-mode.json"]
+    assert [p for p in _listing(home) if p != "marketplace"] == ["loop-mode.json"]
 
 
 # --- H12: class guard (default-deny) --------------------------------------------------
@@ -690,6 +762,8 @@ def test_h12_guard_flags_the_old_recipe_shapes(line):
     ],
 )
 def test_h12_guard_passes_reads_removal_and_the_helper(line):
+    """This guard is about REPLACE recipes only.  A hand removal is not one, but it is no longer
+    allowed either: test_loop_marker_owner_5368.py's write/remove guard flags it."""
     assert replace_recipe_hits(line) == []
 
 
@@ -849,7 +923,7 @@ def _assert_one_line_refusal(r, home, listing, prefix, path):
     assert r.returncode == 1 and r.stdout == ""
     assert len(r.stderr.strip().splitlines()) == 1, r.stderr
     assert r.stderr.startswith("loop_marker_set: " + prefix + str(path)), r.stderr
-    assert sorted(os.listdir(home)) == listing, "stray file left behind"
+    assert _listing(home) == listing, "stray file left behind"
 
 
 def _run_with_timeout(args, home, timeout=15):

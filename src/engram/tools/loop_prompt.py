@@ -187,9 +187,8 @@ def is_loop_wake(body: str) -> bool:
 # moment out before it could ever come due — the heartbeat never fired.
 #
 # The fix: a wake that is NOT the heartbeat re-arms for the REMAINING time to
-# the original due moment (`next_due_at`, stamped into the marker once and
-# preserved thereafter).  The helper below is the SINGLE WRITER of that field,
-# so no caller hand-types a timestamp.
+# the original due moment (`next_due_at`).  Since #4007 every wake re-arms at
+# the full cadence, and this module no longer writes that field.
 # ---------------------------------------------------------------------------
 
 # The marker's canonical UTC timestamp shape — the same convention the
@@ -313,7 +312,7 @@ class RearmDecision:
     ``delay_seconds`` is what to pass to ``ScheduleWakeup``.
     ``next_due_at`` is the ISO-8601 UTC due moment ("YYYY-MM-DDTHH:MM:SSZ") —
     preserved byte-identically when the deadline is kept.
-    ``write_next_due_at`` is True iff the helper must stamp the marker.
+    ``write_next_due_at`` is always False: this module does not write the marker.
     ``reason`` is ``"sliding_window"`` for all wakes (#4007).
     """
 
@@ -427,6 +426,29 @@ def compute_rearm(
 # CLI entrypoint — compose as: echo "core msg" | python -m engram.tools.loop_prompt
 # ---------------------------------------------------------------------------
 
+def _read_marker_json(path: str):
+    """The marker's parsed JSON through engram_loop_marker's one read (#5368): a link is never
+    followed and a FIFO never blocks. NO owner check, on purpose: this reads cadence and prompt for
+    whoever asks. The import is here, not at the top: hooks import this module for its constants.
+    Without the shared module: the earlier read."""
+    look = None
+    try:
+        pkg_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        if pkg_root not in sys.path:
+            sys.path.append(pkg_root)
+        import engram_loop_marker
+
+        look = engram_loop_marker.Look(path)
+    except Exception:  # noqa: BLE001
+        look = None
+    if look is None:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    if look.kind in ("ok", "notobj"):
+        return look.data
+    raise ValueError(look.detail or "the marker is " + look.kind)
+
+
 def _load_marker_file(path: str) -> dict:
     """Read and parse the marker file, or exit 2 with a named message.
 
@@ -438,9 +460,8 @@ def _load_marker_file(path: str) -> dict:
         sys.stderr.write(f"loop_prompt: marker file not found: {path}\n")
         sys.exit(2)
     try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        data = _read_marker_json(path)
+    except (ValueError, OSError) as exc:  # JSONDecodeError and UnicodeDecodeError are ValueErrors
         sys.stderr.write(
             f"loop_prompt: marker file is not valid JSON: {path} ({exc})\n"
         )
@@ -451,32 +472,8 @@ def _load_marker_file(path: str) -> dict:
     return data
 
 
-def _write_next_due_at(path: str, marker: dict, next_due_at: str) -> None:
-    """Patch ONLY ``next_due_at`` into the marker, atomically.
-
-    A temp file in the SAME directory + ``os.replace``, so a crash mid-write
-    never leaves a truncated marker.  Every other key (and its order) is
-    preserved — a wholesale rewrite would silently drop ``next_due_at`` and
-    reintroduce the #3005 defect.
-    """
-    payload = dict(marker)
-    payload["next_due_at"] = next_due_at
-    # The shared mode- and group-preserving writer (#4013).  Core modules sit at the package root
-    # in BOTH layouts (src/engram/ and the deployed plugin root); imported lazily, as in
-    # default_marker_path, so importing this module (the hooks do) never gains a failure point.
-    pkg_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-    if pkg_root not in sys.path:
-        sys.path.insert(0, pkg_root)
-    from engram_config_io import atomic_write_text
-
-    atomic_write_text(
-        path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",
-        follow_symlinks=False,
-    )
-
-
 def _rearm_main(args: argparse.Namespace) -> int:
-    """The ``--rearm-delay`` path: print the delay, stamp the marker if needed."""
+    """The ``--rearm-delay`` path: print the delay. It reads the marker and never writes it."""
     marker_path = os.path.expanduser(args.marker or default_marker_path())
     marker = _load_marker_file(marker_path)
 

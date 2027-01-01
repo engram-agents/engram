@@ -68,6 +68,11 @@ _BEHAVIOUR_TABLE = [
     ("Loop continuation. Read the marker.", True),
     ("<<autonomous-loop>>", True),
     ("<<autonomous-loop-dynamic>>", True),
+    # the compaction mod's own continuation (part of #4426): a plugin-origin prompt carries the bare text
+    ("engram-compaction continuation: the compaction you asked for ended (outcome: compacted). Read the warm briefing and the newest history file, then resume the work in the focus list.", True),
+    ("engram-compaction continuation: the compaction you asked for ended (outcome: not attempted). Read the warm briefing.", True),
+    # the same words MID-text stay human (a prefix rule, not a containment rule)
+    ("please explain what engram-compaction continuation: means", False),
     # mid-text negative: CONTAINS an envelope but does not START with it.
     # This row is what distinguishes a prefix rule from a containment rule —
     # a human sentence quoting a tag must stay human.
@@ -85,3 +90,11 @@ def test_is_cron_prompt_classifies_literal_prompt(prompt, expected, tmp_path):
     # so each row exercises the prefix logic alone.
     loop_marker = str(tmp_path / "loop-mode.json")
     assert deference._is_cron_prompt(prompt, loop_marker) is expected
+
+
+@pytest.mark.parametrize(("prompt", "expected_non_human"), [
+    row for row in _BEHAVIOUR_TABLE if "engram-compaction continuation:" in row[0]
+])
+def test_time_bar_classifies_compaction_continuation_rows(prompt, expected_non_human):
+    """The time-bar hook agrees with the detector on the compaction continuation rows (part of #4426)."""
+    assert time_bar._is_human_prompt({"prompt": prompt}) is (not expected_non_human)

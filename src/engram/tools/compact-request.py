@@ -8,25 +8,38 @@ files under ``$ENGRAM_HOME/compact/``:
 
     context.md       the text the compaction will carry
     context.sha256   its sha256 (hex)
-    request.json     {requested_at, session_id, loop, context_sha256}; written LAST,
+    request.json     {requested_at, session_id, loop, context_sha256[, wake_for]}; written LAST,
                      because its presence is what the mod (tools/mods/engram-compaction)
-                     acts on. A kill before that rename leaves no request.
+                     acts on. A kill before that rename leaves no request. ``wake_for`` (a full
+                     UTC timestamp, date derived from the clock) is present only when BOTH wake
+                     flags parse; otherwise it is absent and one stderr line says so.
 
 Usage:
     compact-request.py --clear [--session <id>]     (a declined nap: remove any pending request; exit 0, or 4 if a file could not be removed; --session is ignored)
     compact-request.py --session <id> [--backup-ok true|false]
                        [--checkpoint-at <ISO>] [--wake-armed-at HH:MMZ] [--wake-for HH:MMZ]
 
+A wake is DECLARED when ``$ENGRAM_HOME/loop-mode.json`` exists (readable or not: under a loop marker the
+heartbeat is the wake and the two flags stay optional), or when BOTH ``--wake-armed-at`` and ``--wake-for``
+are given and non-empty (a one-shot wake the caller armed; no shape check beyond non-empty). A marker
+that is certainly another session's than ``--session`` (#5368) is not a wake, and the context then says
+that this session has no loop. Without a
+declared wake the tool refuses: a compaction that nothing wakes afterwards can leave the seat idle (part
+of #4426, interim until the compaction mod submits its own continuation).
+
 --backup-ok is optional (#4012): the checkpoint records its own verdict in
 ``$ENGRAM_HOME/compact/last-checkpoint.json``, and omitting the flag reads it. A record counts only
 when its ``checkpoint_at`` is the same instant as the latest session_log.md nap header.
 
 Refusals (exit 3, one stderr line naming the check, nothing written):
+    * --session is not a full session id (a lower-case UUID; checked first). It is typed by hand, and the mod
+      ignores a request with any other id, while the nap backstop hook takes a written request as done.
     * --backup-ok false, or a record saying the backup failed (the checkpoint's backup verdict)
     * --backup-ok omitted and no record for the latest checkpoint
     * --backup-ok given and disagreeing with a record for the latest checkpoint
     * the warm briefing fails any of: exactly one ``^## From this session`` anchor,
       a non-empty arc below it, a file mtime at or after the last checkpoint
+    * no wake declared: no loop marker of this session, and not both wake flags (checked last)
 Exit codes: 0 written (or cleared, with --clear), 2 usage, 3 refused, 4 could not remove a file
 (any run: the old request; with --clear: also inflight/context.md/context.sha256; stderr names it) or
 could not assemble or write (nothing written).
@@ -47,7 +60,7 @@ import json
 import os
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # The ENGRAM home has ONE definition: tools/_owner_read.engram_home() (#3863). `tools` is found one directory above
@@ -67,6 +80,22 @@ _ANCHOR_RE = re.compile(r"^## From this session", re.MULTILINE)
 _CHECKPOINT_HEADER_RE = re.compile(r"^## (?:Nap \(turn \d+\)|Turn \d+) — (\S+)", re.MULTILINE)
 _LOOP_WAKE_RE = re.compile(r"loop[-_]?wake", re.IGNORECASE)
 _LOOP_FIELDS = ("kind", "pacer", "cadence_seconds", "activated")
+# Claude Code and Codex session ids both have this form.
+_FULL_SESSION_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+# The first stderr line is all a seat may ever see of this refusal (the nap backstop hook surfaces it once), so it
+# carries the check, why it matters and the remedy by itself (at most 250 characters with the prefix).
+NO_WAKE_REASON = (
+    "no wake declared, so a compaction now could leave the seat idle: arm a one-shot wake and pass "
+    "both --wake-armed-at HH:MMZ --wake-for HH:MMZ"
+)
+
+
+NOT_A_FULL_ID_REASON = (
+    "--session is not a full session id (a lower-case UUID), and a request with any other id is never used: "
+    "pass the id given at session start"
+)
 
 
 class Refused(Exception):
@@ -77,8 +106,36 @@ class CouldNotAssemble(Exception):
     """Nothing could be built or written (exit 4)."""
 
 
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _now_utc().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+_CLOCK_RE = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])Z")
+NOT_UNDERSTOOD = "the wake time was not understood (need both flags as HH:MMZ, 24-hour UTC); the request carries none"
+
+
+def wake_for_timestamp(armed_at: str | None, wake_for: str | None, now: datetime) -> str | None:
+    """The full UTC timestamp ``YYYY-MM-DDTHH:MM:00Z`` of the wake, or None when the pair does not parse.
+
+    The date is derived, never typed: ``armed`` is the occurrence of the ``--wake-armed-at`` clock time nearest to
+    ``now`` (yesterday, today or tomorrow in UTC); the wake is the first occurrence of the ``--wake-for`` clock time
+    after ``armed``, so an earlier clock time is the next day. Equal clock times are a delay of zero.
+    """
+    if armed_at is None or wake_for is None:
+        return None
+    a, w = _CLOCK_RE.fullmatch(armed_at), _CLOCK_RE.fullmatch(wake_for)
+    if a is None or w is None:
+        return None
+    now = now.astimezone(timezone.utc)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    candidates = [midnight + timedelta(days=d, hours=int(a.group(1)), minutes=int(a.group(2))) for d in (-1, 0, 1)]
+    armed = min(candidates, key=lambda c: abs(c - now))
+    delay = (int(w.group(1)) * 60 + int(w.group(2)) - int(a.group(1)) * 60 - int(a.group(2))) % 1440
+    return (armed + timedelta(minutes=delay)).strftime("%Y-%m-%dT%H:%M:00Z")
 
 
 def find_hook(tool_dir: Path) -> Path | None:
@@ -198,14 +255,71 @@ def check_warm_briefing(home: Path, checkpoint_override: str | None) -> str:
     return arc
 
 
-def _loop_section(home: Path, armed_at: str | None, armed_for: str | None) -> tuple[str, bool]:
-    path = home / "loop-mode.json"
-    if not path.exists():
-        return "loop marker: none (not in loop mode)", False
+def _marker_module():
+    """``engram_loop_marker`` (#5368), or None when it cannot be imported: the marker is then
+    read and honoured as before."""
     try:
-        marker = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(marker, dict):
-            raise ValueError("not an object")
+        import engram_loop_marker
+
+        return engram_loop_marker
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _another_sessions_loop(path: Path, session: str):
+    """``(owner, written)`` when the marker is certainly another session's than ``session`` (the
+    ``--session`` argument), else None. Any failure: None."""
+    try:
+        answer, owner, written = _marker_module().whose(path, session)
+    except Exception:  # noqa: BLE001
+        return None
+    return (owner, written) if answer == "other" else None
+
+
+def _wake_declared(home: Path, armed_at: str | None, armed_for: str | None, session: str = "") -> bool:
+    """True when a loop marker of this session exists (readable or not) or BOTH wake flags are
+    non-empty. A marker that is certainly another session's is not a wake."""
+    path = home / "loop-mode.json"
+    return bool(armed_at and armed_for) or (path.exists() and _another_sessions_loop(path, session) is None)
+
+
+def _read_marker(path: Path) -> dict:
+    """The marker's JSON object, or ValueError/OSError. Read through engram_loop_marker: a link is
+    never followed and a FIFO never blocks. Without the module: the earlier read."""
+    module = _marker_module()
+    if module is not None:
+        try:
+            look = module.Look(os.fspath(path))
+        except Exception:  # noqa: BLE001 - e.g. engram_regular_io cannot be imported
+            look = None
+        if look is not None:
+            if look.kind != "ok":
+                raise ValueError("no usable loop marker: " + look.kind)
+            return look.data
+    marker = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(marker, dict):
+        raise ValueError("not an object")
+    return marker
+
+
+def _loop_section(home: Path, armed_at: str | None, armed_for: str | None, session: str = "") -> tuple[str, bool]:
+    path = home / "loop-mode.json"
+    other = _another_sessions_loop(path, session) if path.exists() else None
+    if other is not None:
+        # none of the marker's fields: they are another session's loop
+        module = _marker_module()
+        text = (f"loop marker: this session has no loop; a loop marker of another session exists (owner "
+                f"{module.clean(other[0], module.ID_PRINT_MAX)}, last written {other[1]})")
+        if armed_at and armed_for:
+            text += f"\na one-shot wake was armed at {armed_at} for {armed_for}"
+        return text, False
+    if not path.exists():
+        text = "loop marker: none (not in loop mode)"
+        if armed_at and armed_for:
+            text += f"\na one-shot wake was armed at {armed_at} for {armed_for}"
+        return text, False
+    try:
+        marker = _read_marker(path)
     except (OSError, ValueError):
         return "loop marker: unreadable", True
     lines = ["loop marker: present"]
@@ -229,7 +343,7 @@ def assemble(home: Path, arc: str, session: str, armed_at: str | None, armed_for
 
     focus = block(builders.focus_block).strip("\n")
     history = block(builders.history_arc_block).strip("\n")
-    loop_text, in_loop = _loop_section(home, armed_at, armed_for)
+    loop_text, in_loop = _loop_section(home, armed_at, armed_for, session)
     parts = [
         f"# Post-compaction context (assembled by compact-request at {_utc_now_iso()}, session {session})",
         "The nap just persisted everything below; this is the state to resume from.",
@@ -293,15 +407,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--session", required=True)
     ap.add_argument("--backup-ok", default=None, choices=["true", "false"])
     ap.add_argument("--checkpoint-at", default=None)
-    ap.add_argument("--wake-armed-at", default=None)
-    ap.add_argument("--wake-for", default=None)
+    ap.add_argument("--wake-armed-at", default=None, metavar="HH:MMZ",
+                    help="when a wake was armed; with --wake-for it declares a one-shot wake (needed with no loop marker)")
+    ap.add_argument("--wake-for", default=None, metavar="HH:MMZ",
+                    help="when that wake fires; give both or neither (a loop marker makes both optional)")
     args = ap.parse_args(argv)
 
     tmps: list[Path] = []
     try:
+        if not _FULL_SESSION_ID_RE.fullmatch(args.session):
+            raise Refused(NOT_A_FULL_ID_REASON)
         if not _backup_verdict(home, args.backup_ok, args.checkpoint_at):
             raise Refused("the checkpoint's backup is not ok")
         arc = check_warm_briefing(home, args.checkpoint_at)
+        if not _wake_declared(home, args.wake_armed_at, args.wake_for, args.session):
+            reason = NO_WAKE_REASON
+            if (home / "loop-mode.json").exists():  # only another session's marker gets here
+                reason += " (the loop marker belongs to another session)"
+            raise Refused(reason)
         context, in_loop = assemble(home, arc, args.session, args.wake_armed_at, args.wake_for)
         raw = context.encode("utf-8")
         if len(raw) > MAX_CONTEXT_BYTES:
@@ -313,6 +436,11 @@ def main(argv: list[str] | None = None) -> int:
             "loop": in_loop,
             "context_sha256": digest,
         }
+        wake_ts = wake_for_timestamp(args.wake_armed_at, args.wake_for, _now_utc())
+        if wake_ts is not None:
+            request["wake_for"] = wake_ts
+        elif args.wake_armed_at is not None or args.wake_for is not None:
+            print(f"compact-request: {NOT_UNDERSTOOD}", file=sys.stderr)
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
             _atomic_write(out_dir / "context.md", context, tmps)

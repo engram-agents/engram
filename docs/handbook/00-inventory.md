@@ -149,6 +149,8 @@
 | file | ship | tier/reason | mechanism | status |
 |---|---|---|---|---|
 | `hooks/hooks.json` | UNMAPPED ⚠ | — | _?_ | _unswept_ |
+| `hooks/antigravity/engram-agy-model-record.py` | shipped | essential (antigravity bundle only) | model record hook | _unswept_ |
+| `hooks/antigravity/engram-agy-context.py` | shipped | essential (antigravity bundle only) | session start and recall hook | _unswept_ |
 
 ## hooks/claude (20 files)
 
@@ -169,7 +171,6 @@
 | `hooks/claude/engram-surface-daemon.py` | shipped | essential | _?_ | _unswept_ |
 | `hooks/claude/engram-surface-hook.py` | shipped | essential | _?_ | _unswept_ |
 | `hooks/claude/engram-time-bar-hook.py` | shipped | convenience | _?_ | _unswept_ |
-| `hooks/claude/engram-toolcall-repair.py` | shipped | essential (unregistered no-op tombstone, #3249; not a hook; delete in first release after v0.5.2) | _?_ | _unswept_ |
 | `hooks/claude/engram-user-identity-hook.py` | shipped | essential | _?_ | _unswept_ |
 | `hooks/claude/engram-utility-credit-mention-stop.py` | shipped | convenience | _?_ | _unswept_ |
 | `hooks/claude/start-engram-daemon.sh` | shipped | essential | _?_ | _unswept_ |
@@ -196,6 +197,7 @@
 |---|---|---|---|---|
 | `src/build/packaging/README.md` | dev-only | — | _?_ | _unswept_ |
 | `src/build/packaging/mcp.json` | dev-only | — | _?_ | _unswept_ |
+| `src/build/packaging/platforms/antigravity.json` | dev-only | — | _?_ | _unswept_ |
 | `src/build/packaging/platforms/claude-code.json` | dev-only | — | _?_ | _unswept_ |
 | `src/build/packaging/platforms/codex.json` | dev-only | — | _?_ | _unswept_ |
 | `src/build/packaging/tiers.json` | dev-only | — | _?_ | _unswept_ |
@@ -271,9 +273,11 @@
 | `tests/test_axiom_definition_conjecture.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_baton.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_baton_autopull.py` | dev-only | — | _?_ | _unswept_ |
+| `tests/test_agy_model_record.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_baton_hook.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_bootstrap_codex.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_bootstrap_fresh_db.py` | dev-only | — | _?_ | _unswept_ |
+| `tests/test_build_antigravity_target.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_build_plugin_hooks_consistency.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_cascade_semantics.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_closure_checker.py` | dev-only | — | _?_ | _unswept_ |
@@ -432,6 +436,7 @@
 | `tools/deference_baseline.py` | shipped | dev | _?_ | _unswept_ |
 | `tools/dream_master_batch.py` | shipped | essential | _?_ | _unswept_ |
 | `tools/engram-fix-git-backup.sh` | shipped | convenience | _?_ | _unswept_ |
+| `tools/engram-model-record-report.py` | shipped | essential (antigravity bundle only) | model record report | _unswept_ |
 | `tools/engram-regenerate-embeddings.py` | shipped | essential | _?_ | _unswept_ |
 | `tools/forum.py` | shipped | convenience | _?_ | _unswept_ |
 | `tools/forum_backfill_embeddings.py` | forum-deploy | — | _?_ | _unswept_ |

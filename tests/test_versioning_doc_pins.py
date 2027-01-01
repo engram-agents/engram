@@ -4,8 +4,8 @@ The page tells readers of old clones one remedy command, quotes one git error,
 and carries a table of the 16 releases made before v0.5.6 with their
 ``-history-twin`` tags.  Prose does not execute, so these cells fail when the
 copies of that text drift apart.  Stdlib + pytest only; no network.  Only C7
-calls git, and it skips (never passes unchecked, never fails) when the tags it
-needs are not in the clone.
+calls git; a release tag absent from a FULL clone fails it (a broken pin), and a
+shallow clone skips it (tests/_pinned_ref.py, #4591).
 
 - C1. The remedy command is the same in README.md, README.zh.md, the v0.5.6
   CHANGELOG section and (as two consecutive lines of one code block)
@@ -37,6 +37,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+
+from _pinned_ref import require_ref
 
 # This file sits at tests/, so the repo root is one level up from its folder.
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -227,9 +229,10 @@ def test_c7_table_values_match_git():
         pytest.skip(f"{REPO_ROOT} is not a git checkout")
     tag_commit = {}
     for v in RELEASES:
+        # A release tag absent from a full clone is a broken pin and fails; in a shallow clone it
+        # skips and says so (tests/_pinned_ref.py, #4591).
+        require_ref(REPO_ROOT, f"v{v}", pinned_by=f"tests/test_versioning_doc_pins.py::RELEASES (v{v})")
         r = _git("rev-parse", "--verify", "-q", f"v{v}^{{commit}}")
-        if r.returncode != 0:
-            pytest.skip(f"release tag v{v} is not in this clone (shallow or tagless checkout)")
         tag_commit[v] = r.stdout.strip()
     twin_commit = {}
     for row in rows:

@@ -4,7 +4,7 @@
   "author": {
     "name": "ENGRAM project"
   },
-  "description": "Agent-run plugin upgrade steps (#4327): one model-callable tool, selfreload_step, that queues a fixed step (update, reload, reconnect, status) and runs it when the turn ends. OFF by default. These checks live in files the agent can edit. They prevent accidents and make each upgrade visible in a record. The binding holds against an agent that can change data and configuration, not against one that edits the plugin tree, which is the boot path no mod gates.",
+  "description": "Agent-run plugin upgrade steps (#4327): one model-callable tool, selfreload_step, that queues a fixed step (update, reload, replace, status) and runs it when the turn ends. OFF by default. These checks live in files the agent can edit. They prevent accidents and make each upgrade visible in a record. The binding holds against an agent that can change data and configuration, not against one that edits the plugin tree, which is the boot path no mod gates.",
   "userConfig": {
     "enabled": {
       "type": "boolean",

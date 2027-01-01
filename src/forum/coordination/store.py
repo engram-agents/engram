@@ -102,8 +102,8 @@ class ProjectScan:
 
     ``refused`` counts entries the scan DECLINED to read (#4518 part 2) -- a
     symlink skipped by the ``os.path.islink`` pre-check, a ``_scan_text`` call
-    that returned ``None`` (a non-regular file, an unreadable entry, or an
-    ``OSError``), or a file whose frontmatter block does not parse (#4528; the
+    that returned ``None`` (a non-regular file) or the ``_UNREADABLE`` sentinel
+    (a regular file that exists and could not be read, #4512), or a file whose frontmatter block does not parse (#4528; the
     scan asks :func:`~forum.coordination.store_file.frontmatter_parses`, so a
     VALID EMPTY block still counts as readable). It does NOT count a
     closed-status entry filtered out by
@@ -116,6 +116,59 @@ class ProjectScan:
 
     records: list[ProjectRecord]
     refused: int
+
+
+@dataclass(frozen=True)
+class SeqRecovery:
+    """The outcome of one seq-high-water recovery scan (#4512).
+
+    ``hi`` is the highest seq found in every entry the scan COULD read.
+    ``unreadable`` names every entry that exists as a regular file and could not
+    be read, each as a path RELATIVE to the store root (``projects/x.md``, never
+    an absolute path): while it is non-empty, ``hi`` may be BELOW a seq that is
+    on disk, so it is not a number an allocator may issue from.
+
+    A vanished entry (the archive race) and an entry that is not a regular file
+    (a symlink, a FIFO, a directory: the store never writes a seq into one) are
+    in neither field; they are not evidence of an under-count.
+    """
+
+    hi: int
+    unreadable: tuple[str, ...] = ()
+
+
+class SeqRecoveryIncomplete(Exception):
+    """Raised by ``recover_max_seq()`` when a regular file could not be read (#4512).
+
+    The method's contract is ``-> int`` and "never below a seq on disk"; an
+    under-count must not be handed back as a plain number, so it is raised
+    instead. ``hi`` is the high-water of what WAS readable; ``unreadable`` the
+    store-root-relative names of what was not. A caller that can run degraded
+    (the forum: reads work, allocation is held) calls ``recover_seq()`` instead.
+    """
+
+    def __init__(self, hi: int, unreadable: tuple[str, ...]):
+        super().__init__(
+            f"seq recovery is incomplete: cannot read {', '.join(unreadable)}"
+        )
+        self.hi = hi
+        self.unreadable = tuple(unreadable)
+
+
+class ProjectNotReadable(Exception):
+    """Raised by ``read_project`` for a project name that exists but is not a regular file (#4512).
+
+    A FIFO, a directory or a device at ``<project_id>.md``: neither "no such
+    project" (``None``) nor a read error (an ``OSError``), and deliberately NOT a
+    subclass of ``OSError``, so no handler written for "the file was absent or
+    unreadable" can eat it. ``reason`` is a short fixed phrase (``"not a regular
+    file"``); it carries no path.
+    """
+
+    def __init__(self, project_id: str, reason: str):
+        super().__init__(f"project {project_id!r} is not readable: {reason}")
+        self.project_id = project_id
+        self.reason = reason
 
 
 def dm_thread_key(a: str, b: str) -> str:
@@ -184,7 +237,15 @@ class CoordinationStore(abc.ABC):
 
     @abc.abstractmethod
     def read_project(self, project_id: str) -> Optional[str]:
-        """Return a project's raw markdown, or ``None`` if it does not exist."""
+        """Return a project's raw markdown, or ``None`` if it does not exist.
+
+        ``None`` means ABSENT and nothing else (#4512). A project that exists
+        but cannot be read (``PermissionError``, ``EIO``, any other read error)
+        PROPAGATES; it never reads as "no such project", because ``init`` treats
+        ``None`` as free to create and would overwrite it. A name that exists
+        but is not a regular file raises :class:`ProjectNotReadable` (neither
+        ``None`` nor an ``OSError``).
+        """
 
     @abc.abstractmethod
     def write_project(self, project_id: str, content: str, *, seq: int) -> None:
@@ -284,4 +345,25 @@ class CoordinationStore(abc.ABC):
 
         A scan skips an entry that is not a plain file inside the store, and a
         scan ROOT that resolves outside the store is refused rather than scanned.
+
+        **Never returns an under-count as a plain number (#4512).** When a regular
+        file exists and cannot be read, the high-water cannot be vouched for, so
+        this RAISES :class:`SeqRecoveryIncomplete` (carrying ``hi`` and the
+        store-root-relative ``unreadable`` names) instead of returning ``hi``.
+        An entry that vanished mid-scan, or is not a regular file, is skipped and
+        never counts as unreadable.
         """
+
+    def recover_seq(self) -> SeqRecovery:
+        """Like :meth:`recover_max_seq`, but report an incomplete recovery as a value.
+
+        Returns ``SeqRecovery(hi, unreadable)``; ``unreadable`` is empty exactly
+        when :meth:`recover_max_seq` would return ``hi``. This is what the forum
+        calls at startup, so it can start degraded (reads work, allocation held)
+        instead of refusing to start. The default derives it from
+        :meth:`recover_max_seq` for a store that only implements that.
+        """
+        try:
+            return SeqRecovery(hi=self.recover_max_seq())
+        except SeqRecoveryIncomplete as exc:
+            return SeqRecovery(hi=exc.hi, unreadable=exc.unreadable)

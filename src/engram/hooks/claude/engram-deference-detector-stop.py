@@ -9,6 +9,9 @@ trained-deference reflex firing. The companion UserPromptSubmit hook
 surfaces it as additional context on my next turn — so I see the catch
 in real-time, in the same shape as antml-repair and feeling-nudge.
 
+The marker, "the note", belongs to the session whose reply it describes
+(#5441): _hooklib.DeferenceNote says where it lies.
+
 DATA SOURCE (2026-05-07 fix per ob_NNNN / ls_NNNN): use Claude Code's
 stdin JSON payload as the primary source of truth — it carries
 `last_assistant_message` directly and synchronously at hook fire time.
@@ -79,12 +82,15 @@ _this_dir = str(Path(__file__).resolve().parent)
 if _this_dir not in sys.path:
     sys.path.insert(0, _this_dir)
 from _hooklib import atomic_write_json, resolve_runtime_dir
+from _hooklib import DeferenceNote, append_deference_log
 # #3628: every read and the log append are non-blocking and regular-file-only.
-from _hooklib import open_regular_text, open_regular_text_append, read_regular_text
+from _hooklib import open_regular_text, read_regular_text
 try:
     from _stophooklib import (
         resolve_transcript_path as _resolve_transcript_path,
         walk_content_blocks as _walk_content_blocks,
+        block_text as _block_text,
+        transcript_message as _transcript_message,
     )
     _STOPHOOKLIB_OK = True
 except Exception:
@@ -227,16 +233,12 @@ def _last_assistant_structure(jsonl_path: str | None = None, session_id: str | N
     last_msg_content = None
     try:
         with open_regular_text(jsonl) as f:
-            for line in f:
-                try:
-                    obj = json.loads(line)
-                except (ValueError, json.JSONDecodeError):
+            for line in f.buffer:  # bytes: a bad byte must not end the read (#5457)
+                entry = _transcript_message(line)
+                if entry is None or entry[0] != "assistant":
                     continue
-                if obj.get("type") != "assistant":
-                    continue
-                msg = obj.get("message") or {}
-                content = msg.get("content")
-                if content is not None:
+                content = entry[1]
+                if isinstance(content, (str, list)):  # any other kind is damage: keep the last good one
                     last_msg_content = content
     except OSError:
         return None
@@ -264,7 +266,7 @@ def _last_assistant_structure(jsonl_path: str | None = None, session_id: str | N
         for block in _walk_content_blocks(last_msg_content):
             btype = block.get("type")
             if btype == "text":
-                t = block.get("text") or ""
+                t = _block_text(block)
                 if t:
                     parts.append(t)
                     last_text_seen = t
@@ -313,11 +315,7 @@ def _scan(text: str, rules: list = None) -> list[dict]:
 
 
 def _log(msg: str) -> None:
-    try:
-        with open_regular_text_append(LOG_PATH) as f:
-            f.write(f"[{datetime.now(timezone.utc).isoformat()}] {msg}\n")
-    except Exception:
-        pass
+    append_deference_log(LOG_PATH, msg)
 
 
 def _payload_from_stdin() -> dict | None:
@@ -329,7 +327,8 @@ def _payload_from_stdin() -> dict | None:
       session_id, transcript_path, cwd, permission_mode, hook_event_name,
       stop_hook_active, last_assistant_message
 
-    Returns the parsed dict, or None if stdin is empty/malformed.
+    Returns the parsed dict, or None if stdin is empty, malformed, or JSON
+    that is not an object (#5451).
     Stdin can only be read once, so the caller pulls every needed field
     from the same dict — last_assistant_message for the primary scan
     path, transcript_path for the JSONL fallback's path resolution
@@ -342,9 +341,10 @@ def _payload_from_stdin() -> dict | None:
     if not raw:
         return None
     try:
-        return json.loads(raw)
-    except (ValueError, json.JSONDecodeError):
+        data = json.loads(raw)
+    except (ValueError, RecursionError):  # bad JSON, absurd nesting
         return None
+    return data if isinstance(data, dict) else None
 
 
 _HOOK_FIRE_SITE = "deference-detector-stop.hook_fire"
@@ -392,6 +392,16 @@ def _emit_hook_fire(session_id: str | None, transcript_path: str | None, duratio
     )
 
 
+def _another_sessions_loop(session_id: str | None) -> bool:
+    """True only when the loop marker is certainly another session's. Any failure: False."""
+    try:
+        from _hooklib import another_sessions_loop
+
+        return another_sessions_loop(ENGRAM_HOME, LOOP_MARKER_PATH, session_id) is not None
+    except Exception:
+        return False
+
+
 def main() -> None:
     # alpha #2574 WS3: `reached` -- unconditional, before any guard/early
     # return in this function.
@@ -416,7 +426,9 @@ def main() -> None:
         if isinstance(sid, str) and sid:
             session_id = sid
 
-    if not os.path.exists(LOOP_MARKER_PATH):
+    # #5368: a marker that is certainly another session's is no loop of this one. Presence is
+    # tested first, so a dangling link stays "no marker".
+    if not os.path.exists(LOOP_MARKER_PATH) or _another_sessions_loop(session_id):
         # Interactive mode: deference reflex is RLHF-baked and not
         # prompt-correctable in this context (#287). Skip detection
         # entirely — no marker write, no disk I/O beyond this check.
@@ -467,16 +479,21 @@ def main() -> None:
     if last_paragraph:
         intent_hits = _scan(last_paragraph, _INTENT_RULES)
     hits = phrase_hits + intent_hits
+    note = DeferenceNote(payload)  # #5441: this session's place, the old file, or none
 
     if not hits:
         # No deference phrases — make sure no stale marker lingers, and
         # log the no-hit heartbeat so downstream analysis (deference_baseline.py)
         # can compute true per-fire rates.
-        try:
-            if os.path.exists(DEFERENCE_MARKER_PATH):
-                os.remove(DEFERENCE_MARKER_PATH)
-        except OSError:
-            pass
+        if note.place == "own":
+            if note.look()[1]:
+                note.empty()
+        elif note.place == "old":
+            try:
+                if os.path.exists(DEFERENCE_MARKER_PATH):
+                    os.remove(DEFERENCE_MARKER_PATH)
+            except OSError:
+                pass
         _log("Scanned: 0 hits")
         _emit_hook_fire(session_id, transcript_path, int((time.perf_counter() - _t0) * 1000))
         sys.exit(0)
@@ -497,11 +514,14 @@ def main() -> None:
         "unique_labels": len(deduped),
         "hits": deduped[:5],  # cap surfaced examples to keep next-turn context tight
     }
-    try:
-        Path(DEFERENCE_MARKER_PATH).parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(DEFERENCE_MARKER_PATH, marker)
-    except OSError:
-        pass
+    if note.place == "own":
+        note.save(marker)
+    elif note.place == "old":
+        try:
+            Path(DEFERENCE_MARKER_PATH).parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(DEFERENCE_MARKER_PATH, marker, mode=0o600)
+        except OSError:
+            pass
 
     _log(f"Detected {len(hits)} hit(s) ({len(deduped)} unique): {[h['label'] for h in deduped]}")
 

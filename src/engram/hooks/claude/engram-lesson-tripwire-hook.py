@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PreToolUse hook (Bash + MCP): surfaces lesson tripwires at action-moment.
+PreToolUse hook (Bash + MCP + Agent): surfaces lesson tripwires at action-moment.
 
 PROBLEM SOLVED
 ==============
@@ -21,12 +21,13 @@ THREE-WAY TAXONOMY OF LESSON RETRIEVAL CUES (forum thread #135):
 
 HOW THIS HOOK WORKS
 ===================
-Fires on every Bash or MCP-tool PreToolUse event. Queries active lessons AND
+Fires on every Bash, MCP-tool or Agent PreToolUse event. Queries active lessons AND
 cornerstones that have a `situation_pattern` field in their metadata JSON
 (#1691 — cornerstones nudge via `scaffolding_nudge` or `anchor_line`). For Bash calls, matches
 the pending command against each pattern. For MCP calls, matches against
 "{tool_name} {json(args)}" — so a pattern like `engram_add_observation` fires
-before that specific MCP tool call. For any match, injects the lesson's
+before that specific MCP tool call. For Agent calls (a sub-agent dispatch), matches
+against the agent type, the description and the head of the prompt (#4522). For any match, injects the lesson's
 `scaffolding_nudge` as additionalContext before the tool call runs.
 Complements (does not replace) the prompt-time recall hook.
 
@@ -121,6 +122,7 @@ _this_dir = os.path.dirname(os.path.abspath(__file__))
 if _this_dir not in sys.path:
     sys.path.insert(0, _this_dir)
 from _hooklib import atomic_write_json, resolve_runtime_dir, emit_context, write_route_ledger, tool_fire_key
+from _hooklib import DaemonRefusal, read_daemon_reply  # #5463
 from _hooklib import import_owner_flags as _hooklib_import_owner_flags
 from _hooklib import pick_checkout
 # #3628: this hook runs on EVERY tool call. Every file open goes through these
@@ -397,7 +399,10 @@ LOADER_NOTICE_WINDOW_SECONDS = 1800
 # State file beside the hook's other state (ENGRAM_HOME, like the overflow dir
 # and the ledgers). Module constant so a test can point it elsewhere.
 LOADER_NOTICE_STAMP_PATH = Path(ENGRAM_HOME) / "lesson-tripwire-loader-notice.json"
-_LOADER_NAMES = ("load_tripwires", "load_prevention_lessons")
+# #3945: the name under which the blocking gate records its own failures (same record, stderr line and
+# notice as a loader's).
+BLOCKING_GATE_NAME = "blocking_gate"
+_LOADER_NAMES = ("load_tripwires", "load_prevention_lessons", BLOCKING_GATE_NAME)
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
@@ -691,7 +696,7 @@ def check_command(match_target: str, tripwires, command_target: str | None = Non
                     "nudge": nudge, "node_id": node_id, "pattern": pattern,
                     "priority": priority,
                 })
-        except re.error:
+        except Exception:  # #3945: not only re.error (a huge repeat count raises OverflowError)
             pass  # malformed pattern — skip silently
     return hits
 
@@ -1479,53 +1484,108 @@ def load_prevention_lessons(db_path: Path = DB_PATH):
         return []
 
 
-# alpha#1944 step 3 — override token detection. Kepler's verified design
-# (Lei-authorized throwaway test, PreToolUse deny confirmed reachable on
-# this plugin): the override is STATELESS and single-call-scoped — nothing
-# persists, nothing to re-arm. The retry IS the override. Bash embeds it as
-# a harmless leading env-var assignment (ENGRAM_OVERRIDE="ls_NNNN: <reason>"
-# <same command> — the shell sets the var and runs the command unchanged;
-# the hook only reads the literal command STRING, never executes it). MCP
-# tools carry it as an "override_lesson" field in payload_json, which lands
-# inside build_match_target's compact-JSON args string the same way any
-# other field would. One regex covers both shapes since both end up
-# somewhere inside match_target.
+# ---------------------------------------------------------------------------
+# alpha#1944 step 3, rebuilt by #3945 — where a refusal can be answered
+# ---------------------------------------------------------------------------
+# The override is stateless and single-call-scoped: the retry IS the override. It is the top-level
+# `override_lesson` key of the object in `payload_json`, read by PARSING that object. The hook can only
+# allow or deny; the ENGRAM server takes the key out before any tool checks its fields
+# (engram_tool_reads._take_override_lesson).
 #
-# The hook itself can only ALLOW or DENY — it cannot strip override_lesson
-# before the call reaches the tool. That gap is closed centrally instead:
-# server.py's _parse_payload() pops override_lesson before any tool's own
-# unknown-field check runs, so every MCP tool is covered without touching
-# each one's individual allowlist (see _parse_payload's own docstring).
-_OVERRIDE_TOKEN_RE = r'(?:ENGRAM_OVERRIDE\s*=\s*"|"override_lesson"\s*:\s*")%s\s*:\s*([^"]*)"'
+# A call is refused only where that retry works ("escape-capable"): the tool name starts with one of
+# these prefixes AND `payload_json` is a string that parses to a JSON object. Every other call (Bash,
+# Agent, any other MCP server, an ENGRAM tool without payload_json) is advisory only.
+ESCAPE_TOOL_PREFIXES = ("mcp__plugin_engram_engram__", "mcp__engram__")
+# Umwelt is not in the list: its running server does not yet say that it takes `override_lesson`, so a refusal could not be answered (umwelt issue 1056).
+# The harnesses on which this hook refuses. None, any other name, or a failed detection: advisory.
+DENY_HARNESSES = ("claude-code",)
+OVERRIDE_KEY = "override_lesson"
+# What the refusal prints where the reason goes; unchanged, it is not a reason.
+OVERRIDE_PLACEHOLDER = "<your reason>"
+_DENY_SPAN_CHARS = 160
 
 
-def _find_override(match_target: str, lesson_id: str) -> str | None:
-    """Return the override reason for lesson_id if a matching
-    ENGRAM_OVERRIDE / override_lesson token is present in match_target,
-    else None. Never raises."""
-    try:
-        m = re.search(_OVERRIDE_TOKEN_RE % re.escape(lesson_id), match_target)
-    except re.error:
+def _escape_payload(hook_input: dict) -> dict | None:
+    """The parsed `payload_json` object of an escape-capable call, else None."""
+    tool_name = hook_input.get("tool_name")
+    if not isinstance(tool_name, str) or not tool_name.startswith(ESCAPE_TOOL_PREFIXES):
         return None
-    return m.group(1).strip() if m else None
+    ti = hook_input.get("tool_input") or hook_input.get("input")
+    if not isinstance(ti, dict):
+        return None
+    raw = ti.get("payload_json")
+    if not isinstance(raw, str):
+        return None
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
-def check_shadow_block(match_target: str, prevention_lessons, hook_input: dict | None = None) -> list:
+def _rewrite_payload(hook_input: dict, payload: dict) -> dict:
+    """A copy of an escape-capable call whose `payload_json` is `payload` without the override key,
+    written compactly."""
+    ti = hook_input.get("tool_input") or hook_input.get("input")
+    rest = {k: v for k, v in payload.items() if k != OVERRIDE_KEY}
+    text = json.dumps(rest, separators=(",", ":"), ensure_ascii=False)
+    return {**hook_input, "tool_input": {**ti, "payload_json": text}}
+
+
+def _without_override_key(hook_input: dict) -> dict:
+    """What the advisory views and the in-turn recall see: an override reason is not part of the call.
+    A call without the key is returned as it is, so its views stay byte-identical."""
+    try:
+        payload = _escape_payload(hook_input)
+        if payload is None or OVERRIDE_KEY not in payload:
+            return hook_input
+        return _rewrite_payload(hook_input, payload)
+    except Exception:
+        return hook_input
+
+
+def build_gate_text(hook_input: dict) -> str:
+    """The text the blocking gate and the shadow check match on. On an escape-capable call the payload
+    is ALWAYS re-written (override or not), so a call and its retry match alike whatever the spaces in
+    the caller's JSON. Every other call: build_match_target."""
+    payload = _escape_payload(hook_input)
+    if payload is None:
+        return build_match_target(hook_input)
+    return build_match_target(_rewrite_payload(hook_input, payload))
+
+
+def parse_overrides(payload: dict | None) -> dict:
+    """{lesson id: reason} from the payload's `override_lesson` (a string or a list of strings). An entry
+    is "<lesson id>: <reason>", split at the first colon. Any other entry clears nothing."""
+    value = payload.get(OVERRIDE_KEY) if payload else None
+    entries = value if isinstance(value, list) else [value]
+    overrides: dict = {}
+    for entry in entries:
+        if not isinstance(entry, str):
+            continue
+        lesson_id, colon, reason = entry.partition(":")
+        lesson_id, reason = lesson_id.strip(), reason.strip()
+        if colon and reason and reason != OVERRIDE_PLACEHOLDER:
+            overrides.setdefault(lesson_id, reason)
+    return overrides
+
+
+def check_shadow_block(match_target: str, prevention_lessons, hook_input: dict | None = None,
+                       overrides: dict | None = None) -> list:
     """Return a list of would-have-blocked fire records — one per matching
-    shadow/blocking lesson, including whether an override token for that
-    lesson was present (#1944 step 3 — the override token IS the label
+    shadow/blocking lesson, including whether a valid override for that
+    lesson was present (#1944 step 3 — the override IS the label
     step 4's auto-demotion counter reads). Never raises: a malformed
-    pattern is skipped silently, matching check_command's posture."""
+    pattern is skipped, matching check_command's posture."""
     hits = []
     for lesson in prevention_lessons:
-        pattern = lesson["pattern"]
         try:
-            match = re.search(pattern, match_target, re.IGNORECASE)
-        except re.error:
-            continue  # malformed pattern — skip silently, same as check_command
+            match = re.search(lesson["pattern"], match_target, re.IGNORECASE)
+        except Exception:
+            continue  # malformed pattern — skip, same as check_command
         if not match:
             continue
-        override_reason = _find_override(match_target, lesson["id"])
+        override_reason = (overrides or {}).get(lesson["id"])
         hits.append({
             "lesson_id": lesson["id"],
             "prevention_type": lesson["prevention_type"],
@@ -1579,7 +1639,8 @@ def _demotion_config() -> dict:
 
 def _count_recent_overrides(lesson_id: str, window_days: float, now: float) -> int:
     """Count override_present=True ledger entries for lesson_id within the
-    last window_days. Best-effort: any read failure counts as 0, never
+    last window_days, leaving out rows of denied calls (#3945: an override
+    counts only for a call that was let through). Best-effort: any read failure counts as 0, never
     raises. Only called on an actual blocking-lesson match (rare by
     design — the whole point of blocking is deterrence), so scanning the
     full ledger stays cheap in practice."""
@@ -1597,6 +1658,7 @@ def _count_recent_overrides(lesson_id: str, window_days: float, now: float) -> i
                 if (
                     entry.get("lesson_id") == lesson_id
                     and entry.get("override_present")
+                    and not entry.get("denied")
                     and entry.get("ts", 0) >= cutoff
                 ):
                     count += 1
@@ -1605,78 +1667,84 @@ def _count_recent_overrides(lesson_id: str, window_days: float, now: float) -> i
     return count
 
 
-def check_blocking_deny(match_target: str, prevention_lessons, now: float | None = None) -> dict | None:
-    """Return a decision for the FIRST 'blocking' lesson matched without a
-    valid override this call, or None if nothing to report.
-
-    Only prevention_type == 'blocking' is ever consulted — 'shadow' never
-    denies or demotes (that is the entire distinction; shadow only logs,
-    via check_shadow_block above). A lesson-id-matching override token
-    lets THIS call through outright (still recorded as a hit by
-    check_shadow_block); it is checked before the demotion count so an
-    overridden call is never ALSO reported as a demotion.
-
-    Otherwise checks the read-time lease: if this lesson already has
-    demotion_config()["overrides"] overrides inside the window, the
-    returned dict carries demoted=True and override_count/threshold —
-    main() must NOT deny on that, only log + warn. A genuine denial (no
-    override this call, threshold not yet crossed) carries demoted=False.
-    """
-    if now is None:
-        import time as _time
-        now = _time.time()
-    cfg = _demotion_config()
+def _check_blocking_patterns(prevention_lessons) -> None:
+    """A blocking lesson whose pattern does not compile can never refuse: say so (#3945), on any call.
+    Each bad one is recorded; the others are judged as usual."""
     for lesson in prevention_lessons:
         if lesson["prevention_type"] != "blocking":
             continue
-        pattern = lesson["pattern"]
         try:
-            match = re.search(pattern, match_target, re.IGNORECASE)
-        except re.error:
+            re.compile(lesson["pattern"], re.IGNORECASE)
+        except Exception as exc:
+            _record_loader_failure(BLOCKING_GATE_NAME, exc)
+
+
+def judge_blocking_lessons(gate_text: str, prevention_lessons, overrides: dict,
+                           now: float | None = None) -> list:
+    """One verdict per matching 'blocking' lesson, in the lessons' order; none hides another.
+
+    Each has lesson_id, matched_span, nudge and state: "overridden" (with reason; checked before the
+    demotion count, so an overridden call is never also reported as a demotion), "demoted" (the
+    read-time lease: the lesson already has demotion_config()["overrides"] overrides inside the
+    window; with override_count, threshold, window_days) or "denying". 'shadow' lessons are never
+    judged (they only log, via check_shadow_block)."""
+    if now is None:
+        now = time.time()
+    cfg = _demotion_config()
+    verdicts = []
+    for lesson in prevention_lessons:
+        if lesson["prevention_type"] != "blocking":
             continue
+        try:
+            match = re.search(lesson["pattern"], gate_text, re.IGNORECASE)
+        except Exception:
+            continue  # recorded by _check_blocking_patterns
         if not match:
             continue
-        if _find_override(match_target, lesson["id"]) is not None:
-            continue  # overridden this call — do not deny or demote-report
-        override_count = _count_recent_overrides(lesson["id"], cfg["window_days"], now)
-        base = {
+        verdict = {
             "lesson_id": lesson["id"],
             "matched_span": match.group(0),
             "nudge": lesson.get("nudge", ""),
         }
-        if override_count >= cfg["overrides"]:
-            base.update({
-                "demoted": True,
-                "override_count": override_count,
-                "threshold": cfg["overrides"],
-                "window_days": cfg["window_days"],
-            })
+        if lesson["id"] in overrides:
+            verdict.update(state="overridden", reason=overrides[lesson["id"]])
         else:
-            base["demoted"] = False
-        return base
-    return None
+            count = _count_recent_overrides(lesson["id"], cfg["window_days"], now)
+            if count >= cfg["overrides"]:
+                verdict.update(state="demoted", override_count=count,
+                               threshold=cfg["overrides"], window_days=cfg["window_days"])
+            else:
+                verdict["state"] = "denying"
+        verdicts.append(verdict)
+    return verdicts
 
 
-def build_deny_reason(deny: dict) -> str:
-    """Build the permissionDecisionReason text for a blocking denial —
-    lesson id, matched span, the nudge, and the exact override recipe
-    (Kepler's verified design: JSON permissionDecision form, its reason
-    rendering cleanly as the tool error rather than a hook-crash-shaped
-    exit-2 message)."""
-    lesson_id = deny["lesson_id"]
-    return (
-        f"[lesson-tripwire BLOCKING] {lesson_id} matched {deny['matched_span']!r} "
-        f"— this call is blocked, not merely advised.\n"
-        f"{deny['nudge']}\n\n"
-        f"If you've reviewed this and the call is correct, retry with the exact "
-        f"same call plus a single-use override naming this lesson and your reason:\n"
-        f"  Bash:  ENGRAM_OVERRIDE=\"{lesson_id}: <your reason>\" <same command>\n"
-        f"  MCP:   add \"override_lesson\": \"{lesson_id}: <your reason>\" to payload_json\n"
-        f"The override is single-call-scoped — nothing persists, nothing to re-arm."
-    )
+def build_deny_reason(verdicts: list) -> str:
+    """The permissionDecisionReason of a refusal: the ONE line to copy, then each denying lesson with
+    its matched span and nudge. The line comes first, so that a long nudge cannot push it out of
+    sight. It also holds every override the denied call already gave for another matching lesson, so
+    the retry does not lose it."""
+    entries = [
+        f"{v['lesson_id']}: {v['reason'] if v['state'] == 'overridden' else OVERRIDE_PLACEHOLDER}"
+        for v in verdicts if v["state"] in ("overridden", "denying")
+    ]
+    lines = [
+        "[lesson-tripwire BLOCKING] this call is blocked, not merely advised.",
+        "Read each lesson below. If the call is correct, retry the same call with this line, "
+        "your reason in place of each placeholder:",
+        f'"{OVERRIDE_KEY}": {json.dumps(entries)}',
+        f"It goes to the top level of the object in payload_json, in place of any {OVERRIDE_KEY} "
+        "already there. An override already given must stay in the list. It counts for this call only.",
+        "",
+    ]
+    for v in verdicts:
+        if v["state"] == "denying":
+            lines.append(f"- {v['lesson_id']} matched {repr(v['matched_span'])[:_DENY_SPAN_CHARS]}")
+            lines.append(str(v["nudge"]))
+    return "\n".join(lines)
 
 
-def _log_threshold_crossed(now: float, deny: dict, agent_fields=None) -> None:
+def _log_threshold_crossed(now: float, deny: dict, agent_fields=None, denied: bool = False) -> None:
     """alpha#1944 step 4 — the read-time-lease signal: a loud stderr line
     (hook stdout is reserved for the additionalContext/deny JSON contract;
     stderr is safe to use freely) plus a distinct ledger entry, emitted
@@ -1702,13 +1770,14 @@ def _log_threshold_crossed(now: float, deny: dict, agent_fields=None) -> None:
                 "override_count": deny["override_count"],
                 "threshold": deny["threshold"],
                 "window_days": deny["window_days"],
+                **({"denied": True} if denied else {}),  # #3945
                 **(agent_fields or {}),  # #4395: only present keys
             }) + "\n")
     except Exception:
         pass
 
 
-def _append_prevention_ledger(now: float, hits: list, agent_fields=None) -> None:
+def _append_prevention_ledger(now: float, hits: list, agent_fields=None, denied: bool = False) -> None:
     """Best-effort append of one JSONL entry per would-have-blocked fire
     (alpha#1944 step 2, extended step 3 with override fields — the log a
     future promotion/demotion gate reads). Mirrors _append_ledger's
@@ -1730,6 +1799,7 @@ def _append_prevention_ledger(now: float, hits: list, agent_fields=None) -> None
                     "override_reason": hit.get("override_reason"),
                     # step 4 field (independent-predicate verdict) lands
                     # when the auto-demotion counter is wired.
+                    **({"denied": True} if denied else {}),  # #3945
                     **(agent_fields or {}),  # #4395: only present keys
                 }) + "\n")
     except Exception:
@@ -1857,7 +1927,9 @@ def _redact_prose(value, key=None):
 
 
 def build_match_views(hook_input: dict) -> tuple:
-    """(full, command) match targets for one call. `full` is exactly build_match_target's result."""
+    """(full, command) match targets for one call. `full` is exactly build_match_target's result.
+    Neither holds the override key (#3945)."""
+    hook_input = _without_override_key(hook_input)
     full = build_match_target(hook_input)
     if not full:
         return ("", "")
@@ -1896,7 +1968,10 @@ def build_match_target(hook_input: dict) -> str:
     Agent calls  → "Agent {subagent_type} {description} {first AGENT_PROMPT_HEAD_CHARS
                    chars of prompt}" (alpha#4522); "" when tool_input is not a dict.
     Other calls  → "" (caller exits early).
+
+    An escape-capable call that carries `override_lesson` is built without it (#3945).
     """
+    hook_input = _without_override_key(hook_input)
     tool_name = hook_input.get("tool_name", "")
     ti = hook_input.get("tool_input") or hook_input.get("input") or {}
 
@@ -1932,17 +2007,68 @@ def build_match_target(hook_input: dict) -> str:
 #      zero cooldown since v0.3.0 — #1746, validated by the zero-cooldown
 #      ledger experiment; enabled=false is the per-install kill-switch)
 #   2. cooldown: ≥ cooldown_seconds since the last in-turn fire (cheap
-#      state-file check, runs before any DB work)
+#      check of this mind's memory, runs before any DB work)
 #   3. the pending tool call's args contain ≥1 high-IDF term not seen in
 #      any recent fire's term set (topic-shift detection)
 # On gate-pass: query the recall daemon with the novel terms, render up to
 # max_lines nodes not recently rendered by this channel.
 
-STATE_PATH = Path(ENGRAM_HOME) / "in-turn-recall-state.json"
 SOCKET_PATH = Path(ENGRAM_HOME) / "recall-daemon.sock"
 LEDGER_PATH = Path(ENGRAM_HOME) / "in-turn-recall-ledger.jsonl"
 _RECENT_TERM_SETS_KEPT = 10
 _RECENT_IDS_KEPT = 30
+# The recall memory (engram 5368): the state of this name, one for each mind, in the data directory
+# below. The directory has a name of its own so that the bench and latency tools can point it elsewhere.
+MEMORY_HOME = ENGRAM_HOME
+_MEMORY_STATE = "in-turn-recall"
+_MEMORY_MAX_AGE_SECONDS = 14 * 86400
+
+
+def _is_time(value) -> bool:
+    return type(value) in (int, float)
+
+
+def _memory_of(value) -> dict:
+    """The recall memory in a stored value: {"last_fire_ts": time, "terms": [[time, [term, ...]], ...],
+    "ids": [[time, id], ...]}. A value of any other shape is an empty memory."""
+    empty = {"last_fire_ts": 0, "terms": [], "ids": []}
+    try:
+        last, terms, ids = value["last_fire_ts"], value["terms"], value["ids"]
+    except (KeyError, TypeError):
+        return empty
+
+    def pairs(entries, good):
+        return isinstance(entries, list) and all(
+            isinstance(e, list) and len(e) == 2 and _is_time(e[0]) and good(e[1]) for e in entries)
+
+    if not (_is_time(last)
+            and pairs(terms, lambda ts: isinstance(ts, list) and all(isinstance(t, str) for t in ts))
+            and pairs(ids, lambda i: isinstance(i, str))):
+        return empty
+    return {"last_fire_ts": last, "terms": terms, "ids": ids}
+
+
+def _cooling(memory: dict, now: float, cooldown: int) -> bool:
+    """A last fire later than now was written by a clock that was ahead: it holds nothing back."""
+    return now - cooldown < memory["last_fire_ts"] <= now
+
+
+def _novel_terms(memory: dict, terms: list) -> list:
+    seen = {t for _, ts in memory["terms"] for t in ts}
+    return [t for t in terms if t not in seen]
+
+
+def _remember(memory: dict, now: float, terms: list, ids: list) -> dict:
+    """The memory after a fire at `now`: entries older than the age limit, or later than now, are
+    dropped, and then the newest are kept."""
+    def fresh(entries):
+        return [e for e in entries if now - _MEMORY_MAX_AGE_SECONDS <= e[0] <= now]
+
+    return {
+        "last_fire_ts": now,
+        "terms": fresh(memory["terms"] + [[now, list(terms)]])[-_RECENT_TERM_SETS_KEPT:],
+        "ids": fresh(memory["ids"] + [[now, i] for i in ids if isinstance(i, str)])[-_RECENT_IDS_KEPT:],
+    }
 
 
 def _append_ledger(build_entry) -> None:
@@ -1952,13 +2078,14 @@ def _append_ledger(build_entry) -> None:
     the dict (e.g. a malformed hook_input) must be swallowed exactly like
     a write failure, never escape into the recall path (review round 2).
     Never-raises: a ledger failure must never suppress or delay the
-    tripwire/recall path. Call sites are inside the existing flock-guarded
-    region, so appends are already serialized here -- no new locking is
-    added."""
+    tripwire/recall path. The ledger is one file for the seat and no lock is
+    held over it: two minds can append at the same time. So the whole line goes
+    in ONE os.write on the O_APPEND descriptor."""
     try:
         entry = build_entry()
+        line = (json.dumps(entry) + "\n").encode("utf-8")
         with open_regular_text_append(LEDGER_PATH) as f:
-            f.write(json.dumps(entry) + "\n")
+            os.write(f.fileno(), line)
     except Exception:
         pass
 
@@ -2069,7 +2196,7 @@ def _resolve_runtime_dir() -> str:
     return pick_checkout("/src/engram") or os.path.expanduser("~/engram/src/engram")  # last-ditch
 
 
-def _query_recall_daemon(query: str, top_k: int = 5) -> dict | None:
+def _query_recall_daemon(query: str, top_k: int = 5) -> "dict | DaemonRefusal | None":
     """Minimal daemon socket query (same protocol as engram-surface-hook)."""
     import socket as _socket
     try:
@@ -2086,10 +2213,8 @@ def _query_recall_daemon(query: str, top_k: int = 5) -> dict | None:
             if b"\n" in data:
                 break
         sock.close()
-        response = json.loads(data.decode("utf-8").strip())
-        if response.get("status") == "ok":
-            return response.get("result", {})
-        return None
+        result, refusal = read_daemon_reply(json.loads(data.decode("utf-8").strip()))
+        return result if refusal is None else refusal
     except Exception:
         return None
 
@@ -2105,8 +2230,8 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
 
     hook_input (#1749): the raw PreToolUse payload, passed through from
     main() so the fire ledger can stamp session_id/transcript_path/tool_name
-    per entry. Optional -- existing callers/tests that don't pass it keep
-    working, with those fields recorded as null.
+    per entry. Its session and agent ids name the mind whose memory is used:
+    without them there is no recall.
 
     record_out (#3670): optional out-parameter for the shown record. When a
     dict is passed, a gate-passing fire stores the ids it rendered in
@@ -2131,263 +2256,123 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
     the fire-ledger row are written, so all of them list only the survivors (a
     cut id is shown again on a later fire). Cut ids carry the route-ledger cut
     name "tail_budget"; ``record_out["tail_cut_lines"]`` is how many id lines
-    were cut. If no id line survives the result is "" with outcome "budget_cut"."""
+    were cut. If no id line survives the result is "" with outcome "budget_cut".
+
+    The memory of what was shown is one state for each mind (engram 5368). A payload
+    that names no mind gets no recall. The recall text, ``record_out``, the route
+    ledger line and the fire ledger line leave this function only after the memory
+    was saved: a hint that cannot be remembered would come again at every call."""
     import time
 
     cfg = _in_turn_config()
     if not cfg["enabled"]:
         return ""
 
-    # Atomic cooldown claim (#1709) — non-blocking exclusive flock over the
-    # WHOLE check->record sequence below (cooldown read, novelty gate, daemon
-    # query, _record_fire/_write_state). Under concurrent PreToolUse
-    # invocations, exactly one caller wins the lock and proceeds; every
-    # contender returns "" immediately (suppress, never block — a lost race
-    # only risks a miss, which this T2 default-off channel already tolerates
-    # per _write_state's docstring). Locks a DEDICATED lockfile, never
-    # STATE_PATH itself (STATE_PATH is rewritten via os.replace, which would
-    # break the lock's file-descriptor association).
-    lock_fd = None
-    lock_acquired = False
-    lock_degraded = False
-    lock_degrade_reason = ""
+    runtime_dir = _resolve_runtime_dir()
+    if runtime_dir not in sys.path:
+        sys.path.insert(0, runtime_dir)
+    import engram_state  # it needs fcntl: without it there is no recall
+
+    # First look, without a lock. It creates nothing: a call that stops at a gate
+    # leaves no folder, no record and no write.
+    store = engram_state.StateStore(MEMORY_HOME)
+    first = store.read(_MEMORY_STATE, engram_state.Mind.from_hook(hook_input))
+    if first.status not in ("ok", "missing", "corrupt"):
+        return ""
+    # A corrupt memory is set aside by the update below and starts over.
+    memory = _memory_of(None if first.status == "corrupt" else first.value)
+
+    # Gate 2 — cooldown (the memory only; no DB touched).
+    if _cooling(memory, time.time(), cfg["cooldown_seconds"]):
+        return ""
+
+    # Gate 3 — high-IDF novel terms in the pending tool call.
+    # extract_keywords returns (token, idf_score) PAIRS — unwrap to tokens
+    # (#1696 reviewer-fairy blocker: the flat-string treatment TypeError'd
+    # against the real module and was masked by a wrong-contract test stub).
     try:
-        import fcntl
-        # O_NONBLOCK (#3628): defence in depth. Measured on macOS, O_CREAT|O_RDWR
-        # on a FIFO already returns at once and the flock below then fails
-        # ENOTSUP (-> suppress, "" -- unchanged); O_NONBLOCK keeps a platform
-        # where that open could wait from hanging. No effect on a regular file.
-        lock_fd = os.open(str(STATE_PATH) + ".lock",
-                          os.O_CREAT | os.O_RDWR | os.O_NONBLOCK, 0o600)
+        from engram_idf import extract_keywords, STOPWORDS, JUNK_STOPLIST
+        # Resolve the None sentinel from _in_turn_config() to the canonical
+        # shared list now that the import has succeeded (#1784). A
+        # config-supplied frozenset — including an empty one (filtering
+        # disabled) — passes through unchanged.
+        junk = cfg["junk_stoplist"] if cfg["junk_stoplist"] is not None else JUNK_STOPLIST
+        # #3665: with the owner flag ON the fire's shared shim stands in for the
+        # connection (the SQL strings below are registry templates, byte for byte).
+        owner = _owner_active()
+        conn = _owner_conn() if owner else connect_regular_ro(DB_PATH, timeout=1.0)
+        try:
+            # #3740: the current-node count, when this site computes it, is
+            # handed to extract_keywords so the COUNT runs once per fire.
+            n_docs = None
+            if cfg["min_idf"] is not None:
+                effective_min_idf = cfg["min_idf"]
+            else:
+                n_docs = conn.execute(
+                    "SELECT COUNT(*) FROM nodes WHERE is_current = 1"
+                ).fetchone()[0]
+                if n_docs == 0:
+                    return ""
+                effective_min_idf = cfg["min_idf_ratio"] * math.log(n_docs)
+            # rec-3 (#266) round 2 (colleague-review suggestion): exclude
+            # junk tokens BEFORE the top_k cut, so >=5 high-IDF junk tokens
+            # can't crowd a real lower-ranked term out of `pairs` entirely.
+            # MERGE with the built-in STOPWORDS -- never replace, which
+            # would drop common-English stopword filtering. The post-filter
+            # below stays as a backstop.
+            pairs = extract_keywords(
+                conn, match_target, min_idf=effective_min_idf, top_k=5,
+                stopwords=STOPWORDS | junk, n_docs=n_docs)
+        finally:
+            if not owner:
+                conn.close()
+        terms = [tok for tok, _score in pairs]
+        # rec-3 (#266): drop junk-class shell/code tokens BEFORE the
+        # novelty check + fire, so execution noise neither triggers recall
+        # nor pollutes the term-memory/ledger. Targeted, not a min_idf bump.
+        terms = _apply_junk_stoplist(terms, junk)
     except Exception as exc:
-        # fcntl unavailable (non-POSIX) or the lockfile couldn't be opened
-        # (e.g. permissions) — degrade to the unlocked path exactly as
-        # before this fix. The race is a perf issue, not a correctness one;
-        # disabling the feature over an environment limitation would be
-        # worse than accepting the (already-tolerated) race.
-        #
-        # #1737: this degrade was completely silent -- nothing distinguished
-        # "locked and suppressed correctly" from "running unlocked," which
-        # cost a full diagnosis round during PR #1733's review (a shared-/tmp
-        # lockfile collision made this fallback engage, and the only tell was
-        # stampede-shaped latency numbers downstream). Two cheap, never-
-        # block/never-raise tells: one stderr line now (hook stderr goes to
-        # hook logs, not the model -- safe on every call), and a state-file
-        # flag below wherever state ends up written this call, so any future
-        # bench/diagnostic can see it without re-deriving the cause.
-        lock_fd = None
-        lock_degraded = True
-        lock_degrade_reason = f"{type(exc).__name__}: {exc}"
-        try:
-            print(
-                f"[engram-lesson-tripwire-hook] in_turn_recall lock degraded to "
-                f"unlocked path: {lock_degrade_reason}",
-                file=sys.stderr,
-            )
-        except Exception:
-            pass
-    else:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            lock_acquired = True
-        except (BlockingIOError, OSError):
-            # Another caller currently holds the claim on this fire-window —
-            # suppress immediately rather than block.
-            try:
-                os.close(lock_fd)
-            except Exception:
-                pass
-            return ""
+        # #3665: an owner failure here is recorded for the loud notice (the site still
+        # returns ""); anything else is swallowed exactly as before.
+        _record_owner_failure("check_in_turn_recall", exc)
+        return ""
+    if not terms or not _novel_terms(memory, terms):
+        return ""
 
-    try:
-        # Gate 2 — cooldown (state-file read only; no DB touched). Broad
-        # except: any state-read failure (incl. PermissionError) must
-        # degrade to empty state, never block the tripwire path.
-        try:
-            with open_regular_text(STATE_PATH) as f:
-                state = json.load(f)
-            if not isinstance(state, dict):
-                state = {}
-        except Exception:
-            state = {}
-        # #1737: carry the degrade tell into the state file, EAGERLY
-        # persisted the moment the flag transitions -- independent of
-        # whatever the cooldown/novelty gates below decide to do. Reviewer-
-        # fairy catch on PR #1742's first review: piggybacking purely on
-        # record_fire/_write_state (which several early-return gates below
-        # skip entirely) meant the flag could go stale in BOTH directions
-        # under sustained cooldown-heavy traffic -- under-reporting an
-        # ongoing degrade (never written because every call keeps hitting
-        # the cooldown gate), or over-reporting a resolved one (a stale
-        # True surviving because no call has reached a write since
-        # recovery). Eagerly writing just the transition, here, before any
-        # gate can short-circuit, closes both gaps while still only paying
-        # the extra write on an actual True<->False flip (steady state,
-        # once clear, costs nothing).
-        prev_degraded = bool(state.get("lock_degraded"))
-        if lock_degraded:
-            state["lock_degraded"] = True
-            state["lock_degrade_reason"] = lock_degrade_reason
-            flag_changed = not prev_degraded
-        else:
-            flag_changed = prev_degraded
-            state.pop("lock_degraded", None)
-            state.pop("lock_degrade_reason", None)
-        if flag_changed:
-            try:
-                atomic_write_json(str(STATE_PATH), state)
-            except OSError:
-                pass
+    # Both gates pass on the first look: now this mind's folder and record are made.
+    mind = store.prepare(hook_input, detect_harness(), _MEMORY_STATE)
+    if mind is None:
+        return ""
+
+    # What the locked turn below shows. Used only when update() answers "ok".
+    turn: dict = {}
+
+    def _take_turn(value):
+        """Under this memory's lock: look at the gates again on the locked value, query the
+        daemon, render, and give the new value. A gate that says no gives the value back."""
+        memory = _memory_of(value)
         now = time.time()
-        last_fire = state.get("last_fire_ts", 0)
-        if isinstance(last_fire, (int, float)) and (now - last_fire) < cfg["cooldown_seconds"]:
-            return ""
-
-        # Gate 3 — high-IDF novel terms in the pending tool call.
-        # extract_keywords returns (token, idf_score) PAIRS — unwrap to tokens
-        # (#1696 reviewer-fairy blocker: the flat-string treatment TypeError'd
-        # against the real module and was masked by a wrong-contract test stub).
-        runtime_dir = _resolve_runtime_dir()
-        if runtime_dir not in sys.path:
-            sys.path.insert(0, runtime_dir)
-        try:
-            from engram_idf import extract_keywords, STOPWORDS, JUNK_STOPLIST
-            # Resolve the None sentinel from _in_turn_config() to the canonical
-            # shared list now that the import has succeeded (#1784). A
-            # config-supplied frozenset — including an empty one (filtering
-            # disabled) — passes through unchanged.
-            junk = cfg["junk_stoplist"] if cfg["junk_stoplist"] is not None else JUNK_STOPLIST
-            # #3665: with the owner flag ON the fire's shared shim stands in for the
-            # connection (the SQL strings below are registry templates, byte for byte).
-            owner = _owner_active()
-            conn = _owner_conn() if owner else connect_regular_ro(DB_PATH, timeout=1.0)
-            try:
-                # #3740: the current-node count, when this site computes it, is
-                # handed to extract_keywords so the COUNT runs once per fire.
-                n_docs = None
-                if cfg["min_idf"] is not None:
-                    effective_min_idf = cfg["min_idf"]
-                else:
-                    n_docs = conn.execute(
-                        "SELECT COUNT(*) FROM nodes WHERE is_current = 1"
-                    ).fetchone()[0]
-                    if n_docs == 0:
-                        return ""
-                    effective_min_idf = cfg["min_idf_ratio"] * math.log(n_docs)
-                # rec-3 (#266) round 2 (colleague-review suggestion): exclude
-                # junk tokens BEFORE the top_k cut, so >=5 high-IDF junk tokens
-                # can't crowd a real lower-ranked term out of `pairs` entirely.
-                # MERGE with the built-in STOPWORDS -- never replace, which
-                # would drop common-English stopword filtering. The post-filter
-                # below stays as a backstop.
-                pairs = extract_keywords(
-                    conn, match_target, min_idf=effective_min_idf, top_k=5,
-                    stopwords=STOPWORDS | junk, n_docs=n_docs)
-            finally:
-                if not owner:
-                    conn.close()
-            terms = [tok for tok, _score in pairs]
-            # rec-3 (#266): drop junk-class shell/code tokens BEFORE the
-            # novelty check + fire, so execution noise neither triggers recall
-            # nor pollutes the term-memory/ledger. Targeted, not a min_idf bump.
-            terms = _apply_junk_stoplist(terms, junk)
-        except Exception as exc:
-            # #3665: an owner failure here is recorded for the loud notice (the site still
-            # returns ""); anything else is swallowed exactly as before.
-            _record_owner_failure("check_in_turn_recall", exc)
-            return ""
-        if not terms:
-            return ""
-        seen_terms = {t for ts in state.get("recent_term_sets", []) if isinstance(ts, list) for t in ts}
-        novel = [t for t in terms if t not in seen_terms]
+        if _cooling(memory, now, cfg["cooldown_seconds"]):
+            return value
+        novel = _novel_terms(memory, terms)
         if not novel:
-            return ""
-
-        def _write_state() -> None:
-            """Best-effort atomic state write via _hooklib.atomic_write_json()
-            (tmp + os.replace so a concurrent reader never sees a truncated
-            file; a lost race only risks an early re-fire, which is
-            acceptable for this T2 channel)."""
-            try:
-                atomic_write_json(str(STATE_PATH), state)
-            except OSError:
-                pass
-
-        def _record_fire() -> None:
-            """Stamp cooldown + term-set memory. Runs on EVERY gate-pass — also
-            when nothing new rendered — so a near-miss (novel terms, daemon hits
-            all already-rendered) cannot re-trigger the daemon on every call
-            (#1696 reviewer-fairy: the render-only stamping bypassed gate 2)."""
-            state["last_fire_ts"] = now
-            term_sets = state.get("recent_term_sets", [])
-            if not isinstance(term_sets, list):
-                term_sets = []
-            term_sets.append(list(terms))
-            state["recent_term_sets"] = term_sets[-_RECENT_TERM_SETS_KEPT:]
-
-        def _ledger_entry(outcome: str, match_count: int, rendered_ids_: list, skipped_recent_: int) -> dict:
-            # #4395: main() passes the fields it read once; a legacy caller that
-            # passes only hook_input gets them derived from it (same helper).
-            _agent = agent_fields if agent_fields is not None else _agent_fields(hook_input)
-            return {
-                **_agent,
-                "ts": now,
-                "session_id": hook_input.get("session_id") if hook_input else None,
-                "transcript_path": hook_input.get("transcript_path") if hook_input else None,
-                "tool_name": hook_input.get("tool_name") if hook_input else None,
-                "novel_terms": novel,
-                "terms": terms,
-                "effective_min_idf": effective_min_idf,
-                "match_count": match_count,
-                "rendered_ids": rendered_ids_,
-                "skipped_recent": skipped_recent_,
-                "cooldown_seconds": cfg["cooldown_seconds"],
-                "outcome": outcome,
-            }
-
-        # Route ledger (#3458 A): one line per gate-passing fire when the
-        # probe is live for this session (opt-in by presence, fail-open --
-        # see _hooklib.write_route_ledger). Observation only. This route has
-        # no FTS fallback (daemon-only), so source is always "daemon"; a
-        # daemon that returned nothing records zero candidates.
-        recall_query = " ".join(novel)
-
-        def _route_ledger(result_, shown_: list, cut_: dict) -> None:
-            if not hook_input:
-                return
-            try:
-                _build, _rc = _focused_read_conn()
-                if not _build:
-                    return
-                write_route_ledger(
-                    "tool_recall", hook_input.get("session_id"),
-                    tool_fire_key(hook_input.get("tool_name"), hook_input.get("tool_input")),
-                    recall_query, result_, shown_, cut_,
-                    source="daemon", default_cut="not_in_pool",
-                    extra={"novel_terms": list(novel)},
-                    read_conn=_rc,
-                    on_failure=lambda _e: _record_owner_failure("focused_ids", _e),
-                )
-            except Exception as exc:  # e.g. an unserialisable tool_input: fail-open
-                print(f"route-ledger: {type(exc).__name__}: {exc}"[:300], file=sys.stderr)
-            # #3613 S1 / #3670: the shown record is NOT appended here (this runs
-            # before anything is printed). The pending ids are handed to main(),
-            # which appends once the response was written out, still after the
-            # ledger's resolver read its sources. Written whatever the
-            # exclusion kill switch says.
-            if record_out is not None:
-                record_out["ids"] = list(shown_)
+            return value
 
         # Gate passed — query the daemon with the novel terms.
-        result = _query_recall_daemon(recall_query)
+        result = _query_recall_daemon(" ".join(novel))
+        # #5463: a refusal and no answer each spend the novelty budget as an empty answer does, under their
+        # own outcome names; only an answer is recorded as "no_matches". `source` is for the route ledger.
+        source = "daemon"
+        if isinstance(result, DaemonRefusal):
+            source, result = "refused", None
+        elif result is None:
+            source = "no_answer"
+        turn.update(now=now, novel=novel, result=result, source=source, ids=[], cut={}, skipped=0, text="")
         if not result or not result.get("match_count"):
-            _route_ledger(result, [], {})
-            _record_fire()
-            _write_state()
-            _append_ledger(lambda: _ledger_entry("no_matches", 0, [], 0))
-            return ""
+            turn["outcome"] = {"refused": "daemon_refused", "no_answer": "no_answer"}.get(source, "no_matches")
+            return _remember(memory, now, terms, [])
 
-        recent_ids = set(state.get("recent_ids", []))
+        recent_ids = {i for _, i in memory["ids"]}
         lines = []
         rendered_ids = []
         skipped_recent = 0
@@ -2403,7 +2388,7 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
             _build, _rc = _focused_read_conn() if in_context_exclusion_enabled(ENGRAM_HOME) else (False, None)
             if _build:
                 _resolver = build_exclusion_resolver(
-                    hook_input.get("session_id") if hook_input else None, read_conn=_rc,
+                    hook_input, read_conn=_rc,
                     on_failure=lambda _e: _record_owner_failure("focused_ids", _e))
                 _drop = in_context_drop_ids(
                     [n for n in pool if isinstance(n, dict)], _resolver,
@@ -2435,11 +2420,15 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
             lines.append(f"  - [{nid}] {kw_str}{body}")
             rendered_ids.append(nid)
 
+        # Built once, so the budget cut below measures the text that is shown. #5453: a failed
+        # semantic search is said here.
+        _failed = "; semantic search failed, only keywords were searched" if "semantic_search" in result else ""
+        _header = f"[ENGRAM in-turn recall — novel terms: {', '.join(novel)}{_failed}]\n"
+
         # #3677: the total-budget cut, BEFORE anything below records what was
         # shown. Whole id lines from the END; measured on the real rendering.
         tail_cut = 0
         if max_chars is not None and lines:
-            _header = f"[ENGRAM in-turn recall — novel terms: {', '.join(novel)}]\n"
             if len(_header + "\n".join(lines) + _RECALL_FOOTER) > max_chars:
                 _limit = max_chars - cut_reserve
                 keep = len(lines)
@@ -2450,41 +2439,82 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
                 tail_cut = len(lines) - keep
                 lines = lines[:keep]
                 rendered_ids = rendered_ids[:keep]
+        turn.update(ids=rendered_ids, cut=_cut_names, skipped=skipped_recent, tail_cut=tail_cut)
+        if lines:
+            turn["outcome"] = "rendered"
+            turn["text"] = _header + "\n".join(lines) + _RECALL_FOOTER
+        else:
+            turn["outcome"] = "budget_cut" if tail_cut else "all_suppressed"
+        return _remember(memory, now, terms, rendered_ids)
+
+    if store.update(_MEMORY_STATE, mind, _take_turn, best_effort=True) != "ok" or not turn:
+        return ""
+
+    # The memory is saved: from here the fire is recorded and its text may leave.
+    novel, result = turn["novel"], turn["result"]
+
+    def _ledger_entry() -> dict:
+        # #4395: main() passes the fields it read once; a legacy caller that
+        # passes only hook_input gets them derived from it (same helper).
+        _agent = agent_fields if agent_fields is not None else _agent_fields(hook_input)
+        entry = {
+            **_agent,
+            "ts": turn["now"],
+            "session_id": hook_input.get("session_id") if hook_input else None,
+            "transcript_path": hook_input.get("transcript_path") if hook_input else None,
+            "tool_name": hook_input.get("tool_name") if hook_input else None,
+            "novel_terms": novel,
+            "terms": terms,
+            "effective_min_idf": effective_min_idf,
+            "match_count": result.get("match_count", 0) if result else 0,
+            "rendered_ids": turn["ids"],
+            "skipped_recent": turn["skipped"],
+            "cooldown_seconds": cfg["cooldown_seconds"],
+            "outcome": turn["outcome"],
+        }
+        if result and "semantic_search" in result:  # #5453: absent, never false
+            entry["semantic_search_failed"] = True
+        return entry
+
+    # Route ledger (#3458 A): one line per gate-passing fire when the
+    # probe is live for this session (opt-in by presence, fail-open --
+    # see _hooklib.write_route_ledger). Observation only. This route has
+    # no FTS fallback (daemon-only), so source is "daemon" (an answer),
+    # "refused" or "no_answer" (#5463); the last two record zero candidates.
+    recall_query = " ".join(novel)  # the query the daemon was asked
+
+    def _route_ledger(result_, shown_: list, cut_: dict) -> None:
+        if not hook_input:
+            return
+        try:
+            _build, _rc = _focused_read_conn()
+            if not _build:
+                return
+            write_route_ledger(
+                "tool_recall", hook_input.get("session_id"),
+                tool_fire_key(hook_input.get("tool_name"), hook_input.get("tool_input")),
+                recall_query, result_, shown_, cut_,
+                source=turn["source"], default_cut="not_in_pool",
+                extra={"novel_terms": list(novel)},
+                read_conn=_rc,
+                on_failure=lambda _e: _record_owner_failure("focused_ids", _e),
+                payload=hook_input,
+            )
+        except Exception as exc:  # e.g. an unserialisable tool_input: fail-open
+            print(f"route-ledger: {type(exc).__name__}: {exc}"[:300], file=sys.stderr)
+        # #3613 S1 / #3670: the shown record is NOT appended here (this runs
+        # before anything is printed). The pending ids are handed to main(),
+        # which appends once the response was written out, still after the
+        # ledger's resolver read its sources. Written whatever the
+        # exclusion kill switch says.
         if record_out is not None:
-            record_out["tail_cut_lines"] = tail_cut
+            record_out["ids"] = list(shown_)
 
-        _route_ledger(result, rendered_ids, _cut_names)
-        _record_fire()
-        if not lines:
-            _write_state()
-            _outcome = "budget_cut" if tail_cut else "all_suppressed"
-            _append_ledger(lambda: _ledger_entry(_outcome, result.get("match_count", 0), [], skipped_recent))
-            return ""
-
-        ids = state.get("recent_ids", [])
-        if not isinstance(ids, list):
-            ids = []
-        ids.extend(rendered_ids)
-        state["recent_ids"] = ids[-_RECENT_IDS_KEPT:]
-        _write_state()
-        _append_ledger(lambda: _ledger_entry("rendered", result.get("match_count", 0), rendered_ids, skipped_recent))
-
-        return (
-            f"[ENGRAM in-turn recall — novel terms: {', '.join(novel)}]\n"
-            + "\n".join(lines)
-            + _RECALL_FOOTER
-        )
-    finally:
-        if lock_fd is not None and lock_acquired:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            except Exception:
-                pass
-        if lock_fd is not None:
-            try:
-                os.close(lock_fd)
-            except Exception:
-                pass
+    if "tail_cut" in turn and record_out is not None:  # not set on the no-matches path
+        record_out["tail_cut_lines"] = turn["tail_cut"]
+    _route_ledger(result, turn["ids"], turn["cut"])
+    _append_ledger(_ledger_entry)
+    return turn["text"]
 
 
 # ---------------------------------------------------------------------------
@@ -2648,52 +2678,67 @@ def _main_impl() -> None:
         # inside its own fail-open try/except. This is the one place this
         # hook can refuse a tool call at all; every other check in this
         # function only ever ADDS advisory context. A failure loading
-        # prevention lessons, or any other exception while computing the
-        # deny decision, MUST resolve to "do not deny" — infra failure is
-        # never a reason to block a call (Kepler's design point 5: the only
-        # reachable failure mode is loud-advisory, never silent no-op and
-        # never deadlock). prevention_lessons is computed once and reused
-        # by the shadow-block logging below.
+        # prevention lessons, or any other exception while deciding, MUST
+        # resolve to "do not deny" — infra failure is never a reason to block
+        # a call (Kepler's design point 5: the only reachable failure mode is
+        # loud-advisory, never silent no-op and never deadlock), and it is
+        # recorded for the visible notice (#3945). prevention_lessons is
+        # computed once and reused by the shadow-block logging below.
         prevention_lessons = []
-        deny = None
+        gate_text = match_target
+        overrides: dict = {}
+        verdicts: list = []
         try:
-            # alpha#4522: an Agent (fairy dispatch) call is advisory only. Lei's standing ruling of
-            # 2026-10-18 limits blocking to ENGRAM and Umwelt calls, and a dispatch is outside that
-            # set: no prevention lessons are loaded, so no deny, shadow-block record, ledger row or
-            # override handling can happen for it.
+            # alpha#4522: no prevention lessons are loaded for an Agent (fairy dispatch) call, so no
+            # ledger row either. It is never denied because it is not escape-capable (#3945,
+            # ESCAPE_TOOL_PREFIXES), as for Bash.
             if hook_input.get("tool_name") != "Agent":
                 prevention_lessons = load_prevention_lessons()
             if prevention_lessons:
-                deny = check_blocking_deny(match_target, prevention_lessons)
-        except Exception:
-            deny = None
+                _check_blocking_patterns(prevention_lessons)
+                payload = _escape_payload(hook_input)
+                if payload is not None:
+                    gate_text = build_gate_text(hook_input)
+                    overrides = parse_overrides(payload)
+                    if detect_harness() in DENY_HARNESSES:
+                        verdicts = judge_blocking_lessons(gate_text, prevention_lessons, overrides)
+        except Exception as exc:
+            verdicts = []
+            _record_loader_failure(BLOCKING_GATE_NAME, exc)
 
-        if deny is not None and deny.get("demoted"):
-            # Read-time lease (step 4): do NOT deny — this lesson's
-            # override count already crossed the auto-demotion threshold,
-            # so the effective state is advisory for this call even though
-            # the durable prevention_type write hasn't landed. Log loudly
-            # and fall through to the normal advisory path below.
-            try:
-                import time as _time
-                _log_threshold_crossed(_time.time(), deny, agent_fields)
-            except Exception:
-                pass
-            deny = None
-
-        if deny is not None:
-            _fire_note(nudges=1)
+        denying = [v for v in verdicts if v["state"] == "denying"]
+        if denying:
+            _fire_note(nudges=len(denying))
             response = {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "deny",
-                    "permissionDecisionReason": build_deny_reason(deny),
+                    "permissionDecisionReason": build_deny_reason(verdicts),
                 }
             }
+            # The refusal goes out FIRST: a ledger that cannot be written neither stops nor causes it.
             print(json.dumps(response))
-            # Defensive only: sys.exit(0) below raises SystemExit, which the
-            # `except Exception` handler cannot see, so this is not load-bearing.
             response_printed = True
+            sys.stdout.flush()
+
+        # Read-time lease (step 4): a demoted lesson does not deny — its
+        # override count already crossed the auto-demotion threshold, so the
+        # effective state is advisory for this call even though the durable
+        # prevention_type write hasn't landed. Log loudly.
+        for verdict in verdicts:
+            if verdict["state"] == "demoted":
+                try:
+                    _log_threshold_crossed(time.time(), verdict, agent_fields, denied=bool(denying))
+                except Exception:
+                    pass
+
+        if denying:
+            try:
+                _append_prevention_ledger(
+                    time.time(), check_shadow_block(gate_text, prevention_lessons, hook_input, overrides),
+                    agent_fields, denied=True)
+            except Exception:
+                pass
             sys.exit(0)
 
         parts = []
@@ -2712,6 +2757,12 @@ def _main_impl() -> None:
 
         tripwires = load_tripwires()
         hits = check_command(match_target, tripwires, command_target=command_target) if tripwires else []
+        # #3945: the gate reads the decoded payload, the nudge the raw call. A demoted lesson that
+        # matched only the decoded text must still be shown: it lets the call through, not unseen.
+        shown_ids = {h["node_id"] for h in hits}
+        demoted_ids = {v["lesson_id"] for v in verdicts if v["state"] == "demoted"} - shown_ids
+        hits += [{"nudge": t[1], "node_id": t[2], "pattern": t[0], "priority": t[3] if len(t) > 3 else "normal"}
+                 for t in tripwires if t[2] in demoted_ids]
         # #3503: at most one visible loader-failure line per window; "" when
         # nothing failed (clean path: head/body below stay byte-identical).
         loader_notice, loader_notice_now = _pending_loader_notice()
@@ -3161,16 +3212,15 @@ def _main_impl() -> None:
         # same posture as in-turn recall below: a logging failure must never
         # suppress a tripwire hit, and a tripwire failure must never suppress
         # this. Nothing here changes what the agent sees — shadow lessons
-        # (and any blocking lesson that WAS overridden, since deny already
-        # returned above otherwise) still only ever inject the advisory
-        # nudge above; this purely appends to the promotion-gate ledger.
+        # (and any blocking lesson on a call that was let through) still only
+        # ever inject the advisory nudge above; this purely appends to the
+        # promotion-gate ledger.
         try:
-            import time as _time
             shadow_hits = (
-                check_shadow_block(match_target, prevention_lessons, hook_input)
+                check_shadow_block(gate_text, prevention_lessons, hook_input, overrides)
                 if prevention_lessons else []
             )
-            _append_prevention_ledger(_time.time(), shadow_hits, agent_fields)
+            _append_prevention_ledger(time.time(), shadow_hits, agent_fields)
         except Exception:
             pass
 
@@ -3186,8 +3236,7 @@ def _main_impl() -> None:
         # #3670: the shown record is appended only AFTER the response was
         # written out. check_in_turn_recall leaves the pending ids in
         # _pending_shown; a call that raised discards them (the model saw no
-        # recall text), and a fire that passed the gate but rendered nothing
-        # leaves ids == [] so the per-fire line (prompt_index) stays continuous.
+        # recall text).
         _pending_shown: dict = {}
         # #3677: the room the recall may take, decided from what is already in
         # `parts`, so the recall is trimmed (and its state written) ONCE, for the
@@ -3209,9 +3258,15 @@ def _main_impl() -> None:
             else:
                 recall = check_in_turn_recall(_recall_text, hook_input, _pending_shown,
                                               agent_fields=agent_fields, **_recall_kw)
-        except Exception:
+        except Exception as exc:
             recall = ""
             _pending_shown.clear()
+            # Without a line, recall could be off for good (a module that cannot be loaded) with no trace.
+            # Not print(): with stderr closed sys.stderr is None, and print would write into the response.
+            try:
+                sys.stderr.write("in-turn-recall: no recall at this call: %s\n" % type(exc).__name__)
+            except Exception:
+                pass
         # #3665: and an owner failure at the recall site is only known after it ran.
         try:
             _late_owner_notice()
@@ -3257,14 +3312,7 @@ def _main_impl() -> None:
         while _ws4_rows:
             _append_ws4_fire_ledger(_ws4_rows.pop(0))
 
-        if not parts:
-            # Nothing is printed, nothing was shown: the empty-ids line is true.
-            if "ids" in _pending_shown:
-                try:
-                    append_shown_record("tool_recall", hook_input.get("session_id"),
-                                        _pending_shown["ids"])
-                except Exception:  # fail-open: a non-dict hook_input etc.
-                    pass
+        if not parts:  # nothing is printed, so nothing was shown
             sys.exit(0)
 
         additionalContext = "\n".join(parts)
@@ -3295,7 +3343,7 @@ def _main_impl() -> None:
         # #3670: the shown record is appended only once the response has been
         # written out AND flushed; a failed print/flush records nothing, so no
         # unseen id is ever recorded. A printed-but-oversized string (the
-        # harness may cut its tail, where the recall sits) records empty ids.
+        # harness may cut its tail, where the recall sits) records nothing.
         try:
             sys.stdout.flush()
         except Exception:
@@ -3304,8 +3352,7 @@ def _main_impl() -> None:
             # The recall block is appended LAST and has no emit_context cut of
             # its own, but the joined string is subject to the HARNESS tail cut:
             # when it exceeds the harness budget the recall may not have reached
-            # the model, so record EMPTY ids (the line still lands, keeping
-            # prompt_index continuous). Fail-open toward under-recording: a
+            # the model, so record nothing. Fail-open toward under-recording: a
             # budget lookup that raises is treated as over budget.
             # NOTE (Borges, #3674 review): get_harness_budgets()["budget"]
             # (9,500 on claude-code) sits a little UNDER the measured harness
@@ -3320,7 +3367,7 @@ def _main_impl() -> None:
             except Exception:
                 _fits = False
             try:
-                append_shown_record("tool_recall", hook_input.get("session_id"),
+                append_shown_record("tool_recall", hook_input,
                                     _pending_shown["ids"] if _fits else [])
             except Exception:  # fail-open: a non-dict hook_input etc.
                 pass

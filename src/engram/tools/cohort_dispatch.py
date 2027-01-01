@@ -92,9 +92,10 @@ from tools import _owner_read as owner_read  # noqa: E402
 # tighten it rather than regenerate blind. See _build_payload_entry below.
 # ONE column tuple builds both the SELECT list and the positional-to-dict mapping: the owner returns
 # rows as positional lists, so the two must never disagree (U14, #3862).
+# status / resolved_by added (#5510): the payload tells the fairy a node's outcome and what resolved it.
 _NODE_FIELDS = (
     "id", "type", "claim", "quoted_text", "interpretation", "recall_summary",
-    "predicted_event", "resolution_timeframe",
+    "predicted_event", "resolution_timeframe", "status", "resolved_by",
 )
 _NODE_COLUMNS = ", ".join(_NODE_FIELDS)
 
@@ -105,10 +106,20 @@ _NODE_COLUMNS = ", ".join(_NODE_FIELDS)
 # is what keeps its SELECT list and `_NODE_FIELDS` from ever disagreeing.
 _FETCH_NODES_SQL = (
     "SELECT id, type, claim, quoted_text, interpretation, recall_summary, predicted_event, "
-    "resolution_timeframe FROM nodes WHERE id IN (SELECT value FROM json_each(?))"
+    "resolution_timeframe, status, resolved_by FROM nodes WHERE id IN (SELECT value FROM json_each(?))"
 )
 if _FETCH_NODES_SQL != f"SELECT {_NODE_COLUMNS} FROM nodes WHERE id IN (SELECT value FROM json_each(?))":
     raise RuntimeError("cohort_dispatch: _FETCH_NODES_SQL and _NODE_FIELDS disagree")
+
+# The statuses that record an OUTCOME (#5510): a node in one of these was settled by another node, and its
+# summary must say so. ONE definition, in step with the engine's VALID_PREDICTION_OUTCOMES and
+# VALID_CONJECTURE_OUTCOMES (src/engram/engram_revision.py) plus resolved / partially_resolved for
+# questions and contradictions; a test compares this set with those, because the tool must not import the
+# engine at run time.
+_OUTCOME_STATUSES = frozenset({
+    "resolved", "partially_resolved", "confirmed", "partially_confirmed",
+    "refuted", "partially_refuted", "supported", "inconclusive",
+})
 
 # --- owner read (#3862) ------------------------------------------------------
 OWNER_FLAG_KEY = "cohort_dispatch_reads_via_owner"
@@ -281,7 +292,7 @@ def _resolve_claim(node: dict) -> str:
     return fallback_value
 
 
-def _build_payload_entry(node: dict) -> dict:
+def _build_payload_entry(node: dict, resolver: Optional[dict] = None) -> dict:
     """Build one payload entry, signaling review-mode vs author-mode (#1952 PR3).
 
     recall_keywords is never included — the fairy always generates fresh
@@ -294,6 +305,11 @@ def _build_payload_entry(node: dict) -> dict:
     the fairy's agent spec, "Reviewing vs authoring"). A legacy-straggler /
     summary_missing node (recall_summary IS NULL) gets no recall_summary key
     at all — author-mode, same as pre-#1952-PR3 behavior.
+
+    Outcome (#5510): when the node's stored `status` is one of `_OUTCOME_STATUSES`, the entry also carries
+    `status` (as stored) and, when `resolver` (the row of the node named in `nodes.resolved_by`) is given,
+    `resolved_by` = {"id", "type", "text"}: `text` is the resolver's recall_summary if it has one, else its
+    claim-equivalent text. Any other node gets exactly the entry it always got. Pure: reads its arguments only.
     """
     entry: dict = {
         "id": node["id"],
@@ -306,6 +322,14 @@ def _build_payload_entry(node: dict) -> dict:
         entry["interpretation"] = node["interpretation"]
     if node.get("recall_summary"):
         entry["recall_summary"] = node["recall_summary"]
+    if node.get("status") in _OUTCOME_STATUSES:
+        entry["status"] = node["status"]
+        if resolver is not None:
+            entry["resolved_by"] = {
+                "id": resolver["id"],
+                "type": resolver["type"],
+                "text": resolver.get("recall_summary") or _resolve_claim(resolver),
+            }
     return entry
 
 
@@ -607,7 +631,18 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
     db_path = Path(args.db)
     try:
-        nodes = _fetch_nodes(db_path, node_ids)
+        # The owner flag is read ONCE per run (#3871): decided here, passed to both fetches.
+        use_owner = _owner_applies(db_path)
+        nodes = _fetch_nodes(db_path, node_ids, use_owner=use_owner)
+        # Outcome nodes (#5510): the nodes that resolved them come from a second call of the same read.
+        resolver_ids = list(dict.fromkeys(
+            n["resolved_by"] for n in nodes
+            if n.get("status") in _OUTCOME_STATUSES and n.get("resolved_by")
+        ))
+        resolvers = (
+            {r["id"]: r for r in _fetch_nodes(db_path, resolver_ids, use_owner=use_owner)}
+            if resolver_ids else {}
+        )
     except (FileNotFoundError, owner_read.StoreUnusable) as exc:
         # No traceback (#3960). 1 is prepare's error code here (no artifact is written before this point).
         print(f"error: {exc}", file=sys.stderr)
@@ -626,6 +661,18 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     if missing:
         print(f"warning: {len(missing)} node(s) not found in DB: {missing[:5]}", file=sys.stderr)
 
+    # An outcome node whose resolver cannot be named keeps its status but gets no resolved_by: say so, once.
+    unresolved = [
+        n["id"] for n in nodes
+        if n.get("status") in _OUTCOME_STATUSES and n.get("resolved_by") not in resolvers
+    ]
+    if unresolved:
+        print(
+            f"warning: {len(unresolved)} outcome node(s) have no resolver to name (resolved_by is NULL or "
+            f"names a node that is not in the store); sent with status only: {unresolved}",
+            file=sys.stderr,
+        )
+
     chunk_size: int = args.chunk_size
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -639,7 +686,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         chunk_dir = out_dir / f"chunk-{idx}"
         chunk_dir.mkdir(parents=True, exist_ok=True)
 
-        payload = [_build_payload_entry(n) for n in chunk]
+        payload = [_build_payload_entry(n, resolvers.get(n.get("resolved_by"))) for n in chunk]
 
         (chunk_dir / "payload.json").write_text(
             json.dumps(payload, indent=2, ensure_ascii=False)

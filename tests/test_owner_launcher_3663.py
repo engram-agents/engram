@@ -2074,7 +2074,7 @@ def test_k15_a_report_for_a_very_long_home_is_bounded_trailer_first_json_and_kee
     rc, out, err, _ = seat.run_timed({"ENGRAM_HOME": str(home)}, limit=20)
     assert rc == 0, err[-300:]
     ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
-    assert len(ctx) <= 1000, len(ctx)
+    assert len(ctx) <= 1230, len(ctx)  # _HEAD_CLIP (1200) plus the trailer line
     assert ctx.splitlines()[0].startswith("▸ "), ctx[:80]
     assert lead in ctx, ctx[:300]
     logged = (home / "engramd-owner.log").read_text(encoding="utf-8")
@@ -2122,7 +2122,7 @@ def test_k15_helper_report_for_a_nonexistent_very_long_home_is_bounded_and_creat
                        env={"HOME": str(seat.home), "ENGRAM_HOME": str(seat.eh), "PATH": os.environ.get("PATH", "")})
     assert r.returncode == 0, r.stderr[-300:]
     ctx = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
-    assert len(ctx) <= 1000, len(ctx)
+    assert len(ctx) <= 1230, len(ctx)  # _HEAD_CLIP (1200) plus the trailer line
     assert ctx.splitlines()[0].startswith("\u25b8 "), ctx[:80]
     assert lead in ctx, ctx[:300]
     assert not _path_exists(home) and not (tmp_path / ("a" * 200)).exists(), "the report created the home on disk"

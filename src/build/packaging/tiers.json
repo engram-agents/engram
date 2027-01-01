@@ -11,25 +11,43 @@
     "degraded_threshold": 0.5,
     "dynamic_dispatch_exclusions": [
       {
+        "file": "engram_state.py",
+        "function": "StateStore._fresh",
+        "call": "self.rebuilders[rebuild](self, mind)",
+        "reason": "StateStore._fresh calls the function an entry's rebuild field names, from the in-module REBUILDERS table (or one a test passes in); this file contains zero emit()/emit_if_initialized() calls and is not on any site's backward-walk path.",
+        "zero_emit_file": true
+      },
+      {
+        "file": "engramd_ledger.py",
+        "function": "encode_reply",
+        "call": "MINIMAL_FORMS[method](response)",
+        "reason": "encode_reply picks a recording op's minimal reply form from the in-module MINIMAL_FORMS table (pure functions over a reply dict); this file contains zero emit()/emit_if_initialized() calls and is not on any site's backward-walk path.",
+        "zero_emit_file": true
+      },
+      {
         "file": "engram_client.py",
-        "line": 484,
+        "function": "EngramClient.call",
+        "call": "self._tools[tool_name](**args)",
         "reason": "Test/SDK harness (ClientHarness.call) invokes already-terminal @mcp.tool dispatch targets by name via a dict built from getattr(server, name); walk correctness is unaffected because dispatch targets are the walk's own stopping point, not an intermediate hop toward one."
       },
       {
         "file": "tools/release_gates.py",
-        "line": 854,
+        "function": "run_scorecard",
+        "call": "gate_runners[gate_filter]()",
         "reason": "Release-scorecard gate-runner dispatch table (local lambdas closing over run_G2/etc.); this file contains zero emit()/emit_if_initialized() calls and is not on any site's backward-walk path.",
         "zero_emit_file": true
       },
       {
         "file": "tools/release_gates.py",
-        "line": 856,
-        "reason": "Same dispatch table as :854 (list-comprehension form); same exclusion rationale.",
+        "function": "run_scorecard",
+        "call": "gate_runners[gid]()",
+        "reason": "Same dispatch table as the entry above (list-comprehension form); same exclusion rationale.",
         "zero_emit_file": true
       },
       {
         "file": "tools/codex-umwelt-wake.py",
-        "line": 726,
+        "function": "drain_buffered_collab_completion_notifications",
+        "call": "drain()",
         "reason": "Codex RPC notification-drain dispatch (getattr(rpc, 'drain_buffered_notifications', None)); this file contains zero emit()/emit_if_initialized() calls and is not on any site's backward-walk path.",
         "zero_emit_file": true
       }
@@ -202,12 +220,27 @@
       "tier": "essential"
     },
     {
+      "path": "engram_build_identity.py",
+      "tier": "essential",
+      "note": "engram#5318 (part of #2652): reads, shape-checks and compares the build identity (build_stamp, build_commit) in the build manifest. Imported by engramd_owner.py (essential), so same tier; its only runtime import is engram_regular_io."
+    },
+    {
       "path": "engramd_client.py",
       "tier": "essential"
     },
     {
+      "path": "engramd_ledger.py",
+      "tier": "essential",
+      "note": "engram#5298 (S-4.0, part of #2652): the owner's durable write ledger (statements, digest, replay forms, age prune). Imported by engramd_owner.py (essential), so same tier."
+    },
+    {
       "path": "engramd_owner.py",
       "tier": "essential"
+    },
+    {
+      "path": "engramd_remedy.py",
+      "tier": "essential",
+      "note": "engram#5318 slice 2: the remedy text of the owner's behind-schema refusal (which install tree, which launcher). Imported by engramd_owner.py (essential), so same tier. Stdlib only."
     },
     {
       "path": "engramd_owner_flags.py",
@@ -253,7 +286,7 @@
       "path": "engram_log_emitter.py",
       "tier": "essential",
       "telemetry": [],
-      "note": "telemetry: [] is correct, not merely default: this file's own emit_if_initialized() call at :281 (line drifted from :260 by WS3's additive `site` param on emit()/_emit_inner() -- see telemetry_manifest_gate.py's TRANSPORT_EXCLUSION_LINENO) IS the transport (`return emitter.emit(...)`), excluded from the section-4a declarable population as a consumer of itself, per docs/internal/2574-telemetry-design.md section 1 DECLARED."
+      "note": "telemetry: [] is correct, not merely default: this file's own emit_if_initialized() call (named by file, function and call text in telemetry_manifest_gate.py's TRANSPORT_EXCLUSION_* constants, not by a line) IS the transport (`return emitter.emit(...)`), excluded from the section-4a declarable population as a consumer of itself, per docs/internal/2574-telemetry-design.md section 1 DECLARED."
     },
     {
       "path": "engram_restamp.py",
@@ -263,6 +296,16 @@
       "path": "engram_moment_cursor.py",
       "tier": "essential",
       "note": "The one shared compare-and-set advance of a person's moment-rotation cursor (#3856). Stdlib-only. Essential because the surface hook and engram_query import it (hard dependencies; the hook degrades to no cursor advance if it is missing)."
+    },
+    {
+      "path": "engram_tool_reads.py",
+      "tier": "essential",
+      "note": "engram-alpha#5297 (S-3a of #2652): the bodies of four pure-read MCP tools (engram_stats, engram_list_focused, engram_focus_sets, engram_list), moved byte for byte out of server.py, plus _parse_payload and the _LIST_FIELDS constant they use. Imported by server.py (essential) and, lazily, by engramd_owner.py, so the same tier as server.py. Imports neither server nor fastmcp (a cell asserts it in a fresh interpreter): the owner runs the bodies."
+    },
+    {
+      "path": "engram_tool_writes.py",
+      "tier": "essential",
+      "note": "engram-alpha#5437 (S-4.1 of #2652): the bodies of the fourteen in-place-update and edge tools, moved out of server.py's wrappers, plus the reply field classes, the one renderer and the post-commit calls of the owner path. Imported by server.py (essential) and, lazily, by engramd_owner.py and engramd_ledger.py, so the same tier. Imports neither server nor fastmcp."
     },
     {
       "path": "engram_unblock_run.py",
@@ -323,6 +366,31 @@
       "path": "engram_regular_io.py",
       "tier": "essential",
       "note": "Non-blocking, regular-file-only text opens (open_regular_text / read_regular_text / open_regular_text_write / open_regular_text_append; #3591, #3628): a FIFO at a config/marker/log path raises OSError instead of hanging a hook under its 5 s timeout. Stdlib-only. Also holds the shared pidfile write (write_pidfile, NotRegularFile, describe_file_kind, kind_of_path; #3773). Essential because engram_config_io and engram_log_emitter import it (hard dependencies), as does engramd_owner.py, and so do the Convenience-tier tools monitor-supervisor.py and codex-umwelt-wake.py (hard dependencies; they refuse with a named error if it is missing) (hooks/_hooklib.py keeps its own identical copy, pinned by tests/test_regular_io_parity_3628.py). Layering: hooks import core, never the reverse."
+    },
+    {
+      "path": "engram_loop_marker.py",
+      "tier": "essential",
+      "note": "engram#5368: the one read of the loop marker and the one comparison of its owner session. Stdlib-only at import; engram_regular_io is imported inside the read. tools/loop_marker_set.py needs it (it refuses without it); the hooks and tools that read the marker are fail-soft and honour the marker without it. Essential because hooks/context_tracker.py (essential) uses it."
+    },
+    {
+      "path": "engram_state.py",
+      "tier": "essential",
+      "note": "engram#5368: the one module that reads and writes ENGRAM's internal state under <data dir>/state/, as engram_state_list.py declares it. Stdlib plus engram_config_io and engram_state_list at import; engram_home_resolver and engram_core are imported inside the calls that need them. The SessionStart state hook (engram-state-start-hook.py) imports it. Essential because hooks, the server and tools are to import it."
+    },
+    {
+      "path": "engram_seat_stamp.py",
+      "tier": "essential",
+      "note": "engram#4766: the rules, the strict reader and the writer of the seat's local stamp (when its own session last finished a turn or got a tool result). Stdlib-only at import; engram_loop_marker and engram_state are imported inside the write. Essential because hooks/claude/engram-seat-stamp-hook.py imports it."
+    },
+    {
+      "path": "engram_state_list.py",
+      "tier": "essential",
+      "note": "engram#5368: the declared list of ENGRAM's internal state, plain literals only. Essential because engram_state.py imports it (a hard dependency)."
+    },
+    {
+      "path": "engram_vec_probe.py",
+      "tier": "essential",
+      "note": "engram#3142: the one classification and wording of why the sqlite-vec backend is off, plus a never-raising probe. Stdlib-only. Essential because engram_core imports it (a hard dependency); the session-start hook and the health-exam skill also run it."
     },
     {
       "path": "engram_search_rules.py",
@@ -585,6 +653,14 @@
       "tier": "essential"
     },
     {
+      "path": "tools/_embedding_repair_inventory.py",
+      "tier": "essential"
+    },
+    {
+      "path": "tools/engram-repair-embeddings.py",
+      "tier": "essential"
+    },
+    {
       "path": "tools/archive_transcripts.py",
       "tier": "essential"
     },
@@ -633,6 +709,10 @@
       "tier": "convenience"
     },
     {
+      "path": "tools/question_coverage_report.py",
+      "tier": "convenience"
+    },
+    {
       "path": "tools/quote_quality_survey.py",
       "tier": "convenience"
     },
@@ -676,6 +756,10 @@
     },
     {
       "path": "tools/check_stale_processes.py",
+      "tier": "convenience"
+    },
+    {
+      "path": "tools/upgrade_flow.py",
       "tier": "convenience"
     },
     {
@@ -759,7 +843,7 @@
       "path": "tools/engram-selfreload",
       "tier": "dev",
       "source": "tools/engram-selfreload",
-      "note": "tools/engram-selfreload = the self-reload mod (#4327 PR-A): a Claude Code mod (function-hook plugin) that gives the agent one model-callable tool, selfreload_step, for the fixed upgrade steps update / reload / reconnect / status. OFF by default, developer tier (not shipped to users; a developer installs it on purpose). bin/selfreload_check.py is its content-binding helper (digest, signed-tag check, export-and-compare). Real directory directly under repo-root tools/ (not mirrored under src/engram/tools/), so 'source' is set explicitly -- same pattern as the tools/mods and tools/probes entries."
+      "note": "tools/engram-selfreload = the self-reload mod (#4327 PR-A): a Claude Code mod (function-hook plugin) that gives the agent one model-callable tool, selfreload_step, for the fixed upgrade steps update / reload / replace / status. OFF by default, developer tier (not shipped to users; a developer installs it on purpose). bin/selfreload_check.py is its content-binding helper (digest, signed-tag check, export-and-compare); bin/selfreload_replace.py is the process half of `replace` (#5326, Linux only). Real directory directly under repo-root tools/ (not mirrored under src/engram/tools/), so 'source' is set explicitly -- same pattern as the tools/mods and tools/probes entries."
     },
     {
       "path": "tools/engram-regenerate-embeddings.py",
@@ -1051,6 +1135,11 @@
       "note": "engram#4596: counts ENGRAM write calls per dream-master run on the seat it runs on, for the model-family gate's sleep-cycle latency line in the PR body. Read-only measurement, not a CI gate; ENGRAM-development tooling, real file under repo-root tools/, so 'source' is set explicitly."
     },
     {
+      "path": "tools/model_ids_seen.py",
+      "tier": "dev",
+      "note": "engram#5319 ask 2: read-only list of the model ids a seat's own transcripts carry, in the fields the model-family gate reads, saying which the exact-id table cannot map. Evidence for a new table row; ENGRAM-development tooling, not wired into any boot or selfcheck step."
+    },
+    {
       "path": "tools/engramd_lockwait_report.py",
       "tier": "dev",
       "source": "tools/engramd_lockwait_report.py",
@@ -1183,6 +1272,8 @@
       "tier": "essential",
       "dest": "hooks/engram-surface-hook.py",
       "telemetry": [
+        {"site": "surface-hook.hook_start", "trigger": "UserPromptSubmit hook main(): top of every fire", "note": "engram.hook.start (#5259); a start with no matching fire is a killed fire"},
+        {"site": "surface-hook.hook_fire", "trigger": "UserPromptSubmit hook main(): every exit path", "note": "engram.hook.fire (#5259); duration_ms, exit_code, flag_on and write_flag_on; no content"},
         {"site": "surface-hook.surface_fire", "trigger": "UserPromptSubmit hook main()"},
         {"site": "surface-hook.trigger_fire", "trigger": "UserPromptSubmit hook main()"},
         {"site": "surface-hook.render_size", "trigger": "UserPromptSubmit hook main()"}
@@ -1200,6 +1291,17 @@
       "path": "hooks/claude/engram-stale-tree-pull-hook.py",
       "tier": "essential",
       "dest": "hooks/engram-stale-tree-pull-hook.py"
+    },
+    {
+      "path": "hooks/claude/engram-seat-stamp-hook.py",
+      "tier": "essential",
+      "dest": "hooks/engram-seat-stamp-hook.py",
+      "note": "engram#4766: refreshes the seat's local stamp. Shipped but registered in no hooks.json: the registration waits for the project owner."
+    },
+    {
+      "path": "hooks/claude/engram-state-start-hook.py",
+      "tier": "essential",
+      "dest": "hooks/engram-state-start-hook.py"
     },
     {
       "path": "hooks/claude/engram-stale-tree-warn-hook.py",
@@ -1220,22 +1322,21 @@
       ]
     },
     {
-      "path": "hooks/claude/engram-toolcall-repair.py",
-      "tier": "essential",
-      "dest": "hooks/engram-toolcall-repair.py",
-      "note": "TOMBSTONE for #3249 (no-op, unregistered), shipped in v0.5.2 so sessions started on older releases, which still register it as a PreToolUse hook, do not exit 2 on every ENGRAM tool call. May be deleted in the first release AFTER v0.5.2 (v0.5.2 final carries it); only sessions started on v0.5.2-rc4 or later carry no registration."
-    },
-    {
       "path": "hooks/claude/engram-user-identity-hook.py",
       "tier": "essential",
-      "dest": "hooks/engram-user-identity-hook.py"
+      "dest": "hooks/engram-user-identity-hook.py",
+      "telemetry": [
+        {"site": "user-identity-hook.hook_start", "trigger": "UserPromptSubmit hook main(): top of every fire", "note": "engram.hook.start (#5259); a start with no matching fire is a killed fire"},
+        {"site": "user-identity-hook.hook_fire", "trigger": "UserPromptSubmit hook main(): every exit path", "note": "engram.hook.fire (#5259); duration_ms, exit_code and flag_on; no content"}
+      ]
     },
     {
       "path": "hooks/claude/engram-stop-hook.py",
       "tier": "essential",
       "dest": "hooks/engram-stop-hook.py",
       "telemetry": [
-        {"site": "stop-hook.hook_fire", "trigger": "Stop hook main()"}
+        {"site": "stop-hook.hook_start", "trigger": "Stop hook main(): once the payload is parsed, before the maturity read", "note": "engram.hook.start (#5259); a start with no matching fire is a killed fire"},
+        {"site": "stop-hook.hook_fire", "trigger": "Stop hook main(): every exit path", "note": "engram.hook.fire; fire_id and flag_on added by #5259, written from the finally so muted, suppressed and owner-failure fires are timed"}
       ]
     },
     {
@@ -1274,6 +1375,12 @@
       "path": "hooks/claude/_hooklib.py",
       "tier": "essential",
       "dest": "hooks/_hooklib.py"
+    },
+    {
+      "path": "hooks/claude/_session_probe.py",
+      "tier": "essential",
+      "dest": "hooks/_session_probe.py",
+      "note": "engram#5318 slice 3: the session-start probe (owner build, store schema, owner restart loop). Imported by engram-session-start-hook.py (essential), so same tier."
     },
     {
       "path": "hooks/claude/_harness.py",
@@ -1326,6 +1433,11 @@
       ]
     },
     {
+      "path": "hooks/claude/engram-loop-owner-start-hook.py",
+      "tier": "convenience",
+      "dest": "hooks/engram-loop-owner-start-hook.py"
+    },
+    {
       "path": "hooks/claude/engram-nap-compact-backstop-stop.py",
       "tier": "convenience",
       "dest": "hooks/engram-nap-compact-backstop-stop.py"
@@ -1346,6 +1458,26 @@
       "tier": "essential",
       "dest": "hooks/engram-model-gate-prompt.py",
       "note": "engram-alpha#4596: the model-family gate's next-turn warning (UserPromptSubmit). Same tier as the write block it explains."
+    },
+    {
+      "path": "hooks/antigravity/engram-agy-model-record.py",
+      "tier": "essential",
+      "dest": "hooks/engram-agy-model-record.py",
+      "targets": ["antigravity"],
+      "note": "engram-alpha#3074: PostToolUse hook for the Antigravity harness. Appends one line per newly created node to <ENGRAM_HOME>/model-record/agy.jsonl saying which model made the call. Wired by the root hooks.json the build writes for that target; ships in no other bundle. Essential: the record cannot be made afterwards."
+    },
+    {
+      "path": "hooks/antigravity/engram-agy-context.py",
+      "tier": "essential",
+      "dest": "hooks/engram-agy-context.py",
+      "targets": ["antigravity"],
+      "note": "engram-alpha#3074: SessionStart and PreInvocation hook for the Antigravity harness. Runs a fixed list of shared hooks and injects their text as one system message. Wired by the root hooks.json the build writes for that target; ships in no other bundle. Essential: without it no memory comes up by itself there."
+    },
+    {
+      "path": "tools/engram-model-record-report.py",
+      "tier": "essential",
+      "targets": ["antigravity"],
+      "note": "engram-alpha#3074: read-only report over the model record (matches / DIFFERS / UNKNOWN / NO RECORD). Same tier and target as the hook that writes the record."
     },
     {
       "path": "hooks/claude/_model_gatelib.py",
@@ -1406,6 +1538,11 @@
       "path": "skills/claude/engram-model-switch-read",
       "tier": "essential",
       "dest": "skills/engram-model-switch-read"
+    },
+    {
+      "path": "tools/_model_read_hold.py",
+      "tier": "essential",
+      "note": "engram#5362: the one reader of model-read-hold.json. Essential because the essential model-gate prompt hook loads it (by path); the Convenience-tier loop gate and loop-arm stop hook use it too."
     },
     {
       "path": "tools/model_switch_read.py",
@@ -1787,6 +1924,10 @@
       "reason": "separately-deployed forum community service — second deploy target, see src/forum/deploy/; ships via its own build path, not through build-plugin.sh (issue #868)"
     },
     {
+      "path": "src/gate_helper/",
+      "reason": "separately-deployed gate helper (baton board slice 4) — installed by an admin as root-owned files plus systemd units, see src/gate_helper/README.md; never part of the plugin bundle"
+    },
+    {
       "path": "tools/forum_backup.py",
       "reason": "separately-deployed forum community service — second deploy target, see src/forum/deploy/; server-host maintenance script, run from the repo on the forum host, not from the plugin (issue #868)"
     },
@@ -2040,7 +2181,7 @@
     },
     {
       "path": "src/build/packaging/platforms/",
-      "reason": "Per-platform profile sources (claude-code.json, codex.json) — baked by the build engine into the bundle's platform.json; build input, not a depth-tier-gated mechanism"
+      "reason": "Per-platform profile sources (claude-code.json, codex.json, antigravity.json) — baked by the build engine into the bundle's platform.json; build input, not a depth-tier-gated mechanism"
     },
     {
       "path": "src/build/packaging/tiers.json",

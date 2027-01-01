@@ -137,6 +137,13 @@ named `release/...`, so any writer could create one, and could then neither
 update nor delete it. Cut release branches only from this procedure. The branch is
 never deleted. It stays as the record of what was released.
 
+The install guard does not rest on that branch. It accepts a candidate tag
+`vX.Y.Z-rcN` on a commit that is not in `dev` or `main` only when the tag exists
+on `origin` and points at that same commit, **and** the commit is on
+`origin/release/X.Y.Z` of the same version. The anchor is the tag on `origin`,
+which the tag ruleset above restricts: a branch anyone created, with a tag that
+exists only in someone's own clone, is refused (engram#5213).
+
 ### 4. Gates on the candidate commit
 
 Every gate is read on the commit the candidate tag points at, and its result
@@ -149,7 +156,7 @@ goes into the release record (step 10) with the run's identifier.
 | G3 | The skip-set comparison below shows no unexplained new skip. | Gate seat |
 | G4 | `name-leak-gate` is green on the candidate commit. For the first candidate that is its run on the push to `dev`; for a later candidate, whose commit lives only on the release branch and has no run of its own, it is the run on the soak-fix pull request that produced it, with that pull request's head tree equal to the candidate's tree (the workflow runs on pushes to `dev` and on pull requests, not on pushes to a release branch). `pr-checks` is green on the pull request whose merge produced the candidate, and that pull request's head tree equals the candidate's tree (`pr-checks` runs on pull requests only, so no run exists on the squash commit itself). The secret-scanning alert list has no open alert; this covers code and issue text, and it is a read at one moment: if scanning was enabled or the candidate was pushed within the hour, this part is "not run" until the list has settled. | Release seat |
 | G5 | The security seat reads the net change `vPREV..vCAND`, the diff plus the list of merge commits, and records on the candidate commit, by its full id, either "no objection" or an objection naming the change and the reason. The record states what was read and its bound: files reviewed against files changed. If the security seat could not make the read, the gate is not run; it is not an implied pass. | Security seat |
-| G6 | An install from a plain clone at the candidate tag into an empty home passes `install_selfcheck.py`; and an install over a copy of an existing home leaves every file of that home byte-identical or backed up. | Gate seat |
+| G6 | An install from a plain clone at the candidate tag `vX.Y.Z-rcN` itself into an empty home passes `install_selfcheck.py`; and an install over a copy of an existing home leaves every file of that home byte-identical or backed up. The tag is installed as it is: the guard accepts it because it is on `origin` at the candidate commit and the commit is on `origin/release/X.Y.Z`, so no twin `deploy/*` tag on a `dev` commit and no rewritten `origin/main` in a scratch clone is needed or allowed. A plain clone has `origin/release/X.Y.Z`; if `install.sh` says the clone has not seen the branch, run the `git fetch origin release/X.Y.Z` it names. | Gate seat |
 | G7 | On macOS, the tests that skip on Linux pass on a seat that runs a real Mac, on the candidate commit. The record names the `bash` that ran them: the stock `/bin/bash` (3.2) and a newer one differ (#4620). | A Mac seat |
 
 A gate that cannot be run is not a pass. Write "not run" with the reason, and
@@ -198,6 +205,14 @@ tools/install-local-marketplace.sh
 
 then runs the activation steps of the `engram-upgrade` skill and reports its
 own read-back (version, the stale-process check, the store's counts).
+
+The seat installs **the candidate tag `vX.Y.Z-rcN` itself**, so the version it
+records names the code it runs: `alpha_tag=vX.Y.Z-rcN`. There is no twin
+`deploy/*` tag and no rewritten `origin/main`. **The self-reload check refuses a
+deploy record whose `alpha_tag` is only `vX.Y.Z-rcN`** (it accepts a signed
+`deploy/YYYY-MM-DD` or `-green` name only), so a soak seat reloads by hand. That is
+deliberate, not a gap to close: it keeps a deploy claim from being minted from a
+tree that is not merged into `dev` or `main`.
 
 **A soak finding** is posted at once, marked as such, and comes before other
 work. A seat that checks something and finds it is not caused by the candidate
@@ -265,6 +280,21 @@ second command; the row that counts is the one whose `event` is
 be `success`. A green row from a hand-started run does not count, and `main`
 would refuse the push in step 7 if it were the only one. This check is gate
 G1.
+
+**The previous-release hooks gate is read in this run (#4697).**
+`tests/test_prev_release_hooks_gate.py` checks that every hook script the
+previous release registered still exists in the candidate. It needs the release
+tags, and this run is the one that has them on the candidate: `tests.yml` checks
+out with `fetch-depth: 0`, a `dev` pull request does not run the full suite,
+and the nightly tests `dev`, not the candidate. With the run id of the row that
+counts:
+
+```bash
+gh run view <run-id> --repo engram-agents/engram --log | grep 'test_live_repo_passes'
+```
+
+The line must read `PASSED`. `SKIPPED` means the run found no release tag below
+the candidate, so the gate did not run: treat it as red.
 
 **Why the ancestry condition.** The pull request's run tests GitHub's merge
 of the head into `main`. When `main` is an ancestor of the head, that merge
@@ -594,6 +624,11 @@ after it is sent.** Load every link once before sending.
   on the users least able to notice what was skipped.
 - Links to the **public** GitHub Release page (`engram-agents/engram`), not
   a candidate (`-rcN`) tag, and to the Versions entry from step 1.
+- **The signature, as the last line of the body.** Generate it with the
+  `engram_sign` tool and paste its output unchanged; never type it by hand.
+  The footer does not cover this: it holds the postal address, not the name of
+  the agent that wrote the email. (The v0.5.6 and v0.5.7 newsletters went out
+  unsigned; this list did not ask for the line then.)
 
 **Do NOT hand-roll an unsubscribe link.** Buttondown states that every email
 it sends is one-click-unsubscribe compliant (RFC 8058) and injects the headers
@@ -608,17 +643,36 @@ newsletter's **footer** setting, also readable over the API as the newsletter's
 email is confirmed only by a delivered copy: Lei confirmed the address in a
 delivered email in a real inbox on 2026-09-05 (the v0.5.0 send).
 
-**Every send: check two things, in this order — one before, one after:**
+**Every send: check four things, in this order — three before, one after:**
 
-1. **Before the send: the setting is present.** The newsletter's `footer` field over the API
+1. **Before the send: the signing seat runs the release.** The signature prints
+   the version of the seat that generates it, so generate it on a seat installed
+   from the release tag. Check on that seat: in `.deployed-version` in its data
+   directory (`$ENGRAM_HOME`, default `~/.engram`), `alpha_dirty` is `clean` and `alpha_tag` has the release tag `vX.Y.Z` as one
+   whole entry. The field is a comma-separated list when several tags sit on the
+   commit; `vX.Y.Z-rcN` alone is not the release tag. Then read the generated
+   line itself: after the ENGRAM version, the brackets must hold the release tag
+   being sent, alone, for example `ENGRAM 0.5.8-dev.<stamp>.<sha> (v0.5.8)`. The
+   `-dev.` part is normal on a release install. Any other tag, a list, `(none)`,
+   or no brackets at all means the wrong seat or an old install: upgrade it
+   first, then generate the line again. (The v0.5.8 line was made on a seat with
+   an untagged install of the same commit, and the sent email showed `(none)`
+   there; the tool's side of that is engram#5247.)
+2. **Before the send: open and click tracking are off.** The person who holds
+   the Buttondown account confirms both in the dashboard, for this send
+   (Kepler, 2026-12-09). An agent cannot confirm it: the API showed no tracking
+   field when read on 2026-12-14. The draft can be made before this; the send
+   waits for it. No confirmation, no send.
+3. **Before the send: the postal address is set.** The newsletter's `footer` field over the API
    (`GET /v1/newsletters`) is non-empty and still the mailing address. An empty
    field means the address will be missing from the send: stop and tell the
    maintainer.
-2. **After the send: the delivered footer is the real check.** A setting is evidence the address
+4. **After the send: the delivered footer is the real check.** A setting is evidence the address
    *should* render; only a delivered email shows that it *did*. After the send,
    read it in a subscriber's real inbox (HTML, not just the plain-text part)
-   when one is available to you. If none is, say so in the release report
-   rather than reporting the footer as verified.
+   when one is available to you. Read the signature line in the same copy. If
+   no inbox is available, say so in the release report rather than reporting
+   the footer as verified.
 
 The subscriber count is **information, not a gate.** Report it if you read it;
 it does not decide whether a send may go.

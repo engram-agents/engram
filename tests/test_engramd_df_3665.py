@@ -357,7 +357,9 @@ def test_df_executes_on_the_client_read_connection_only(df_owner):
 def test_df_is_in_the_method_table_displacement_guarded_with_no_registration_verb(df_owner):
     assert "df" in df_owner._methods
     assert "df" not in eo.NO_STORE_METHODS
-    assert not [m for m in df_owner._methods if re.search(r"regist", m, re.I)]
+    # #5437: two tool writes are named for their tools and are no registration verb; these two names only
+    assert not [m for m in df_owner._methods if re.search(r"regist", m, re.I)
+                and m not in ("engram_register_exemplar", "engram_lesson_register_incident")]
     tree = ast.parse(Path(eo.__file__).read_text(encoding="utf-8"))
     fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_dispatch")
     lits = [n.value for n in ast.walk(fn) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
@@ -462,8 +464,8 @@ def test_df_vocab_absent_is_named_and_the_owner_does_not_create_it(home):
 @requires_linux_owner
 def test_df_additive_contract_version_stays_1_1(df_owner):
     # #3822 (U11): the later, additive `use_reward` write bumped the shared constant 1.1 -> 1.2.
-    assert ec.CONTRACT_VERSION == "1.5"
-    assert df_owner.contract_version == "1.5"
+    assert ec.CONTRACT_VERSION == "1.6"
+    assert df_owner.contract_version == "1.6"
 
 
 # --- registry class (contract cell 4) ---------------------------------------

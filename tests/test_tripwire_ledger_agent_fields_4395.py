@@ -180,10 +180,16 @@ def test_ws4_fallback_row_carries_agent_fields(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("fixture,expect", [(SUB, True), (MAIN, False)])
 def test_lease_demotion_prevention_row(tmp_path, monkeypatch, fixture, expect):
-    deny = {"demoted": True, "lesson_id": "ls_b", "override_count": 3,
-            "threshold": 3, "window_days": 7}
-    _, _, rows = _run(tmp_path, fixture, monkeypatch,
-                      patches={"check_blocking_deny": lambda *a, **k: deny})
+    demoted = {"state": "demoted", "lesson_id": "ls_b", "override_count": 3,
+               "threshold": 3, "window_days": 7}
+    # #3945: the gate judges only a call that can be refused: an ENGRAM tool with a payload_json object,
+    # on a harness that can deny (None here: the source tree has no platform.json).
+    payload = json.loads((FIXTURES / fixture).read_text())
+    payload.update(tool_name="mcp__engram__engram_query",
+                   tool_input={"payload_json": json.dumps({"q": "echo replay harness"})})
+    _, _, rows = _run(tmp_path, fixture, monkeypatch, payload_text=json.dumps(payload),
+                      patches={"judge_blocking_lessons": lambda *a, **k: [demoted],
+                               "DENY_HARNESSES": (None,)})
     lease = [r for r in rows["prevention"] if r.get("mode") == "auto_demoted_lease"]
     assert len(lease) == 1
     if expect:
@@ -201,10 +207,23 @@ def test_malformed_agent_values_are_recorded_as_absent(tmp_path, monkeypatch, ba
     payload["agent_id"] = bad
     payload["agent_type"] = bad
     _, _, rows = _run(tmp_path, SUB, monkeypatch, payload_text=json.dumps(payload))
+    # A bad agent id names no mind, so there is no recall and no recall row (engram 5368).
+    assert rows["recall"] == []
+    for ledger in LEDGERS:
+        assert ledger == "recall" or rows[ledger]
+        for row in rows[ledger]:
+            assert "agent_id" not in row and "agent_type" not in row
+
+
+@pytest.mark.parametrize("bad", [None, "", 7, ["x"], {"a": 1}])
+def test_a_malformed_agent_type_alone_is_recorded_as_absent(tmp_path, monkeypatch, bad):
+    payload = json.loads((FIXTURES / SUB).read_text())
+    payload["agent_type"] = bad
+    _, _, rows = _run(tmp_path, SUB, monkeypatch, payload_text=json.dumps(payload))
     for ledger in LEDGERS:
         assert rows[ledger]
         for row in rows[ledger]:
-            assert "agent_id" not in row and "agent_type" not in row
+            assert row["agent_id"] == "a4091a71f52524e76" and "agent_type" not in row
 
 
 def test_only_agent_type_present_is_recorded_alone(tmp_path, monkeypatch):

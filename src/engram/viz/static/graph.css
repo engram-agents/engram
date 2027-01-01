@@ -498,6 +498,10 @@
     .node-circle.selected { stroke-width: 3; filter: brightness(1.3); }
     .node-label { font-size: 10px; fill: #ccd; pointer-events: none; }
     .status-ring { pointer-events: none; }
+    /* The label and status ring follow their circle. Not !important, so the
+       subgraph dimming (.sg-dimmed) still wins. */
+    .node-circle.superseded ~ .node-label, .node-circle.superseded ~ .status-ring { opacity: 0.3; }
+    .node-circle.retracted ~ .node-label, .node-circle.retracted ~ .status-ring { opacity: 0.2; }
     .link { stroke-opacity: 0.65; }
 
     /* ── Top nav ────────────────────────────────────────────────────── */

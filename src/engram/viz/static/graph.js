@@ -111,7 +111,6 @@ let _fetchGraphInFlight = false;
 let activeTypes = new Set();
 let showSuperseded = false;
 let showLabels = true;
-let showTierOpacity = true;
 let showFullGraph = false;
 let selectedNodeId = null;
 let autoRefreshInterval = null;
@@ -125,16 +124,6 @@ let highlightDepth = 2;
 // The boolean flag prevents the set from being recomputed on auto-refresh.
 let newNodeIds = new Set();
 let _whatsNewInitialised = false;
-
-// Memory tier threshold. Mirrors the agent's $ENGRAM_HOME/config.json
-// value (memory.tier2_max_nodes) — fetched at page load from /api/meta
-// so the viz reflects the ACTUAL config, not the historical default
-// (Lei caught this 2026-05-17: viz was showing many nodes as tier 3
-// because TIER2_MAX=1000 was hardcoded while production config had
-// tier2_max_nodes=4000). The default below is used only as a fallback
-// until /api/meta resolves. Tier-1 is retired (#1220); two tiers remain:
-// queryable (importance_score >= TIER2_MAX rank) vs faded.
-let TIER2_MAX = 10000;
 
 // ═══════════════════════════════════════════════════════════════════
 // Legible-default constants (#1169)
@@ -273,31 +262,6 @@ function nodeRadius(d) {
   return 7 + c * 10;
 }
 
-// Compute memory tiers for current nodes based on importance_score ranking.
-// Two tiers: queryable (rank < TIER2_MAX) → tier 2, faded → tier 3.
-// Tier-1 is retired (#1220).
-function computeTiers(nodes) {
-  const current = nodes.filter(n => n.is_current).slice();
-  current.sort((a, b) => (b.importance_score || 0) - (a.importance_score || 0));
-  const tierMap = {};
-  current.forEach((n, i) => {
-    if (i < TIER2_MAX) tierMap[n.id] = 2;
-    else tierMap[n.id] = 3;
-  });
-  // Non-current nodes get tier 3
-  nodes.filter(n => !n.is_current).forEach(n => { tierMap[n.id] = 3; });
-  return tierMap;
-}
-
-function nodeOpacity(d, tierMap) {
-  if (!showTierOpacity) return 1.0;
-  const tier = tierMap[d.id] || 3;
-  // Two tiers: queryable (2) → full opacity, faded (3) → dimmed.
-  // Tier-1 is retired (#1220).
-  if (tier === 2) return 1.0;
-  return 0.2;
-}
-
 function nodeColor(d) {
   return (NODE_STYLE[d.type] || { color: '#888' }).color;
 }
@@ -421,8 +385,6 @@ function filteredData() {
 
 function render() {
   const { nodes, edges } = filteredData();
-  const tierMap = computeTiers(rawData.nodes);
-
   document.getElementById('empty-msg').style.display =
     nodes.length === 0 ? 'block' : 'none';
 
@@ -479,7 +441,6 @@ function render() {
           .attr('r', 0)
           .attr('fill', d => nodeColor(d))
           .attr('stroke', d => d3.color(nodeColor(d)).darker(0.8))
-          .attr('opacity', d => nodeOpacity(d, tierMap))
           .call(sel => sel.transition().duration(400).attr('r', d => nodeRadius(d)));
 
         // Status ring for resolved/retracted/tainted nodes
@@ -501,7 +462,7 @@ function render() {
             d.status.startsWith('partially') ? '3 2' :
             d.status === 'retracted' ? '2 2' :
             d.status === 'inconclusive' ? '4 3' : 'none')
-          .attr('opacity', d => nodeOpacity(d, tierMap) * 0.7);
+          .attr('opacity', 0.7);
 
         g.append('text')
           .attr('class', 'node-label')
@@ -517,17 +478,14 @@ function render() {
           .transition().duration(300)
           .attr('r', d => nodeRadius(d))
           .attr('fill', d => nodeColor(d))
-          .attr('stroke', d => d3.color(nodeColor(d)).darker(0.8))
-          .attr('opacity', d => nodeOpacity(d, tierMap));
+          .attr('stroke', d => d3.color(nodeColor(d)).darker(0.8));
 
         // Update status rings
         update.select('circle.status-ring')
-          .attr('r', d => nodeRadius(d) + 3)
-          .attr('opacity', d => nodeOpacity(d, tierMap) * 0.7);
+          .attr('r', d => nodeRadius(d) + 3);
 
         update.select('text.node-label')
           .attr('dx', d => nodeRadius(d) + 4)
-          .attr('opacity', d => nodeOpacity(d, tierMap))
           .text(d => showLabels ? truncate(nodeDisplayText(d), 22) : '');
 
         return update;
@@ -613,16 +571,11 @@ function dragEnd(event, d) {
 const tooltip = document.getElementById('tooltip');
 
 function showTooltip(event, d) {
-  const tierMap = computeTiers(rawData.nodes);
-  const tier = tierMap[d.id] || 3;
-  const tierLabel = tier === 2 ? 'Tier 2 (searchable)' : 'Tier 3 (archive)';
-  const tierColor = tier === 2 ? '#f0ad4e' : '#e05252';
-
   let lines = [`<b>${escHtml(d.id)}</b> <span style="color:#7788aa">${escHtml(NODE_STYLE[d.type]?.label || d.type)}</span>`];
   const text = nodeDisplayText(d);
   if (text !== d.id) lines.push(escHtml(truncate(text, 80)));
   if (d.confidence != null) lines.push(`Confidence: ${(d.confidence * 100).toFixed(0)}%`);
-  if (d.importance_score != null) lines.push(`Importance: ${d.importance_score.toFixed(4)} · <span style="color:${tierColor}">${tierLabel}</span>`);
+  if (d.importance_score != null) lines.push(`Importance: ${d.importance_score.toFixed(4)}`);
   if (d.status && d.status !== 'active' && d.status !== 'open')
     lines.push(`Status: <span style="color:${d.status === 'retracted' ? '#e05252' : '#f0ad4e'}">${escHtml(d.status)}</span>`);
   if (isRetracted(d)) lines.push('<span style="color:#e05252">⊘ Retracted</span>');
@@ -965,16 +918,10 @@ function renderDetailBody(d) {
 
   // Memory management section
   if (d.importance_score != null || d.importance_base != null) {
-    const tierMap = computeTiers(rawData.nodes);
-    const tier = tierMap[d.id] || 3;
-    const tierLabel = tier === 2 ? 'Tier 2 (searchable)' : 'Tier 3 (archive)';
-    const tierColor = tier === 2 ? '#f0ad4e' : '#e05252';
-
     body.insertAdjacentHTML('beforeend',
       `<div class="detail-section">
         <div class="detail-label">Memory</div>
         <div class="detail-value">
-          <div style="margin-bottom:3px"><span style="color:${tierColor};font-weight:600">${tierLabel}</span></div>
           ${d.importance_base != null ? `<div>Base: ${d.importance_base.toFixed(4)}</div>` : ''}
           ${d.importance_score != null ? `<div>Score: ${d.importance_score.toFixed(4)}</div>` : ''}
           ${d.recall_turn != null ? `<div>Last recall: turn ${escHtml(d.recall_turn)}</div>` : ''}
@@ -1536,7 +1483,7 @@ async function fetchSchema() {
 
 async function loadAgents() {
   // Ensure the URL carries the correct ?agent= param before the first
-  // fetchGraph() call, and sync memory-tier config for the active agent.
+  // fetchGraph() call, and show that agent's db path.
   // The nav-bar agent selector (shared across all tabs) handles switching
   // via full-page reload; we only need to set the URL default here.
   try {
@@ -1553,17 +1500,8 @@ async function loadAgents() {
         setCurrentAgent(current);
       }
     }
-    // Always fetch meta to populate db-path-label and sync tier threshold.
-    // Different agents can have different config.json values; without this
-    // re-sync, switching agents would leave the prior agent's TIER2_MAX
-    // active and compute tiers wrong. Tier-1 is retired (#1220).
     fetch(withAgent('/api/meta')).then(r => r.json()).then(m => {
       document.getElementById('db-path-label').textContent = m.db_path || '';
-      if (m.memory_config) {
-        if (typeof m.memory_config.tier2_max_nodes === 'number') {
-          TIER2_MAX = m.memory_config.tier2_max_nodes;
-        }
-      }
     }).catch(() => {});
   } catch (err) {
     console.warn('Failed to load agents:', err);
@@ -1625,20 +1563,6 @@ async function fetchGraph() {
       );
     });
 
-    // Memory tier distribution
-    const tierMap = computeTiers(data.nodes);
-    const tierCounts = {2: 0, 3: 0};
-    data.nodes.filter(n => n.is_current).forEach(n => {
-      const t = tierMap[n.id] || 3;
-      tierCounts[t]++;
-    });
-    sd.insertAdjacentHTML('beforeend',
-      `<div style="margin-top:8px;padding-top:6px;border-top:1px solid #0f3460">
-        <div class="stat-row"><span class="k" style="color:#f0ad4e">Tier 2 (search)</span><span class="v">${tierCounts[2]}</span></div>
-        <div class="stat-row"><span class="k" style="color:#e05252">Tier 3 (archive)</span><span class="v">${tierCounts[3]}</span></div>
-      </div>`
-    );
-
     // Edge relation counts
     const byRelation = Object.create(null);
     data.edges.forEach(e => { byRelation[e.relation] = (byRelation[e.relation] || 0) + 1; });
@@ -1695,11 +1619,6 @@ document.getElementById('show-labels-cb').onchange = function() {
   nodeGroup.selectAll('text.node-label').style('display', showLabels ? null : 'none');
 };
 
-document.getElementById('show-tier-opacity-cb').onchange = function() {
-  showTierOpacity = this.checked;
-  render();
-};
-
 document.getElementById('show-full-graph-cb').onchange = function() {
   showFullGraph = this.checked;
   render();
@@ -1716,17 +1635,9 @@ document.getElementById('auto-refresh-cb').onchange = function() {
   }
 };
 
-// Set db path label (agent-aware) AND sync memory tier threshold from
-// the agent's config (Lei 2026-05-17: viz tier classification was wrong
-// because tier sizes were hardcoded JS constants instead of read from
-// $ENGRAM_HOME/config.json). Tier-1 is retired (#1220).
+// Set db path label (agent-aware).
 fetch(withAgent('/api/meta')).then(r => r.json()).then(m => {
   document.getElementById('db-path-label').textContent = m.db_path || '';
-  if (m.memory_config) {
-    if (typeof m.memory_config.tier2_max_nodes === 'number') {
-      TIER2_MAX = m.memory_config.tier2_max_nodes;
-    }
-  }
 }).catch(() => {});
 
 // Center simulation on container resize

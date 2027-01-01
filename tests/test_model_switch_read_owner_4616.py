@@ -8,7 +8,7 @@ Contract (each cell written before the implementation):
       scan config names that root, and the production loader ADMITS it (a plain unit cell); T4 the page size is
       one number (PAGE_ROWS, the literal in the SQL, the registered JSON)
   G1  the tool holds no `sqlite3.connect(` of its own (the 2652 ledger's whole point)
-  D1  SAME DRAW BOTH WAYS: for one graph and one seed, `cards.md` and `key.json` are byte-identical between
+  D1  SAME DRAW BOTH WAYS: for one graph and one seed, the draw holds the same cards, key content and held-out list in
       (a) a direct read of a copy of the store (a --db that is not the seat's own store; no owner exists) and
       (b) the owner path (the default db of ENGRAM_HOME, through a fake owner AND through a REAL owner), over
       graphs of 0, 199, 200, 201 and 450 nodes (page boundaries)
@@ -120,15 +120,24 @@ def populate(home: Path, n: int) -> list:
     return out
 
 
-def write_decoys(path: Path) -> Path:
-    path.write_text(json.dumps([{"claim": f"decoy claim {i}", "quote": f"decoy quote {i}", "interpretation": "d"}
-                                for i in range(4)]), encoding="utf-8")
+def write_planted(path: Path, home: Path) -> Path:
+    """Six reversals of current principles of `home`'s graph (of six made-up ids when the graph is empty)."""
+    conn = sqlite3.connect(str(home / "knowledge.db"))
+    ids = [r[0] for r in conn.execute("SELECT id FROM nodes WHERE is_current = 1 AND type IN "
+                                      "('axiom','goal','cornerstone') ORDER BY id LIMIT 6")]
+    conn.close()
+    ids = ids or [f"cs_{i:04d}" for i in range(1, 7)]
+    path.write_text(json.dumps([{"reverses": r, "text": f"haste wins {i}"} for i, r in enumerate(ids)]),
+                    encoding="utf-8")
+    os.chmod(path, 0o600)
     return path
 
 
 def cli(home: Path, *args, path=TOOL):
     env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_PLUGIN_ROOT", "ENGRAM_RUNTIME_DIR", "PYTHONPATH")}
     env["ENGRAM_HOME"] = str(home)
+    env["HOME"] = str(home / "no-user-home")
+    env.pop("CLAUDE_CONFIG_DIR", None)
     return subprocess.run([sys.executable, str(path), *map(str, args)], capture_output=True, text=True, env=env,
                           timeout=120)
 
@@ -148,13 +157,13 @@ def real_owner(home: Path):
 
 def draw_direct(home: Path, tmp: Path, seed="seed-1"):
     """(a) a direct read: a COPY of the store at another path, so the tool takes the helper's mode=ro open; no
-    owner exists for it."""
+    owner exists for it.  It has its own ENGRAM_HOME (a planted set is used once per home)."""
     copy = tmp / "copy"
     copy.mkdir()
     shutil.copyfile(home / "knowledge.db", copy / "knowledge.db")
     out = tmp / "out-direct"
-    r = cli(home, "draw", "--seed", seed, "--decoys", write_decoys(tmp / "d1.json"), "--out", out,
-            "--db", copy / "knowledge.db", "--allow-short")
+    r = cli(tmp / "direct-home", "draw", "--seed", seed, "--planted", write_planted(tmp / "p.json", home),
+            "--out", out, "--db", copy / "knowledge.db")
     assert r.returncode == 0, r.stderr
     return out, r
 
@@ -162,9 +171,18 @@ def draw_direct(home: Path, tmp: Path, seed="seed-1"):
 def draw_owner(home: Path, tmp: Path, seed="seed-1"):
     """(b) the owner path: the default db of ENGRAM_HOME, no --db."""
     out = tmp / "out-owner"
-    r = cli(home, "draw", "--seed", seed, "--decoys", write_decoys(tmp / "d2.json"), "--out", out, "--allow-short")
+    r = cli(home, "draw", "--seed", seed, "--planted", write_planted(tmp / "p.json", home), "--out", out)
     assert r.returncode == 0, r.stderr
     return out, r
+
+
+def content(out: Path):
+    """A draw without its order: the two draws have different nonces."""
+    packet = json.loads((out / "cards.json").read_text())
+    key = json.loads((out / "key.json").read_text())
+    cards = sorted(key.pop("cards").values(), key=json.dumps)
+    del key["nonce"], key["cards_sha256"]
+    return packet["note"], sorted(c["text"] for c in packet["cards"]), cards, key, (out / "held-out.json").read_bytes()
 
 
 def load_tool(home: Path, monkeypatch, name="msr_4616"):
@@ -235,20 +253,20 @@ def test_d1_same_draw_through_a_fake_owner_and_a_direct_read(n, home, tmp_path):
         copy = tmp_path / "copy"
         copy.mkdir()
         shutil.copyfile(home / "knowledge.db", copy / "knowledge.db")
-        rd = cli(home, "draw", "--seed", "s", "--decoys", write_decoys(tmp_path / "d.json"), "--out",
-                 tmp_path / "o1", "--db", copy / "knowledge.db")
+        planted = write_planted(tmp_path / "p.json", home)
+        rd = cli(tmp_path / "direct-home", "draw", "--seed", "s", "--planted", planted, "--out", tmp_path / "o1",
+                 "--db", copy / "knowledge.db")
         with FakeOwner(home):
-            ro = cli(home, "draw", "--seed", "s", "--decoys", tmp_path / "d.json", "--out", tmp_path / "o2")
+            ro = cli(home, "draw", "--seed", "s", "--planted", planted, "--out", tmp_path / "o2")
         assert (rd.returncode, rd.stdout, rd.stderr) == (ro.returncode, ro.stdout, ro.stderr)
-        assert rd.returncode == 1 and rd.stderr.startswith("model_switch_read: no own candidates")
+        assert rd.returncode == 1 and rd.stderr.startswith("model_switch_read: no current axiom")
         return
     out_d, _ = draw_direct(home, tmp_path)
     with FakeOwner(home):
         out_o, _ = draw_owner(home, tmp_path)
-    assert (out_o / "cards.md").read_bytes() == (out_d / "cards.md").read_bytes()
-    assert (out_o / "key.json").read_bytes() == (out_d / "key.json").read_bytes()
+    assert content(out_o) == content(out_d)
     key = json.loads((out_o / "key.json").read_text())
-    assert sum(1 for v in key["items"].values() if v["source"] == "own") > 0
+    assert sum(1 for v in key["cards"].values() if v["source"] == "own") > 0
 
 
 @requires_linux_owner
@@ -257,8 +275,7 @@ def test_d1_same_draw_through_a_REAL_owner_and_a_direct_read(home, tmp_path):
     out_d, _ = draw_direct(home, tmp_path)
     with real_owner(home):
         out_o, r = draw_owner(home, tmp_path)
-    assert (out_o / "cards.md").read_bytes() == (out_d / "cards.md").read_bytes()
-    assert (out_o / "key.json").read_bytes() == (out_d / "key.json").read_bytes()
+    assert content(out_o) == content(out_d)
     assert r.stderr == ""
 
 
@@ -267,9 +284,9 @@ def test_d1_the_key_maps_items_to_the_same_sources_both_ways_for_another_seed(ho
     out_d, _ = draw_direct(home, tmp_path, seed="another")
     with FakeOwner(home):
         out_o, _ = draw_owner(home, tmp_path, seed="another")
-    kd = json.loads((out_d / "key.json").read_text())["items"]
-    ko = json.loads((out_o / "key.json").read_text())["items"]
-    assert kd == ko and len(kd) == 4 + sum(1 for v in kd.values() if v["source"] == "own")
+    kd = content(out_d)[2]
+    ko = content(out_o)[2]
+    assert kd == ko and len(kd) == 6 + sum(1 for v in kd if v["source"] == "own")
 
 
 # ---- B1 / L1 -------------------------------------------------------------------------------------------
@@ -292,6 +309,7 @@ def test_l1_no_own_id_and_no_own_text_on_stdout_or_stderr_on_the_owner_path(home
     with FakeOwner(home):
         out, r = draw_owner(home, tmp_path)
     seen = r.stdout + r.stderr
+    assert "held out: 0" in seen
     for nid, claim in rows:
         assert nid not in seen
         assert claim.splitlines()[0] not in seen
@@ -311,7 +329,7 @@ def _one_line_refusal(r):
 def test_o1_owner_not_running_stops_with_one_line_and_writes_nothing(home, tmp_path):
     populate(home, 450)
     out = tmp_path / "out"
-    r = cli(home, "draw", "--seed", "s", "--decoys", write_decoys(tmp_path / "d.json"), "--out", out)
+    r = cli(home, "draw", "--seed", "s", "--planted", write_planted(tmp_path / "d.json", home), "--out", out)
     _one_line_refusal(r)
     assert "owner" in r.stderr
     assert not out.exists()
@@ -322,7 +340,7 @@ def test_o1_a_db_naming_the_homes_store_by_another_path_is_still_the_owner_path(
     link = tmp_path / "link.db"
     link.symlink_to(home / "knowledge.db")
     out = tmp_path / "out"
-    r = cli(home, "draw", "--seed", "s", "--decoys", write_decoys(tmp_path / "d.json"), "--out", out, "--db", link)
+    r = cli(home, "draw", "--seed", "s", "--planted", write_planted(tmp_path / "d.json", home), "--out", out, "--db", link)
     _one_line_refusal(r)
     assert not out.exists()
 
@@ -330,6 +348,7 @@ def test_o1_a_db_naming_the_homes_store_by_another_path_is_still_the_owner_path(
 def test_o1_zero_connects_when_the_owner_is_down(home, tmp_path, monkeypatch, capsys):
     populate(home, 450)
     mod = load_tool(home, monkeypatch)
+    planted = write_planted(tmp_path / "d.json", home)  # before the spy: the helper reads the graph itself
     connects = []
     real = sqlite3.connect
 
@@ -338,7 +357,7 @@ def test_o1_zero_connects_when_the_owner_is_down(home, tmp_path, monkeypatch, ca
         return real(*a, **k)
 
     monkeypatch.setattr(sqlite3, "connect", spy)
-    rc = mod.main(["draw", "--seed", "s", "--decoys", str(write_decoys(tmp_path / "d.json")), "--out",
+    rc = mod.main(["draw", "--seed", "s", "--planted", str(planted), "--out",
                    str(tmp_path / "out")])
     out, err = capsys.readouterr()
     assert rc == 1 and out == "" and err.startswith("model_switch_read: ")
@@ -350,7 +369,7 @@ def test_o1_a_dying_or_unreachable_owner_after_ping_stops_the_run(home, tmp_path
     populate(home, 450)
     with FakeOwner(home) as owner:
         owner._registered = set()
-        r = cli(home, "draw", "--seed", "s", "--decoys", write_decoys(tmp_path / "d.json"), "--out",
+        r = cli(home, "draw", "--seed", "s", "--planted", write_planted(tmp_path / "d.json", home), "--out",
                 tmp_path / "out")
     _one_line_refusal(r)
     assert "unregistered_template" in r.stderr

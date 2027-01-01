@@ -697,26 +697,74 @@ class TestMissingValidatorReturns503:
             f"Expected 'engram-pkg' in missing_component, got: {body}"
         )
 
-    def test_missing_cli_503_body_names_expected_path(self, client, monkeypatch, tmp_path):
-        """503 body must include the expected_path field with the CLI path."""
+    _LITERAL_LOCATION = "tools/engram-pkg/engram-pkg"
+
+    def _post_missing_cli(self, client, monkeypatch, message):
         import forum.packs as _packs
 
-        nonexistent = tmp_path / "no-such-dir" / "engram-pkg"
-
         def _patched_load():
-            raise FileNotFoundError(
-                f"engram-pkg CLI not found at {nonexistent}. "
-                "Cannot run closure validation."
-            )
+            raise FileNotFoundError(message)
 
         monkeypatch.setattr(_packs, "_load_engram_pkg_cli", _patched_load)
         monkeypatch.setattr(_packs, "_CLI_MODULE", None)
+        return _upload_pack(client, _make_pack_tarball())
 
-        tarball = _make_pack_tarball()
-        resp = _upload_pack(client, tarball)
-        body = json.loads(resp.data)
-        assert "expected_path" in body, f"Missing 'expected_path' key in body: {body}"
-        assert body["expected_path"], "expected_path must be non-empty"
+    def test_missing_cli_503_body_has_no_absolute_path(
+        self, client, monkeypatch, tmp_path
+    ):
+        """Raw 503 bytes carry a literal relative location, never the path."""
+        planted = tmp_path / "distinctive-5220-dir" / "engram-pkg"
+        resp = self._post_missing_cli(
+            client,
+            monkeypatch,
+            f"engram-pkg CLI not found at {planted}. Cannot run closure validation.",
+        )
+        raw = resp.data.decode()
+        assert resp.status_code == 503, raw
+        assert str(planted) not in raw
+        assert str(tmp_path) not in raw
+        assert "distinctive-5220-dir" not in raw
+        body = json.loads(raw)
+        assert body["missing_component"] == "engram-pkg"
+        assert body["expected_location"] == self._LITERAL_LOCATION
+        assert "expected_path" not in body
+
+    def test_missing_cli_absolute_path_goes_to_route_log_line(
+        self, client, monkeypatch, tmp_path, capsys
+    ):
+        """The absolute path is on stderr, on this route's own log line."""
+        planted = tmp_path / "distinctive-5220-dir" / "engram-pkg"
+        self._post_missing_cli(
+            client,
+            monkeypatch,
+            f"engram-pkg CLI not found at {planted}. Cannot run closure validation.",
+        )
+        err = capsys.readouterr().err
+        route_lines = [
+            ln for ln in err.splitlines() if ln.startswith("[forum] POST /api/packs: ")
+        ]
+        assert any(str(planted) in ln for ln in route_lines), (
+            f"no route-tagged line carries the path; stderr was: {err!r}"
+        )
+
+    def test_missing_cli_format_drift_same_body_and_log(
+        self, client, monkeypatch, capsys
+    ):
+        """A message without 'not found at' still gives the literal body + log."""
+        message = "engram-pkg vanished from /opt/drift-5220/engram-pkg"
+        resp = self._post_missing_cli(client, monkeypatch, message)
+        raw = resp.data.decode()
+        assert resp.status_code == 503, raw
+        assert "/opt/drift-5220" not in raw
+        body = json.loads(raw)
+        assert body["missing_component"] == "engram-pkg"
+        assert body["expected_location"] == self._LITERAL_LOCATION
+        assert "expected_path" not in body
+        err = capsys.readouterr().err
+        assert any(
+            ln.startswith("[forum] POST /api/packs: ") and message in ln
+            for ln in err.splitlines()
+        ), f"no route-tagged line carries the message; stderr was: {err!r}"
 
 
 # ---------------------------------------------------------------------------

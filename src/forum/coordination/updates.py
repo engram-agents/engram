@@ -139,12 +139,14 @@ def build_updates(
         for other in store.list_dm_threads(agent):
             try:
                 messages = store.read_dm_thread(agent, other, since_seq=since)
-            except (InvalidDmPath, UnicodeDecodeError):
+            except (InvalidDmPath, UnicodeDecodeError, OSError):
                 # One poisoned thread must not take down the whole wake feed
                 # (every seat's, not one caller's read): skip it and keep
-                # building. A refused path (InvalidDmPath) and a corrupt,
-                # non-UTF-8 thread body (UnicodeDecodeError) are the same
-                # availability class here. This asymmetry with the explicit
+                # building. A refused path (InvalidDmPath), a corrupt,
+                # non-UTF-8 thread body (UnicodeDecodeError) and a thread that
+                # exists but cannot be read (OSError: EACCES, EIO -- since
+                # #4512 the store raises these instead of returning []) are the
+                # same availability class here. This asymmetry with the explicit
                 # `read_dm_thread` is deliberate: that read stays strict and
                 # raises for a caller that asked about ONE thread, while the
                 # feed over EVERY thread degrades by skipping. Detection is the

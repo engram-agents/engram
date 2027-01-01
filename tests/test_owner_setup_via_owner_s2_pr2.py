@@ -229,7 +229,7 @@ def test_23_a_failing_rung_answers_failed_with_a_capped_error_and_the_server_rai
     try:
         conn = sqlite3.connect(str(db))
         try:
-            conn.execute(f"PRAGMA user_version = {latest - 1}")
+            conn.execute(f"PRAGMA user_version = {engram_core.RETRACT_BACKFILL_RUNG - 1}")
             conn.commit()
         finally:
             conn.close()
@@ -241,7 +241,7 @@ def test_23_a_failing_rung_answers_failed_with_a_capped_error_and_the_server_rai
         monkeypatch.setattr(core, "_backfill_pre_machine_retract_markers", boom)
         answer = _owner_read.write(_spec(home), "ensure_setup", {})
         assert answer["state"] == "failed", answer
-        assert answer["user_version"] == latest - 1
+        assert answer["user_version"] == engram_core.RETRACT_BACKFILL_RUNG - 1
         err = answer["error"]
         assert isinstance(err, str) and len(err) <= 500 and str(home) not in err, err
         # the server side: `_get_db` raises, and its message is capped and carries no path either
@@ -490,7 +490,8 @@ def test_11_the_server_starts_the_unchanged_thread_iff_count_positive_and_embedd
     owner = _start_owner(home)
     try:
         core = _server_ready(home, monkeypatch)
-        assert _regen_source_hash(core) == "99464b73a88ab10f"          # (c) the thread's code is unchanged
+        # (c) the owner route does not change the thread's code. #5474 changed it (it now waits for another's lease).
+        assert _regen_source_hash(core) == "4580e77c0410d457"
         sets, clears, threads = [], [], []
         real_set, real_clear = core._set_embedding_restore_flag, core._clear_embedding_restore_flag
         monkeypatch.setattr(core, "_set_embedding_restore_flag",
@@ -603,7 +604,7 @@ def _decide_with(home, monkeypatch, *, classify, answer=None, version=None):
     _real_store_at(home, latest if version is None else version)
     _write_config(home, flag=True)
     core = _core()
-    monkeypatch.setattr(core, "_classify_owner_for_setup", lambda: classify)
+    monkeypatch.setattr(core, "_classify_owner_for_setup", lambda *_a, **_k: classify)
     asked = []
 
     def write(spec, method, params, request_id=None):
@@ -907,7 +908,9 @@ def _fake_client(ping):
     import types
 
     class Ok:
-        pass
+        def __init__(self):
+            # like the real owner's ping: it names the store it serves (#5297: setup routing checks it)
+            self.result = {"store_path": str(sys.modules["engram_core"].DB_PATH)}
 
     class Unavailable:
         def __init__(self, reason):

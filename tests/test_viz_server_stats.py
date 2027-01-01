@@ -6,8 +6,8 @@ The stats page no longer opens a seat's `logs/index.db`: the owner computes the 
 (slice 5b) and writes them into the snapshot, and this reader says "not available from this
 snapshot" until the file carries them. The log-index reader's cells (empty states, populated
 panels, auto-run, concurrent reader) are gone with the reader; the indexer's own checkpoint
-helper keeps its cells at the end of this file. Tier sizes still come from config.json, for the
-own seat only.
+helper keeps its cells at the end of this file. The memory values /api/meta sends still come from
+config.json, for the own seat only.
 """
 
 from __future__ import annotations
@@ -32,17 +32,16 @@ import viz_snapshot_fixtures as fx
 
 
 class TestResolveAgentConfig(unittest.TestCase):
-    """Verify viz_server reads tier sizes from agent's config.json, not
-    hardcoded defaults. Regression coverage for the bug flagged
-    2026-05-17: viz showed many nodes as tier 3 because TIER2_MAX=1000 was
-    hardcoded in JS while production config had tier2_max_nodes=4000."""
+    """Verify viz_server reads the memory values from the agent's config.json, not
+    hardcoded defaults. tier2_max_nodes is not among them: the viewer has one
+    tier (#5501)."""
 
     def setUp(self):
         self._saved_agents = viz_agents.AGENTS
         self.tmpdir = tempfile.mkdtemp(prefix="engram_viz_cfg_test_")
         self.engram_home = Path(self.tmpdir) / "agent_dir"
         self.engram_home.mkdir()
-        # Tier sizes come from the config.json of the seat viz runs as (ENGRAM_HOME); no other
+        # The memory values come from the config.json of the seat viz runs as (ENGRAM_HOME); no other
         # seat's config.json is opened (engram#5100 slice 4).
         self._saved_env_home = os.environ.get("ENGRAM_HOME")
         os.environ["ENGRAM_HOME"] = str(self.engram_home)
@@ -60,52 +59,45 @@ class TestResolveAgentConfig(unittest.TestCase):
         import shutil
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def test_reads_tier_sizes_from_config_json(self):
-        # Drop a config.json with production-shaped tier sizes.
-        # tier1_max_nodes is retired (#1220) and no longer returned.
+    def test_reads_memory_values_from_config_json(self):
         config_path = self.engram_home / "config.json"
-        config_path.write_text('{"memory": {"tier2_max_nodes": 4000, "decay_base": 1.014}}')
+        config_path.write_text('{"memory": {"tier2_max_nodes": 4000, "decay_base": 1.02}}')
         cfg = viz_config_data._resolve_agent_config("test")
-        self.assertNotIn("tier1_max_nodes", cfg)
-        self.assertEqual(cfg["tier2_max_nodes"], 4000)
-        self.assertEqual(cfg["decay_base"], 1.014)
+        self.assertEqual(sorted(cfg), ["decay_base", "source"])
+        self.assertEqual(cfg["decay_base"], 1.02)
 
     def test_returns_defaults_when_config_missing(self):
         # No config.json file in the engram_home dir
         cfg = viz_config_data._resolve_agent_config("test")
-        self.assertNotIn("tier1_max_nodes", cfg)
-        self.assertEqual(cfg["tier2_max_nodes"], 10000)  # default
+        self.assertEqual(sorted(cfg), ["decay_base", "source"])
         self.assertEqual(cfg["decay_base"], 1.014)
 
     def test_returns_defaults_when_config_malformed(self):
         (self.engram_home / "config.json").write_text("not valid json {{")
         cfg = viz_config_data._resolve_agent_config("test")
-        self.assertNotIn("tier1_max_nodes", cfg)
-        self.assertEqual(cfg["tier2_max_nodes"], 10000)  # default
+        self.assertEqual(cfg["decay_base"], 1.014)  # default
 
     def test_returns_defaults_when_memory_section_absent(self):
         (self.engram_home / "config.json").write_text('{"trust_pool": []}')
         cfg = viz_config_data._resolve_agent_config("test")
-        self.assertEqual(cfg["tier2_max_nodes"], 10000)
+        self.assertEqual(cfg["decay_base"], 1.014)
 
     def test_returns_defaults_for_unknown_agent(self):
         cfg = viz_config_data._resolve_agent_config("nonexistent")
-        self.assertEqual(cfg["tier2_max_nodes"], 10000)
+        self.assertEqual(cfg["decay_base"], 1.014)
 
     def test_partial_config_falls_back_per_field(self):
-        # Only tier2_max_nodes set; decay_base should default
-        (self.engram_home / "config.json").write_text('{"memory": {"tier2_max_nodes": 4000}}')
+        # No decay_base in the block; it should default
+        (self.engram_home / "config.json").write_text('{"memory": {"current_turn": 3}}')
         cfg = viz_config_data._resolve_agent_config("test")
-        self.assertNotIn("tier1_max_nodes", cfg)
-        self.assertEqual(cfg["tier2_max_nodes"], 4000)  # from config
         self.assertEqual(cfg["decay_base"], 1.014)  # default
+        self.assertEqual(cfg["source"], "config")
 
     def test_another_seat_gets_defaults_and_never_its_config(self):
         """A seat read from a snapshot has no config.json viz may open: defaults, and the page
         says they are defaults."""
-        (self.engram_home / "config.json").write_text('{"memory": {"tier2_max_nodes": 4000}}')
+        (self.engram_home / "config.json").write_text('{"memory": {"decay_base": 1.02}}')
         cfg = viz_config_data._resolve_agent_config("peer")
-        self.assertEqual(cfg["tier2_max_nodes"], 10000)
         self.assertEqual(cfg["decay_base"], 1.014)
         self.assertIn("default", cfg["source"])
         self.assertEqual(viz_config_data._resolve_agent_config("test")["source"], "config")

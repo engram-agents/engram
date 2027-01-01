@@ -1,0 +1,72 @@
+{
+ "engram_activate_goal": {
+  "docstring_sha256": "f14d7e27e2450dac8a6e6ac47386ad555878643a7dcb91bb9183d1261c84aa01",
+  "returns": "str",
+  "signature": "payload_json: str"
+ },
+ "engram_add_edge": {
+  "docstring_sha256": "80114efb414ab7e41daeb2d6d272776be0df8d1625dd5673af425936b2795ece",
+  "returns": "str",
+  "signature": "payload_json: str"
+ },
+ "engram_add_special_moment": {
+  "docstring_sha256": "8c1e2cfdf12f678a3a365770a33b6edcb93643b5f3a28442d6a53b10ca12d3d3",
+  "returns": "str",
+  "signature": "payload_json: str"
+ },
+ "engram_deactivate_goal": {
+  "docstring_sha256": "3d51d6f50063ca9fd0b305d65b613eb678f1c5b242cf7fb5b887723121214364",
+  "returns": "str",
+  "signature": "payload_json: str"
+ },
+ "engram_lesson_register_incident": {
+  "docstring_sha256": "028e9e724aa16e10b2305e85b45ae398a55ac6e0dab4e4c283a4e64127b86fce",
+  "returns": "str",
+  "signature": "payload_json: str"
+ },
+ "engram_link_about": {
+  "docstring_sha256": "e69741b18b2fffeebd9e702a8672bf0875094d944f78e488e2e510407a3b89b1",
+  "returns": "str",
+  "signature": "payload_json: str"
+ },
+ "engram_register_exemplar": {
+  "docstring_sha256": "0a53db9cbfd0fae2f791b9f7114be9fd3e557807700427ca0cd021d0961f9fe7",
+  "returns": "str",
+  "signature": "payload_json: str"
+ },
+ "engram_remove_edge": {
+  "docstring_sha256": "f7471b21cf6b107b87fd4638ce674974d18e86e7de30eba01089bec18ae82255",
+  "returns": "str",
+  "signature": "payload_json: str"
+ },
+ "engram_retype_edge": {
+  "docstring_sha256": "a77d849680b7f6500c2bdb8f74586c7fc0d07cc97ec54fe97d94ae17d1964b26",
+  "returns": "str",
+  "signature": "payload_json: str"
+ },
+ "engram_set_person_lineage": {
+  "docstring_sha256": "f5f6247dcbfeba8caccac84f5e3a343c50115904523a1dc1300db699cdbf7fb4",
+  "returns": "str",
+  "signature": "payload_json: str"
+ },
+ "engram_set_trust_tier": {
+  "docstring_sha256": "3b05a48d8050062f16f69d5b1df0219917381734dcab5913e475349bb17eda03",
+  "returns": "str",
+  "signature": "payload_json: str"
+ },
+ "engram_update_lesson": {
+  "docstring_sha256": "ce907591af2bb0287e3c02dbe27018de20ca61971a0f859277751b0a2e9429e3",
+  "returns": "str",
+  "signature": "payload_json: str"
+ },
+ "engram_update_person": {
+  "docstring_sha256": "71c4b23dd8f417679ddd31e777aa0174859ae9e172ce9e9dc014c45d7413fa84",
+  "returns": "str",
+  "signature": "payload_json: str"
+ },
+ "engram_update_task": {
+  "docstring_sha256": "9f2ee71afd8572a15ae46a018b1b4c0f872a59fc797f580c0939b9844a3f836c",
+  "returns": "str",
+  "signature": "payload_json: str"
+ }
+}

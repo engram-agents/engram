@@ -143,3 +143,114 @@ def test_the_client_module_resolves_in_the_flattened_layout_with_plugin_root_uns
     assert out.returncode == 0, out.stderr
     lines = out.stdout.split()
     assert Path(lines[0]).parent == flat and lines[1] == "flat-sess"
+
+
+# --- #5298: a retried run write whose second answer carries no `commit` leaves the first attempt unknown ----------
+
+
+def _client_modules():
+    if str(SRC) not in sys.path:
+        sys.path.insert(0, str(SRC))
+    import engram_unblock_run as ur
+    import engramd_client as ec
+    return ur, ec
+
+
+def _unavailable(ec, reason):
+    return ec.Unavailable(socket_path="x", bound=2.0, agent_steps=["retry"], human_steps=["none"], reason=reason)
+
+
+def _busy(ec):
+    return ec.Rejected(reason="busy", detail="the store is busy; this request wrote nothing", remedy="retry")
+
+
+def _fake_writes(monkeypatch, ur, answers):
+    """`_ec.write` answers from `answers` in order; returns the list of request ids it was called with."""
+    queue, rids = list(answers), []
+
+    def write(method, params, *, request_id, socket_path):
+        rids.append(request_id)
+        return queue.pop(0)
+
+    monkeypatch.setattr(ur._ec, "write", write)
+    return rids
+
+
+RUN_WRITES = {
+    "start": (lambda ur, home: ur.start(home, "s", ["dv_1"], "explicit"),
+              "the unblock run", "engram_cascade_frontier() shows the active run",
+              {"run": {"targets": ["dv_1"]}, "replaced": None}),
+    "end": (lambda ur, home: ur.end(home, "s"),
+            "the end of the unblock run", "engram_cascade_frontier() shows whether a run is still active",
+            {"ended": {"targets": ["dv_1"]}}),
+}
+
+
+@pytest.fixture(params=sorted(RUN_WRITES))
+def run_write(request):
+    return RUN_WRITES[request.param]
+
+
+@pytest.mark.parametrize("first", ["timeout", "protocol"])
+@pytest.mark.parametrize("second,owner_reason", [
+    (_busy, "busy"),
+    (lambda ec: ec.Rejected(reason="ledger_unavailable", detail="nothing was written", remedy="r"),
+     "ledger_unavailable"),
+], ids=["busy", "ledger_unavailable"])
+def test_a_retried_refusal_without_commit_says_the_first_write_may_have_been_made(
+        monkeypatch, tmp_path, run_write, first, second, owner_reason):
+    call, what, check, _result = run_write
+    ur, ec = _client_modules()
+    rids = _fake_writes(monkeypatch, ur, [_unavailable(ec, first), second(ec)])
+    r = call(ur, tmp_path)
+    assert r == {"ok": False, "written": True,
+                 "error": f"{what} may have been written and is not verified (owner: {owner_reason}); {check}"}
+    assert "wrote nothing" not in r["error"] and "nothing was written" not in r["error"]
+    assert len(rids) == 2 and rids[0] == rids[1]
+
+
+@pytest.mark.parametrize("second", ["timeout", "protocol", "unreachable", "busy"])
+def test_a_retry_that_is_also_unavailable_says_the_write_may_have_been_made(monkeypatch, tmp_path, run_write, second):
+    call, what, check, _result = run_write
+    ur, ec = _client_modules()
+    _fake_writes(monkeypatch, ur, [_unavailable(ec, "timeout"), _unavailable(ec, second)])
+    r = call(ur, tmp_path)
+    assert r == {"ok": False, "written": True,
+                 "error": f"{what} may have been written and is not verified (owner: {second}); {check}"}
+
+
+@pytest.mark.parametrize("answer,error", [
+    (_busy, "owner refused (busy): the store is busy; this request wrote nothing"),
+    (lambda ec: _unavailable(ec, "unreachable"), "owner unreachable"),
+    (lambda ec: _unavailable(ec, "busy"), "owner unreachable"),
+], ids=["refused", "unreachable", "backlog-full"])
+def test_an_answer_that_was_not_retried_keeps_its_text_and_has_no_written_key(
+        monkeypatch, tmp_path, run_write, answer, error):
+    call = run_write[0]
+    ur, ec = _client_modules()
+    rids = _fake_writes(monkeypatch, ur, [answer(ec)])
+    assert call(ur, tmp_path) == {"ok": False, "error": error}
+    assert len(rids) == 1
+
+
+def test_a_retried_ok_is_the_ok_answer(monkeypatch, tmp_path, run_write):
+    call, _what, _check, result = run_write
+    ur, ec = _client_modules()
+    _fake_writes(monkeypatch, ur, [_unavailable(ec, "timeout"), ec.Ok(result, "rid")])
+    r = call(ur, tmp_path)
+    assert r["ok"] is True and "written" not in r and "error" not in r
+    assert all(r[k] == v for k, v in result.items())
+
+
+@pytest.mark.parametrize("commit,said", [
+    ("committed", "was written, but the owner cannot reproduce its reply"),
+    ("committed_unverified", "may have been written and is not verified"),
+])
+def test_a_retried_answer_with_a_commit_field_keeps_its_own_text(
+        monkeypatch, tmp_path, run_write, commit, said):
+    call, what, check, _result = run_write
+    ur, ec = _client_modules()
+    answer = ec.Rejected(reason="replayed_unreproducible", detail="D", remedy="R", commit=commit)
+    _fake_writes(monkeypatch, ur, [_unavailable(ec, "timeout"), answer])
+    assert call(ur, tmp_path) == {"ok": False, "written": True,
+                                  "error": f"{what} {said} (owner: replayed_unreproducible); {check}"}

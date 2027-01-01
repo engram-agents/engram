@@ -14,9 +14,13 @@ House rules (reviewer-enforced this week):
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 from _short_socket import short_socket_path
 
@@ -158,6 +162,79 @@ def test_codex_prompt_after_passthrough_separator_does_not_count_as_a_resume_sub
         "resume",
         "--dangerously-bypass-approvals-and-sandbox",
     ]
+
+
+def test_codex_resume_separator_makes_bypass_prompt_text_allowed():
+    """`resume -- <bypass>` is prompt text, not a permission override.
+
+    Removing the after-`resume` `--` stop in
+    _codex_remote_resume_bypass_requested turns this allowed invocation into a
+    refusal, so this cell reddens on that mutation.
+    """
+    rc, lines, stderr = _run(
+        "codex",
+        "borges",
+        "resume",
+        "--",
+        "--dangerously-bypass-approvals-and-sandbox",
+    )
+    assert rc == 0, stderr
+    assert lines == [
+        "codex",
+        "resume",
+        "--",
+        "--dangerously-bypass-approvals-and-sandbox",
+    ]
+    assert not stderr
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        ("--cloud",),
+        ("--env", "prod"),
+        ("--env=prod",),
+    ],
+)
+def test_codex_resume_after_pinned_global_options_with_bypass_is_rejected(prefix):
+    """Global options pinned from `codex --help` must not stop the guard scan.
+
+    An unknown option fails open, so missing `--cloud`/`--env` here would let
+    `resume ... -d` through instead of refusing it.
+    """
+    _assert_codex_resume_bypass_is_rejected(*prefix, "resume", "--last", "-d")
+
+
+def test_codex_yolo_alias_before_resume_is_rejected():
+    """`--yolo` is a hidden alias of the bypass flag (before `resume`)."""
+    _assert_codex_resume_bypass_is_rejected("--yolo", "resume", "--last")
+
+
+def test_codex_yolo_alias_after_resume_is_rejected():
+    """`--yolo` is a hidden alias of the bypass flag (after `resume`)."""
+    _assert_codex_resume_bypass_is_rejected("resume", "--last", "--yolo")
+
+
+def test_codex_resume_separator_makes_yolo_alias_prompt_text_allowed():
+    """`resume -- --yolo` is prompt text, so the hidden alias is allowed."""
+    rc, lines, stderr = _run("codex", "borges", "resume", "--", "--yolo")
+    assert rc == 0, stderr
+    assert lines == ["codex", "resume", "--", "--yolo"]
+    assert not stderr
+
+
+@pytest.mark.parametrize(
+    "bypass",
+    [
+        ("-d",),
+        ("--yolo",),
+    ],
+)
+def test_codex_not_so_yolo_does_not_hide_later_bypass_flag(bypass):
+    """`--not-so-yolo` takes no value, so a later bypass flag is still seen."""
+    _assert_codex_resume_bypass_is_rejected(
+        "--not-so-yolo", "resume", "--last", *bypass
+    )
 
 
 def test_codex_c_and_d_remain_valid_individually():
@@ -961,3 +1038,96 @@ def test_codex_managed_session_rejects_new_resume_args_against_live_tui(tmp_path
     assert "already running; cannot apply new session/resume arguments" in proc.stderr
     assert "tmux new-session" not in calls
     assert "tmux attach" not in calls
+
+
+# ---------------------------------------------------------------------------
+# Codex resume guard: pinned global-option grammar vs `codex --help`
+# ---------------------------------------------------------------------------
+
+_HELP_OPTION_RE = re.compile(r"^\s+(?:(-[A-Za-z]),\s+)?(--[a-z0-9][a-z0-9-]*)(.*)$")
+
+
+def _parse_codex_help_options(help_text: str) -> tuple[set[str], set[str], set[str]]:
+    """Return (value_options, flag_options, info_options) from `codex --help`."""
+    value: set[str] = set()
+    flags: set[str] = set()
+    info: set[str] = set()
+    in_options = False
+    for line in help_text.splitlines():
+        if line.strip() == "Options:":
+            in_options = True
+            continue
+        if not in_options:
+            continue
+        match = _HELP_OPTION_RE.match(line)
+        if match is None:
+            continue
+        short, long, rest = match.groups()
+        names = [long] + ([short] if short else [])
+        if long in ("--help", "--version"):
+            info.update(names)
+        elif "<" in rest:
+            value.update(names)
+        else:
+            flags.update(names)
+    return value, flags, info
+
+
+def test_codex_resume_guard_pin_matches_codex_help_when_binary_present():
+    """The guard's pinned global-option grammar must match `codex --help`.
+
+    Unknown global options fail open by design, so a Codex grammar change that
+    is not reflected in the pin can silently weaken the resume+bypass refusal.
+    Skipped only when no Codex binary is on PATH (CI runners without Codex).
+    """
+    codex = shutil.which("codex")
+    if codex is None:
+        pytest.skip("codex binary not on PATH; cannot compare pinned grammar with `codex --help`")
+
+    pin_proc = subprocess.run(
+        ["bash", str(AGENTCTL), "__codex-resume-guard-pin"],
+        capture_output=True,
+        text=True,
+    )
+    assert pin_proc.returncode == 0, pin_proc.stderr
+    pinned_version = ""
+    pinned: dict[str, set[str]] = {
+        "value": set(),
+        "image": set(),
+        "flag": set(),
+        "info": set(),
+        "hidden-bypass": set(),
+        "hidden-flag": set(),
+    }
+    bypass: set[str] = set()
+    for line in pin_proc.stdout.splitlines():
+        category, _, option = line.partition(" ")
+        if category == "version":
+            pinned_version = option
+        elif category == "bypass":
+            bypass.add(option)
+        else:
+            assert category in pinned, f"unknown pin record: {line!r}"
+            pinned[category].add(option)
+    assert pinned_version, "pin did not stamp a Codex CLI version"
+    assert bypass, "pin did not name the bypass option"
+    # Hidden aliases are not in `codex --help`; they are pinned separately and
+    # intentionally excluded from the `--help` comparison below.
+    assert pinned["hidden-bypass"], "pin did not name the hidden bypass alias"
+    assert pinned["hidden-flag"], "pin did not name the hidden no-value alias"
+
+    help_proc = subprocess.run([codex, "--help"], capture_output=True, text=True, timeout=20)
+    assert help_proc.returncode == 0, help_proc.stderr
+    help_value, help_flags, help_info = _parse_codex_help_options(help_proc.stdout)
+    assert help_value | help_flags | help_info, "could not parse any options from `codex --help`"
+    version_proc = subprocess.run([codex, "--version"], capture_output=True, text=True, timeout=20)
+    binary_version = version_proc.stdout.strip() or "<unknown>"
+
+    context = (
+        f"pin stamped {pinned_version!r}; installed `codex --version` reports {binary_version!r}. "
+        "Update the _CODEX_GLOBAL_* lists and _CODEX_RESUME_GUARD_PINNED_VERSION in tools/agentctl "
+        "to the grammar `codex --help` reports."
+    )
+    assert pinned["value"] | pinned["image"] == help_value, context
+    assert pinned["flag"] | bypass == help_flags, context
+    assert pinned["info"] == help_info, context

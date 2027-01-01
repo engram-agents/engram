@@ -178,6 +178,10 @@ RUNTIME_FILES = {
     # tests/test_engramd_a6_latency.py keeps this list honest).
     "hooks/engram-lesson-tripwire-hook.py": "src/engram/hooks/claude/engram-lesson-tripwire-hook.py",
     "hooks/_harness.py": "src/engram/hooks/claude/_harness.py",
+    # #5318: the session-start probe, and the two modules its fire loads.
+    "hooks/_session_probe.py": "src/engram/hooks/claude/_session_probe.py",
+    "engram_build_identity.py": "src/engram/engram_build_identity.py",
+    "engramd_remedy.py": "src/engram/engramd_remedy.py",
     "hooks/_same_batch_shadow.py": "src/engram/hooks/claude/_same_batch_shadow.py",
     "engramd_owner_flags.py": "src/engram/engramd_owner_flags.py",
     "engram_idf.py": "src/engram/engram_idf.py",
@@ -186,9 +190,13 @@ RUNTIME_FILES = {
     "engram_backup.py": "src/engram/engram_backup.py",
     "engram_confidence.py": "src/engram/engram_confidence.py",
     "engram_config_io.py": "src/engram/engram_config_io.py",
+    # engram#5368: the tripwire hook keeps the recall memory of each mind through the state module.
+    "engram_state.py": "src/engram/engram_state.py",
+    "engram_state_list.py": "src/engram/engram_state_list.py",
     "engram_pidfile.py": "src/engram/engram_pidfile.py",
     # #5100 slice 3: the one checkpoint-header parser; server.py and engramd_owner import it at module level.
     "engram_checkpoint_log.py": "src/engram/engram_checkpoint_log.py",
+    "engramd_ledger.py": "src/engram/engramd_ledger.py",
     "engram_regular_io.py": "src/engram/engram_regular_io.py",
     "engram_home_resolver.py": "src/engram/engram_home_resolver.py",  # #3863 step 2: engram_core, the client and the owner import it
     "engram_restamp.py": "src/engram/engram_restamp.py",
@@ -198,7 +206,15 @@ RUNTIME_FILES = {
     # #4421: the unblock run's server-side client. engram_revision (loaded by the session-start calibration block's
     # EngramClient) imports it at module level, so a fire in the installed layout loads it.
     "engram_unblock_run.py": "src/engram/engram_unblock_run.py",
+    # #5297 (S-3a): the bodies of four pure-read tools. server.py imports it at module level, and the session-start
+    # calibration block's EngramClient loads server.py, so a fire in the installed layout loads it.
+    "engram_tool_reads.py": "src/engram/engram_tool_reads.py",
+    # #5437 (S-4.1): the bodies of the fourteen in-place-update and edge tools, imported by server.py the same way.
+    "engram_tool_writes.py": "src/engram/engram_tool_writes.py",
+    # #5473: the node id form. engram_tool_writes imports it at module level.
+    "engram_ids.py": "src/engram/engram_ids.py",
     "engram_search_rules.py": "src/engram/engram_search_rules.py",
+    "engram_vec_probe.py": "src/engram/engram_vec_probe.py",  # #3142: engram_core imports it
     "tools/__init__.py": "src/engram/tools/__init__.py",
     "tools/recall_summary_validator.py": "src/engram/tools/recall_summary_validator.py",
     # U9 / #3747: the session-start arm's fire (derived by running the sanity driver in a built layout, both
@@ -842,7 +858,7 @@ class _TripwireFire:
             mod = load_hook(sh.home, sh.hook_path, f"engram_tripwire_hook_a6_{tag}")
             mod.CONFIG_PATH = str(self.config_path)
             mod._query_recall_daemon = lambda query, top_k=5: STUB_DAEMON_RESULT
-            mod.STATE_PATH = sh.home / f"in-turn-recall-state-{tag}.json"
+            mod.MEMORY_HOME = str(sh.home)  # the recall memory of each mind is under this home
             mod.LEDGER_PATH = sh.home / f"in-turn-recall-ledger-{tag}.jsonl"
             mod.PREVENTION_LEDGER_PATH = sh.home / f"lesson-prevention-ledger-{tag}.jsonl"
             # one SESSION per (path, thread): concurrent fires of one session would read each
@@ -861,11 +877,15 @@ class _TripwireFire:
             self.modules.append(mod)
         return inst
 
+    def memory_path(self) -> Path:
+        """The recall memory of this fire's mind: the main agent of its own session."""
+        return self.shared.home / "state" / "minds" / self._local.sid / "main" / "in-turn-recall.json"
+
     def reset(self) -> None:
         mod, sh = self.prepare(), self.shared
-        for p in (mod.STATE_PATH, mod.LEDGER_PATH, mod.PREVENTION_LEDGER_PATH,
+        for p in (self.memory_path(), mod.LEDGER_PATH, mod.PREVENTION_LEDGER_PATH,
                   self._local.probe / "routes" / "tool_recall.jsonl",
-                  sh.home / "sessions" / f"{self._local.sid}.shown.jsonl"):
+                  self.memory_path().with_name("shown.jsonl")):
             try:
                 p.unlink()
             except FileNotFoundError:
@@ -1021,7 +1041,7 @@ def _bind_tripwire(home: Path, exclusion: bool, hook_path: Path, cleanups: List[
     call is replaced by a function returning STUB_DAEMON_RESULT, the same seam the repo's
     own tripwire cells use. It is honest because the daemon is not an owner read and sits on
     NEITHER path's store access: both paths get the identical canned answer, everything
-    after it (flock, state file, the exclusion resolver, route ledger, rendering) is the
+    after it (lock, memory file, the exclusion resolver, route ledger, rendering) is the
     hook's real code, and dropping a common cost only makes the owner/baseline ratio
     larger, i.e. harder on the owner, never easier."""
     # The hook under test brings its OWN sibling helpers (_hooklib, _harness): if a copy from

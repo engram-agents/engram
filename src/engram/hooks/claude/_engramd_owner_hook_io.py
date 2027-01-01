@@ -39,7 +39,12 @@ Subcommands (the shell switches on what they print; they never raise, and exit 0
       PROBE_TOTAL_BOUND_SECONDS (a named constant; the helper owns the bound because stock
       macOS has no GNU `timeout`), and `notserving:` is the budgeted claim "no healthy ping
       answer within T" -- never "the owner does not serve". A bundle without an importable
-      engramd_client is `ambiguous:`, which claims nothing about the owner. Launches nothing.
+      engramd_client is `ambiguous:`, which claims nothing about the owner. So is a ping the
+      client answers `path_too_long` (#4870): the socket path for this ENGRAM_HOME spelling is
+      over the AF_UNIX limit, so nothing was asked of any owner; it returns at once, since a
+      too-long path stays too long. So is a ping answered `permission` (#5164): this process
+      cannot reach the socket, nothing was asked of any owner, and it returns at once with the
+      permission remedy. Launches nothing.
   report <home> <message>      -> one JSON object on stdout
       Appends `[ts] [start-engramd-owner] <message>` (the FULL message) to
       `<home>/engramd-owner.log` when that is a regular file (silently skipped
@@ -88,7 +93,8 @@ from _hooklib import emit_context, open_regular_text, open_regular_text_append  
 _MARKER = "engramd_owner"
 LAUNCHD_BOUND_SECONDS = 3.0  # `launchctl print` is killed past this (Linux's systemctl bound is 3 s too)
 _NO_GUI_DOMAIN_TEXT = "Domain does not support specified action"  # rc 125's stderr, measured (#3780)
-_HEAD_CLIP = 600  # chars of message injected; the full message always goes to the log
+_HEAD_CLIP = 1200  # chars of message injected (#5318: a quoted remedy must survive); the full message always goes to the log
+_TRAILER_ROOM = 40  # chars kept free for emit_context's trailer line, its `head trimmed` form included
 
 # The serving probe (#3736). T is the WHOLE probe's budget and it is a named constant, because
 # every claim the probe makes is relative to it: it establishes "the owner did not answer a ping
@@ -197,7 +203,7 @@ def maintlock(home: str) -> str:
 
 def _probe_why(ec, result) -> str:
     """One short ASCII token for a ping that did not come back healthy: the client's own
-    Unavailable reason code (`down`, `path_too_long`, `timeout`, `protocol`, `busy`,
+    Unavailable reason code (`down`, `permission`, `path_too_long`, `timeout`, `protocol`, `busy`,
     `busy_or_stuck`, `local`, `internal`), or `rejected-<reason>` when the owner answered and refused the ping. Sanitised:
     this token lands in a one-line report, and a hostile or broken owner must not be able to
     break the line."""
@@ -222,11 +228,26 @@ def serving(home: str) -> str:
     cannot extend the call. Attempts are repeated until the deadline, because an owner that has just
     been launched may still be binding its socket -- a single immediate connect would misreport that
     transient as "not serving". The loop runs its whole budget (it never gives up one poll early),
-    so the window this report names is the window the probe actually used (#3736 round-2 F2).
+    so the window this report names is the window the probe actually used (#3736 round-2 F2). The only
+    exceptions are `path_too_long` (#4870) and `permission` (#5164), below: those answers are `ambiguous:`, not
+    `notserving:`, so they name no window.
 
     `notserving:` is a BUDGETED claim -- "no healthy ping answer within T" -- and can never be
     "the owner does not serve". `ambiguous:` means the probe itself could not run (no importable
-    client): nothing is claimed about the owner, and the caller must not read it as not-serving.
+    client), or could not address the socket: nothing is claimed about the owner, and the caller
+    must not read it as not-serving.
+
+    #4870: a ping the client answers `path_too_long` (the owner socket path for this ENGRAM_HOME
+    spelling is over the AF_UNIX limit; nothing was sent) returns `ambiguous:` AT ONCE, without
+    polling -- a too-long path stays too long, and it says nothing about an owner started under a
+    shorter spelling of the same home, which may be live and serving. Only that exact reason (and `permission`, below): every
+    other one (`down`, `timeout`, `protocol`, `busy`, `rejected-*` including a Rejected whose reason
+    is path_too_long, ...) keeps the full budget and the `(last: <why>)` text.
+
+    #5164: a ping the client answers `permission` (this caller cannot reach the socket: EACCES / EPERM on the socket
+    file or a directory on its path; nothing was sent) returns `ambiguous:` AT ONCE too, naming the permission and its
+    remedy: nothing is claimed about the owner, and the failure does not change by polling. `down` (and the rest) is
+    unchanged.
     """
     try:
         ec = _import_client()
@@ -257,6 +278,21 @@ def serving(home: str) -> str:
         if isinstance(result, ec.Ok):
             return "serving"
         why = _probe_why(ec, result)
+        # #4870: the client's `path_too_long` means the socket path for THIS ENGRAM_HOME spelling is
+        # over the AF_UNIX limit and nothing was sent, so it says nothing about whether an owner runs
+        # (one started under a shorter spelling of the same home may be live and serving). Equality,
+        # not containment: `rejected-path_too_long` is an owner that answered, and keeps the budget.
+        # A too-long path stays too long, so there is nothing to wait for: return at once.
+        if why == "path_too_long":
+            return "ambiguous:owner socket path too long for this ENGRAM_HOME spelling"
+        # #5164: the client's `permission` means THIS caller cannot reach the socket (EACCES / EPERM on the file or a
+        # directory on its path) and nothing was sent, so it says nothing about whether an owner runs: `notserving:`
+        # would be a false claim about an owner that may be live and serving. Returned at once, as for path_too_long:
+        # the permission failure does not change while we poll. Equality again: `rejected-permission` is an owner that
+        # answered, and keeps the budget.
+        if why == "permission":
+            return ("ambiguous:owner socket not reachable by this process (permission); fix the socket file's mode "
+                    "and the search permission of its directories for this user (restarting the owner will not help)")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
@@ -359,16 +395,19 @@ def report(home: str, message: str) -> None:
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     _append_log(home, f"[{stamp}] [start-engramd-owner] {message}")
     budgets = get_harness_budgets(detect_harness())
+    target = min(budgets["head_budget"], budgets["budget"])
+    # emit_context drops a one-line head WHOLE when head plus trailer exceed `target`, so the clip leaves
+    # room for the trailer line (the unmeasured floor's target is _HEAD_CLIP itself).
     ctx = emit_context(
-        _clip_middle(message, _HEAD_CLIP), [],
-        budget=budgets["budget"], target=min(budgets["head_budget"], budgets["budget"]),
+        _clip_middle(message, min(_HEAD_CLIP, target - _TRAILER_ROOM)), [],
+        budget=budgets["budget"], target=target,
     )
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
 
 
 # #3775: the owner's own last line, read back from what THIS launch appended to the log.
 REFUSAL_READ_CAP_BYTES = 64 * 1024  # bytes read past the launch offset; its reason is written first, and short
-REFUSAL_CLIP_CHARS = 400            # the quoted line is clipped to this many characters
+REFUSAL_CLIP_CHARS = 600            # the quoted line is clipped to this many characters (#5318: the remedy is at its end)
 _OWNER_PREFIX = "[engramd] "
 _OWNER_LISTENING = "[engramd] listening on "  # the success line, never a reason
 # #5058: the owner's UTC stamp, the launcher's form. Strict: this exact shape (a 20-character UTC time in brackets, one space), once.
@@ -410,10 +449,15 @@ def launch(home: str, python_bin: str, owner_py: str) -> str:
         offset = os.fstat(log.fileno()).st_size  # before Popen: this launch's bytes all land at/after it
     except OSError:
         log, log_state = open(os.devnull, "a"), "nolog"
+    # #5318: tell the owner who launched it (its refusal names the remedy by launcher), and drop any
+    # supervisor evidence inherited from the session, which would otherwise win over this marker.
+    env = {**os.environ, "ENGRAM_HOME": home, "ENGRAMD_OWNER_LAUNCHED_BY": "session-hook"}
+    env.pop("SYSTEMD_EXEC_PID", None)
+    env.pop("XPC_SERVICE_NAME", None)
     try:
         proc = subprocess.Popen(
             [python_bin, owner_py], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-            env={**os.environ, "ENGRAM_HOME": home}, start_new_session=True, close_fds=True,
+            env=env, start_new_session=True, close_fds=True,
         )
     except OSError:
         return "fail"

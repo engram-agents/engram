@@ -467,20 +467,31 @@ def test_unreadable_holder_file_reads_as_unknown_role_and_never_blocks(home, ctl
         holder.wait(timeout=20)
 
 
-def test_setup_lock_parity_one_implementation_and_the_wrapper_keeps_its_shape():
-    """C7. The generalised primitive is ONE implementation: exactly one function in engram_core
-    flocks with LOCK_EX, the maintenance entry points hold no flock of their own, and the setup wrapper
-    keeps its one-argument signature, suffix and wait classes."""
+def test_setup_lock_parity_one_implementation_and_the_wrapper_keeps_its_shape(tmp_path):
+    """C7. The directory lock is ONE implementation, `_acquire_lock_dir`; the maintenance entry points hold
+    no flock of their own, and the setup wrapper keeps its one-argument signature, suffix and wait classes.
+    The only other module-level function with a non-blocking flock is the bounded wait on a state FILE,
+    which must not contend for a directory's lock. A third one fails here: say which of the two kinds it is."""
     tree = ast.parse(inspect.getsource(core))
     nonblocking = set()
     for fn in tree.body:
         if isinstance(fn, ast.FunctionDef):
             if any(isinstance(n, ast.Attribute) and n.attr == "LOCK_NB" for n in ast.walk(fn)):
                 nonblocking.add(fn.name)
-    # exactly ONE module-level function takes the non-blocking directory flock, and neither entry point is it
-    assert len(nonblocking) == 1, nonblocking
-    shared = next(iter(nonblocking))
-    assert shared not in ("_acquire_db_setup_lock", "acquire_store_maint_lock")
+    shared, state_file = "_acquire_lock_dir", "_with_state_lock_until"
+    assert nonblocking == {shared, state_file}
+    # handed a directory whose lock is held, the state-file wait runs fn without contending: it cannot open
+    # a directory for writing, so it can never serve as a second directory lock
+    held_dir = tmp_path / "held"
+    held_dir.mkdir()
+    held = os.open(held_dir, os.O_RDONLY)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        ran = []
+        getattr(core, state_file)(str(held_dir), lambda: ran.append(True), time.monotonic())
+        assert ran == [True]
+    finally:
+        os.close(held)
     for name in ("acquire_store_maint_lock", "_acquire_db_setup_lock"):
         src = inspect.getsource(getattr(core, name))
         assert "LOCK_NB" not in src and shared in src, f"{name} must delegate to {shared}"

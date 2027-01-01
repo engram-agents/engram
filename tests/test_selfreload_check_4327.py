@@ -1452,8 +1452,15 @@ def test_no_model_no_network_no_shell_string():
     assert re.search(r"\$\.process\.run\(argv,", reg)
     assert len(re.findall(r"\$\.process\.run\(", reg)) == 1
     logic = _code((HOOKS / "selfreload.ts").read_text(encoding="utf-8"))
-    assert "io.runProcess(['python3', `${io.pluginRoot()}/bin/selfreload_check.py`, 'gate', step, '--seat-home', home]" in logic
-    assert len(re.findall(r"runProcess\(", logic)) == 1  # the one call (the Io type is `runProcess:`)
+    # (#4327) the helper is the INSTALLED tree's own, found from the seat home, never from the mod's own root
+    assert "io.runProcess(['python3', helper, 'gate', step, '--seat-home', home, '--mod-root', io.pluginRoot()]" in logic
+    assert "const helper = `${home}/${INSTALLED_HELPER}`" in logic
+    assert "const INSTALLED_HELPER = 'marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py'" in logic
+    assert "pluginRoot()}/bin" not in logic and len(re.findall(r"pluginRoot\(\)", logic)) == 2  # the --mod-root argument of each helper (the Io type declares a member, not a call)
+    assert len(re.findall(r"runProcess\(", logic)) == 2  # the content helper and the replace helper (#5326)
+    assert "const argv = ['python3', `${home}/${INSTALLED_REPLACE_HELPER}`, sub, '--seat-home', home, '--mod-root', io.pluginRoot(), ...rest]" in logic
+    assert "const INSTALLED_REPLACE_HELPER = 'marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_replace.py'" in logic
+    assert "io.runProcess(argv, (waitS + HELPER_MARGIN_S) * 1000)" in logic
 
 
 def test_command_run_is_called_only_with_the_closed_map():
@@ -1653,7 +1660,7 @@ def test_r7_export_is_not_redirected_either(tmp_path, shims):
 def test_r8_the_readme_does_not_claim_reconnect_is_refused_in_every_case():
     readme = (MOD / "README.md").read_text(encoding="utf-8")
     assert "refused in every case here too" not in readme
-    assert "stop row" in readme and "nothing in this PR writes one" in readme
+    assert "`reconnect` is not a step any more" in readme and "nothing in this PR writes one" not in readme
 
 
 # ------------------------------------------------------------------ round 3: the security read's folds
@@ -1664,9 +1671,12 @@ FIXTURES = MOD / "fixtures"
 TS_FIXTURE = HOOKS / "fixture.ts"
 
 
-def _helper_namespace() -> dict:
-    """The helper's own source, executed into a throwaway namespace (no .pyc is written next to it)."""
-    ns: dict = {"__name__": "selfreload_check_under_test", "__file__": str(HELPER)}
+def _helper_namespace(file: str | None = None) -> dict:
+    """The helper's own source, executed into a throwaway namespace (no .pyc is written next to it).
+
+    `file` is the `__file__` the namespace reports: the helper reads its own position from it, so a gate cell
+    passes the copy a seat holds in its installed tree."""
+    ns: dict = {"__name__": "selfreload_check_under_test", "__file__": file or str(HELPER)}
     exec(compile(HELPER.read_text(encoding="utf-8"), str(HELPER), "exec"), ns)
     return ns
 
@@ -1914,7 +1924,7 @@ def test_the_readme_digest_exclusions_and_the_reconnect_sentence_are_the_rulings
     digest_line = next(l for l in readme.splitlines() if l.startswith("- `digest <root>`"))
     assert "*.pyc" not in digest_line
     assert "every file under a `__pycache__/` directory is outside the binding" in readme
-    assert "refused unless a stop row for this session exists; nothing in this PR writes one" in readme
+    assert "A `server-stop` row, written by hand or by the mod, is read by nothing" in readme
 
 
 # ---- item 9: a refusal for a differing tree NAMES the differing paths (paths and hashes only, never content)
@@ -2227,11 +2237,23 @@ def test_validsig_a_signing_subkeys_fingerprint_does_not_verify(tmp_path, shims)
 class Seat:
     """A seat home with an installed root, a configured clone holding a signed tag, and a deploy record."""
 
-    def __init__(self, ns, tmp_path, shims, tag, record, config, tier, signed_tier, tester):
-        self.ns, self.tag = ns, tag
+    def __init__(self, tmp_path, shims, tag, record, config, tier, signed_tier, tester):
+        self.tag = tag
         self.home = write_seat_config(tmp_path / "gate-seat", None)
         self.root = self.home / "marketplace" / "plugins" / "engram"
-        make_tree(self.root, {"mod/a.txt": "alpha\n", "mod/b.py": "print(1)\n", ".engram-build-manifest.json": json.dumps({"tier": tier})})
+        # The installed tree holds the mod folder with its helper, as the installer lays it; the digest covers it.
+        self.mod = self.root / "tools" / "engram-selfreload"
+        self.helper = self.mod / "bin" / "selfreload_check.py"
+        make_tree(
+            self.root,
+            {
+                "mod/a.txt": "alpha\n",
+                "mod/b.py": "print(1)\n",
+                ".engram-build-manifest.json": json.dumps({"tier": tier}),
+                "tools/engram-selfreload/bin/selfreload_check.py": _rewrite_pin(HELPER.read_text(), CLI_PIN_LITERAL),
+            },
+        )
+        self.ns = _helper_namespace(str(self.helper))
         self.digest = digest_of(self.root)
         self.repo = make_repo(tmp_path / "clone")
         sign_tag(self.repo, shims, tag, message=annotation(self.repo, tester=tester, digest=self.digest, tier=signed_tier))
@@ -2241,8 +2263,13 @@ class Seat:
         cfg = {"agent_name": "sol", "selfreload_source_clone": str(self.repo), **config}
         (self.home / "config.json").write_text(json.dumps({k: v for k, v in cfg.items() if v is not None}), encoding="utf-8")
 
-    def gate(self, step="update", fingerprint=KEY_A, home="default"):
-        return self.ns["run_gate"](step, str(self.home) if home == "default" else home, fingerprint)
+    def gate(self, step="update", fingerprint=KEY_A, home="default", mod_root="default"):
+        return self.ns["run_gate"](step, str(self.home) if home == "default" else home, fingerprint, str(self.mod) if mod_root == "default" else mod_root)
+
+    def install_helper(self, text: str) -> Path:
+        """Put `text` at the helper's installed position (a CLI cell runs that file) and return the path."""
+        self.helper.write_text(text)
+        return self.helper
 
 
 @pytest.fixture
@@ -2257,7 +2284,7 @@ def make_seat(tmp_path, shims, monkeypatch):
         built.append(n)
         sub = tmp_path / f"seat{n}"
         sub.mkdir()
-        return Seat(_helper_namespace(), sub, shims, tag, record or {}, config or {}, tier, signed_tier, tester)
+        return Seat(sub, shims, tag, record or {}, config or {}, tier, signed_tier, tester)
 
     return build
 
@@ -2423,7 +2450,8 @@ def test_run_gate_step8_a_changed_tree_refuses_with_both_digests_and_no_paths(ma
 
 # ---- the gate on the command line
 
-CLI_PIN = 'PINNED_KEYS: dict[str, str] = {"' + FPR + '": "holder-a"}'
+CLI_PIN_LITERAL = '{"' + FPR + '": "holder-a"}'
+CLI_PIN = "PINNED_KEYS: dict[str, str] = " + CLI_PIN_LITERAL
 
 
 def _rewrite_pin(text: str, literal: str) -> str:
@@ -2461,7 +2489,7 @@ def test_cli_gate_without_seat_home_refuses_as_usage(tmp_path, shims):
 
 def test_cli_gate_has_no_way_to_pass_a_fingerprint(make_seat, tmp_path, shims):
     seat = make_seat()
-    pinned = _pinned_helper(tmp_path)
+    pinned = seat.helper
     home = str(seat.home)
     for args in (
         ["update", "--seat-home", home, "--fingerprint", OTHER_FPR],
@@ -2478,7 +2506,7 @@ def test_cli_gate_has_no_way_to_pass_a_fingerprint(make_seat, tmp_path, shims):
 
 def test_cli_gate_with_the_pin_set_and_a_good_seat_prints_the_five_lines(make_seat, tmp_path, shims):
     seat = make_seat()
-    r = _cli(_pinned_helper(tmp_path), shims, "update", "--seat-home", str(seat.home))
+    r = _cli(seat.helper, shims, "update", "--seat-home", str(seat.home), "--mod-root", str(seat.mod))
     assert r.returncode == 0, r.stderr
     assert [l.split("=", 1)[0] for l in r.stdout.splitlines()] == ["ref", "digest", "annotation_digest", "state", "tester", "signer"]
 
@@ -2487,7 +2515,7 @@ def test_cli_gate_with_the_pin_set_and_a_good_seat_prints_the_five_lines(make_se
 def test_cli_gate_with_an_explicitly_empty_pin_still_refuses_with_a_seat_home(make_seat, tmp_path, shims):
     # The shipped pin is the two holder keys now; C2 is asserted against a scratch copy set back to `{}`.
     seat = make_seat()
-    r = _cli(_helper_with_pin(tmp_path, "{}"), shims, "update", "--seat-home", str(seat.home))
+    r = _cli(seat.install_helper(_rewrite_pin(HELPER.read_text(), "{}")), shims, "update", "--seat-home", str(seat.home), "--mod-root", str(seat.mod))
     assert r.returncode == 1 and r.stdout == ""
     assert "no pinned release key is set" in r.stderr
 
@@ -2624,7 +2652,7 @@ def test_two_keys_a_malformed_module_pin_leaves_digest_green_and_refuses_verify_
     d = subprocess.run([sys.executable, str(bad), "digest", str(tree)], capture_output=True, text=True, env=env, timeout=60)
     assert d.returncode == 0 and HEX64.fullmatch(d.stdout.strip()), d.stderr  # the build path survives a bad pin
     seat = make_seat()
-    g = subprocess.run([sys.executable, str(bad), "gate", "update", "--seat-home", str(seat.home)], capture_output=True, text=True, env=env, timeout=60)
+    g = subprocess.run([sys.executable, str(bad), "gate", "update", "--seat-home", str(seat.home), "--mod-root", str(seat.mod)], capture_output=True, text=True, env=env, timeout=60)
     assert g.returncode == 1 and g.stdout == "" and "hex key fingerprint" in g.stderr
     # verify-tag takes the pin as its argument: the same malformed shape refuses there
     repo = _signed(tmp_path / "v", shims, GREEN_TAG)
@@ -2652,3 +2680,407 @@ def test_two_keys_the_helper_has_no_old_single_pin_left():
     text = HELPER.read_text()
     assert "PINNED_FINGERPRINT" not in text
     assert "pinned fingerprint" not in text
+
+
+# ------------------------------------------------------------------ #4327: the helper and the mod must be the installed tree's own
+# (first live step on the tester seat, 2026-12-13: the harness recorded the mod's root as a cache copy, so the helper
+# that judged the tree was a file outside the digested tree)
+
+
+def _real(path) -> str:
+    return os.path.realpath(str(path))
+
+
+def test_root_a_helper_that_does_not_run_from_the_installed_tree_refuses_and_names_both_paths(make_seat):
+    seat = make_seat()
+    seat.ns = _helper_namespace()  # `__file__` is the repo's copy, not the seat's installed one
+    msg = _refusal(seat, "the helper runs from")
+    assert _real(HELPER) in msg and _real(seat.helper) in msg
+
+
+def test_root_a_mod_root_that_is_not_the_installed_mod_folder_refuses_and_names_both_paths(make_seat, tmp_path):
+    seat = make_seat()
+    cache = make_tree(tmp_path / "cache" / "engram-selfreload", {"bin/selfreload_check.py": "# a copy\n"})
+    msg = _refusal(seat, "the mod runs from", mod_root=str(cache))
+    assert _real(cache) in msg and _real(seat.mod) in msg
+
+
+def test_root_no_mod_root_refuses_as_usage_and_a_relative_one_refuses(make_seat):
+    seat = make_seat()
+    assert "--mod-root" in _refusal(seat, "no mod root was given", mod_root=None)
+    _refusal(seat, "the mod root is not an absolute path", mod_root="relative/dir")
+
+
+def test_root_only_the_installed_mod_folder_itself_is_the_mod_root(make_seat):
+    """Neighbours of the right answer: a name that merely starts with it, a folder inside it, the folder above it."""
+    seat = make_seat()
+    for bad in (str(seat.mod) + "-copy", str(seat.mod / "bin"), str(seat.mod.parent)):
+        _refusal(seat, "the mod runs from", mod_root=bad)
+
+
+def test_root_only_the_helper_file_at_the_installed_position_is_the_helper(make_seat):
+    seat = make_seat()
+    for name in ("selfreload_check.py.bak", "other.py"):
+        seat.ns = _helper_namespace(str(seat.helper.parent / name))
+        _refusal(seat, "the helper runs from")
+    seat.ns = _helper_namespace(str(seat.mod / "selfreload_check.py"))  # right folder tree, wrong level
+    _refusal(seat, "the helper runs from")
+
+
+def test_root_a_symlink_that_resolves_to_the_installed_mod_folder_passes(make_seat, tmp_path):
+    seat = make_seat()
+    link = tmp_path / "linked-mod"
+    link.symlink_to(seat.mod)
+    assert seat.gate(mod_root=str(link)).startswith("ref=")
+
+
+def test_root_the_position_checks_follow_the_seat_home_checks_and_precede_the_deploy_record(make_seat, tmp_path):
+    seat = make_seat(record={"alpha_tag": None})  # a record the gate would refuse at step 3
+    other = make_tree(tmp_path / "elsewhere", {"x": "x"})
+    _refusal(seat, "the mod runs from", mod_root=str(other))
+    seat.ns = _helper_namespace()
+    _refusal(seat, "the helper runs from")
+    # a record the gate cannot even read is refused after the position, not before it
+    (seat.home / ".deployed-version").unlink()
+    _refusal(seat, "the helper runs from")
+    seat.ns = _helper_namespace(str(seat.helper))
+    _refusal(seat, "the mod runs from", mod_root=str(other))
+    # the seat home is checked first, whatever the roots say
+    _refusal(seat, "seat home is not an absolute path", home="relative/dir", mod_root=str(other))
+    # and an empty pin is still first of all
+    _refusal(seat, "no pinned release key is set", fingerprint={}, mod_root=str(other))
+
+
+def test_root_the_digest_commands_do_not_look_at_the_position(tmp_path):
+    tree = make_tree(tmp_path / "t", {"a": "a"})
+    r = run("digest", tree)  # run from the repo's copy, which is in no seat's installed tree
+    assert r.returncode == 0 and HEX64.fullmatch(r.stdout.strip())
+
+
+def test_cli_gate_takes_a_mod_root_and_a_seat_that_holds_both_passes(make_seat, shims):
+    seat = make_seat()
+    r = _cli(seat.helper, shims, "update", "--seat-home", str(seat.home), "--mod-root", str(seat.mod))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines()[0].startswith("ref=")
+
+
+def test_cli_gate_without_a_mod_root_refuses_as_usage(make_seat, shims):
+    seat = make_seat()
+    r = _cli(seat.helper, shims, "update", "--seat-home", str(seat.home))
+    assert r.returncode == 1 and r.stdout == ""
+    assert "no mod root was given" in r.stderr and "--mod-root" in r.stderr
+
+
+def test_cli_gate_the_argument_shape_is_fixed(make_seat, shims):
+    seat = make_seat()
+    home, mod = str(seat.home), str(seat.mod)
+    for args in (
+        ["update", "--mod-root", mod, "--seat-home", home],
+        ["update", "--seat-home", home, "--mod-root"],
+        ["update", "--seat-home", home, "--mod-root", mod, "--mod-root", mod],
+        ["update", "--seat-home", home, "--mod-root", mod, OTHER_FPR],
+        ["update", "--mod-root", mod],
+    ):
+        r = _cli(seat.helper, shims, *args)
+        assert r.returncode == 1 and r.stdout == "", args
+        assert "usage" in r.stderr, (args, r.stderr)
+
+
+def test_cli_gate_from_a_copy_outside_the_installed_tree_refuses_and_names_both_paths(make_seat, tmp_path, shims):
+    seat = make_seat()
+    copy = tmp_path / "cache-copy" / "selfreload_check.py"
+    copy.parent.mkdir()
+    copy.write_text(seat.helper.read_text())
+    r = _cli(copy, shims, "update", "--seat-home", str(seat.home), "--mod-root", str(seat.mod))
+    assert r.returncode == 1 and r.stdout == ""
+    assert "the helper runs from" in r.stderr and _real(copy) in r.stderr and _real(seat.helper) in r.stderr
+
+
+def test_cli_gate_with_the_mod_root_of_a_cache_copy_refuses_and_names_both_paths(make_seat, tmp_path, shims):
+    seat = make_seat()
+    cache = make_tree(tmp_path / "plugins-cache" / "engram-selfreload", {"bin/selfreload_check.py": seat.helper.read_text()})
+    r = _cli(seat.helper, shims, "update", "--seat-home", str(seat.home), "--mod-root", str(cache))
+    assert r.returncode == 1 and r.stdout == ""
+    assert "the mod runs from" in r.stderr and _real(cache) in r.stderr and _real(seat.mod) in r.stderr
+
+
+def test_root_the_readme_states_the_rule_and_the_new_argument():
+    readme = (MOD / "README.md").read_text()
+    assert "--mod-root" in readme
+    assert "installed plugin tree" in readme and "never from the folder the harness loaded the mod from" in readme
+
+
+# ---- #5248: the deploy record's alpha_tag is the comma-joined set the installer writes; the gate reads the set
+
+SET_GREEN = "deploy/2026-12-14-green"
+SET_BASE = "deploy/2026-12-13"  # a base of ANOTHER date than SET_GREEN: the same-date pair is accepted since #5256
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        f"{SET_GREEN},v0.5.8,v0.5.8-rc3",  # deploy tag first
+        f"v0.5.8,{SET_GREEN},v0.5.8-rc3",  # in the middle
+        f"v0.5.8,v0.5.8-rc3,{SET_GREEN}",  # last
+        f"{SET_GREEN}, v0.5.8",  # a space after the comma (T5)
+        f" {SET_GREEN} ,, v0.5.8 ,",  # whitespace and empty parts are dropped
+    ],
+)
+def test_5248_t1_t5_the_one_deploy_tag_in_the_set_is_selected_whatever_its_place(make_seat, raw):
+    assert make_seat().ns["select_deploy_tag"](raw) == SET_GREEN
+
+
+@pytest.mark.parametrize("name", [BASE_TAG, GREEN_TAG])
+def test_5248_a_single_deploy_tag_is_selected_unchanged(make_seat, name):
+    assert make_seat().ns["select_deploy_tag"](name) == name
+
+
+def test_5248_a_single_release_tag_alone_is_refused_as_no_deploy_tag(make_seat):
+    _refusal(make_seat(record={"alpha_tag": "v0.5.8"}), "no deploy tag")
+
+
+def test_5248_t2_two_deploy_tags_are_refused_and_both_are_named(make_seat):
+    for raw in (f"{SET_BASE},{SET_GREEN}", f"{SET_GREEN},v0.5.8,{SET_BASE}"):
+        msg = _refusal(make_seat(record={"alpha_tag": raw}), "more than one deploy tag")
+        assert repr(SET_BASE) in msg and repr(SET_GREEN) in msg, msg
+
+
+def test_5248_t2_the_same_two_in_the_other_order_is_refused_too_ordering_never_decides(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": f"{SET_GREEN},{SET_BASE}"}), "more than one deploy tag")
+    assert repr(SET_BASE) in msg and repr(SET_GREEN) in msg, msg
+
+
+def test_5248_t3_a_set_with_no_deploy_tag_is_refused_and_the_record_is_named(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": "v0.5.8,v0.5.8-rc3"}), "no deploy tag")
+    assert "'v0.5.8,v0.5.8-rc3'" in msg, msg
+
+
+def test_5248_a_deploy_shaped_part_that_is_not_the_gates_pattern_counts_as_no_deploy_tag(make_seat):
+    _refusal(make_seat(record={"alpha_tag": "deploy/garbage,v0.5.8"}), "no deploy tag")
+
+
+def test_5248_t4_a_part_that_is_not_deployable_is_refused_and_quoted(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": f"{SET_GREEN},junk"}), "not a deployable tag")
+    assert "'junk'" in msg, msg
+    _refusal(make_seat(record={"alpha_tag": f"none,{SET_GREEN}"}), "not a deployable tag")
+
+
+def test_5248_t6_a_long_junk_part_is_echoed_bounded(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": f"{SET_GREEN},{'j' * 500}"}), "not a deployable tag")
+    assert "j" * 64 in msg and "j" * 65 not in msg, msg
+
+
+def test_5248_t6_the_zero_deploy_tag_refusal_bounds_the_record_it_echoes(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(["v0.5.8"] * 200)}), "no deploy tag")
+    assert len(msg) < 400, len(msg)
+
+
+@pytest.mark.parametrize("raw", [",", " , ,", ",,,"])
+def test_5248_a_record_of_only_empty_parts_is_the_missing_tag_refusal(make_seat, raw):
+    _refusal(make_seat(record={"alpha_tag": raw}), "alpha_tag is missing")
+
+
+def test_5248_the_none_and_empty_refusals_are_as_before(make_seat):
+    _refusal(make_seat(record={"alpha_tag": "none"}), "alpha_tag is none")
+    _refusal(make_seat(record={"alpha_tag": None}), "alpha_tag is missing")
+
+
+@pytest.mark.parametrize("tail", ["v0.5.8,v0.5.8-rc3", "v0.5.8", None])
+def test_5248_t7_a_gate_run_with_the_set_passes_with_no_hand_edit_and_verifies_the_selected_tag(make_seat, tail):
+    raw = SET_GREEN if tail is None else f"{SET_GREEN},{tail}"
+    seat = make_seat(tag=SET_GREEN, record={"alpha_tag": raw})
+    got = dict(l.split("=", 1) for l in seat.gate().splitlines())
+    assert got["ref"] == _git(seat.repo, "rev-parse", f"refs/tags/{SET_GREEN}")  # the selected tag's object
+    assert got["state"] == "green"
+
+
+def test_5248_t7_the_set_still_runs_the_tag_checks_a_deploy_tag_the_clone_lacks_is_refused(make_seat):
+    seat = make_seat(tag=SET_GREEN, record={"alpha_tag": "deploy/2026-12-15-green,v0.5.8"})
+    with pytest.raises(seat.ns["Refused"]) as info:
+        seat.gate()
+    assert "tag name must match" not in str(info.value), str(info.value)  # it got past the name, to the tag lookup
+
+
+# ---- #5248 fold of fairy round 1: anchoring, duplicates, fullmatch, and the total bound of the multi-tag message
+
+
+@pytest.mark.parametrize("part", ["xv1", "release-v1", "my-deploy/x", "deploy-x"])
+def test_5248_r1_a_part_that_only_contains_v_or_deploy_slash_is_not_deployable(make_seat, part):
+    """Rule 2 is anchored at the start: `search` would let these through; `(v|deploy)` without the slash would let
+    `deploy-x` through."""
+    msg = _refusal(make_seat(record={"alpha_tag": f"{SET_GREEN},{part}"}), "not a deployable tag")
+    assert repr(part) in msg, msg
+
+
+@pytest.mark.parametrize("raw", [f"{SET_GREEN},{SET_GREEN}", f"{SET_GREEN},v0.5.8,{SET_GREEN}"])
+def test_5248_r1_the_same_deploy_tag_listed_twice_is_refused_as_more_than_one(make_seat, raw):
+    """INFERRED from the ruling's "two or more": the installer writes a sorted set, so a repeat is not an installer
+    shape; it is refused, not de-duplicated."""
+    msg = _refusal(make_seat(record={"alpha_tag": raw}), "more than one deploy tag")
+    assert repr(SET_GREEN) in msg, msg
+
+
+@pytest.mark.parametrize("bad", [f"{SET_GREEN}X", f"{SET_GREEN}-", "deploy/2026-12-14-greenX", "deploy/2026-12-14-green-"])
+def test_5248_r1_a_deploy_shaped_part_that_is_only_a_prefix_match_is_no_deploy_tag(make_seat, bad):
+    """`found` takes full matches only: a part that merely starts like a deploy tag is zero deploy tags (this
+    gate's message), not a pass to verify_tag's name-shape refusal."""
+    msg = _refusal(make_seat(record={"alpha_tag": f"{bad},v0.5.8"}), "no deploy tag")
+    assert "tag name must match" not in msg, msg
+
+
+def _days(n):
+    return [f"deploy/2026-12-{d:02d}" for d in range(1, n + 1)]
+
+
+def test_5248_r1_three_candidates_are_all_named(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(_days(3))}), "more than one deploy tag")
+    assert all(repr(t) in msg for t in _days(3)) and "more" not in msg.split("tag:", 1)[1], msg
+
+
+def test_5248_r1_five_candidates_are_all_named_and_there_is_no_and_more(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(_days(5))}), "more than one deploy tag")
+    assert all(repr(t) in msg for t in _days(5)) and " and " not in msg, msg
+
+
+def test_5248_r1_eight_candidates_name_five_and_say_and_three_more(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(_days(8))}), "more than one deploy tag")
+    assert all(repr(t) in msg for t in _days(5)) and not any(repr(t) in msg for t in _days(8)[5:]), msg
+    assert msg.endswith(" and 3 more"), msg
+
+
+def test_5248_r1_six_candidates_say_and_one_more(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(_days(6))}), "more than one deploy tag")
+    assert msg.endswith(" and 1 more") and repr(_days(6)[5]) not in msg, msg
+
+
+def test_5248_r1_a_hundred_thousand_repeated_parts_are_refused_with_a_small_message(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join([SET_GREEN] * 100000)}), "more than one deploy tag")
+    assert len(msg) < 1024, len(msg)
+    assert msg.endswith(" and 99995 more"), msg[-40:]
+
+
+# ---- #5256: a same-date pair {deploy/D, deploy/D-green} on one commit is one deployable state; the gate verifies green
+
+PD = "2026-12-20"
+PAIR_BASE = f"deploy/{PD}"
+PAIR_GREEN = f"deploy/{PD}-green"
+
+
+def _pair_seat(make_seat, shims, record, *, base=True, green=True):
+    """A seat whose clone holds the tags asked for on one commit, each correctly signed over the installed tree, so
+    that EITHER name would verify on this seat: the gate's `ref` then says which one it chose."""
+    seat = make_seat(tag=PAIR_GREEN if green else PAIR_BASE, record={"alpha_tag": record})
+    if green and base:
+        sign_tag(seat.repo, shims, PAIR_BASE, message=annotation(seat.repo, tester="sol", digest=seat.digest, tier="dev"))
+    return seat
+
+
+def _ref_of(seat, name):
+    return _git(seat.repo, "rev-parse", f"refs/tags/{name}")
+
+
+@pytest.mark.parametrize("order", [f"{PAIR_BASE},{PAIR_GREEN}", f"{PAIR_GREEN},{PAIR_BASE}"])
+def test_5256_a_same_date_pair_passes_and_the_gate_verified_the_green_tag(make_seat, shims, order):
+    seat = _pair_seat(make_seat, shims, order)
+    assert _ref_of(seat, PAIR_BASE) != _ref_of(seat, PAIR_GREEN)
+    got = dict(l.split("=", 1) for l in seat.gate().splitlines())
+    assert got["ref"] == _ref_of(seat, PAIR_GREEN), "the green tag object, not the base"
+    assert got["state"] == "green" and "tester" not in got
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        f"{PAIR_BASE},{PAIR_GREEN},v0.5.8,v0.5.8-rc3",
+        f"{PAIR_GREEN},v0.5.8,{PAIR_BASE},v0.5.8-rc3",
+        f"v0.5.8,{PAIR_GREEN},v0.5.8-rc3,{PAIR_BASE}",
+        f"{PAIR_BASE}, {PAIR_GREEN}, v0.5.8",
+        f"{PAIR_GREEN} , {PAIR_BASE} ,, v0.5.8",
+    ],
+)
+def test_5256_the_real_record_shape_pair_beside_release_tags_selects_green(make_seat, shims, raw):
+    seat = _pair_seat(make_seat, shims, raw)
+    got = dict(l.split("=", 1) for l in seat.gate().splitlines())
+    assert got["ref"] == _ref_of(seat, PAIR_GREEN) and got["state"] == "green"
+
+
+@pytest.mark.parametrize("raw", [f"{PAIR_BASE},{PAIR_GREEN}", f"{PAIR_GREEN},v0.5.8,{PAIR_BASE}", f"v1,{PAIR_BASE}, {PAIR_GREEN}"])
+def test_5256_select_deploy_tag_returns_the_green_name_of_a_pair(make_seat, raw):
+    assert make_seat().ns["select_deploy_tag"](raw) == PAIR_GREEN
+
+
+@pytest.mark.parametrize(
+    "a,b",
+    [
+        (PAIR_BASE, "deploy/2026-12-21-green"),  # same month, other day: the whole date must match
+        ("deploy/2026-12-20", "deploy/2027-12-20-green"),  # other year
+        ("deploy/2026-11-20", "deploy/2026-12-20-green"),  # other month
+        ("deploy/2026-12-21", PAIR_GREEN),
+    ],
+)
+def test_5256_a_pair_of_different_dates_is_refused_in_both_orders_naming_both(make_seat, a, b):
+    for raw in (f"{a},{b}", f"{b},{a}"):
+        msg = _refusal(make_seat(record={"alpha_tag": raw}), "more than one deploy tag")
+        assert repr(a) in msg and repr(b) in msg, msg
+
+
+@pytest.mark.parametrize(
+    "a,b",
+    [
+        (PAIR_GREEN, "deploy/2026-12-21-green"),  # two greens
+        (PAIR_GREEN, PAIR_GREEN),  # the same green twice
+        (PAIR_BASE, "deploy/2026-12-21"),  # two bases of different dates
+        (PAIR_BASE, PAIR_BASE),  # the same base twice
+    ],
+)
+def test_5256_two_greens_or_two_bases_are_refused_in_both_orders(make_seat, a, b):
+    for raw in (f"{a},{b}", f"{b},{a},v0.5.8"):
+        msg = _refusal(make_seat(record={"alpha_tag": raw}), "more than one deploy tag")
+        assert repr(a) in msg and repr(b) in msg, msg
+
+
+@pytest.mark.parametrize("extra", ["deploy/2026-12-21", "deploy/2026-12-21-green", PAIR_BASE, PAIR_GREEN])
+def test_5256_three_deploy_names_are_refused_even_when_two_of_them_are_a_pair(make_seat, extra):
+    msg = _refusal(make_seat(record={"alpha_tag": f"{PAIR_BASE},{extra},{PAIR_GREEN}"}), "more than one deploy tag")
+    assert repr(PAIR_BASE) in msg and repr(PAIR_GREEN) in msg and repr(extra) in msg, msg
+
+
+def test_5256_a_refused_pair_message_is_bounded_like_the_rest(make_seat):
+    days = [f"deploy/2026-12-{d:02d}" for d in range(1, 9)]
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(days + [PAIR_BASE, PAIR_GREEN])}), "more than one deploy tag")
+    assert msg.endswith(" and 5 more") and len(msg) < 400, msg
+
+
+def test_5256_a_pair_whose_green_is_not_in_the_clone_is_refused_for_the_green_name_not_a_base_fallback(make_seat, shims):
+    seat = _pair_seat(make_seat, shims, f"{PAIR_BASE},{PAIR_GREEN},v0.5.8", green=False)  # only the base is in the clone, and verifies
+    msg = _refusal(seat, f"tag {PAIR_GREEN} not found in the repository")
+    assert PAIR_BASE not in msg.replace(PAIR_GREEN, ""), msg
+
+
+@pytest.mark.parametrize("junk", ["-greenX", "-green-", "X", "-Green"])
+def test_5256_a_pair_with_trailing_junk_never_counts_as_a_pair_and_green_is_not_chosen_by_prefix(make_seat, shims, junk):
+    """`D,D-greenX` has ONE deploy name (D); the junk part is deploy-shaped, so rule 2 lets it by, and it is not a
+    second name. Green is never chosen for it: the gate asks for D, and a clone holding only the green is refused."""
+    seat = _pair_seat(make_seat, shims, f"{PAIR_BASE},{PAIR_GREEN}{junk},v0.5.8", base=False)
+    _refusal(seat, f"tag {PAIR_BASE} not found in the repository")
+
+
+# ---- #5213 cell 17: a deploy record that holds only an -rcN tag is refused (an invariant, not a note)
+#
+# `docs/internal/RELEASING.md` says a soak seat that installs the candidate tag `vX.Y.Z-rcN` records
+# alpha_tag=vX.Y.Z-rcN and reloads by hand. That is deliberate: this gate accepts only a signed
+# `deploy/YYYY-MM-DD` or `-green` name, so a deploy claim cannot be minted from an unmerged tree. The
+# check is NOT widened for the release-branch candidate; these cells keep the next person from "fixing" it.
+
+
+@pytest.mark.parametrize("alpha_tag", ["v0.5.9-rc1", "v0.5.9-rc1,v0.5.9-rc2", "v0.5.9-rc1,v0.5.9"])
+def test_run_gate_5213_a_record_holding_only_rc_or_release_tags_is_refused(make_seat, alpha_tag):
+    seat = make_seat(record={"alpha_tag": alpha_tag})
+    msg = _refusal(seat, "the deploy record lists no deploy tag")
+    assert "deploy/YYYY-MM-DD" in msg
+
+
+def test_run_gate_5213_an_rc_tag_beside_a_signed_deploy_tag_is_still_the_deploy_tag_that_is_verified(make_seat):
+    """The refusal above is about the absence of a deploy name; an rc listed beside one changes nothing."""
+    seat = make_seat(record={"alpha_tag": f"v0.5.9-rc1,{BASE_TAG}"})
+    assert seat.gate().startswith("ref=")

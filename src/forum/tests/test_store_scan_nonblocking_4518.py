@@ -234,11 +234,16 @@ def test_c8_read_project_skips_a_fifo_without_blocking(tmp_path):
     projects = tmp_path / "projects"
     _mkfifo(projects / "FIFO-9.md")
 
+    from forum.coordination.store import ProjectNotReadable
+
     with _no_block_budget():
-        fifo_result = store.read_project("FIFO-9")
+        # #4512: a FIFO at the id is not "no such project" (None): it raises
+        # ProjectNotReadable. The cell's point, that the read does not block,
+        # is unchanged.
+        with pytest.raises(ProjectNotReadable):
+            store.read_project("FIFO-9")
         regular_result = store.read_project("PR-1")
 
-    assert fifo_result is None
     # Control in the SAME cell: a regular file at another id still returns its
     # content, so this cannot pass against "return None for everything".
     assert regular_result is not None

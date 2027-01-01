@@ -243,7 +243,9 @@ timer or module constant in its place.
 
 from __future__ import annotations
 
+import base64
 import bisect
+import contextlib
 import copy
 import errno
 import hashlib
@@ -255,6 +257,7 @@ import os
 import platform
 import queue
 import re
+import selectors
 import shutil
 import signal
 import socket
@@ -266,17 +269,24 @@ import sys
 import tempfile
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, namedtuple
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+try:
+    import resource
+except ImportError:  # no per-thread usage then: the split falls back to time.thread_time
+    resource = None
+
 from engram_checkpoint_log import last_checkpoint_timestamp as _last_checkpoint_timestamp
+import engram_build_identity
 import engram_home_resolver
 import engram_pidfile
 import engram_moment_cursor as emc
 import engram_restamp as er
 import engram_walguard
 import engramd_client as ec
+import engramd_ledger as lg
 import engramd_read_registry as rr
 from engram_regular_io import (
     NotRegularFile,
@@ -364,6 +374,150 @@ SETUP_VIA_OWNER_FLAG_KEY = "setup_via_owner"
 # displacement self-check. Every OTHER registered method is guarded by
 # default (a new store method that forgets the guard fails safe).
 NO_STORE_METHODS = frozenset({"ping"})
+
+# #5297 (S-3a of #2652) and #5438 (S-3b): the tools the owner runs for the server, each a `read` method named exactly
+# like the tool. tool -> does it take a `payload_json` string. The wire params are {"payload_json": <the tool's raw
+# string argument>} for True and {} for False (the RAW string, not a parsed dict, so the body's own error replies are
+# byte-equal on both paths). The tools in EMBEDDING_READ_METHODS also carry a `vectors` block (the owner has no
+# embedding model: the caller computes the vectors and lends them). `engram_query` has its method here but the server
+# does not route it. `engram_query_pattern` may answer `needs_vectors`, naming the texts to lend on the next call.
+# NOT here, and registered nowhere in the owner: engram_sign, engram_cascade_frontier, engram_scan_emergence, engram_embedding_cluster and
+# engram_diagnose. engram_scan_emergence and engram_embedding_cluster compute pairwise cosine similarity, which the
+# owner's statement deadline cannot stop (scan_emergence: issue 5323; embedding_cluster now uses the one-pass similarity
+# matrix and has not joined yet); diagnose is not a pure store read: it starts a `git ls-files`
+# subprocess when the data home is a git repository and reads the calling process's HOME and ENGRAM_HOME, so it stays on
+# the server (ruling of 2026-12-26, issue 5297).
+# This is the owner's own copy of `engram_tool_reads.TOOL_READS` (the owner cannot import that module at start-up: it
+# pulls in engram_core and the family modules); a cell pins the two equal.
+TOOL_READ_METHODS = {
+    "engram_stats": True,
+    "engram_list_focused": False,
+    "engram_focus_sets": False,
+    "engram_list": True,
+    "engram_surface": True,
+    "engram_query": True,
+    "engram_query_pattern": True,
+}
+# The tools of TOOL_READ_METHODS whose body embeds text: their wire params also carry `vectors` (#5438).
+EMBEDDING_READ_METHODS = frozenset({"engram_surface", "engram_query", "engram_query_pattern"})
+# #5473 (piece 3a): the owner's own reads, which are not tools: not a key of TOOL_READ_METHODS or of
+# `engram_tool_reads.TOOL_READS`, and so not in the tool list. They run through the tool reads' own code
+# (`_handle_tool_read`, `_run_tool_read_body`), on the heavy lane, with the same lock, deadline, write refusal, size limit,
+# loop refusal and shutdown; they embed nothing and take the lent `vectors` block. Never on the light lane: no row of
+# MEASURED_LIGHT, and no index required. `engram_add_observation_read` answers the three facts an observation write needs
+# (the author check, the evidence row, the similar observations) in one request.
+INTERNAL_READ_METHODS = frozenset({"engram_add_observation_read"})
+# The similar-observation search of that read gets a deadline of its own, shorter than the request's, so a slow
+# advisory search is never what stops the facts: the search stops at the earlier of this long after it starts and this
+# long before the request's own execution deadline. Both numbers are chosen, not measured.
+SIMILAR_SEARCH_DEADLINE_S = 1.0
+SIMILAR_SEARCH_MARGIN_S = 0.25
+LENT_VECTOR_DIM = 384
+_VECTOR_BLOCK_KEYS = frozenset({"model", "available", "texts", "data"})
+# How long stop() waits for tool bodies still running on the tool-read connections before it parks a connection
+# instead of closing it (a body never has its connection closed under it). One budget for both lanes.
+TOOL_READ_CLOSE_WAIT_S = 2.0
+
+# -- the two tool-read lanes (#5297, U4) -----------------------------------------------------------------
+# `light` answers the calls a measured row covers; every other tool read runs on `heavy`. So a slow tool never holds
+# the lock the recall of each prompt waits for.
+LIGHT_HOLD_MAX_S = 0.5  # a row covers a call only if its measured hold is at or under this
+SURFACE_LOCK_WAIT_S = 0.5  # engram_surface waits for a lane's lock at most this long in all
+SLOW_LIGHT_LOG_WINDOW_S = 3600.0  # at most one "held the light lane" line per tool in this time
+SLOW_LIGHT_LOG_MAX_TOOLS = 16
+
+# What a row says about ONE field of the payload. `_Fixed`: this value, of this type. `_IntRange`: an integer (not a
+# bool) from lo to hi. `_Text`: a string, of at most `max_chars` characters if given. A field a row names must be
+# there, unless its `_Text` says `or_absent`.
+_Fixed = namedtuple("_Fixed", "value")
+_IntRange = namedtuple("_IntRange", "lo hi")
+_Text = namedtuple("_Text", "max_chars or_absent", defaults=(None, False))
+# `index`: the state of the lane's vector index the row was measured in, "usable" or "missing". The payload limit is
+# in bytes of the `payload_json` string the body receives.
+_LightRow = namedtuple("_LightRow", "tool index max_payload_bytes fields hold_s store measured_by link")
+
+MEASURED_LIGHT = (
+    # `hold_s` is the largest hold seen at 64,000 characters in any run (0.434 s, plain `dev`, second evening). The code
+    # first timed gave at most 0.248 s on the first evening and 0.429 s on the second, so no code change explains the
+    # difference; its cause is not known. So 0.434 s is not a settled property of the code, and the row is timed again,
+    # and once on each seat, before the setting goes on there.
+    _LightRow(
+        tool="engram_surface",
+        index="usable",
+        max_payload_bytes=ec.SURFACE_PAYLOAD_MAX_BYTES,
+        fields={
+            "query": _Text(max_chars=ec.SURFACE_QUERY_MAX_CHARS),
+            "top_k": _IntRange(1, 10),
+            "semantic": _Fixed(True),
+            "embed_query": _Text(or_absent=True),
+            "include_query_embedding": _Fixed(True),
+        },
+        hold_s=0.434,
+        store="21,159 nodes, 388,366,336 bytes; 21,186 nodes, 389,193,728 bytes",
+        measured_by="Borges, 2026-12-27 and 2026-12-28",
+        link="https://github.com/engram-agents/engram/issues/5297#issuecomment-8141272954",
+    ),
+)
+
+
+def _rows_for(tool: str) -> list:
+    return [row for row in MEASURED_LIGHT if row.tool == tool and row.hold_s <= LIGHT_HOLD_MAX_S]
+
+
+def _field_covered(spec, present: bool, value) -> bool:
+    if not present:
+        return isinstance(spec, _Text) and spec.or_absent
+    if isinstance(spec, _Fixed):
+        return type(value) is type(spec.value) and value == spec.value
+    if isinstance(spec, _IntRange):
+        return type(value) is int and spec.lo <= value <= spec.hi
+    return type(value) is str and (spec.max_chars is None or len(value) <= spec.max_chars)
+
+
+def _no_key_twice(pairs: list) -> dict:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("a key is given twice")
+    return obj
+
+
+def _covered_states(tool_reads, tool: str, payload_json) -> frozenset:
+    """The index states in which a row covers this call; empty = the call is not covered. The payload is read with
+    the body's own parse, and only for a tool that has a row. Anything whose meaning is not certain (not a JSON
+    object, a key given twice, a field no row names, a wrong type or value) is not covered. Never refuses and never
+    changes the payload: the body gets the raw string."""
+    rows = _rows_for(tool)
+    if not rows or payload_json is None:
+        return frozenset()
+    size = len(payload_json.encode("utf-8", "surrogatepass"))
+    rows = [row for row in rows if size <= row.max_payload_bytes]
+    if not rows:
+        return frozenset()
+    try:
+        json.loads(payload_json, object_pairs_hook=_no_key_twice)
+        params, err = tool_reads._parse_payload(payload_json)
+    except Exception:  # noqa: BLE001 -- a payload that cannot be read is not covered; the body answers it
+        return frozenset()
+    if err:
+        return frozenset()
+    return frozenset(
+        row.index for row in rows
+        if set(params) <= set(row.fields)
+        and all(_field_covered(spec, name in params, params.get(name)) for name, spec in row.fields.items()))
+
+
+class _ToolReadLane:
+    """One tool-read connection of the owner with what belongs to it: its read lender, whether the vector index
+    did not load on it, the lock that serialises its use (one body at a time), and the flag the shutdown sets under
+    that lock so no request opens a connection nothing would close. Opened lazily, at its first use."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.conn: "sqlite3.Connection | None" = None
+        self.lent = None
+        self.vec_failed = False  # #5438: the extension did not load on `conn`
+        self.lock = threading.Lock()
+        self.closed = False
 
 # #3240 item 2: connections of a displaced owner are parked here for the life
 # of the process and never closed or cleared. Merely dropping the references
@@ -575,12 +729,19 @@ CBT_MAX_MODES = 4
 # validation, which runs before any runtime import, needs no import.
 CBT_MODES = ("all", "1-turn", "7-turn", "30-turn")
 
-# How often the LISTENING socket's accept() wakes up to check the shutdown
-# flag. Short enough that .stop() returns quickly in tests (this process's
-# accept loop has nothing else to do between wakeups, unlike
-# engram-surface-daemon.py's heavier 5.0s, which also runs an idle watchdog
-# and an indexer tick this module has neither of).
+# The longest the accept loop waits before it looks at the shutdown flag again (also the listening
+# socket's own timeout). stop() wakes the loop through a socket pair (#5579), so this is only the
+# fallback for a wake-up byte that could not be sent.
 ACCEPT_POLL_INTERVAL = 0.2  # seconds
+
+# How long stop() waits, after the cleanup, for busy handlers to finish (#5579). A handler sends its
+# reply after it has let go of the store, and the process may end as soon as stop() returns; this
+# covers building and sending the reply. A longer write is already covered by the cleanup's wait for
+# `_owner_lock`. A handler that never ends (a silent client) delays stop() by this much, not more.
+STOP_ANSWER_GRACE_S = 0.2
+STOP_ANSWER_POLL_S = 0.005
+# While accept() keeps failing, at most one log line this often (#5579).
+ACCEPT_ERROR_LOG_INTERVAL_S = 60.0
 
 # Connection handler threads (#3678, U7). Starting a fresh thread for every accepted
 # connection cost ~0.066 ms of each owner round trip (the U7 stage profile). A finished
@@ -660,6 +821,151 @@ class _KeyedRateLimiter:
                 del self.table[next(iter(self.table))]
             self.table[key] = [now, 0]
             return carried
+
+
+# Time split on the failed and slow request lines (#4271). A failed request's line, and ONE WARNING for a
+# delivered request over SLOW_REQUEST_LOG_MS, say where the time went: the phases of the request and the
+# worker thread's own CPU, disk blocks and context switches. Without it a cold disk read and a busy Python
+# thread look the same. Output goes to the owner log only; nothing is added to any reply.
+SLOW_REQUEST_LOG_MS = 500
+
+
+def _split_clock() -> float:
+    """The split's own clock read. Looked up at CALL time so a test can make only the split's reads raise
+    and so a patched `time` module still drives it."""
+    return time.monotonic()
+
+
+def _split_usage() -> tuple:
+    """(cpu seconds, blocks read, voluntary switches, involuntary switches) of the calling thread, from ONE
+    getrusage(RUSAGE_THREAD) read. Without RUSAGE_THREAD (macOS): CPU from time.thread_time and None for the
+    rest, which print as n/a. Everything is looked up at call time."""
+    flag = getattr(resource, "RUSAGE_THREAD", None) if resource is not None else None
+    if flag is not None:
+        r = resource.getrusage(flag)
+        return (r.ru_utime + r.ru_stime, r.ru_inblock, r.ru_nvcsw, r.ru_nivcsw)
+    return (time.thread_time(), None, None, None)
+
+
+class _RequestMarks:
+    """The phase marks of ONE request, held in a threading.local on the owner (workers are reused, so the
+    owner sets it at the top of `_handle_connection` and clears it in the `finally`). Shared code only
+    (`_handle_connection`, `_run_client_read`, `_owner_write`); no handler marks anything. Every method
+    swallows its own failure and flags `broken`, so a failing instrument can change nothing on the wire."""
+
+    __slots__ = ("accept", "dispatch_start", "dispatch_end", "first_lock_begin", "lock_wait", "run", "runs",
+                 "depth", "run_start", "usage0", "broken")
+
+    def __init__(self, accept: float) -> None:
+        self.accept = accept
+        self.dispatch_start = self.dispatch_end = self.first_lock_begin = self.run_start = None
+        self.lock_wait = 0.0  # seconds, summed over the outermost lock sections
+        self.run = 0.0
+        self.runs = 0  # sections that were acquired and released: 0 means run is n/a, not 0
+        self.depth = 0
+        self.broken = False
+        try:
+            self.usage0 = _split_usage()
+        except Exception:
+            self.usage0 = None
+
+    def dispatch_begin(self) -> None:
+        try:
+            self.dispatch_start = _split_clock()
+        except Exception:
+            self.broken = True
+
+    def dispatch_done(self) -> None:
+        try:
+            self.dispatch_end = _split_clock()
+        except Exception:
+            self.broken = True
+
+    def lock_section(self, ok: bool, begin: float, end: float) -> None:
+        """An acquire that began at `begin` and returned at `end` (acquired when `ok`). Only the outermost
+        section counts: a nested one is inside the outer one's run."""
+        try:
+            if self.depth == 0:
+                if self.first_lock_begin is None:
+                    self.first_lock_begin = begin
+                self.lock_wait += end - begin
+                if ok:
+                    self.run_start = end
+                    self.depth = 1
+            elif ok:
+                self.depth += 1
+        except Exception:
+            self.broken = True
+
+    def lock_section_now(self, ok: bool, begin: float) -> None:
+        try:
+            self.lock_section(ok, begin, _split_clock())
+        except Exception:
+            self.broken = True
+
+    def lock_released(self) -> None:
+        """Call just before the release of a lock whose acquire succeeded."""
+        try:
+            self.depth -= 1
+            if self.depth == 0:
+                self.run += _split_clock() - self.run_start
+                self.runs += 1
+        except Exception:
+            self.broken = True
+
+
+def _split_ms(seconds: float) -> int:
+    return int(round(seconds * 1000))
+
+
+def _split_columns(marks: "_RequestMarks | None", now: float) -> str:
+    """The columns, closed at the SAME `now` the record uses for `elapsed`, so the printed numbers add up to
+    it (within rounding). `after_lock` is the remainder of `_dispatch`, which makes the sum hold by
+    construction. n/a means not measured or not reached, never 0. Raises when there is nothing to print."""
+    if marks is None or marks.broken:
+        raise ValueError("no usable marks")
+    read = _split_ms((now if marks.dispatch_start is None else marks.dispatch_start) - marks.accept)
+    if marks.dispatch_start is None:  # failed before _dispatch: read holds everything
+        return f"; split ms: read {read}, dispatch n/a, lock_wait n/a, run n/a, send n/a"
+    if marks.dispatch_end is None:
+        raise ValueError("dispatch never ended")
+    send = _split_ms(now - marks.dispatch_end)
+    dispatch = marks.dispatch_end - marks.dispatch_start
+    if marks.first_lock_begin is None:  # a handler with its own lock code, or no lock reached
+        return f"; split ms: read {read}, dispatch {_split_ms(dispatch)}, lock_wait n/a, run n/a, send {send}"
+    before = marks.first_lock_begin - marks.dispatch_start
+    after = dispatch - before - marks.lock_wait - marks.run
+    run = _split_ms(marks.run) if marks.runs else "n/a"
+    return (f"; split ms: read {read}, before_lock {_split_ms(before)}, lock_wait {_split_ms(marks.lock_wait)}, "
+            f"run {run}, after_lock {_split_ms(after)}, send {send}")
+
+
+def _split_thread(marks: "_RequestMarks | None") -> str:
+    """The thread figures: deltas between the request's first usage read and one read now."""
+    if marks is None or marks.usage0 is None:
+        raise ValueError("no usage at the start")
+    start, end = marks.usage0, _split_usage()
+    cpu = _split_ms(end[0] - start[0])
+    if start[1] is None or end[1] is None:
+        return f"; thread: cpu {cpu} ms, blocks n/a, switches n/a"
+    return (f"; thread: cpu {cpu} ms, blocks {end[1] - start[1]}, "
+            f"switches {end[2] - start[2]} voluntary {end[3] - start[3]} involuntary")
+
+
+def _split_text(marks: "_RequestMarks | None", now: float) -> str:
+    """The split for one record; never raises. A part that could not be had prints `; split n/a` in its
+    place, so a failing instrument costs the line its numbers and nothing else."""
+    if marks is None:
+        return "; split n/a"
+    try:
+        columns = _split_columns(marks, now)
+    except Exception:
+        columns = "; split n/a"
+    try:
+        thread = _split_thread(marks)
+    except Exception:
+        thread = "; split n/a"
+    return columns + thread
 
 # Accept backlog (#3680). listen(5) let a burst of ~6+ simultaneous hook processes
 # overflow the kernel's accept queue: the client's connect() failed at once with EAGAIN
@@ -1054,7 +1360,7 @@ def _require_engram_store_for_setup(store_path) -> None:
         )
 
 
-def _connect_store_ro(store_path, *, immutable: bool = False) -> "sqlite3.Connection":
+def _connect_store_ro(store_path, *, immutable: bool = False, busy_seconds: float = 5.0) -> "sqlite3.Connection":
     """A `mode=ro` URI connection to the store: never creates the file, never
     writes. The one place the owner opens the store read-only (the start-time
     schema gate and the read-template classification both go through it).
@@ -1066,7 +1372,23 @@ def _connect_store_ro(store_path, *, immutable: bool = False) -> "sqlite3.Connec
     the caller's own 'no knowledge.db' branch (sqlite then fails fast on it)."""
     _refuse_non_regular_store(store_path)
     suffix = "?mode=ro&immutable=1" if immutable else "?mode=ro"  # immutable: only the S-2 pre-gate, see there
-    return sqlite3.connect(Path(store_path).absolute().as_uri() + suffix, uri=True)
+    return sqlite3.connect(Path(store_path).absolute().as_uri() + suffix, uri=True, timeout=busy_seconds)
+
+
+# #5318: the directory this owner was started from, which tells the plugin bundle from the source tree.
+_OWNER_TREE_DIR = Path(__file__).resolve().parent
+
+
+def _behind_schema_remedy(store_path) -> str:
+    """The next action for this install shape (engramd_remedy). A failure to detect it must never replace
+    the refusal, so any exception gives the unknown-shape wording with both generic steps."""
+    try:
+        import engramd_remedy
+
+        return engramd_remedy.remedy_text(store_path, env=os.environ, pid=os.getpid(), tree_dir=_OWNER_TREE_DIR)
+    except Exception:
+        return ("shape unknown: tree, launcher. First migrate the store: restart whatever runs server.py, then "
+                "call any engram tool. Then restart the owner the way it was started")
 
 
 def _require_store_schema_current(store_path) -> None:
@@ -1136,8 +1458,7 @@ def _require_store_schema_current(store_path) -> None:
     if found < required:
         raise OwnerStoreBehindSchema(
             f"the store at {store_path} is at schema version {found}, but this owner requires "
-            f"{required}: it would classify its read templates against the old schema and drop "
-            f"those needing newer tables; migrate the store, then start the owner"
+            f"{required}. {_behind_schema_remedy(store_path)}"
         )
 
 
@@ -1396,6 +1717,7 @@ def _arm_read_deadline(
     deadline: float,
     *,
     n: int = PROGRESS_HANDLER_INSTRUCTION_COUNT,
+    stopped: "list | None" = None,
 ) -> None:
     """Install a progress_handler on `conn` that aborts (SQLite treats any
     truthy return from the callback as an interrupt request, raising
@@ -1412,10 +1734,17 @@ def _arm_read_deadline(
     this build (no operation in `_dispatch()` reaches `_client_read_conn`
     at all), so this build's own tests call this helper directly with an
     explicit deadline rather than going through the socket.
+
+    `stopped`, if given, gets an entry each time the handler interrupts a statement, so a caller can tell even when the
+    code running the statement swallowed the error (#5438).
     """
 
     def _check() -> int:
-        return 1 if time.monotonic() >= deadline else 0
+        if time.monotonic() < deadline:
+            return 0
+        if stopped is not None and not stopped:
+            stopped.append(True)
+        return 1
 
     conn.set_progress_handler(_check, n)
 
@@ -1703,6 +2032,151 @@ def _engram_core(home):
 
     engram_core._configure_paths(home)
     return engram_core
+
+
+def _engram_tool_reads(home):
+    """Import `engram_tool_reads` (the moved bodies of the tool reads, #5297, #5438) LAZILY, on the first tool-read
+    request, after pointing `engram_core` at `home` (`_engram_core`). It imports the family modules but NEITHER `server`
+    NOR `fastmcp` (a cell asserts it in a fresh interpreter): the owner must stay free of the MCP stack. ImportError
+    propagates to the handler, which names it."""
+    _engram_core(home)
+    import engram_tool_reads
+
+    return engram_tool_reads
+
+
+def _engram_tool_writes(home):
+    """Import `engram_tool_writes` (the moved bodies of the fourteen in-place-update and edge tools, #5437) LAZILY,
+    on the first such request, after pointing `engram_core` at `home`. Like `_engram_tool_reads`, it imports neither
+    `server` nor `fastmcp`. ImportError propagates to the handler, which names it."""
+    _engram_core(home)
+    import engram_tool_writes
+
+    return engram_tool_writes
+
+
+def _tool_read_param_refusal(name: str, takes_payload: bool, params) -> "dict | None":
+    """Validate the wire params of a tool-read method; None = valid. Exactly `{"payload_json": <str>}` for a tool that
+    takes one, exactly `{}` for one that takes none; anything else is a named `invalid_params`, and nothing runs."""
+    if takes_payload:
+        if not isinstance(params, dict) or set(params) != {"payload_json"} or not isinstance(params["payload_json"], str):
+            return _df_rejection(
+                "invalid_params", f"{name} takes exactly one parameter, payload_json, a string",
+                'send {"payload_json": "<the tool\'s argument string>"}')
+        return None
+    if not isinstance(params, dict) or params:
+        keys = sorted(map(str, params)) if isinstance(params, dict) else ["<params>"]
+        return _df_rejection(
+            "invalid_params", f"{name} takes no parameters; got: " + ", ".join(keys), "send an empty params object")
+    return None
+
+
+def _add_observation_read_param_refusal(name: str, params) -> "dict | None":
+    """Validate the wire params of `engram_add_observation_read`; None = valid. Exactly claim, author_id, evidence and
+    vectors. `claim` a non-empty string; `author_id` a non-empty string or null; `evidence` an object with exactly one
+    of `id` and `url`, a non-empty string. The refusal names the keys at fault, never a value. The `vectors` block is
+    checked by `_decode_lent_vectors` and the claim rule that follows it."""
+    keys = ("claim", "author_id", "evidence", "vectors")
+    params = params if isinstance(params, dict) else {}
+    evidence = params.get("evidence")
+    faulty = [
+        key for key, ok in (
+            ("claim", isinstance(params.get("claim"), str) and params["claim"] != ""),
+            ("author_id", params.get("author_id") is None or (isinstance(params["author_id"], str) and params["author_id"] != "")),
+            ("evidence", isinstance(evidence, dict) and len(evidence) == 1 and next(iter(evidence)) in ("id", "url")
+             and isinstance(next(iter(evidence.values())), str) and next(iter(evidence.values())) != ""),
+        ) if key in params and not ok
+    ]
+    unknown = sorted(str(key) for key in params if key not in keys)
+    missing = [key for key in keys if key not in params]
+    if not (faulty or unknown or missing):
+        return None
+    parts = ([f"unknown: {', '.join(unknown)}"] if unknown else []) + ([f"missing: {', '.join(missing)}"] if missing else []) \
+        + ([f"wrong type or value: {', '.join(faulty)}"] if faulty else [])
+    return _df_rejection(
+        "invalid_params", f"{name} takes exactly claim, author_id, evidence and vectors ({'; '.join(parts)})",
+        'send {"claim": <non-empty string>, "author_id": <non-empty string or null>, '
+        '"evidence": {"id": <non-empty string>} or {"url": <non-empty string>}, "vectors": {...}}')
+
+
+def _embedding_read_param_refusal(name: str, params) -> "dict | None":
+    """Validate the two parameter NAMES of an embedding tool read; None = valid. The `vectors` block itself is checked
+    by `_decode_lent_vectors`, which names it `invalid_vectors` (a missing one too: the owner has no embedder to fall
+    back to)."""
+    if isinstance(params, dict) and set(params) <= {"payload_json", "vectors"} \
+            and isinstance(params.get("payload_json"), str):
+        return None
+    return _df_rejection(
+        "invalid_params", f"{name} takes exactly two parameters: payload_json, a string, and vectors, an object",
+        'send {"payload_json": "<the tool\'s argument string>", "vectors": {...}}')
+
+
+def _invalid_vectors(detail: str) -> dict:
+    return _df_rejection(
+        "invalid_vectors", detail,
+        'send "vectors": {"model", "available", "texts", "data": [base64 of 384 little-endian float32]}')
+
+
+def _decode_lent_vectors(block, model: str) -> "tuple[dict | None, dict, bool]":
+    """The `vectors` block of an embedding tool read -> (refusal, {text: vector}, available). `model` is the model this
+    owner's config names. A refusal never repeats a text or a vector."""
+    if not isinstance(block, dict) or set(block) != _VECTOR_BLOCK_KEYS:
+        return _invalid_vectors("vectors must be an object with exactly model, available, texts and data"), {}, False
+    name, available, texts, data = block["model"], block["available"], block["texts"], block["data"]
+    if not isinstance(name, str) or not isinstance(available, bool):
+        return _invalid_vectors("model must be a string and available a boolean"), {}, False
+    if not isinstance(texts, list) or not isinstance(data, list) or len(texts) != len(data):
+        return _invalid_vectors("texts and data must be lists of the same length"), {}, False
+    if not all(isinstance(t, str) for t in texts) or len(set(texts)) != len(texts):
+        return _invalid_vectors("texts must be distinct strings"), {}, False
+    vectors = {}
+    for index, (text, item) in enumerate(zip(texts, data)):
+        try:
+            raw = base64.b64decode(item, validate=True)
+        except (TypeError, ValueError):
+            return _invalid_vectors(f"data[{index}] is not base64"), {}, False
+        if len(raw) != 4 * LENT_VECTOR_DIM:
+            return _invalid_vectors(f"data[{index}] is not {LENT_VECTOR_DIM} float32 values"), {}, False
+        vector = list(struct.unpack(f"<{LENT_VECTOR_DIM}f", raw))
+        if not all(math.isfinite(x) for x in vector) or not any(vector):
+            return _invalid_vectors(f"data[{index}] is not a finite, non-zero vector"), {}, False
+        vectors[text] = vector
+    if name != model:
+        return _df_rejection(
+            "model_mismatch", "the vectors were computed by another embedding model than the owner's configuration names",
+            "give the server and the owner the same embedding.model in config.json, then retry"), {}, False
+    return None, vectors, available
+
+
+def _load_tool_read_vec(core, conn: sqlite3.Connection, lane: str) -> bool:
+    """Load sqlite-vec on a tool-read connection; False (logged) if it cannot be loaded. NOT
+    `core._load_vec_extension`: that one turns off the process-wide `_VEC_BACKEND_AVAILABLE` on failure, which would
+    also stop this owner mirroring embedding writes."""
+    try:
+        conn.enable_load_extension(True)
+        try:
+            core._sqlite_vec.load(conn)
+        finally:
+            conn.enable_load_extension(False)
+        return True
+    except Exception as exc:  # noqa: BLE001 -- a search without the index still answers, and says so
+        logging.getLogger("engramd_owner").warning(
+            "tool read: sqlite-vec could not be loaded on the %s lane's read connection (%s: %s); searches there run "
+            "without the vector index", lane, type(exc).__name__, exc)
+        return False
+
+
+def _with_index_unavailable(result):
+    """Add `vector_index: unavailable` to a surface or query body's reply: the search ran without the vector index,
+    said with this one token and nothing of the failure. An error reply, or anything else, is returned unchanged."""
+    try:
+        reply = json.loads(result)
+    except (TypeError, ValueError):
+        return result
+    if not isinstance(reply, dict) or "error" in reply:
+        return result
+    reply["vector_index"] = "unavailable"
+    return json.dumps(reply)
 
 
 class _ClientReadGate:
@@ -2237,6 +2711,11 @@ PUBLISH_PREPARED_EMBEDDINGS = "publish_prepared_embeddings"
 # the 8th: S-2 PR2 (#2652; `ensure_setup`: the owner re-runs the store's one-time setup on its own connection)
 WRITE_METHODS = frozenset({"use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen",
                            "cascade_unblock_start", "cascade_unblock_end", PUBLISH_PREPARED_EMBEDDINGS, "ensure_setup"})
+# #5437: and one write per in-place-update or edge tool, named for the tool. Each takes exactly {payload_json,
+# request_id}; `_handle_tool_write` serves all of them. #5449: the six focus tools are served the same way.
+WRITE_METHODS = WRITE_METHODS | lg.TOOL_WRITE_OPS | lg.FOCUS_WRITE_OPS
+# S-4.3 (#2652): the node-creating tools, served by the same handler, with one more parameter (`embedding`).
+WRITE_METHODS = WRITE_METHODS | lg.CREATE_WRITE_OPS
 # Writes whose handler also receives the WIRE envelope's `request_id` (as a third argument): their params are a
 # closed key set that cannot carry one (`fill_embeddings`: exactly {model, items}). use_reward carries its own
 # request_id inside params and is not in this set.
@@ -2248,10 +2727,6 @@ USE_REWARD_ACTIONS = frozenset({"mention"})
 USE_REWARD_MAX_IDS = 500  # per call; enforced before any SQL (an over-cap call opens no transaction)
 USE_REWARD_NODE_ID_MAX_BYTES = 256
 USE_REWARD_REQUEST_ID_MAX_BYTES = 128  # a uuid4 string is 36
-# In-memory, bounded (LRU) dedupe store. KNOWN BOUND: it dies with the process, so an owner restart between
-# COMMIT and ack followed by a client retry of the same request_id bumps a second time (a small monotone
-# over-credit, not corruption); and past this cap the oldest request_id is forgotten. Read at call time.
-USE_REWARD_DEDUPE_CAP = 1024
 # The TOTAL time one use_reward may spend WAITING (seconds): the `_owner_lock` acquire PLUS SQLite's busy wait
 # for a competing direct writer share this one budget (the busy timeout for the op is the REMAINING budget).
 # When it runs out the op answers the typed, DETERMINATE `busy` with nothing committed. It is pinned by a test to
@@ -2302,11 +2777,267 @@ def _use_reward_allows(action_code, arg1, arg2, db_name, trigger_or_view) -> boo
     return False
 
 
+# --- the tool writes (#5437): which rows each body may change ------------------------------------------------
+# Per tool, the (verb, table, column) shapes its body writes; reads are open (the bodies read what they like).
+# ("savepoint", name) admits that one named savepoint. Nothing else is admitted: no PRAGMA, DDL or ATTACH.
+_NODE_METADATA = (("update", "nodes", "metadata"),)
+_AUDIT = (("insert", "edit_history", None),)
+_ADD_EDGE = (("insert", "edges", None),)
+_EXEMPLAR = _ADD_EDGE + _AUDIT + _NODE_METADATA + (
+    ("update", "nodes", "utility_score"), ("update", "nodes", "importance_score"), ("update", "nodes", "recall_turn"),
+    ("savepoint", USE_REWARD_SAVEPOINT, None))
+_SET_ACTIVE = (("update", "focus_state", "active_set_name"),)
+_FOCUS_NODES = (("update", "nodes", "focused_at"), ("update", "nodes", "focus_reason"))
+_CREDIT = (("update", "nodes", "utility_score"),)
+_RESTAMP = (("update", "nodes", "importance_score"), ("update", "nodes", "recall_turn"),
+            ("savepoint", USE_REWARD_SAVEPOINT, None))
+_SAVE_SET = (("insert", "focus_sets", None), ("update", "focus_sets", "node_ids"),
+             ("update", "focus_sets", "description"), ("update", "focus_sets", "created_at"))
+_COUNT_LOAD = (("update", "focus_sets", "last_loaded_at"), ("update", "focus_sets", "load_count"))
+_FOCUS = _FOCUS_NODES + _AUDIT + _SET_ACTIVE + _CREDIT
+# What a creating body writes: the node and its edges, the id sequence, the audit row, the vector, the restore flag
+# and the reward. The vec mirror and the text index are not here: see CREATE_INDEX_WRITES.
+_NEW_NODE = (
+    ("insert", "nodes", None), ("insert", "edges", None), ("insert", "edit_history", None),
+    ("insert", "sequences", None), ("update", "sequences", "last_num"),
+    ("update", "nodes", "importance_base"), ("update", "nodes", "importance_score"), ("update", "nodes", "recall_turn"),
+    ("update", "nodes", "embedding"), ("update", "nodes", "utility_score"),
+    ("insert", "embedding_restore_state", None), ("update", "embedding_restore_state", "not_fully_restored"),
+    ("update", "embedding_restore_state", "null_count"), ("update", "embedding_restore_state", "cause"),
+    ("update", "embedding_restore_state", "updated_at"), ("savepoint", USE_REWARD_SAVEPOINT, None))
+# A create that cites nothing for reward: no utility update and no reward savepoint.
+_NEW_NODE_NO_REWARD = tuple(
+    shape for shape in _NEW_NODE
+    if shape not in (("update", "nodes", "utility_score"), ("savepoint", USE_REWARD_SAVEPOINT, None)))
+#: The savepoint the vector refresh of the recall-summaries op opens, in the one primitive.
+SUMMARIES_SAVEPOINT = "recall_summary_vector_refresh"
+TOOL_WRITE_ALLOWS = {
+    # Its writes are in SUMMARIES_WRITES, which names the trigger of each; only the savepoint is a shape here.
+    lg.SUMMARIES_WRITE_OP: (("savepoint", SUMMARIES_SAVEPOINT, None),),
+    "engram_ask": _NEW_NODE,
+    "engram_add_conjecture": _NEW_NODE,
+    "engram_contradict": _NEW_NODE,
+    "engram_add_axiom": _NEW_NODE,
+    "engram_add_definition": _NEW_NODE,
+    "engram_add_goal": _NEW_NODE,
+    "engram_derive": _NEW_NODE,
+    "engram_add_person": _NEW_NODE,
+    "engram_add_cornerstone": _NEW_NODE,
+    "engram_add_task": _NEW_NODE + _NODE_METADATA,  # the parent's metadata gets its scope
+    "engram_goal_tension": _NEW_NODE_NO_REWARD,
+    "engram_add_trust_signal": _NEW_NODE_NO_REWARD,
+    "engram_report_feeling": _NEW_NODE_NO_REWARD,
+    "engram_focus": _FOCUS + _RESTAMP,
+    "engram_unfocus": _FOCUS,
+    "engram_focus_save": _SAVE_SET + _SET_ACTIVE,
+    "engram_focus_load": _FOCUS + _RESTAMP + _COUNT_LOAD,
+    "engram_focus_swap": _FOCUS + _RESTAMP + _SAVE_SET + _COUNT_LOAD,
+    "engram_focus_delete_set": (("delete", "focus_sets", None),) + _SET_ACTIVE,
+    "engram_update_task": _NODE_METADATA + _AUDIT + (
+        ("update", "nodes", "status"), ("update", "nodes", "importance_base"), ("update", "nodes", "importance_score")),
+    "engram_update_lesson": _NODE_METADATA + _AUDIT,
+    "engram_update_person": _NODE_METADATA + _AUDIT,
+    "engram_set_trust_tier": _AUDIT + (("update", "nodes", "trust_tier"),),
+    "engram_set_person_lineage": _NODE_METADATA,
+    "engram_add_special_moment": _NODE_METADATA + _AUDIT,
+    "engram_activate_goal": _NODE_METADATA,
+    "engram_deactivate_goal": _NODE_METADATA,
+    "engram_link_about": _ADD_EDGE,
+    "engram_add_edge": _ADD_EDGE + _AUDIT,
+    "engram_remove_edge": _AUDIT + (("delete", "edges", None),),
+    "engram_retype_edge": _AUDIT + (("update", "edges", "relation"), ("update", "nodes", "confidence")),
+    "engram_lesson_register_incident": _EXEMPLAR,
+    "engram_register_exemplar": _EXEMPLAR,
+}
+
+
+#: What a create's own statements write in the text index and the vector mirror, as (verb, table, column, trigger).
+#: MEASURED on the owner path, never a table family by name (`nodes_fts_config` and `nodes_fts_vocab` are read only): a
+#: new node's rows; the `DELETE` pair on the text index is FTS5 merging its segments (from the sixteenth small one of a
+#: level); the chunk pair opens a vec0 chunk (the first vector, then every 1024th; no new table). A create only ever
+#: inserts into the mirror: a new id has no row there, so it never prepares an UPDATE, and neither an UPDATE nor a
+#: delete on a vector table is here. A mirror row already stored under the new id (a new node should never have one; a
+#: store edited from outside can) makes the mirror step prepare the UPDATE, which is denied, and the create is refused.
+#: Admitting the UPDATE would let a create overwrite any node's vector. The authorizer cannot tell FTS5's or vec0's own
+#: statement from the same statement written by a body, so these tables also need `_set_shadow_table_guard`.
+#: tests/test_s43_ask_owner_5473.py reddens if a SQLite or sqlite-vec build writes another set; re-measure there before
+#: widening this.
+CREATE_INDEX_WRITES = frozenset(
+    {("insert", "nodes_fts", None, "nodes_fts_insert"),
+     ("insert", "nodes_fts_data", None, None), ("insert", "nodes_fts_idx", None, None),
+     ("insert", "nodes_fts_docsize", None, None),
+     ("delete", "nodes_fts_data", None, None), ("delete", "nodes_fts_idx", None, None),
+     ("insert", "vec_nodes", None, None), ("insert", "vec_nodes_rowids", None, None),
+     ("insert", "vec_nodes_chunks", None, None), ("insert", "vec_nodes_vector_chunks00", None, None),
+     ("update", "vec_nodes_rowids", "chunk_id", None), ("update", "vec_nodes_rowids", "chunk_offset", None)})
+
+
+def _set_shadow_table_guard(conn: sqlite3.Connection, on: bool) -> "bool | None":
+    """Set SQLite's defensive mode on `conn` and give the value it had; None where this Python cannot (before
+    3.12). With it on, a statement that names a shadow table (`nodes_fts_data`, `vec_nodes_rowids`, ...) is
+    refused, while the writes FTS5 and vec0 make themselves go through. sqlite-vec does not declare
+    `vec_nodes_vector_chunks00` as a shadow table, so for that one only the authorizer applies."""
+    if not hasattr(conn, "setconfig"):
+        return None
+    before = conn.getconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE)
+    conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, on)
+    return before
+
+
+#: What the recall-summaries op writes, as (verb, table, column, trigger), MEASURED on the owner path with a recording
+#: authorizer on the real schema, never a table family by name and never copied from a create: the node's own columns
+#: (the summary, the keywords, the two "needs work" marks, the vector and the metadata with the node's refresh mark);
+#: the text index, which the summary UPDATE rewrites through the `nodes_fts_rewrite_resync` trigger (the shadow-table
+#: writes carry no trigger, and the DELETE rows are FTS5 merging its segments); and the vector mirror, where a stored
+#: row's vector is updated in place and a missing row is inserted (the chunk rows when a new chunk opens). No delete on
+#: any vector table. The authorizer cannot tell FTS5's or vec0's own statement from the same statement written by a
+#: body, so these tables also need `_set_shadow_table_guard`. tests/test_s43_summaries_owner_5473.py re-measures this
+#: over a mirror row present, absent, at a chunk border and for an entry left pending, and reddens if a SQLite or
+#: sqlite-vec build writes another set; re-measure there before widening it.
+SUMMARIES_WRITES = frozenset(
+    {("update", "nodes", column, None)
+     for column in ("recall_summary", "recall_keywords", "needs_tightening", "summary_missing", "embedding",
+                    "metadata")}
+    | {("insert", "nodes_fts", None, "nodes_fts_rewrite_resync")}
+    | {(verb, table, None, None) for verb in ("insert", "delete")
+       for table in ("nodes_fts_data", "nodes_fts_idx", "nodes_fts_docsize")}
+    | {("update", "vec_nodes", "embedding", None)}
+    | {("insert", table, None, None)
+       for table in ("vec_nodes", "vec_nodes_rowids", "vec_nodes_chunks", "vec_nodes_vector_chunks00")}
+    | {("update", "vec_nodes_rowids", column, None) for column in ("chunk_id", "chunk_offset")})
+
+
+def _tool_write_allows(tool: str):
+    """The op-scoped allowlist of one tool write (pure)."""
+    shapes = frozenset(TOOL_WRITE_ALLOWS[tool])
+    verbs = {sqlite3.SQLITE_INSERT: "insert", sqlite3.SQLITE_DELETE: "delete", sqlite3.SQLITE_UPDATE: "update"}
+
+    def allows(action_code, arg1, arg2, db_name, trigger_or_view) -> bool:
+        if action_code in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION,
+                           sqlite3.SQLITE_RECURSIVE):
+            return True
+        if action_code == sqlite3.SQLITE_TRANSACTION:
+            return arg1 in ("BEGIN", "COMMIT", "ROLLBACK")
+        if action_code == sqlite3.SQLITE_SAVEPOINT:
+            return arg1 in ("BEGIN", "RELEASE", "ROLLBACK") and ("savepoint", arg2, None) in shapes
+        if tool == lg.SUMMARIES_WRITE_OP:
+            if action_code == sqlite3.SQLITE_PRAGMA:  # FTS5 reads data_version, a read-only pragma
+                return arg1 == "data_version" and arg2 is None
+            verb = verbs.get(action_code)
+            if verb is None or db_name != "main":
+                return False
+            return (verb, arg1, arg2 if verb == "update" else None, trigger_or_view) in SUMMARIES_WRITES
+        if tool == "engram_update_task":
+            # A status change compiles the retract trigger on `nodes`, which writes the text index; the index
+            # reads data_version (a read-only pragma). Admitted from that one named trigger only.
+            if action_code == sqlite3.SQLITE_PRAGMA:
+                return arg1 == "data_version" and arg2 is None
+            if (action_code == sqlite3.SQLITE_INSERT and arg1 == "nodes_fts"
+                    and trigger_or_view == "nodes_retract_remove_from_fts"):
+                return True
+        if tool in lg.CREATE_WRITE_OPS:
+            # A new node fires the text-index trigger (FTS5 reads data_version, a read-only pragma) and gets a vec
+            # mirror row: both are virtual tables with shadow tables of their own, admitted write by write.
+            if action_code == sqlite3.SQLITE_PRAGMA:
+                return arg1 == "data_version" and arg2 is None
+            if _is_vec_table(arg1) or _is_fts_table(arg1):
+                verb = verbs.get(action_code)
+                column = arg2 if verb == "update" else None
+                return db_name == "main" and (verb, arg1, column, trigger_or_view) in CREATE_INDEX_WRITES
+        verb = verbs.get(action_code)
+        if verb is None or db_name != "main":
+            return False
+        return (verb, arg1, arg2 if verb == "update" else None) in shapes
+
+    return allows
+
+
+#: The longest a tool write waits, after its commit, for the locks of its post-commit step; then the step is
+#: skipped and the reply says so.
+TOOL_POST_COMMIT_WAIT_SECONDS = 2.0
+#: What that wait leaves of the request deadline for building and sending the reply.
+TOOL_POST_COMMIT_REPLY_RESERVE = 0.5
+#: The longest `engram_derive`'s structure walk runs after its commit (#5551); then the reply says the warnings were
+#: not computed. The walk also stops TOOL_POST_COMMIT_REPLY_RESERVE before the request deadline, which is shorter
+#: than the client's 8 s wait: past it the owner drops the reply. That min() with the request deadline is what
+#: protects the reply; this number alone does not. A judgement: about twice the worst walk measured (935 ms: PR
+#: #5531's body, 420-935 ms for 20 deep premises on a store of 33,001 nodes and 51,996 edges).
+TOOL_STRUCTURE_WALK_SECONDS = 2.0
+
+#: The rejection whose `detail` is the reply of a tool body that rolled itself back (#5437).
+TOOL_BODY_ROLLED_BACK = "tool_body_rolled_back"
+
+
+def _tool_write_param_refusal(tool: str, params) -> "dict | None":
+    """None = valid: exactly {payload_json: str, request_id}. Nothing the caller sent is echoed."""
+    if (not isinstance(params, dict) or set(params) != {"payload_json", "request_id"}
+            or not isinstance(params["payload_json"], str)):
+        return _df_rejection(
+            "invalid_params", f"{tool} takes exactly two parameters, payload_json (a string) and request_id",
+            'send {"payload_json": "<the tool\'s argument string>", "request_id": "<a fresh id>"}')
+    return _fill_request_id_refusal(params["request_id"])
+
+
+_BLOCK_VECTOR_KEYS = frozenset({"vector", "text_sha256", "epoch"})
+_BLOCK_EPOCH_KEYS = frozenset({"model", "dimension", "normalisation"})
+_BLOCK_FAILURE_KEYS = frozenset({"detail", "revive_attempted_at", "revive_result", "next_revive_not_before"})
+_BLOCK_REVIVE_RESULTS = frozenset({"still-failing", "cooldown"})
+
+
+def _is_timestamp(value: str) -> bool:
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _create_block_ok(block) -> bool:
+    """The SHAPE of a create's `embedding` block: exactly one of the three kinds, closed at both levels. A vector's
+    numbers, its text and its model are checked after the replay check (`_tool_write_execute` and the body)."""
+    if not isinstance(block, dict):
+        return False
+    if set(block) == {"skipped"}:
+        return block["skipped"] is True
+    if set(block) == {"failure"}:
+        failure = block["failure"]
+        if not isinstance(failure, dict) or set(failure) != _BLOCK_FAILURE_KEYS:
+            return False
+        if not all(isinstance(value, str) for value in failure.values()):
+            return False
+        # The result and the two times are stored in the write ledger, which holds no free text.
+        return (failure["revive_result"] in _BLOCK_REVIVE_RESULTS
+                and _is_timestamp(failure["revive_attempted_at"]) and _is_timestamp(failure["next_revive_not_before"]))
+    if set(block) != _BLOCK_VECTOR_KEYS:
+        return False
+    return (isinstance(block["vector"], list) and isinstance(block["text_sha256"], str)
+            and isinstance(block["epoch"], dict) and set(block["epoch"]) == _BLOCK_EPOCH_KEYS)
+
+
+def _create_write_param_refusal(tool: str, params) -> "dict | None":
+    """None = valid: exactly {payload_json: str, request_id, embedding}. Nothing the caller sent is echoed."""
+    if (not isinstance(params, dict) or set(params) != {"payload_json", "request_id", "embedding"}
+            or not isinstance(params["payload_json"], str) or not _create_block_ok(params["embedding"])):
+        return _df_rejection(
+            "invalid_params",
+            f"{tool} takes exactly three parameters, payload_json (a string), request_id and embedding (one of "
+            "{vector, text_sha256, epoch}, {failure} or {skipped: true})",
+            "put the MCP server and the owner on the same build")
+    return _fill_request_id_refusal(params["request_id"])
+
+
+def _server_facts_refusal(tool: str, detail: str) -> dict:
+    """The refusal of a tool write for its `server_facts`. `detail` names the tool; nothing sent is echoed."""
+    return _df_rejection("invalid_server_facts", detail, "put the MCP server and the owner on the same build")
+
+
 class _UseRewardGuard:
     """Per-op state for the authorizer: the denials seen, and the two phases in which a transaction COMMIT /
     ROLLBACK is the handler's own (a COMMIT issued from inside the shared function would be a partial commit)."""
 
-    def __init__(self, allows=None, vec_allows=None) -> None:
+    def __init__(self, allows=None, vec_allows=None, *, records: bool = False) -> None:
+        # `records`: a RECORDING op (engramd_ledger.RECORDING_OPS) may also run the ledger's own statement shapes.
+        self._records = records
         # `vec_allows`: an optional extra pure predicate consulted ONLY while `vec_phase` is open (the fill op's vec
         # mirror, #3879): the admissions that are legitimate inside the mirror and nowhere else.
         self._vec_allows = vec_allows
@@ -2318,6 +3049,8 @@ class _UseRewardGuard:
         self.allow_commit = False
         self.allow_rollback = False
         self.allow_busy_pragma = False  # the handler's own busy_timeout restore, even if the permissive restore failed
+        self.allow_fk_pragma = False  # a tool write's own foreign_keys switch, outside its transaction (#5437)
+        self.allow_schema_reset = False  # a create's one reparse of the schema, outside its transaction (#5473)
 
     def reset(self) -> None:
         """A fresh attempt (after a busy rollback): no denials carried over, the handler's phases closed."""
@@ -2328,11 +3061,17 @@ class _UseRewardGuard:
     def authorizer(self, action_code, arg1, arg2, db_name, trigger_or_view):
         if self.allow_busy_pragma and action_code == sqlite3.SQLITE_PRAGMA and arg1 == "busy_timeout":
             return sqlite3.SQLITE_OK
+        if self.allow_fk_pragma and action_code == sqlite3.SQLITE_PRAGMA and arg1 == "foreign_keys":
+            return sqlite3.SQLITE_OK
+        if self.allow_schema_reset and action_code == sqlite3.SQLITE_PRAGMA and arg1 == "writable_schema":
+            return sqlite3.SQLITE_OK
         if action_code == sqlite3.SQLITE_TRANSACTION and (
             (arg1 == "COMMIT" and not self.allow_commit) or (arg1 == "ROLLBACK" and not self.allow_rollback)
         ):
             self.denials.append((action_code, arg1, arg2, db_name, trigger_or_view))
             return sqlite3.SQLITE_DENY
+        if self._records and lg.admits(action_code, arg1, arg2, db_name, trigger_or_view):
+            return sqlite3.SQLITE_OK
         if self._allows(action_code, arg1, arg2, db_name, trigger_or_view):
             return sqlite3.SQLITE_OK
         if self.vec_phase and self._vec_allows is not None and self._vec_allows(
@@ -2528,9 +3267,10 @@ def _unblock_params_refusal(method: str, params, keys: frozenset) -> "dict | Non
         return _df_rejection(
             "unblock_params_shape", f"{method} params must be a dict with exactly the keys {sorted(keys)}",
             "send exactly those keys; the session key comes from the MCP server's environment, never from the agent")
-    refusal = _unblock_str_refusal(params["session_key"], "session_key")
-    if refusal is not None:
-        return refusal
+    if "session_key" in keys:
+        refusal = _unblock_str_refusal(params["session_key"], "session_key")
+        if refusal is not None:
+            return refusal
     if "touch" in keys and not isinstance(params["touch"], bool):
         return _df_rejection("unblock_params_shape", "'touch' must be a JSON boolean", "send true or false")
     if "targets" in keys:
@@ -2543,7 +3283,7 @@ def _unblock_params_refusal(method: str, params, keys: frozenset) -> "dict | Non
             refusal = _unblock_str_refusal(t, f"targets[{i}]")
             if refusal is not None:
                 return refusal
-        if params["started_by"] not in UNBLOCK_RUN_STARTED_BY:
+        if "started_by" in keys and params["started_by"] not in UNBLOCK_RUN_STARTED_BY:
             return _df_rejection(
                 "unblock_params_shape", f"'started_by' must be one of {sorted(UNBLOCK_RUN_STARTED_BY)}",
                 "send 'explicit' or 'derive_refusal'")
@@ -2721,8 +3461,9 @@ def _fill_embeddings_allows(action_code, arg1, arg2, db_name, trigger_or_view) -
 def _fill_vec_phase_allows(action_code, arg1, arg2, db_name, trigger_or_view) -> bool:
     """The admissions that hold ONLY while the vec mirror runs (the guard's `vec_phase`; the guard consults this after
     `_fill_embeddings_allows` has said no). MEASURED by Borges on Linux (PR #3900, SQLite 3.53.0, sqlite_vec 0.1.9) as
-    the complete set of authorizer calls outside the `vec_nodes` name family made by the mirror's exact sequence
-    (SAVEPOINT, DELETE, INSERT, ROLLBACK TO, RELEASE) on `vec0(node_id TEXT PRIMARY KEY, embedding float[384])`:
+    the complete set of authorizer calls outside the `vec_nodes` name family made by the mirror's sequence at that time
+    (SAVEPOINT, DELETE, INSERT, ROLLBACK TO, RELEASE; since #5530 the DELETE is a SELECT, and a present row takes an
+    UPDATE in place of the INSERT) on `vec0(node_id TEXT PRIMARY KEY, embedding float[384])`:
       - SQLITE_READ on table `x`, column `node_id`: vec0's constructor declares its schema under the name `x`.
       - SQLITE_FUNCTION `max`.
     Nothing else: not column `embedding` of `x` (not requested in the census; this Mac cannot load vec0, so it was
@@ -2799,9 +3540,10 @@ PUBLISH_PREPARED_MAX_ITEMS = 50
 #   updates: `nodes.embedding` and `nodes.metadata` only;
 #   `sqlite_master`: the vec-store existence check, columns type and name only;
 #   the vec0 family EXACTLY as measured, not by name (see the PUBLISH_PREPARED_VEC_* tables below: the recorded
-#   reads, the two recorded updates and the recorded inserts and deletes; the other shadow tables, `vec_nodes_info`,
-#   `_auxiliary`, `_vector_chunks00`, `_metadatachunks00` and `_metadatatext00`, are denied), vec0's own constructor read
-#   of `x.node_id` (no other column of `x`), and the SQL function `max`;
+#   reads, the update of `vec_nodes.embedding` (a replaced vector stays in its chunk), the two recorded updates of
+#   `vec_nodes_rowids` and the recorded inserts, among them the two chunk tables a new row can open; no delete and no
+#   update on a chunk table; `vec_nodes_info`, `_auxiliary`, `_metadatachunks00` and `_metadatatext00` are denied),
+#   vec0's own constructor read of `x.node_id` (no other column of `x`), and the SQL function `max`;
 #   savepoint: the primitive's own name, BEGIN / RELEASE / ROLLBACK.
 # EXACTLY ONE trigger fires on `UPDATE OF metadata ON nodes`: `nodes_metadata_json_guard_update` (BEFORE UPDATE OF
 # metadata, `WHEN NEW.metadata IS NOT NULL AND NOT json_valid(NEW.metadata)`, body `SELECT RAISE(ABORT, ...)`). Its
@@ -2818,15 +3560,23 @@ PUBLISH_PREPARED_SQLITE_MASTER_READ_COLUMNS = frozenset({"type", "name"})
 PUBLISH_PREPARED_FUNCTIONS = frozenset({"max"})
 # The vec0 family, EXACTLY the recorded tuples (db `main`, outside any trigger). `_is_vec_table` is NOT used here: it
 # admits the whole shadow family by name, and this op never touches most of it. The empty-string column is the
-# `count(*)`-style read of a table. A SQLite or sqlite-vec build whose measured set differs reddens
-# tests/test_4651_a2_owner_op.py (`test_a2`) by design; re-record there before widening any of this.
+# `count(*)`-style read of a table. A replaced vector is an UPDATE of `vec_nodes.embedding`, so its row stays in its
+# chunk; only a row with no mirror row yet is inserted, and that can open a chunk, hence the two chunk inserts. No
+# delete is admitted on any of these tables. A SQLite or sqlite-vec build whose measured set differs reddens
+# tests/test_4651_a2_owner_op.py (`test_a2`) and tests/test_vector_in_place_5530.py by design; re-record there before
+# widening any of this.
 PUBLISH_PREPARED_VEC_READ_COLUMNS = {
     "vec_nodes": frozenset({"embedding", "node_id"}),
     "vec_nodes_chunks": frozenset({"", "chunk_id"}),
     "vec_nodes_rowids": frozenset({"chunk_id", "chunk_offset", "id", "rowid"}),
 }
-PUBLISH_PREPARED_VEC_UPDATE_COLUMNS = {"vec_nodes_rowids": frozenset({"chunk_id", "chunk_offset"})}
-PUBLISH_PREPARED_VEC_WRITE_TABLES = frozenset({"vec_nodes", "vec_nodes_rowids"})  # INSERT and DELETE, column None
+PUBLISH_PREPARED_VEC_UPDATE_COLUMNS = {
+    "vec_nodes": frozenset({"embedding"}),
+    "vec_nodes_rowids": frozenset({"chunk_id", "chunk_offset"}),
+}
+PUBLISH_PREPARED_VEC_INSERT_TABLES = frozenset({
+    "vec_nodes", "vec_nodes_rowids", "vec_nodes_chunks", "vec_nodes_vector_chunks00",
+})  # INSERT, column None; there is no DELETE list
 PUBLISH_PREPARED_SAVEPOINT = "recall_summary_vector_refresh"  # the primitive's own SAVEPOINT name
 
 
@@ -2837,8 +3587,8 @@ def _publish_prepared_vec_allows(action_code, arg1, arg2) -> bool:
         return arg2 in PUBLISH_PREPARED_VEC_READ_COLUMNS.get(arg1, ())
     if action_code == sqlite3.SQLITE_UPDATE:
         return arg2 in PUBLISH_PREPARED_VEC_UPDATE_COLUMNS.get(arg1, ())
-    if action_code in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_DELETE):
-        return arg2 is None and arg1 in PUBLISH_PREPARED_VEC_WRITE_TABLES
+    if action_code == sqlite3.SQLITE_INSERT:
+        return arg2 is None and arg1 in PUBLISH_PREPARED_VEC_INSERT_TABLES
     return False
 
 
@@ -2976,14 +3726,6 @@ def _publish_prepared_param_refusal(params, dimension: int) -> "tuple[dict | Non
     return None, dict(epoch), out
 
 
-def _publish_prepared_fingerprint(epoch: dict, items) -> bytes:
-    """SHA-256 over (the epoch, then per item in order: node_id, text_sha256, sha256 of the vector's canonical text): the
-    idempotency payload identity. The dedupe store keeps this 32-byte digest per request_id, never the vectors."""
-    body = [[epoch["model"], epoch["dimension"], epoch["normalisation"]],
-            [[nid, sha, hashlib.sha256(json.dumps(vector).encode("utf-8")).hexdigest()] for nid, vector, sha in items]]
-    return hashlib.sha256(json.dumps(body, separators=(",", ":"), ensure_ascii=True).encode("ascii")).digest()
-
-
 def _fill_rejection(token: str, detail: str, remedy: str, reason: str = "invalid_params") -> dict:
     """A typed refusal. `reason` is the closed class (`invalid_params` | `bad_dimension` | `non_finite` |
     `model_mismatch`); the detail BEGINS with a stable machine token naming the exact violation, so every violation is
@@ -3070,13 +3812,6 @@ def _fill_request_id_refusal(request_id) -> "dict | None":
     return None
 
 
-def _fill_embeddings_fingerprint(model: str, ids_and_texts) -> bytes:
-    """SHA-256 over (model, ids in order, sha256 of each vector's stored text): the idempotency payload identity.
-    The dedupe store keeps this 32-byte digest per request_id, never the vectors."""
-    body = [model, [[nid, hashlib.sha256(text.encode("utf-8")).hexdigest()] for nid, text in ids_and_texts]]
-    return hashlib.sha256(json.dumps(body, separators=(",", ":"), ensure_ascii=True).encode("ascii")).digest()
-
-
 def _finish_embedding_regen_param_refusal(params) -> "dict | None":
     """Validate a `finish_embedding_regen` request: exactly {processed, embedded, skipped, failed, embedder_available},
     the four counts non-negative ints (not bools) and `embedder_available` a real bool (not an int). None = valid.
@@ -3124,12 +3859,6 @@ def _method_kind_refusal(method: str, kind) -> "dict | None":
     return None
 
 
-def _use_reward_fingerprint(node_ids, action: str) -> bytes:
-    """SHA-256 of a canonical encoding of the payload (ids in order, action). The dedupe store keeps this 32-byte
-    digest per request_id, never the ids themselves (500 ids x 256 bytes would be ~128 KB per entry)."""
-    return hashlib.sha256(json.dumps([list(node_ids), action], separators=(",", ":"), ensure_ascii=True).encode("ascii")).digest()
-
-
 def _displaced_rejection(exc) -> dict:
     """The one wire form of a confirmed substrate displacement (used by `_dispatch` and by the in-lock re-check)."""
     return {
@@ -3147,6 +3876,40 @@ def _use_reward_busy(detail: str, remedy: "str | None" = None) -> dict:
     return _df_rejection(
         "busy", f"{detail}; nothing was committed",
         remedy or "retry once with the SAME request_id (nothing was written, so the retry runs fresh)")
+
+
+LEDGER_DURABLE = "durable"  # engram_core.DURABILITY_DURABLE (a test pins the two): the owner does not import it at start
+
+
+# A row still `pending`: either the owner stopped, or storing the verdict failed. Say neither one happened for certain.
+_NO_VERDICT_RECORDED = ("no read-back verdict was recorded for this write (the owner stopped, or could not store it, "
+                        "before recording one)")
+
+
+# How long one statement of the post-commit read-back on a fresh connection waits for a lock. sqlite's default (5 s)
+# outwaits the client deadline; on a timeout the verdict is indeterminate.
+LEDGER_READBACK_BUSY_SECONDS = 0.25
+
+# A `busy` answered before a recording op's ledger row could be looked up: an earlier attempt may have committed.
+_LEDGER_BUSY_REMEDY = ("retry with the SAME request_id: it is safe either way, and either replays the first outcome "
+                       "or runs the op")
+
+
+def _ledger_unavailable() -> dict:
+    """The determinate refusal for a store without the ledger table. Never a fall-back to memory."""
+    return _df_rejection(
+        "ledger_unavailable", f"the store has no {lg.LEDGER_TABLE} table; nothing was written",
+        "the store was most likely swapped or restored under a running owner: restart the owner (its start-up runs "
+        "setup when engramd.setup_via_owner is on; with it off, restart the server, which runs setup, then the owner)")
+
+
+def _ledger_only_allows(action_code, arg1, arg2, db_name, trigger_or_view) -> bool:
+    """The base allowlist of a recording op that writes nothing in the store but its ledger row (the unblock run)."""
+    if trigger_or_view is not None:
+        return False
+    if action_code == sqlite3.SQLITE_SELECT:
+        return True
+    return action_code == sqlite3.SQLITE_TRANSACTION and arg1 in ("BEGIN", "COMMIT", "ROLLBACK")
 
 
 def _write_abort(conn: sqlite3.Connection, guard: "_UseRewardGuard", op: str) -> None:
@@ -3169,7 +3932,10 @@ def _write_denied(guard: "_UseRewardGuard", shared: str) -> dict:
 
 def _write_sqlite_error(exc: sqlite3.Error, op: str, busy_remedy: "str | None", failed_remedy: str) -> dict:
     """A sqlite3.Error BEFORE the commit: a locked/busy store is the typed determinate `busy` (carrying `_busy` so the
-    handler's retry loop retries it); anything else is `<op>_write_failed`. Both are rolled back already."""
+    handler's retry loop retries it); a missing ledger table is `ledger_unavailable`; anything else is
+    `<op>_write_failed`. All are rolled back already."""
+    if lg.is_table_missing(exc):
+        return _ledger_unavailable()
     text = str(exc).lower()
     if "locked" in text or "busy" in text:
         return {**_use_reward_busy("the store stayed locked by another writer for the whole lock-wait budget", busy_remedy),
@@ -3258,9 +4024,10 @@ LOCKWAIT_FLUSH_INTERVAL_S = 60.0
 # #5100 slice 3: the snapshot publish thread. The thread wakes every PUBLISH_TICK_S; a publish caused by a new
 # checkpoint header (or the retry of a failed first publish) waits until PUBLISH_MIN_GAP_S after the last build of
 # any kind (a fixed gap, no config field; the start publish and the interval publish are never delayed by it); the
-# build waits at most PUBLISH_LOCK_BUDGET_S for `_owner_lock` and its extraction is cut off after
-# PUBLISH_BUILD_DEADLINE_S; `stop()` waits at most PUBLISH_JOIN_TIMEOUT_S for the thread, and then, only when the
-# thread did not end, at most PUBLISH_STUCK_LOCK_WAIT_S for the lock. All are read at call time
+# build holds `_owner_lock` only while it reads the store and waits at most PUBLISH_LOCK_BUDGET_S for it;
+# PUBLISH_BUILD_DEADLINE_S runs from the start of the build (lock wait included) and cuts off the stats read and the
+# store read, not the file steps; `stop()` waits at most PUBLISH_JOIN_TIMEOUT_S for the thread, and then, only when
+# the thread did not end, at most PUBLISH_STUCK_LOCK_WAIT_S for the lock. All are read at call time
 # through instance attributes, so a test can shrink them.
 PUBLISH_TICK_S = 60.0
 PUBLISH_MIN_GAP_S = 300.0
@@ -3641,6 +4408,8 @@ class EngramdOwner:
         self.max_request_bytes = max_request_bytes
         self.accept_poll_interval = accept_poll_interval
         self.contract_version = contract_version
+        # #5318: which build this process was started from. Filled ONCE by start(); `ping` reports it.
+        self._build_identity: dict = {}
         self.idle_worker_cap = idle_worker_cap
         self.idle_worker_timeout = idle_worker_timeout
         # A plain attribute so a test can use a tiny backlog to hit "backlog full" (#3680).
@@ -3650,6 +4419,8 @@ class EngramdOwner:
         # the accept loop handing it a connection cannot strand that connection.
         self._handoff_lock = threading.Lock()
         self._idle = 0
+        # #5579: connections handed to a handler and not yet done; changed only under `_handoff_lock`.
+        self._busy = 0
         self._jobs: "queue.SimpleQueue" = queue.SimpleQueue()
         self._worker_seq = itertools.count(1)
         # Peer-refusal log limiter (#3845): peer uid -> [window_start, suppressed].
@@ -3658,6 +4429,11 @@ class EngramdOwner:
         # Failed-request log limiter (#4271): the same class, keyed (route, cause).
         self._request_failure_limiter = _KeyedRateLimiter()
         self._request_failure_log = self._request_failure_limiter.table
+        # Slow-request limiter (#4271): its OWN table, so slow keys cannot evict a failure key (the table
+        # drops its oldest key at the cap) and a failure's suppressed count is never lost to them.
+        self._slow_request_limiter = _KeyedRateLimiter()
+        # The request's phase marks (#4271): one per worker thread, set and cleared by `_handle_connection`.
+        self._req_local = threading.local()
         # Refusal drains in flight (#3845); the lock is never held across I/O.
         self._refusal_drains_lock = threading.Lock()
         self._refusal_drains = 0
@@ -3690,6 +4466,22 @@ class EngramdOwner:
         # `_owner_lock`: a long snapshot holds that one, and a read must not
         # queue behind it (nor may a read ever take the owner-internal path).
         self._client_read_lock = threading.Lock()
+        # #5297 (S-3a, U4): the two dedicated connections the TOOL-read methods run their bodies on, `_ToolReadLane`
+        # each, opened LAZILY on a lane's first use (a seat that never turns a flag on never pays for them), as
+        # `check_same_thread=False`. They are their own objects: never `_owner_conn` (the permissive owner-internal
+        # connection: a body must not hold a handle that can write) and never `_client_read_conn` (its authorizer
+        # floor denies the dynamic SQL the bodies issue; `query_only` plus the lender's checks are the guard here,
+        # per design decision D2). A lane's `lent` is the `LentConnection.for_read` over its `conn`:
+        # `PRAGMA query_only=ON` + a read authorizer allowlist + the verb check, so a write is refused at the
+        # statement. The lane locks are deliberately separate from `_client_read_lock` and `_owner_lock`.
+        self._light = _ToolReadLane("light")  # calls a row of MEASURED_LIGHT covers
+        self._heavy = _ToolReadLane("heavy")  # every other tool read
+        # A light body that held its lock over LIGHT_HOLD_MAX_S: the count per tool (in the ping reply) and the
+        # limiter of the warning. `_hold_clock` is an instance attribute so a test drives it.
+        self._hold_clock = time.monotonic
+        self._slow_light_holds: dict = {}
+        self._slow_light_lock = threading.Lock()
+        self._slow_light_log_limiter = _KeyedRateLimiter()
         # #4234: per-day read-lock wait counters; the file I/O happens on a background thread, never here.
         self._lockwait = _LockwaitCounters(self.socket_path.parent)
         self._lockwait_log_failed = False
@@ -3701,6 +4493,9 @@ class EngramdOwner:
         self._publish_thread: "threading.Thread | None" = None
         self._publish_stop = threading.Event()
         self._publish_stuck = False
+        self._publish_stuck_conns_closed = False  # after a join timeout the lock was free: main() says so
+        self._publish_build_mutex = threading.Lock()  # one build at a time; never taken under `_owner_lock`
+        self._pub_lock_held_ms = 0  # how long the last build held `_owner_lock` (for the attempt's log line)
         self._publish_clock = time.monotonic
         self._publish_lock_budget_s = PUBLISH_LOCK_BUDGET_S
         self._publish_build_deadline_s = PUBLISH_BUILD_DEADLINE_S
@@ -3729,6 +4524,12 @@ class EngramdOwner:
         # #3882: the fd of the store-maintenance flock, held from start() to the end of _cleanup().
         self._maint_lock_fd: int | None = None
         self._accept_thread: threading.Thread | None = None
+        # #5579: the wake-up pair and the selector of the accept loop, made just before its thread starts.
+        self._wake_r: "socket.socket | None" = None
+        self._wake_w: "socket.socket | None" = None
+        self._selector: "selectors.BaseSelector | None" = None
+        # #5579: ids of the threads that are inside stop() now.
+        self._stopping_threads: set = set()
         # #3194 round 5: bounds concurrent finalize (fsync + os.replace)
         # work across every snapshot() call this owner serves -- shared
         # for this owner's whole lifetime, unlike _FinalizeOutcome (which
@@ -3769,6 +4570,8 @@ class EngramdOwner:
             "cascade_unblock_start": lambda params, deadline, request_id=None: self._handle_cascade_unblock_start(params, deadline, request_id),
             "cascade_unblock_end": lambda params, deadline, request_id=None: self._handle_cascade_unblock_end(params, deadline, request_id),
             "cascade_unblock_get": lambda params, deadline: self._handle_cascade_unblock_get(params, deadline),
+            # #5473: the pending count of an active run, for a refused derive the server ran under its own session.
+            "cascade_unblock_pending_count": lambda params, deadline: self._handle_cascade_unblock_pending_count(params, deadline),
             # S-2 PR2 (#2652): the server's ask when `engramd.setup_via_owner` is ON. Guarded like every method not in NO_STORE_METHODS.
             "ensure_setup": lambda params, deadline: _ensure_setup_wire(self._handle_ensure_setup(params, deadline)),
         }
@@ -3780,27 +4583,40 @@ class EngramdOwner:
             "confidence_by_type": "read", "user_version": "read", "store_class": "read", "use_reward": "write", "advance_moment_cursor": "write",
             "fill_embeddings": "write", "finish_embedding_regen": "write", PUBLISH_PREPARED_EMBEDDINGS: "write",
             "cascade_unblock_start": "write", "cascade_unblock_end": "write", "cascade_unblock_get": "read",
+            "cascade_unblock_pending_count": "read",
             "ensure_setup": "write",
         }
-        # use_reward's dedupe store: request_id -> {"fp": (ids, action), "response": <first wire dict>}.
-        # In-memory and LRU-bounded by USE_REWARD_DEDUPE_CAP; guarded by `_owner_lock`.
-        self._use_reward_seen: "OrderedDict[str, dict]" = OrderedDict()
-        # fill_embeddings' own dedupe store (a separate namespace: the same request_id string may appear on two
-        # different ops): request_id -> {"fp": sha256 digest, "response": <first wire dict>}. Same bound and the same
-        # KNOWN LIMIT as use_reward's (dies with the process; the oldest entry is forgotten past the cap).
-        self._fill_embeddings_seen: "OrderedDict[str, dict]" = OrderedDict()
-        # publish_prepared_embeddings' own dedupe store (its own namespace; same bound and the same KNOWN LIMIT).
-        self._publish_prepared_seen: "OrderedDict[str, dict]" = OrderedDict()
-        # #4421: the unblock run. `_unblock_lock` serialises every read-modify-write of the run file; `_unblock_seen` is the
-        # start/end dedupe store, keyed (op, request_id) -> {"fp", "response"}: in-memory and LRU-bounded like use_reward's
-        # (KNOWN BOUND, the same: it dies with the process, so a retry after an owner restart recomputes). `_unblock_now` is
-        # an instance attribute so a test drives the clock.
+        # #5297 (S-3a), #5438 (S-3b): the tool-read methods. Each is a `read`, and none is in NO_STORE_METHODS, so the
+        # displacement guard in `_dispatch` covers them. Late-bound through `self`, like every entry above.
+        for _tool_name in TOOL_READ_METHODS:
+            self._methods[_tool_name] = (
+                lambda params, deadline, _name=_tool_name: self._handle_tool_read(_name, params, deadline))
+            self._method_kinds[_tool_name] = "read"
+        # #5473: the owner's own reads (not tools). Each is a `read`, in no write set and no ledger set, guarded by the
+        # displacement self-check like the tool reads.
+        for _tool_name in sorted(INTERNAL_READ_METHODS):
+            self._methods[_tool_name] = (
+                lambda params, deadline, _name=_tool_name: self._handle_tool_read(_name, params, deadline))
+            self._method_kinds[_tool_name] = "read"
+        # #5437: the in-place-update and edge tools. Each is a `write`; `_tool_post_commit_lock` serialises what
+        # runs after their commits (rebuilds and the enactment reset, with the reply's store reads). A call with
+        # nothing to run does not take it, and no call waits for it without a limit.
+        self._tool_post_commit_lock = threading.Lock()
+        for _tool_name in sorted(lg.TOOL_WRITE_OPS | lg.FOCUS_WRITE_OPS | lg.CREATE_WRITE_OPS):
+            self._methods[_tool_name] = (
+                lambda params, deadline, _name=_tool_name: self._handle_tool_write(_name, params, deadline))
+            self._method_kinds[_tool_name] = "write"
+        # #4421: the unblock run. `_unblock_lock` serialises every read-modify-write of the run file (taken BEFORE
+        # `_owner_lock` by the two writes, never after it). `_unblock_now` is an instance attribute so a test drives
+        # the clock.
         self._unblock_lock = threading.Lock()
-        self._unblock_seen: "OrderedDict[tuple, dict]" = OrderedDict()
+        # #5298: when the ledger's age prune is next due (time.monotonic()).
+        self._ledger_prune_due = 0.0
         self._unblock_now = lambda: datetime.now(timezone.utc)
         # The vec mirror's capability, probed ONCE per owner connection on the first fill: None = not tried yet,
         # False = this process cannot load vec0 (so every fill acks `vec_mirrored: false`), else the serializer.
         self._fill_vec_state = None
+        self._shadow_tables_marked = False
 
     # -- lifecycle ------------------------------------------------------
 
@@ -3834,6 +4650,9 @@ class EngramdOwner:
                 "failed); an owner object has one lifetime. Build a new EngramdOwner to start again"
             )
         self._start_called = True
+        # #5318: read before anything else start() does, from the manifest beside THIS file only. A rebuild of the
+        # tree later must not change what this process reports, so it is never re-read.
+        self._build_identity = engram_build_identity.read_manifest_identity(Path(__file__).resolve().parent)
         # #4282: the DEFERRING handler goes in before the first externally visible artifact (the maintenance
         # lock file, the bind, the pidfile), so there is no window in which a signal takes the default kill
         # (no cleanup) or runs stop() against a half-started owner. While `_starting` is up the handler only
@@ -4280,6 +5099,7 @@ class EngramdOwner:
         self._displaced = False
         self._owner_conn = sqlite3.connect(str(self.store_path), check_same_thread=False)
         self._fill_vec_state = None  # a fresh connection: the vec0 probe (#3879) starts over
+        self._shadow_tables_marked = False
         # Permissive by DESIGN, not authorizer-less -- see the module
         # docstring's "Two connections" section and
         # _owner_internal_authorizer's own docstring for why.
@@ -4336,8 +5156,24 @@ class EngramdOwner:
         self._lockwait.set_family_map(_load_lockwait_family_map())  # #4234: before the first read can arrive
         self._lockwait.start(LOCKWAIT_FLUSH_INTERVAL_S)
         self._report_unblock_state_at_start()  # #4421: loud, never fatal
-        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
-        self._accept_thread.start()
+        with self._owner_lock:
+            self._ledger_prune_locked()  # #5298: loud, never fatal
+        try:
+            self._wake_r, self._wake_w = socket.socketpair()
+            self._wake_r.setblocking(False)
+            self._wake_w.setblocking(False)
+            # Made and registered here, so that a full descriptor table fails the start (#5579).
+            self._selector = selectors.DefaultSelector()
+            self._selector.register(self._server, selectors.EVENT_READ)
+            self._selector.register(self._wake_r, selectors.EVENT_READ)
+            self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+            self._accept_thread.start()
+        except BaseException:
+            self._accept_thread = None  # never started: nothing to join
+            if self._selector is not None:
+                self._selector.close()
+            self._close_wake_pair()
+            raise
         self._publish_start_if_configured()  # #5100 slice 3: last, so a failure here never undoes a start
 
     def _report_unblock_state_at_start(self) -> None:
@@ -4456,10 +5292,11 @@ class EngramdOwner:
         the views that failed (own, and the shared narrow or full one, are separate views): a view that succeeded is
         next built at its own start, interval or header, not at its neighbour's retry.
 
-        Every attempt that reaches the lock logs `snapshot publish: outcome <reason>, duration_ms <n>`, so the
-        95th-percentile build duration can be read from the log after the first day of real publishes. The gap is
-        only a real bound on the lock's hold while builds stay well under it: read that percentile, expect it under
-        about a tenth of the gap (30 s), and raise the gap, not rush the build, if it is not."""
+        Every attempt that calls `_publish_build` logs `snapshot publish: outcome <reason>, duration_ms <n>,
+        lock_held_ms <n>`, so the 95th-percentile build duration and the time `_owner_lock` was held can be read
+        from the log after the first day of real publishes. The gap is only a real bound on the lock's hold while
+        `lock_held_ms` stays well under it: read its percentile, expect it under about a tenth of the gap (30 s),
+        and raise the gap, not rush the build, if it is not."""
         if self._publish_stop.is_set():
             return "stopping"
         cfg = self._publish_cfg
@@ -4489,10 +5326,12 @@ class EngramdOwner:
         only = None if (start_due or interval_due or trigger_due or not retry_only or retry_only >= planned) \
             else retry_only
         started = time.monotonic()
+        self._pub_lock_held_ms = 0
         outcome, ran, ok = self._publish_build(cfg, only)
         took_ms = int((time.monotonic() - started) * 1000)
         self._publish_log(("attempt", outcome), logging.INFO if ok else logging.WARNING,
-                          "snapshot publish: outcome %s, duration_ms %d", outcome, took_ms)
+                          "snapshot publish: outcome %s, duration_ms %d, lock_held_ms %d",
+                          outcome, took_ms, self._pub_lock_held_ms)
         if ran:
             ended = self._publish_clock()  # the gap and the interval run from the END of the build
             self._pub_last_attempt = ended
@@ -4517,16 +5356,69 @@ class EngramdOwner:
         return names
 
     def _publish_build(self, cfg, only=None) -> "tuple[str, bool, bool]":
-        """Build and publish under `_owner_lock`, on `_owner_conn`: (outcome, ran, ok). `only`, when given, is the set
-        of view names to build (a retry of the views that failed); the names of the views that failed are left in
-        `_pub_build_failed`. It mirrors `_owner_write`:
-        the lock is taken with a budget (the publish never waits for it unboundedly, and a wait ends as soon as the
-        stop flag is set); UNDER the lock the stop flag, the connection (read from `self`, never captured earlier),
-        displacement and an open transaction are checked before anything touches the connection; the finally, still
-        under the lock, rolls back a leaked transaction and puts `_owner_internal_authorizer` back in its OWN try
-        (a failure to restore is logged and never falls back to `set_authorizer(None)`: the build authorizer that
-        stays is fail-closed)."""
-        self._pub_build_failed = set()  # reset per build: an early return can never leave the last build's set to be read
+        """Build and publish, one build at a time: (outcome, ran, ok). `only`, when given, is the set of view names
+        to build (a retry of the views that failed); the names of the views that failed are left in
+        `_pub_build_failed`. A build that finds another one running returns `busy` at once: `_publish_build_mutex`
+        is taken without waiting, before anything else, and never while `_owner_lock` is held.
+
+        Three stages (engram#5514), and `_owner_lock` is held for the middle one alone. A stopping owner, a displaced
+        one or one without a connection does none of them. PREPARE, without the lock: destination checks, the own
+        directory's ignore file, the stats read. READ, under the lock: the stop flag, the connection (read from
+        `self`, never captured earlier), displacement and an open transaction are checked before anything touches the
+        connection; then the one store read for both views; the finally, still under the lock, rolls back a leaked
+        transaction and puts `_owner_internal_authorizer` back in its OWN try (a failure to restore is logged and
+        never falls back to `set_authorizer(None)`: the build authorizer that stays is fail-closed). WRITE, without
+        the lock and without the connection: the view files. It mirrors `_owner_write` in the lock's budget: the
+        publish never waits for it unboundedly, and a wait ends as soon as the stop flag is set.
+
+        Before EACH view's file step the stop flag (outcome `stopping`) and then displacement (outcome `displaced`)
+        are looked at again: either one leaves that view and all later ones unwritten and failed, and the build
+        counts as not run. A view already published stays published. A window stays between that check and the
+        rename inside the file step; it is accepted.
+
+        `_publish_build_deadline_s` runs from the start of the build, the lock wait included, and covers the stats
+        read and the store read. The file steps have no cut-off, so it is not a limit on the whole build."""
+        deadline = time.monotonic() + self._publish_build_deadline_s
+        mutex = self._publish_build_mutex
+        if not mutex.acquire(blocking=False):
+            return "busy", False, False
+        try:
+            return self._publish_build_alone(only, deadline)
+        finally:
+            mutex.release()
+
+    def _publish_build_alone(self, only, deadline: float) -> "tuple[str, bool, bool]":
+        """The body of `_publish_build`, run with `_publish_build_mutex` held."""
+        self._pub_build_failed = set()  # reset once the mutex is held; the tick reads it only if `ran`
+        if self._publish_stop.is_set():
+            return "stopping", False, False
+        # the cheap early exit, as for the stop flag: a build that cannot read prepares nothing (a displaced owner's
+        # builds never count as run, so it would do so at every tick). The check that counts is the one under the lock.
+        if self._displaced or self._owner_conn is None:
+            return "no_conn", False, False
+        import dataclasses
+        import engram_snapshot_views as views
+
+        def build_error(exc):
+            self._publish_log(("build_error", type(exc).__name__), logging.ERROR,
+                              "snapshot publish raised %s: %s", type(exc).__name__, exc)
+            return "build_error", True, False
+
+        attempted: "set[str]" = set()
+        try:
+            plan = self._publish_plan
+            attempted = self._planned_publish_views()
+            if only is not None:
+                attempted = attempted & set(only)
+                if plan.shared is not None and plan.shared.view not in attempted:
+                    plan = dataclasses.replace(plan, shared=None)
+                if "own" not in attempted:
+                    plan = dataclasses.replace(plan, own=False)
+            prep = views.prepare_publish(plan, deadline=deadline)
+        except Exception as exc:
+            self._pub_build_failed = set(attempted)
+            return build_error(exc)
+
         waited_until = time.monotonic() + self._publish_lock_budget_s
         # the lock object is captured ONCE: what is acquired is what is released, even if a caller swaps the
         # attribute meanwhile (#5100 slice 5: the publish thread now runs on every seat by default, so a test that
@@ -4540,6 +5432,8 @@ class EngramdOwner:
                 return "busy", False, False
             if lock.acquire(timeout=min(0.25, left)):
                 break
+        acquired = time.monotonic()
+        read_error = None
         try:
             if self._publish_stop.is_set():
                 return "stopping", False, False
@@ -4549,55 +5443,18 @@ class EngramdOwner:
             try:
                 engram_walguard.assert_not_displaced(str(self.store_path))
             except engram_walguard.SubstrateDisplaced as exc:
-                self._displaced = True
-                self._publish_log(("displaced",), logging.WARNING,
-                                  "snapshot publish skipped: substrate displaced: %s", exc)
-                return "displaced", False, False
+                return self._publish_displaced(exc), False, False
             if conn.in_transaction:
                 self._publish_log(("txn_open",), logging.ERROR,
                                   "snapshot publish skipped: the owner connection has a transaction open "
                                   "(owner defect: a previous user left it open)")
                 return "txn_open", False, False
-            import dataclasses
-            import engram_snapshot_views as views
+            self._pub_build_failed = set(attempted)  # until the build says otherwise (a raise fails them all)
             try:
-                # both views (the shared one and the seat's own) are built from ONE read snapshot of `conn`;
-                # each has its own staged write, and a failure in one is that view's result, not the other's
-                plan = self._publish_plan
-                attempted = self._planned_publish_views()
-                if only is not None:
-                    attempted = attempted & set(only)
-                    if plan.shared is not None and plan.shared.view not in attempted:
-                        plan = dataclasses.replace(plan, shared=None)
-                    if "own" not in attempted:
-                        plan = dataclasses.replace(plan, own=False)
-                self._pub_build_failed = set(attempted)  # until the build says otherwise (a raise fails them all)
-                results = views.publish_plan(plan, conn,
-                                             deadline=time.monotonic() + self._publish_build_deadline_s,
-                                             restore_authorizer=_owner_internal_authorizer)
-                bad = [r for r in results if not r.ok]
-                for r in bad:
-                    # named, and logged at EVERY publish it stops (not rate-limited away): a stopped publish
-                    # must never read as a quiet seat
-                    logging.getLogger("engramd_owner").warning(
-                        "snapshot publish refused (%s) in the %s view: %s", r.reason, r.view, r.detail)
-                # the stats read (#5100 slice 5b) never stops a graph view; its failure is logged BY NAME (the
-                # exception class, never its text) at every publish it affects, not rate-limited away
-                for name in sorted({r.stats_error for r in results if r.stats_error}):
-                    logging.getLogger("engramd_owner").warning(
-                        "snapshot publish: stats_error %s: the event-log index could not be read, so the views "
-                        "published without stats (stats_state error)", name)
-                for r in results:
-                    if r.ok and r.first:
-                        line = views.first_publish_message(r.view, r.path, self.engram_home)
-                        if line:
-                            logging.getLogger("engramd_owner").info("%s", line)
-                self._pub_build_failed = {r.view for r in bad}
-                outcome, ok = (bad[0].reason if bad else "published"), not bad
+                # both views (the shared one and the seat's own) are read from ONE read snapshot of `conn`
+                views.read_publish(prep, conn, _owner_internal_authorizer)
             except Exception as exc:
-                outcome, ok = "build_error", False
-                self._publish_log(("build_error", type(exc).__name__), logging.ERROR,
-                                  "snapshot publish raised %s: %s", type(exc).__name__, exc)
+                read_error = exc
             finally:
                 try:
                     if conn.in_transaction:
@@ -4610,21 +5467,71 @@ class EngramdOwner:
                 except Exception:
                     self._publish_log(("restore",), logging.ERROR,
                                       "snapshot publish authorizer restore failed; the build authorizer stays")
-            return outcome, True, ok
         finally:
+            self._pub_lock_held_ms = int((time.monotonic() - acquired) * 1000)
             lock.release()
+        # From here on NOTHING touches the owner connection: another thread may be writing on it, or it may be closed.
+        if read_error is not None:
+            return build_error(read_error)
+
+        abandoned = []  # the outcome word, once a check before a file step has refused
+
+        def before_view(view):
+            if self._publish_stop.is_set():
+                abandoned.append("stopping")
+                return "stopping", "the owner is stopping"
+            try:
+                engram_walguard.assert_not_displaced(str(self.store_path))
+            except engram_walguard.SubstrateDisplaced as exc:
+                abandoned.append(self._publish_displaced(exc))
+                return "displaced", str(exc)
+            return None
+
+        try:
+            # each view has its own staged write, and a failure in one is that view's result, not the other's
+            results = views.write_publish(prep, before_view=before_view)
+            bad = [r for r in results if not r.ok]
+            for r in bad:
+                # named, and logged at EVERY publish it stops (not rate-limited away): a stopped publish
+                # must never read as a quiet seat
+                logging.getLogger("engramd_owner").warning(
+                    "snapshot publish refused (%s) in the %s view: %s", r.reason, r.view, r.detail)
+            # the stats read (#5100 slice 5b) never stops a graph view; its failure is logged BY NAME (the
+            # exception class, never its text) at every publish it affects, not rate-limited away
+            for name in sorted({r.stats_error for r in results if r.stats_error}):
+                logging.getLogger("engramd_owner").warning(
+                    "snapshot publish: stats_error %s: the event-log index could not be read, so the views "
+                    "published without stats (stats_state error)", name)
+            for r in results:
+                if r.ok and r.first:
+                    line = views.first_publish_message(r.view, r.path, self.engram_home)
+                    if line:
+                        logging.getLogger("engramd_owner").info("%s", line)
+            self._pub_build_failed = {r.view for r in bad}
+        except Exception as exc:
+            return build_error(exc)
+        if abandoned:
+            return abandoned[0], False, False
+        return (bad[0].reason if bad else "published"), True, not bad
+
+    def _publish_displaced(self, exc) -> str:
+        """A publish found the substrate displaced: remember it, log it, and name the outcome."""
+        self._displaced = True
+        self._publish_log(("displaced",), logging.WARNING,
+                          "snapshot publish stopped: substrate displaced: %s", exc)
+        return "displaced"
 
     def _stop_publish_thread(self) -> bool:
         """Set the stop flag and join the publish thread, waiting at most `_publish_join_timeout_s`. True when it
-        has ended (or never ran). False (and `_publish_stuck`) when it is still alive: the caller then does NOT
-        close the connections under a live build.
+        has ended (or never ran). False (and `_publish_stuck`) when it is still alive: the caller then closes the
+        connections only if it gets `_owner_lock` (no build is reading), and parks them otherwise.
 
         Why the join cannot deadlock, on the signal path included: it runs BEFORE `_cleanup` takes `_owner_lock`,
         so the stopping thread never waits for that lock while a joined thread waits for it back. The publish
-        thread never blocks without a bound: its lock wait is sliced (it ends within a slice of the flag being set)
-        and a build is cut off by its deadline. And the join itself has a timeout. If the join times out, `_cleanup`
-        waits at most `_publish_stuck_lock_wait_s` more for the lock, so the whole stop is bounded by the join
-        timeout plus that lock wait, then parks the connections."""
+        thread's own lock waits are bounded and sliced (they end within a slice of the flag being set) and its reads
+        are cut off by the build's deadline; a file step has no cut-off. So the join itself has a timeout. If the
+        join times out, `_cleanup` waits at most `_publish_stuck_lock_wait_s` more for the lock, so the whole stop
+        is bounded by the join timeout plus that lock wait."""
         th = self._publish_thread
         self._publish_stop.set()
         if th is None or th is threading.current_thread():
@@ -4633,7 +5540,8 @@ class EngramdOwner:
         if th.is_alive():
             self._publish_stuck = True
             logging.getLogger("engramd_owner").error(
-                "snapshot publish thread still running after %.1f s; the store connections are parked, not closed",
+                "snapshot publish thread still running after %.1f s; the store connections are closed only if the "
+                "owner lock is free, else parked",
                 self._publish_join_timeout_s)
             return False
         return True
@@ -5200,25 +6108,61 @@ class EngramdOwner:
         path gets Unavailable, not a hang. The publish thread's stop flag (#5100) is set first of all; the
         join of that thread is in `_cleanup`, before the lock is taken. Shutdown bound when a publish build does
         not end: `_publish_join_timeout_s` (30 s) PLUS `_publish_stuck_lock_wait_s` (5 s) for `_owner_lock`, after
-        which the connections are parked, not closed, and the rest of the cleanup runs. When the publish thread
-        ended, the lock wait is unbounded as it always was (an in-flight request holding `_owner_lock`)."""
-        self._publish_stop.set()
-        self._shutdown.set()
-        if self._accept_thread is not None:
-            self._accept_thread.join(timeout=self.accept_poll_interval + 2.0)
-        self._lockwait.stop()  # #4234: final rollup flush; never raises
-        # Release every idle handler (#3678); a busy one exits after its request, when it
-        # sees _shutdown in _next_connection(). The tokens go in under the same lock that
-        # zeroes `_idle`: a handler whose idle timeout fires in between then finds a token
-        # waiting and takes it, rather than decrementing `_idle` below zero and leaving a
-        # stray token behind.
-        with self._handoff_lock:
-            idle, self._idle = self._idle, 0
-            for _ in range(idle):
-                self._jobs.put(None)
-        self._cleanup()
+        which the connections are parked, not closed, and the rest of the cleanup runs; if the lock is got within
+        that wait (the build is not reading the store) they are closed. When the publish thread
+        ended, the lock wait is unbounded as it always was (an in-flight request holding `_owner_lock`).
+
+        #5579: the accept loop is woken at once. After the cleanup, stop() waits up to STOP_ANSWER_GRACE_S
+        for busy handlers, so that a request in progress still gets its reply. A stop() entered again on a
+        thread that is already inside stop() (a second signal) returns at once."""
+        ident = threading.get_ident()
+        if ident in self._stopping_threads:
+            return
+        try:
+            self._stopping_threads.add(ident)
+            self._publish_stop.set()
+            self._shutdown.set()
+            if self._wake_w is not None:
+                try:
+                    self._wake_w.send(b"\0")
+                except OSError:
+                    pass  # the accept loop's wait timeout is the fallback
+            if self._accept_thread is not None:
+                self._accept_thread.join(timeout=self.accept_poll_interval + 2.0)
+                if not self._accept_thread.is_alive():
+                    self._close_wake_pair()
+            self._lockwait.stop()  # #4234: final rollup flush; never raises
+            # Release every idle handler (#3678); a busy one exits after its request, when it
+            # sees _shutdown in _next_connection(). The tokens go in under the same lock that
+            # zeroes `_idle`: a handler whose idle timeout fires in between then finds a token
+            # waiting and takes it, rather than decrementing `_idle` below zero and leaving a
+            # stray token behind.
+            with self._handoff_lock:
+                idle, self._idle = self._idle, 0
+                for _ in range(idle):
+                    self._jobs.put(None)
+            self._cleanup()
+            self._wait_for_busy_handlers()
+        finally:
+            self._stopping_threads.discard(ident)
+
+    def _wait_for_busy_handlers(self) -> None:
+        """Wait until no handler is busy, at most STOP_ANSWER_GRACE_S. `_busy` is read WITHOUT a lock:
+        stop() runs in the signal handler, which may have interrupted a holder of it."""
+        ends = time.monotonic() + STOP_ANSWER_GRACE_S
+        while self._busy > 0 and time.monotonic() < ends:
+            time.sleep(STOP_ANSWER_POLL_S)
+
+    def _close_wake_pair(self) -> None:
+        for end in (self._wake_r, self._wake_w):
+            if end is not None:
+                end.close()
 
     def _cleanup(self) -> None:
+        """Close the listening socket, remove the pidfile and the socket path (each only if this process's),
+        end the publish thread, close or park the store connections under `_owner_lock` (waiting for a write
+        or snapshot that holds it), and release the maintenance lock last. Does not wait for handlers to
+        send their replies; `stop()` does that afterwards."""
         if self._server is not None:
             try:
                 self._server.close()
@@ -5251,7 +6195,8 @@ class EngramdOwner:
                 pass
         # #5100 slice 3: the publish thread ends (or the join times out) BEFORE the lock below is taken, so this
         # thread never holds the lock while waiting for a thread that waits for it. A thread that did not end
-        # may be mid-build on `_owner_conn`: then the connections are parked, never closed (see below).
+        # may be mid-read on `_owner_conn`, which it does only under `_owner_lock` (#5514): see below. This method
+        # never takes `_publish_build_mutex`.
         self._stop_publish_thread()
         # #3152 item 1, folded into this build for BOTH connections:
         # close under the SAME lock _handle_snapshot() holds during
@@ -5261,8 +6206,10 @@ class EngramdOwner:
         # under a running backup(); it waits for it, then closes. No
         # in-flight _handle_snapshot() call can race this close.
         # Normal case (the publish thread ended): the lock is waited for without a bound, exactly as before. If the
-        # join timed out, a build may still hold the lock: wait at most `_publish_stuck_lock_wait_s`, and if it is not
-        # free, park both connections WITHOUT the lock (a stuck build keeps its own reference) and carry on. The real
+        # join timed out, a build may still hold the lock: wait at most `_publish_stuck_lock_wait_s`. Got: no build is
+        # reading, and none will touch the connection again (the stop flag is checked under the lock), so they are
+        # closed (parked only when displaced). Not got: park both connections WITHOUT the lock (a read that is still
+        # running keeps its own reference) and carry on. The real
         # shutdown bound is then the join timeout plus that lock wait; with a thread that ended, it is, as before,
         # however long an in-flight request holds `_owner_lock`.
         if not self._publish_stuck:
@@ -5270,13 +6217,16 @@ class EngramdOwner:
                 self._close_store_connections_locked()
         elif self._owner_lock.acquire(timeout=self._publish_stuck_lock_wait_s):
             try:
+                had_conn = self._owner_conn is not None
                 self._close_store_connections_locked()
+                if had_conn and not self._displaced:
+                    self._publish_stuck_conns_closed = True
             finally:
                 self._owner_lock.release()
         else:
             logging.getLogger("engramd_owner").error(
-                "snapshot publish build still holds the owner lock after %.1f s; parking the store connections "
-                "instead of closing them", self._publish_stuck_lock_wait_s)
+                "the snapshot publish thread did not end and the owner lock is still held after %.1f s; parking the "
+                "store connections instead of closing them", self._publish_stuck_lock_wait_s)
             # The displacement check reads /proc and stats paths: it needs neither a connection nor the lock, so it
             # still runs here, and a store displaced AND stuck makes main() exit EXIT_DISPLACED, not 0.
             if not self._displaced:
@@ -5290,10 +6240,12 @@ class EngramdOwner:
                     _DISPLACED_CONNECTIONS_KEEPALIVE.append(conn)
             self._owner_conn = None
             self._client_read_conn = None
+            self._retire_tool_read_conn(park=True)  # #5297: the two lanes' connections, parked with the other two
         self._client_read_gate = None
         # #3882: the maintenance lock goes LAST -- after both connections are closed, so a repair tool that
         # takes it next never meets an open owner connection. NOT on a displaced substrate or after a stuck publish build: there the two
-        # connections are parked still OPEN, so the lock stays held with them and the kernel drops the flock
+        # connections are parked still OPEN, or an old publish thread is still writing files (which must not run beside
+        # a next owner), so the lock stays held and the kernel drops the flock
         # when main() ends the process with os._exit (EXIT_DISPLACED if displaced, 0 for a stuck publish build). (_cleanup() is also called before
         # raising, by the pidfile refusal in _write_pidfile and by start()'s failure handler once connections
         # are open; in both, start()'s handler releases the lock only when the owner is NOT displaced.) An embedder or test that calls stop() on a displaced owner and keeps
@@ -5303,7 +6255,8 @@ class EngramdOwner:
 
     def _close_store_connections_locked(self) -> None:
         """The connection shutdown of `_cleanup`, called with `_owner_lock` HELD: close both connections, or park
-        them (displaced substrate, or a publish thread that did not end) so they are never closed."""
+        them (displaced substrate) so they are never closed. A publish thread that did not end does not change
+        this: it touches the connection only under this lock, and after the stop flag not at all (#5514)."""
         if not self._displaced and self._owner_conn is not None:
             # #3240 item 3: an owner displaced but never asked for a
             # store operation must not take the clean-close path just
@@ -5313,15 +6266,13 @@ class EngramdOwner:
             except engram_walguard.SubstrateDisplaced as exc:
                 self._displaced = True
                 _stderr_line(f"[engramd] substrate displaced detected at shutdown: {exc}")
-        if self._displaced or self._publish_stuck:
-            # #5100 slice 3: a publish thread still alive after the join timeout may hold a build on the
-            # connection: park, do not close (the same mechanism, for the same reason as a displaced
-            # substrate). #3240 item 2: displaced substrate -- NEVER close. Park the
+        if self._displaced:
+            # #3240 item 2: displaced substrate -- NEVER close. Park the
             # connections in the module-level keepalive list: dropping
             # the references would let GC (or interpreter finalization)
             # close them, and the last close checkpoints an orphan WAL
             # over newer data. main() then ends the process with os._exit so finalization cannot run:
-            # EXIT_DISPLACED when displaced, 0 for a stuck publish build alone (main() reads both flags).
+            # EXIT_DISPLACED (main() reads the flag).
             for conn in (self._owner_conn, self._client_read_conn):
                 if conn is not None:
                     _DISPLACED_CONNECTIONS_KEEPALIVE.append(conn)
@@ -5339,6 +6290,8 @@ class EngramdOwner:
             except sqlite3.Error:
                 pass
             self._client_read_conn = None
+        # #5297: the two tool-read connections are closed (or parked, when displaced) with the other two.
+        self._retire_tool_read_conn(park=self._displaced)
 
     def wait_forever(self) -> None:
         """Block the calling thread until shutdown (a signal, or .stop()
@@ -5362,27 +6315,59 @@ class EngramdOwner:
 
     def _accept_loop(self) -> None:
         assert self._server is not None
-        while not self._shutdown.is_set():
-            try:
-                conn, _addr = self._server.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            self._dispatch_connection(conn)
+        listener = self._server
+        last_logged = None  # when the current run of accept() failures was last logged; None = no run
+        unlogged = 0
+        with self._selector as selector:  # made and registered by start(); closed on every exit
+            while not self._shutdown.is_set():
+                ready = selector.select(self.accept_poll_interval)
+                if self._shutdown.is_set():
+                    break  # stop wins: a queued connection is closed unread with the listener
+                if listener.fileno() == -1:
+                    break  # closed under the loop: a selector drops such a socket without an event
+                if not any(key.fileobj is listener for key, _events in ready):
+                    continue
+                try:
+                    conn, _addr = self._server.accept()
+                except socket.timeout:  # the client went away between the wait and accept()
+                    continue
+                except OSError as exc:  # EMFILE, ECONNABORTED: the owner stays up, so it goes on
+                    if self._shutdown.is_set() or listener.fileno() == -1:
+                        break
+                    now = time.monotonic()
+                    if last_logged is None or now - last_logged >= ACCEPT_ERROR_LOG_INTERVAL_S:
+                        logging.getLogger("engramd_owner").error(
+                            "accept() failed (%s: %s); trying again (%d not logged since the last line)",
+                            type(exc).__name__, exc, unlogged)
+                        last_logged, unlogged = now, 0
+                    else:
+                        unlogged += 1
+                    # A full descriptor table leaves the listener readable: wait, so as not to spin.
+                    self._shutdown.wait(self.accept_poll_interval)
+                    continue
+                last_logged, unlogged = None, 0
+                self._dispatch_connection(conn)
 
     def _dispatch_connection(self, conn: socket.socket) -> None:
         """Give `conn` to an idle handler if there is one, else start a new handler.
         Never queues a connection behind a busy handler (#3678)."""
         with self._handoff_lock:
+            self._busy += 1  # here, not in the worker: stop() must see a connection no handler has started
             if self._idle > 0:
                 self._idle -= 1
                 self._jobs.put(conn)
                 return
-        threading.Thread(
-            target=self._worker, args=(conn,),
-            name=f"{WORKER_THREAD_PREFIX}-{next(self._worker_seq)}", daemon=True,
-        ).start()
+        try:
+            threading.Thread(
+                target=self._worker, args=(conn,),
+                name=f"{WORKER_THREAD_PREFIX}-{next(self._worker_seq)}", daemon=True,
+            ).start()
+        except Exception as exc:
+            with self._handoff_lock:
+                self._busy -= 1
+            conn.close()
+            logging.getLogger("engramd_owner").error(
+                "could not start a handler thread (%s: %s); the connection was closed", type(exc).__name__, exc)
 
     def _worker(self, conn: "socket.socket | None") -> None:
         """Serve `conn`, then wait for the next connection; exit on stop() or when idle
@@ -5393,6 +6378,9 @@ class EngramdOwner:
             except Exception:  # _handle_connection maps its own failures; keep the handler alive
                 logging.getLogger("engramd_owner").error(
                     "unexpected exception in a connection handler", exc_info=True)
+            finally:
+                with self._handoff_lock:
+                    self._busy -= 1
             conn = self._next_connection()
 
     def _next_connection(self) -> "socket.socket | None":
@@ -5511,18 +6499,22 @@ class EngramdOwner:
         except Exception:
             pass  # a raising logging.Filter must never cost the peer its typed rejection or the drain
 
-    def _emit_failure_record(self, key: tuple, level: int, msg: str, args_for, *,
-                             exc_info: bool = False) -> None:
+    def _emit_failure_record(self, key, level: int, msg: str, args_for, *,
+                             exc_info: bool = False, limiter: "_KeyedRateLimiter | None" = None,
+                             now: "float | None" = None) -> None:
         """The one body behind the failed-request logs (#4271): admit `key` through
         `self._request_failure_limiter` (REQUEST_FAILURE_LOG_WINDOW / _MAX_KEYS), append the
         suppressed-count tail to `msg` (a trailing "%s") and to the args, log at `level` on logger
         "engramd_owner", and swallow anything that goes wrong. `args_for(now)` builds the format
         args from the same monotonic `now` the limiter was given, inside the guard, so building them
-        cannot raise either. Call it from the `except` block when `exc_info` is True. Never raises:
-        a failing log layer must not cost the client its reply, the drain or the close."""
+        cannot raise either. Call it from the `except` block when `exc_info` is True. `limiter` (default the
+        failure limiter) and `now` (default a fresh clock read) let the slow-request line use its own table
+        and the clock read that decided it was slow. Never raises: a failing log layer must not cost the
+        client its reply, the drain or the close."""
         try:
-            now = time.monotonic()
-            carried = self._request_failure_limiter.admit(
+            if now is None:
+                now = time.monotonic()
+            carried = (self._request_failure_limiter if limiter is None else limiter).admit(
                 key, now, REQUEST_FAILURE_LOG_WINDOW, REQUEST_FAILURE_LOG_MAX_KEYS)
             if carried is None:
                 return
@@ -5539,9 +6531,43 @@ class EngramdOwner:
         body. Never raises (see `_emit_failure_record`)."""
         self._emit_failure_record(
             (route, cause), logging.WARNING,
-            "request failed: route %s, cause %s, elapsed %d ms of a %d ms deadline",
+            "request failed: route %s, cause %s, elapsed %d ms of a %d ms deadline%s",
             lambda now: (route, cause, int(round((now - accept_time) * 1000)),
-                         int(round((deadline - accept_time) * 1000))))
+                         int(round((deadline - accept_time) * 1000)),
+                         _split_text(self._current_marks(), now)))
+
+    def _log_slow_request(self, route: str, accept_time: float, now: float) -> None:
+        """One bounded WARNING per route per window for a DELIVERED request that took over
+        SLOW_REQUEST_LOG_MS (#4271): `request slow: route R, elapsed E ms` + the split. Its own limiter, so
+        it can never push a failure key out of the failure table. Route is the sanitized method only; never
+        params, SQL, args, row data, request_id or a reply body. Never raises."""
+        self._emit_failure_record(
+            route, logging.WARNING, "request slow: route %s, elapsed %d ms%s",
+            lambda now: (route, int(round((now - accept_time) * 1000)),
+                         _split_text(self._current_marks(), now)),
+            limiter=self._slow_request_limiter, now=now)
+
+    def _begin_marks(self, accept_time: float) -> "_RequestMarks | None":
+        """Start this request's phase marks on the calling thread. Never raises."""
+        try:
+            marks = _RequestMarks(accept_time)
+            self._req_local.marks = marks
+            return marks
+        except Exception:
+            return None
+
+    def _current_marks(self) -> "_RequestMarks | None":
+        """The calling thread's marks, or None outside a request. Never raises."""
+        try:
+            return self._req_local.marks
+        except Exception:
+            return None
+
+    def _clear_marks(self) -> None:
+        try:
+            self._req_local.marks = None
+        except Exception:
+            pass
 
     def _log_handler_exception(self, route: str, exc_class: str, accept_time: float, deadline: float,
                                secondary: bool) -> None:
@@ -5561,9 +6587,10 @@ class EngramdOwner:
         else:
             self._emit_failure_record(
                 (route, cause), logging.ERROR,
-                "request failed: route %s, cause %s, elapsed %d ms of a %d ms deadline",
+                "request failed: route %s, cause %s, elapsed %d ms of a %d ms deadline%s",
                 lambda now: (route, cause, int(round((now - accept_time) * 1000)),
-                             int(round((deadline - accept_time) * 1000))), exc_info=True)
+                             int(round((deadline - accept_time) * 1000)),
+                             _split_text(self._current_marks(), now)), exc_info=True)
 
     def _log_unexpected_exception(self, route: str) -> None:
         """The ONE ERROR (with traceback) for a request whose method raised unexpectedly (#4271 round 3):
@@ -5681,6 +6708,8 @@ class EngramdOwner:
         # #4271: True once this request has a record (fail(), or the unexpected-exception .error()).
         # Every later exit, and the outer handler_error guard below, logs only while it is False.
         already_logged = False
+        # #4271: the phase marks of this request, on this thread; cleared in the finally below.
+        marks = self._begin_marks(accept_time)
 
         def fail(cause: str) -> None:
             # #4271: one WARNING per failed request. `_log_request_failure` never raises; the guard
@@ -5747,9 +6776,13 @@ class EngramdOwner:
                 route = _request_failure_text(method)
             if method == "snapshot":
                 deadline = accept_time + self.snapshot_request_deadline
+            if marks is not None:
+                marks.dispatch_begin()
             try:
                 response = self._dispatch(request, deadline)
             except Exception as exc:
+                if marks is not None:
+                    marks.dispatch_done()
                 # Catch-all for an UNEXPECTED exception in any method (the
                 # deadline/limit aborts and every other deliberate refusal are
                 # mapped INSIDE the handlers and returned, so they never reach
@@ -5766,6 +6799,9 @@ class EngramdOwner:
                     "detail": f"{type(exc).__name__}: {exc}"[:200],
                     "remedy": "owner bug (an unexpected exception inside the owner, not an outage): see the owner log",
                 }
+            else:
+                if marks is not None:
+                    marks.dispatch_done()
             # Bound the response send by the SAME (possibly method-
             # extended) remaining deadline -- a client that stops reading
             # after sending its request shouldn't be able to hold this
@@ -5812,6 +6848,15 @@ class EngramdOwner:
                         rejected, reason = False, None
                     if rejected:
                         fail("rejected:" + _request_failure_text(reason))
+                    elif method != "snapshot":
+                        # #4271: a delivered request over SLOW_REQUEST_LOG_MS gets one bounded line. Under
+                        # the threshold this is one clock read and one compare: no string, no log call.
+                        try:
+                            slow_now = time.monotonic()
+                            if int(round((slow_now - accept_time) * 1000)) > SLOW_REQUEST_LOG_MS:
+                                self._log_slow_request(route, accept_time, slow_now)
+                        except Exception:
+                            pass
         except Exception as exc:
             # #4271: an exception raised outside _dispatch (json.loads RecursionError on deeply nested
             # input, json.dumps on an unserializable response, conn.settimeout, _read_request_line, ...)
@@ -5825,7 +6870,10 @@ class EngramdOwner:
             self._log_handler_exception(route, type(exc).__name__, accept_time, deadline, already_logged)
             return
         finally:
-            conn.close()
+            try:
+                conn.close()
+            finally:
+                self._clear_marks()
 
     def _read_request_line(self, conn: socket.socket, deadline: float,
                            framing: dict | None = None) -> bytes | None:
@@ -5926,8 +6974,151 @@ class EngramdOwner:
             "result": {
                 "contract_version": self.contract_version,
                 "store_path": str(self.store_path),
+                **self._build_identity,  # #5318: at most build_stamp and build_commit
+                **self._slow_light_report(),  # #5297: only once a light body was slow
             },
         }
+
+    # -- the write ledger (#5298) ------------------------------------------------
+
+    _ledger_now = staticmethod(time.time)
+
+    def _ledger_lookup(self, entry, reused) -> "dict | None":
+        """The replay check, run under `_owner_lock` before anything is executed: None = no row, run the op; else the
+        answer (a replay, `reused()`, or a typed refusal). Reads only."""
+        conn = self._owner_conn
+        if conn.in_transaction:  # never replay an uncommitted row; `_owner_write` refuses the leaked transaction
+            return None
+        try:
+            row = conn.execute(lg.LOOKUP_SQL, entry.key).fetchone()
+        except sqlite3.Error as exc:
+            refusal = _write_sqlite_error(
+                exc, entry.method, _LEDGER_BUSY_REMEDY,
+                "retry with the SAME request_id; if it persists check the store's disk and permissions")
+            if refusal.get("_busy"):
+                refusal["detail"] = ("the store stayed locked by another writer for the whole lock-wait budget, so the "
+                                     "write ledger could not be read; this request wrote nothing")
+            return refusal
+        return None if row is None else self._ledger_replay(entry, row, reused)
+
+    def _ledger_replay(self, entry, row, reused) -> dict:
+        """The answer a stored row gives to the same (method, request_id)."""
+        digest, text, verdict = row[0], row[1], row[2]
+        if digest != entry.digest:
+            return reused()
+        unverified = verdict != LEDGER_DURABLE
+        if verdict == lg.PENDING:
+            verdict = "indeterminate"
+        if row[2] == lg.PENDING:
+            logging.getLogger("engramd_owner").warning("%s: replay of a committed write: %s", entry.method,
+                                                       _NO_VERDICT_RECORDED)
+        if text is None:
+            return {**_df_rejection(
+                "replayed_unreproducible",
+                "this request_id already committed, and its reply was too large to store",
+                "do not retry with a new request_id (it would write again); read the current state instead"),
+                "params_digest": digest, "commit": "committed_unverified" if unverified else "committed",
+                "verdict": verdict}
+        # A create's caller has no other way to the id it was given, so a row with no verdict still answers its
+        # stored reply, marked unverified: only the server reads it, and it renders the failure shape.
+        pending_create = row[2] == lg.PENDING and entry.method in lg.CREATE_WRITE_OPS
+        if row[2] == lg.PENDING and not pending_create:
+            return {**_df_rejection(
+                "readback_mismatch",
+                f"COMMITTED but UNVERIFIED: {_NO_VERDICT_RECORDED}",
+                "do not retry with a new request_id; retry with the SAME request_id to replay this outcome, and "
+                "inspect what it wrote"),
+                "commit": "committed_unverified", "verdict": verdict}
+        reply = json.loads(text)
+        if reply.get("status") == "ok":
+            reply["result"]["duplicate"] = True
+        reply["verdict"] = verdict
+        if pending_create:
+            reply["commit"] = "committed_unverified"
+        return reply
+
+    def _ledger_insert(self, conn: sqlite3.Connection, entry, response: "dict | None") -> None:
+        """The row, inside the op's own open transaction, with the verdict still `pending`."""
+        conn.execute(lg.INSERT_SQL, (*entry.key, entry.digest, lg.encode_reply(entry.method, response), lg.PENDING,
+                                     self._ledger_now()))
+
+    def _ledger_fresh_connection(self) -> sqlite3.Connection:
+        """A connection that has never seen the write (opened per call, never pooled)."""
+        return _connect_store_ro(self.store_path, busy_seconds=LEDGER_READBACK_BUSY_SECONDS)
+
+    def _ledger_verdict(self, conn: sqlite3.Connection, entry, same_ok: bool, fresh_ok) -> str:
+        """The read-back verdict of a committed write. `same_ok` is the op's check on the writing connection;
+        `fresh_ok(connection)` is the same check on a fresh one. Each side also needs the ledger row to be there.
+        durable = both confirm; not_durable = both deny; anything else (a failed read included) indeterminate."""
+        try:
+            same = same_ok and conn.execute(lg.PRESENT_SQL, entry.key).fetchone() is not None
+            fresh_conn = self._ledger_fresh_connection()
+            try:
+                fresh = (bool(fresh_ok(fresh_conn))
+                         and fresh_conn.execute(lg.PRESENT_SQL, entry.key).fetchone() is not None)
+            finally:
+                fresh_conn.close()
+        except Exception as exc:
+            logging.getLogger("engramd_owner").warning("%s read-back could not be done (%s)", entry.method,
+                                                       type(exc).__name__)
+            return "indeterminate"
+        if same and fresh:
+            return LEDGER_DURABLE
+        if not same and not fresh:
+            return "not_durable"
+        return "indeterminate"
+
+    def _ledger_settle(self, conn, guard, entry, response: dict, verdict: str) -> None:
+        """Write the read-back verdict (and the reply it gave) to the committed row, in its own commit. On any
+        failure the row stays `pending`, which replays as unverified."""
+        give_up_at = time.monotonic() + lg.LEDGER_SETTLE_WAIT_SECONDS
+        while True:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(lg.SETTLE_SQL, (lg.encode_reply(entry.method, response), verdict, *entry.key))
+                guard.allow_commit = True
+                conn.commit()
+                guard.allow_commit = False
+                return
+            except Exception as exc:
+                guard.allow_commit = False
+                if conn.in_transaction:
+                    _write_abort(conn, guard, entry.method)
+                text = str(exc).lower()
+                if ("locked" in text or "busy" in text) and time.monotonic() < give_up_at:
+                    time.sleep(USE_REWARD_BUSY_RETRY_SLEEP)
+                    continue
+                logging.getLogger("engramd_owner").error(
+                    "%s: the read-back verdict was not recorded (%s); a replay will answer unverified",
+                    entry.method, type(exc).__name__)
+                return
+
+    def _ledger_prune_locked(self) -> str:
+        """The age prune (engramd_ledger.prune). The caller holds `_owner_lock` and no transaction is open. A
+        failure is logged and never reaches the op that triggered it. Disk growth is logged, never evicted."""
+        log = logging.getLogger("engramd_owner")
+        self._ledger_prune_due = time.monotonic() + lg.LEDGER_PRUNE_INTERVAL_SECONDS
+        conn = self._owner_conn
+        if conn is None or self._displaced or conn.in_transaction:
+            return "skipped"
+        try:
+            busy_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            conn.execute("PRAGMA busy_timeout = 0")
+            try:
+                outcome, count, size = lg.prune(conn, self._ledger_now())
+            finally:
+                if conn.in_transaction:
+                    conn.rollback()
+                conn.execute(f"PRAGMA busy_timeout = {int(busy_ms)}")
+        except Exception as exc:
+            log.warning("write ledger: prune did not run (%s)", type(exc).__name__)
+            return "failed"
+        if outcome == "refused":
+            log.warning("write ledger: prune refused, more than the retention window has passed since the last run "
+                        "(a clock jump or an idle gap); %d rows are kept for one more window", count)
+        level = logging.WARNING if count > lg.LEDGER_ROWS_WARN else logging.DEBUG
+        log.log(level, "write ledger: %d rows, %d reply bytes", count, size)
+        return outcome
 
     # -- the owner's first write (#3822) ---------------------------------------
 
@@ -5978,43 +7169,28 @@ class EngramdOwner:
         `use_reward_write_failed` (any other sqlite3.Error, rolled back); `readback_mismatch` (COMMITTED but unverified:
         the commit cannot be undone at that point, so it is reported loudly, naming the id(s), and recorded so a
         replay re-reports instead of re-bumping). A bump committed with a failed restamp is an `ok` ack with
-        `restamp_error` set, never a silent success. Rejections before the commit are not recorded in the dedupe
-        store, so a retry of the same request_id runs."""
+        `restamp_error` set, never a silent success. The committed outcome is recorded in the write ledger
+        (engramd_ledger), in the op's own transaction, so a replay survives an owner restart; a rejection before the
+        commit records nothing, so a retry of the same request_id runs."""
         refusal = _use_reward_param_refusal(params)
         if refusal is not None:
             return refusal
         node_ids: list = list(params["node_ids"])
         action: str = params["action"]
         request_id: str = params["request_id"]
-        fingerprint = _use_reward_fingerprint(node_ids, action)
+        entry = lg.Entry("use_reward", request_id, lg.params_digest({"node_ids": node_ids, "action": action}))
 
-        def record(resp: dict) -> None:
-            """Remember a COMMITTED outcome (ok or committed_unverified) so a same-id retry replays it."""
-            self._use_reward_seen[request_id] = {"fp": fingerprint, "response": copy.deepcopy(resp)}
-            self._use_reward_seen.move_to_end(request_id)
-            while len(self._use_reward_seen) > USE_REWARD_DEDUPE_CAP:
-                self._use_reward_seen.popitem(last=False)
-
-        def dedupe_check() -> "dict | None":
-            prior = self._use_reward_seen.get(request_id)
-            if prior is None:
-                return None
-            self._use_reward_seen.move_to_end(request_id)
-            if prior["fp"] != fingerprint:
-                return _df_rejection(
-                    "use_reward_request_id_reused", "this request_id was already used for a different payload",
-                    "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
-            replay = copy.deepcopy(prior["response"])
-            if replay.get("status") == "ok":
-                replay["result"]["duplicate"] = True
-            return replay
+        def reused() -> dict:
+            return _df_rejection(
+                "use_reward_request_id_reused", "this request_id was already used for a different payload",
+                "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
 
         return self._owner_write(
-            "use_reward", deadline, _UseRewardGuard,
-            lambda conn, guard: self._use_reward_execute(conn, guard, node_ids, action, record),
-            intercept=dedupe_check, after=record)
+            "use_reward", deadline, lambda: _UseRewardGuard(records=True),
+            lambda conn, guard: self._use_reward_execute(conn, guard, node_ids, action, entry),
+            intercept=lambda: self._ledger_lookup(entry, reused))
 
-    def _owner_write(self, op: str, deadline: float, make_guard, attempt, *, intercept=None, after=None,
+    def _owner_write(self, op: str, deadline: float, make_guard, attempt, *, intercept=None,
                      busy_remedy: "str | None" = None) -> dict:
         """The shared scaffold of every owner write (`WRITE_METHODS`); `_handle_use_reward` and
         `_handle_advance_moment_cursor` both run through it (one definition of the wait budget, the lock, the
@@ -6022,24 +7198,40 @@ class EngramdOwner:
         restore). `op` names the op in the typed refusals (`<op>_owner_stopping`, `<op>_txn_open`).
 
         Order: take `_owner_lock`, waiting at most OWNER_WRITE_LOCK_WAIT (`busy` otherwise; the SQLite busy wait is
-        the REMAINING part of that one budget); UNDER THAT LOCK, the optional `intercept()` (use_reward's dedupe
-        check: a non-None answer is returned as is), the in-lock displacement re-check, the open-transaction
+        the REMAINING part of that one budget); UNDER THAT LOCK, the optional `intercept()` (a recording op's ledger
+        lookup: a non-None answer is returned as is), the in-lock displacement re-check, the open-transaction
         refusal; then install the op-scoped restrictive authorizer (`make_guard()`) BEFORE the transaction opens
         and `attempt(conn, guard)` it, retrying a `_busy` attempt every USE_REWARD_BUSY_RETRY_SLEEP until the
-        budget is spent; authorizer and busy_timeout are restored in a `finally` on every exit path. A response
-        carrying `_committed: True` is one whose COMMIT happened: the marker is stripped and `after(response)`
-        runs under the lock (use_reward records it for dedupe)."""
+        budget is spent; authorizer and busy_timeout are restored in a `finally` on every exit path. A recording op
+        (one with an `intercept`) then runs the ledger's age prune when it is due, outside any transaction."""
+        marks = self._current_marks()
         wait_started = time.monotonic()
         budget = max(0.0, min(OWNER_WRITE_LOCK_WAIT, deadline - wait_started))
-        if not self._owner_lock.acquire(timeout=budget):
-            return _use_reward_busy("the owner's write lock was not free within the lock-wait budget", busy_remedy)
+        got_lock = self._owner_lock.acquire(timeout=budget)
+        if marks is not None:  # #4271: the acquired time, taken once, on both outcomes
+            marks.lock_section_now(got_lock, wait_started)
+        if not got_lock:
+            return _use_reward_busy("the owner's write lock was not free within the lock-wait budget",
+                                    busy_remedy if intercept is None else _LEDGER_BUSY_REMEDY)
         try:
             conn = self._owner_conn
             if conn is None or self._displaced:
                 return _df_rejection(f"{op}_owner_stopping", "the owner is stopping or its store handle is gone",
                                      "retry once the owner is running again")
-            if intercept is not None:
-                answered = intercept()
+            # (a leaked transaction: the lookup reads nothing, and nothing at all is executed here)
+            if intercept is not None and not conn.in_transaction:
+                # SQLite's own busy wait is off for the lookup too: the loop below waits against the one budget
+                lookup_busy_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+                try:
+                    conn.execute("PRAGMA busy_timeout = 0")
+                    answered = intercept()
+                    while answered is not None and answered.pop("_busy", False):
+                        if time.monotonic() >= wait_started + budget:
+                            break
+                        time.sleep(USE_REWARD_BUSY_RETRY_SLEEP)
+                        answered = intercept()
+                finally:
+                    conn.execute(f"PRAGMA busy_timeout = {int(lookup_busy_ms)}")
                 if answered is not None:
                     return answered
 
@@ -6103,16 +7295,337 @@ class EngramdOwner:
                     conn.execute(f"PRAGMA busy_timeout = {int(prev_busy_ms)}")
                 except Exception:
                     logging.getLogger("engramd_owner").error("%s busy_timeout restore failed", op, exc_info=True)
-            if response.pop("_committed", False) and after is not None:
-                after(response)
+            if intercept is not None and time.monotonic() >= self._ledger_prune_due:
+                self._ledger_prune_locked()
             return response
         finally:
+            if marks is not None:
+                marks.lock_released()
             self._owner_lock.release()
 
-    def _use_reward_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", node_ids: list, action: str, record) -> dict:
-        """The transaction body of `_handle_use_reward`; runs with the op allowlist installed and `_owner_lock` held.
-        A response carrying `_committed: True` is one whose COMMIT happened (the caller records it for dedupe and
-        strips the marker)."""
+    # -- the in-place-update and edge tools (#5437) ------------------------------
+
+    def _handle_tool_write(self, tool: str, params: dict, deadline: float) -> dict:
+        """One of `lg.TOOL_WRITE_OPS` or `lg.FOCUS_WRITE_OPS` (kind `write`): run the tool's own body in ONE transaction, record it in the
+        write ledger, commit; then, outside the write lock's transaction, run what the body deferred and build the
+        reply. Wire: params exactly {payload_json, request_id}, and for a tool with a vector block
+        (`lg.VECTOR_WRITE_OPS`) also `embedding`, the vector block the server computed, and for a tool of
+        `lg.FACT_WRITE_OPS` also `server_facts`, checked for type, length and vocabulary, NOT truth (nothing
+        security-relevant may gate on it). The ack's `result.reply` is the tool's reply
+        string; `result.banner` says whether the server attaches its degraded-store banner to it.
+
+        Only a call that changed at least one row is committed and recorded: a refusal or an "already there"
+        answer is rolled back, leaves no row, and is answered with the body's own reply."""
+        has_vector = tool in lg.VECTOR_WRITE_OPS
+        has_facts, facts = tool in lg.FACT_WRITE_OPS, None
+        if isinstance(params, dict) and ("server_facts" in params) != has_facts:
+            return _server_facts_refusal(tool, f"{tool} {'needs' if has_facts else 'takes no'} server_facts")
+        if has_facts and isinstance(params, dict):
+            params = dict(params)
+            facts = params.pop("server_facts")
+        refusal = (_create_write_param_refusal if has_vector else _tool_write_param_refusal)(tool, params)
+        if refusal is not None:
+            return refusal
+        text, request_id = params["payload_json"], params["request_id"]
+        # The vector block is left out of the digest: it follows from the payload, and a retry that embeds
+        # again may differ in a bit.
+        block = params["embedding"] if has_vector else None
+        try:
+            tw = _engram_tool_writes(self.engram_home)
+        except Exception as exc:  # noqa: BLE001 -- named, never a half-run
+            logging.getLogger("engramd_owner").warning("%s: engram_tool_writes could not be imported: %s", tool, exc)
+            return _df_rejection(
+                "tool_write_runtime_unavailable", "the owner could not import the tool's body",
+                "the owner's runtime is incomplete (engram_tool_writes.py and the family modules must sit beside "
+                "engramd_owner.py); reinstall the plugin and restart the owner")
+        if has_facts and not tw.server_facts_ok(facts):
+            return _server_facts_refusal(tool, f"the server_facts block of {tool} is not the closed block of it")
+        # The facts are stored with the node, so they are part of what a request id stands for.
+        entry = lg.Entry(tool, request_id, lg.params_digest(
+            {"payload_json": text, **({"server_facts": facts} if has_facts else {})}))
+
+        def reused() -> dict:
+            return _df_rejection(
+                "request_id_reused", "this request_id was already used for a different payload",
+                "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
+
+        def replay_check():
+            answered = self._ledger_lookup(entry, reused)
+            if answered is None and has_vector:
+                self._fill_vec_ready(self._owner_conn)  # vec0 for the mirror, before the authorizer goes on
+            return answered
+
+        answer = self._owner_write(
+            tool, deadline,
+            lambda: _UseRewardGuard(allows=_tool_write_allows(tool), records=True),
+            lambda conn, guard: self._tool_write_execute(conn, guard, tw, entry, text, block, facts),
+            intercept=replay_check,
+            busy_remedy="retry with the SAME request_id (nothing was written, so the retry runs fresh)")
+        return self._tool_write_finish(tw, entry, text, answer, deadline, block, facts)
+
+    def _tool_write_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", tw, entry, text: str,
+                            block: "dict | None" = None, facts: "dict | None" = None,
+                            blocks: "dict | None" = None) -> dict:
+        """The transaction of one tool write; runs with the tool's allowlist installed and `_owner_lock` held.
+        `block`: the vector block of a tool in `lg.VECTOR_WRITE_OPS`. `facts`: that of `lg.FACT_WRITE_OPS`.
+        `blocks`: a SET of vector blocks keyed by role, for a call that makes more than one vector (#5473); no tool
+        sends one yet, and no wire field carries it."""
+        tool = entry.method
+        core = tw.core
+        finished = []
+        vectors = [] if block is None or "vector" not in block else [block["vector"]]
+        if blocks is not None:
+            try:
+                core.check_prepared_blocks(blocks)
+            except core.PreparedVectorRefused as exc:
+                return _df_rejection(exc.reason, exc.detail, exc.remedy)
+            for role in core.PREPARED_ROLES:  # a fixed order: the same call gets the same refusal
+                if blocks.get(role) is not None:
+                    if not _create_block_ok(blocks[role]):
+                        return _df_rejection(
+                            "invalid_blocks", "a vector block of the call is not one the owner can use; nothing "
+                            "was written", "put the MCP server and the owner on the same build and repeat the call")
+                    if "vector" in blocks[role]:
+                        vectors.append(blocks[role]["vector"])
+        for vector in vectors:
+            reason = core.prepared_vector_refusal(vector)
+            if reason is not None:
+                return _df_rejection(
+                    reason, "the vector sent with the call is not one the store can hold; nothing was written",
+                    "check the embedding model in $ENGRAM_HOME/config.json, then repeat the call")
+
+        def finish(reply: str) -> str:
+            finished.append(True)
+            return reply
+
+        def failed(exc: BaseException) -> dict:
+            _write_abort(conn, guard, tool)
+            if guard.denials:
+                return _write_denied(guard, "tool body")
+            if isinstance(exc, core.PreparedVectorRefused):  # a named refusal of the whole write
+                return _df_rejection(exc.reason, exc.detail, exc.remedy)
+            remedy = "retry with the SAME request_id; if it persists see the owner log"
+            if isinstance(exc, sqlite3.Error):
+                return _write_sqlite_error(
+                    exc, tool, "retry with the SAME request_id (nothing was written, so the retry runs fresh)", remedy)
+            return _df_rejection(f"{tool}_write_failed",
+                                 f"the write failed ({type(exc).__name__}); the op was rolled back", remedy)
+
+        shadow_guard_before = None
+        if tool in lg.VECTOR_WRITE_OPS:
+            shadow_guard_before = _set_shadow_table_guard(conn, True)
+            if shadow_guard_before is None:
+                summaries = tool == lg.SUMMARIES_WRITE_OP
+                return _df_rejection(
+                    "create_guard_unavailable",
+                    f"this Python cannot protect the index tables while a {'vector write' if summaries else 'create'} "
+                    "runs; nothing was written",
+                    "run the owner with Python 3.12 or newer, or turn engramd."
+                    f"{tw.SUMMARIES_FLAG_KEY if summaries else 'creates_via_owner'} off")
+        try:
+            try:
+                # As `_get_db` sets it on the direct path. A PRAGMA has no effect inside a transaction, so it runs
+                # first; the guard admits this one statement only while the flag is open.
+                self._tool_write_foreign_keys(conn, guard, True)
+                if tool in lg.VECTOR_WRITE_OPS:
+                    self._tool_write_mark_shadow_tables(conn, guard)
+                conn.execute("BEGIN IMMEDIATE")
+                before = conn.total_changes
+                # the bodies read columns by name, as on the direct path
+                savepoints = (SUMMARIES_SAVEPOINT,) if tool == lg.SUMMARIES_WRITE_OP else (USE_REWARD_SAVEPOINT,)
+                lent = core.LentConnection.for_write(conn, savepoints=savepoints, row_factory=sqlite3.Row)
+                with (core.lend_connection(lambda: lent), core.owner_write() as post, core.prepared_embedding(block),
+                      core.prepared_embeddings(blocks)):
+                    raw = tw.run_body(tool, text, finish,
+                                      **({"server_facts": facts} if facts is not None else {}))
+                if guard.denials:
+                    _write_abort(conn, guard, tool)
+                    return _write_denied(guard, "tool body")
+                reply = json.loads(raw)
+                # Measured, never read off the status word. A body that asked for a rollback, or that changed rows
+                # and never asked for a commit, keeps nothing on the direct path either.
+                wrote = (conn.total_changes != before and lent.commit_count > 0 and not lent.rollback_attempts)
+                if not wrote:
+                    _write_abort(conn, guard, tool)
+                    if lent.rollback_attempts and isinstance(reply, dict) and "error" in reply:
+                        # The body caught a failure and asked for a rollback: a failed write, not an answer. Its
+                        # own error text travels as the detail, and the server gives it to the agent unchanged.
+                        return _df_rejection(TOOL_BODY_ROLLED_BACK, raw, "read the current state back before repeating")
+                    refused = {"raw": raw, "finished": bool(finished)}
+                    if tool in tw.CREATE_WRITES and isinstance(reply, dict) and tw.REFUSAL_TARGETS_KEY in reply:
+                        # A blocked derive: the targets travel beside the refusal, never inside the agent's reply.
+                        refused["unblock_targets"] = reply.pop(tw.REFUSAL_TARGETS_KEY)
+                        refused["raw"] = json.dumps(reply)
+                    return {"status": "ok", "result": refused}
+                focus = tool in tw.FOCUS_WRITES
+                response = {"status": "ok", "result": {
+                    "tool": tool, "reply": reply, "post": post,
+                    # what the stored form needs and only the transaction can give
+                    "trace_index": (tw.id_codes(tool, json.loads(text), reply) if focus or tool in tw.CODED_CREATES
+                                    else tw.trace_indexes(lent, reply))}}
+                ids = tw.mentioned_ids(json.loads(text), reply)
+                if tool in tw.CREATE_WRITES:
+                    new_ids = tw.created_ids(conn, tool, reply)
+                    tw.check_reply(tool, json.loads(text), reply)
+
+                    def snapshot(connection, ids):
+                        return tw.create_snapshot(connection, ids, new_ids)
+                elif tool == lg.SUMMARIES_WRITE_OP:
+                    snapshot = tw.summaries_snapshot
+                else:
+                    snapshot = tw.focus_snapshot if focus else tw.write_snapshot
+                expected = snapshot(conn, ids)
+                self._ledger_insert(conn, entry, response)
+                if guard.denials:
+                    _write_abort(conn, guard, tool)
+                    return _write_denied(guard, "tool body")
+                guard.allow_commit = True
+                conn.commit()
+                guard.allow_commit = False
+            except BaseException as exc:
+                guard.allow_commit = False
+                if not isinstance(exc, Exception):
+                    _write_abort(conn, guard, tool)
+                    raise
+                return failed(exc)
+
+            def holds_it(connection) -> bool:
+                return snapshot(connection, ids) == expected
+
+            try:
+                same = holds_it(conn)
+            except Exception:  # noqa: BLE001 -- the commit is done; an unreadable read-back is indeterminate
+                same = False
+            verdict = self._ledger_verdict(conn, entry, same, holds_it)
+            self._ledger_settle(conn, guard, entry, response, verdict)
+            return {**response, "verdict": verdict}
+        finally:
+            try:
+                if conn.in_transaction:
+                    _write_abort(conn, guard, tool)
+                self._tool_write_foreign_keys(conn, guard, False)
+            except sqlite3.Error:
+                logging.getLogger("engramd_owner").error("%s foreign_keys restore failed", tool, exc_info=True)
+            if shadow_guard_before is not None:
+                try:
+                    _set_shadow_table_guard(conn, shadow_guard_before)
+                except sqlite3.Error:
+                    logging.getLogger("engramd_owner").error("%s defensive-mode restore failed", tool,
+                                                             exc_info=True)
+
+    def _tool_write_mark_shadow_tables(self, conn: sqlite3.Connection, guard: "_UseRewardGuard") -> None:
+        """SQLite marks a virtual table's shadow tables when it parses the schema, and only if the module is loaded
+        by then. This connection parses the schema before it loads vec0, so `vec_nodes_*` would be left open under
+        defensive mode: have it parse the schema again, once."""
+        if self._shadow_tables_marked or not self._fill_vec_state:
+            return
+        guard.allow_schema_reset = True
+        try:
+            conn.execute("PRAGMA writable_schema = RESET")
+        finally:
+            guard.allow_schema_reset = False
+        self._shadow_tables_marked = True
+
+    def _tool_write_foreign_keys(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", on: bool) -> None:
+        guard.allow_fk_pragma = True
+        try:
+            conn.execute(f"PRAGMA foreign_keys = {'ON' if on else 'OFF'}")
+        finally:
+            guard.allow_fk_pragma = False
+
+    @contextlib.contextmanager
+    def _tool_post_commit_turn(self, until: float):
+        """Yields True with `_tool_post_commit_lock` held, or False if it was not free by `until`."""
+        held = self._tool_post_commit_lock.acquire(timeout=max(0.0, until - time.monotonic()))
+        try:
+            yield held
+        finally:
+            if held:
+                self._tool_post_commit_lock.release()
+
+    def _tool_write_finish(self, tw, entry, text: str, answer: dict, deadline: "float | None" = None,
+                           block: "dict | None" = None, facts: "dict | None" = None) -> dict:
+        """After the write (fresh or replayed), outside its transaction: run the deferred post-commit calls, read
+        the reply's store-read fields, and render the reply. The server's ack carries no store access of its own.
+        Once the write has committed, no answer from here may lose that fact: what raises is logged, and the answer
+        carries `commit`."""
+        tool = entry.method
+        until = time.monotonic() + TOOL_POST_COMMIT_WAIT_SECONDS
+        if deadline is not None:
+            until = min(until, deadline - TOOL_POST_COMMIT_REPLY_RESERVE)
+        if answer.get("status") != "ok":
+            # A committed write whose reply cannot be given still owes its rebuilds.
+            if tool in tw.POST_COMMIT_TOOLS and answer.get("commit") in ("committed", "committed_unverified"):
+                try:
+                    with self._tool_post_commit_turn(until) as held:
+                        if held:
+                            self._tool_write_reading(
+                                tw, lambda conn: tw.run_post_commit(tw.ALL_REBUILDS, lock_deadline=until))
+                        else:
+                            logging.getLogger("engramd_owner").error(
+                                "%s: the rebuilds of a committed write did not run (lock not free in time)", tool)
+                            return {**answer, "detail": f"{answer.get('detail', '')}; the write is committed, and "
+                                                        "its cache rebuilds were skipped (lock not free in time)"}
+                except Exception as exc:  # noqa: BLE001 -- the committed refusal is the answer either way
+                    logging.getLogger("engramd_owner").error(
+                        "%s: the rebuilds of a committed write did not run (%s)", tool, type(exc).__name__,
+                        exc_info=True)
+            return answer
+        result, verdict = answer["result"], answer.get("verdict")
+        duplicate = bool(result.get("duplicate"))
+        if "raw" in result:
+            out = {"reply": result["raw"], "banner": result["finished"], "duplicate": False, "verdict": None}
+            if "unblock_targets" in result:
+                out["unblock_targets"] = result["unblock_targets"]
+            return {"status": "ok", "result": out}
+        try:
+            params = json.loads(text)
+            form = (result["form"] if "form" in result
+                    else tw.minimal_form(tool, result["reply"], result["trace_index"]))
+
+            def build(conn, run: bool):
+                post_results = (tw.run_post_commit(result["post"], lock_deadline=until) if run
+                                else [tw.skipped_step(call) for call in result["post"]])
+                walk_until = time.monotonic() + TOOL_STRUCTURE_WALK_SECONDS
+                if deadline is not None:
+                    walk_until = min(walk_until, deadline - TOOL_POST_COMMIT_REPLY_RESERVE)
+                stored = lg.agent_payload(tw.store_values(conn, tool, form, params, walk_until))
+                return tw.render(tool, form, params, post_results, stored, block, facts)
+
+            if result["post"]:
+                with self._tool_post_commit_turn(until) as held:
+                    reply = self._tool_write_reading(tw, lambda conn: build(conn, held))
+            else:
+                reply = self._tool_write_reading(tw, lambda conn: build(conn, True))
+            rendered = json.dumps(reply)
+        except Exception as exc:  # noqa: BLE001 -- committed: never the generic `internal_error`, which has no `commit`
+            logging.getLogger("engramd_owner").error(
+                "%s: the reply of a committed write could not be built (%s)", tool, type(exc).__name__, exc_info=True)
+            return {**_df_rejection(
+                "committed_reply_unbuildable",
+                f"the write committed, but its reply could not be built ({type(exc).__name__})",
+                "the change is committed: read the current state back, do not repeat the call"),
+                "commit": "committed" if verdict == LEDGER_DURABLE else "committed_unverified", "verdict": verdict}
+        out = {"status": "ok", "verdict": verdict,
+               "result": {"reply": rendered, "banner": True, "duplicate": duplicate, "verdict": verdict}}
+        if "commit" in answer:  # a create's replay of a row with no verdict (`_ledger_replay`)
+            out["commit"] = answer["commit"]
+        return out
+
+    def _tool_write_reading(self, tw, fn):
+        """`fn(conn)` with a fresh read-only connection that is also the one `_get_db` lends."""
+        conn = self._ledger_fresh_connection()
+        try:
+            conn.row_factory = sqlite3.Row
+            lent = tw.core.LentConnection.for_read(conn)
+            with tw.core.lend_connection(lambda: lent):
+                return fn(lent)
+        finally:
+            conn.close()
+
+    def _use_reward_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", node_ids: list, action: str,
+                            entry) -> dict:
+        """The transaction body of `_handle_use_reward`; runs with the op allowlist installed and `_owner_lock` held."""
         def abort() -> None:
             _write_abort(conn, guard, "use_reward")
 
@@ -6132,6 +7645,24 @@ class EngramdOwner:
                 abort()
                 return denied()
             expected = self._use_reward_read_rows(conn, unique_ids)
+
+            def ok_reply(rows: dict) -> dict:
+                return {
+                    "status": "ok",
+                    "result": {
+                        "updated": list(expected),
+                        "bumped": result.bumped,
+                        "restamped": result.restamped,
+                        "restamp_error": result.restamp_error,
+                        "rows": rows,
+                        "duplicate": False,
+                    },
+                }
+
+            self._ledger_insert(conn, entry, ok_reply(expected))
+            if guard.denials:
+                abort()
+                return denied()
             guard.allow_commit = True
             conn.commit()
             guard.allow_commit = False
@@ -6149,40 +7680,39 @@ class EngramdOwner:
             raise
         # COMMITTED. From here the write cannot be undone.
         try:
-            actual = self._use_reward_read_rows(conn, unique_ids)
-            bad = [nid for nid in dict.fromkeys([*expected, *actual]) if expected.get(nid) != actual.get(nid)]
-            # The independent monotone invariant: a shared function that CLAIMS an update (bumped > 0) must have moved
-            # every id whose pre-op utility was below 0.99 strictly upward. (>= 0.99 is exempt: 6-dp rounding near 1.0
-            # may legitimately leave the value unchanged; the parity cells own that region.)
-            stalled = []
-            if result.bumped > 0:
-                stalled = [
-                    nid for nid, row in actual.items()
-                    if pre.get(nid, 0.0) < USE_REWARD_MONOTONE_FLOOR and (row["utility_score"] or 0.0) <= pre.get(nid, 0.0)
-                ]
-            if bad or stalled:
+            def problems(rows: dict) -> list:
                 parts = []
+                bad = [nid for nid in dict.fromkeys([*expected, *rows]) if expected.get(nid) != rows.get(nid)]
                 if bad:
                     parts.append(f"the committed row differs from the in-transaction one for id(s) {bad}")
-                if stalled:
-                    parts.append(f"write did not land for id(s) {stalled} (utility_score did not move up from its pre-op value)")
-                return {**_df_rejection(
+                # The independent monotone invariant: a shared function that CLAIMS an update (bumped > 0) must have
+                # moved every id whose pre-op utility was below 0.99 strictly upward. (>= 0.99 is exempt: 6-dp
+                # rounding near 1.0 may legitimately leave the value unchanged; the parity cells own that region.)
+                if result.bumped > 0:
+                    stalled = [
+                        nid for nid, row in rows.items()
+                        if pre.get(nid, 0.0) < USE_REWARD_MONOTONE_FLOOR and (row["utility_score"] or 0.0) <= pre.get(nid, 0.0)
+                    ]
+                    if stalled:
+                        parts.append(f"write did not land for id(s) {stalled} (utility_score did not move up from its pre-op value)")
+                return parts
+
+            actual = self._use_reward_read_rows(conn, unique_ids)
+            found = problems(actual)
+            verdict = self._ledger_verdict(
+                conn, entry, not found, lambda fresh: not problems(self._use_reward_read_rows(fresh, unique_ids)))
+            if verdict == LEDGER_DURABLE:
+                response = ok_reply(actual)
+            else:
+                said = "; ".join(found) or "a fresh connection does not confirm the write"
+                response = {**_df_rejection(
                     "readback_mismatch",
-                    "COMMITTED but UNVERIFIED: " + "; ".join(parts) + "; the commit cannot be undone",
-                    "do not retry with a new request_id (it would bump again); inspect the named nodes"),
-                    "commit": "committed_unverified", "_committed": True}
-            return {
-                "status": "ok",
-                "result": {
-                    "updated": list(expected),
-                    "bumped": result.bumped,
-                    "restamped": result.restamped,
-                    "restamp_error": result.restamp_error,
-                    "rows": actual,
-                    "duplicate": False,
-                },
-                "_committed": True,
-            }
+                    f"COMMITTED but UNVERIFIED: {said}; the commit cannot be undone",
+                    "do not retry with a new request_id (it would bump again); retry with the SAME request_id to "
+                    "replay this outcome, and inspect the named nodes"),
+                    "commit": "committed_unverified"}
+            self._ledger_settle(conn, guard, entry, response, verdict)
+            return {**response, "verdict": verdict}
         except BaseException as exc:
             # ANY failure after the commit (a verification bug, MemoryError, a sqlite error on the re-read, SystemExit):
             # the commit stands, so the outcome is committed-but-UNVERIFIED, never a bare internal error and never a
@@ -6193,10 +7723,10 @@ class EngramdOwner:
                 f"COMMITTED but UNVERIFIED: the post-commit verification failed ({type(exc).__name__}); the commit stands and cannot be undone",
                 "do not retry with a new request_id (it would bump again); retry with the SAME request_id to replay this outcome, and inspect the nodes"),
                 "commit": "committed_unverified"}
-            record(unverified)
+            self._ledger_settle(conn, guard, entry, unverified, "indeterminate")
             if not isinstance(exc, Exception):
                 raise
-            return {**unverified, "_committed": True}
+            return {**unverified, "verdict": "indeterminate"}
 
     # -- the owner's second write (#3856) --------------------------------------
 
@@ -6293,40 +7823,94 @@ class EngramdOwner:
     def _unblock_store(self) -> UnblockRunStore:
         return UnblockRunStore(self.engram_home / UNBLOCK_RUNS_FILENAME)
 
-    def _unblock_write_op(self, op: str, params: dict, request_id, store_call) -> dict:
-        """Shared body of the two unblock WRITES. Order: the request_id; then UNDER `_unblock_lock` a dedupe check (a
-        replay answers the ORIGINAL stored reply with `duplicate: True`, never a recomputed one; the same id with a
-        different payload is refused), the file operation, and the record. A bad state file or a failed write is refused
-        and NOT recorded (nothing changed, a retry runs fresh)."""
+    def _unblock_write_op(self, op: str, params: dict, request_id, deadline: float, store_call) -> dict:
+        """Shared body of the two unblock WRITES. Order: the request_id; then UNDER `_unblock_lock` the shared
+        `_owner_write` scaffold (which takes `_owner_lock`: that order, never the reverse): the ledger lookup (a replay
+        answers the ORIGINAL stored reply with `duplicate: True`, never a recomputed one; the same id with a different
+        payload is refused), then `_unblock_execute`."""
         refusal = _fill_request_id_refusal(request_id)
         if refusal is not None:
             return refusal
-        fingerprint = hashlib.sha256(json.dumps(params, sort_keys=True, separators=(",", ":"),
-                                                ensure_ascii=True).encode("ascii")).digest()
-        key = (op, request_id)
+        entry = lg.Entry(op, request_id, lg.params_digest(params))
+
+        def reused() -> dict:
+            return _df_rejection(
+                "request_id_reused", "this request_id was already used for a different payload",
+                "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
+
         with self._unblock_lock:
-            prior = self._unblock_seen.get(key)
-            if prior is not None:
-                self._unblock_seen.move_to_end(key)
-                if prior["fp"] != fingerprint:
-                    return _df_rejection(
-                        "request_id_reused", "this request_id was already used for a different payload",
-                        "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
-                replay = copy.deepcopy(prior["response"])
-                replay["result"]["duplicate"] = True
-                return replay
+            return self._owner_write(
+                op, deadline, lambda: _UseRewardGuard(allows=_ledger_only_allows, records=True),
+                lambda conn, guard: self._unblock_execute(conn, guard, entry, params["session_key"], store_call),
+                intercept=lambda: self._ledger_lookup(entry, reused),
+                busy_remedy="retry once with the SAME request_id (nothing was written, so the retry runs fresh)")
+
+    def _unblock_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", entry, session: str,
+                         store_call) -> dict:
+        """The ledger row is inserted BEFORE the file write, in a transaction that stays open, and committed right after
+        it. A bad state file or a failed write is refused and rolled back, so nothing is recorded and a retry runs."""
+        op = entry.method
+        written = False
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._ledger_insert(conn, entry, None)  # before the file: a store that cannot record it changes nothing
+            if guard.denials:
+                _write_abort(conn, guard, op)
+                return _write_denied(guard, "unblock run")
             try:
                 result = store_call(self._unblock_store(), self._unblock_now())
             except UnblockStateError as exc:
+                _write_abort(conn, guard, op)
                 return _unblock_state_rejection(exc)
             except OSError as exc:
+                _write_abort(conn, guard, op)
                 return _df_rejection(f"{op}_write_failed", f"the unblock-run file could not be written ({type(exc).__name__})",
                                      "retry with the SAME request_id; if it persists check the disk and permissions of ENGRAM_HOME")
+            written = True
             response = {"status": "ok", "result": result}
-            self._unblock_seen[key] = {"fp": fingerprint, "response": copy.deepcopy(response)}
-            while len(self._unblock_seen) > USE_REWARD_DEDUPE_CAP:
-                self._unblock_seen.popitem(last=False)
-            return response
+            conn.execute(lg.SETTLE_SQL, (lg.encode_reply(op, response), lg.PENDING, *entry.key))
+            guard.allow_commit = True
+            conn.commit()
+            guard.allow_commit = False
+        except BaseException as exc:
+            guard.allow_commit = False
+            _write_abort(conn, guard, op)
+            if not isinstance(exc, Exception):
+                raise
+            if written:
+                return {**_df_rejection(
+                    "readback_mismatch",
+                    "COMMITTED but UNVERIFIED: the unblock-run file was written but its ledger row was not committed "
+                    f"({type(exc).__name__})",
+                    "retry with the SAME request_id; no record was stored, so the retry re-runs the op (a start "
+                    "replaces its own run and names it in `replaced`; an end answers ended: null)"),
+                    "commit": "committed_unverified", "verdict": "indeterminate"}
+            if guard.denials:
+                return _write_denied(guard, "unblock run")
+            if isinstance(exc, sqlite3.Error):
+                return _write_sqlite_error(
+                    exc, op, "retry once with the SAME request_id (nothing was written, so the retry runs fresh)",
+                    "retry with the SAME request_id; if it persists check the store's disk and permissions")
+            raise
+
+        def file_holds_it(_connection=None) -> bool:
+            run = self._unblock_store().load()["runs"].get(session)
+            return run == result["run"] if op == "cascade_unblock_start" else run is None
+
+        try:
+            same = file_holds_it()
+        except Exception:
+            same = False
+        verdict = self._ledger_verdict(conn, entry, same, file_holds_it)
+        if verdict != LEDGER_DURABLE:
+            response = {**_df_rejection(
+                "readback_mismatch",
+                "COMMITTED but UNVERIFIED: the unblock run and its ledger row could not both be read back",
+                "do not retry with a new request_id; retry with the SAME request_id to replay this outcome, and read "
+                "the run with cascade_unblock_get"),
+                "commit": "committed_unverified"}
+        self._ledger_settle(conn, guard, entry, response, verdict)
+        return {**response, "verdict": verdict}
 
     def _handle_cascade_unblock_start(self, params: dict, deadline: float, request_id=None) -> dict:
         """`cascade_unblock_start` (kind `write`): params exactly {session_key, targets, started_by}. ALWAYS replaces the
@@ -6335,7 +7919,7 @@ class EngramdOwner:
         if refusal is not None:
             return refusal
         return self._unblock_write_op(
-            "cascade_unblock_start", params, request_id,
+            "cascade_unblock_start", params, request_id, deadline,
             lambda store, now: store.start(params["session_key"], params["targets"], params["started_by"], now))
 
     def _handle_cascade_unblock_end(self, params: dict, deadline: float, request_id=None) -> dict:
@@ -6344,7 +7928,7 @@ class EngramdOwner:
         if refusal is not None:
             return refusal
         return self._unblock_write_op(
-            "cascade_unblock_end", params, request_id, lambda store, now: store.end(params["session_key"], now))
+            "cascade_unblock_end", params, request_id, deadline, lambda store, now: store.end(params["session_key"], now))
 
     def _handle_cascade_unblock_get(self, params: dict, deadline: float) -> dict:
         """`cascade_unblock_get` (kind `read`: it never touches the store): params exactly {session_key, touch}. With
@@ -6363,6 +7947,66 @@ class EngramdOwner:
                                      f"the unblock-run file could not be written ({type(exc).__name__})",
                                      "retry; if it persists check the disk and permissions of ENGRAM_HOME")
         return {"status": "ok", "result": result}
+
+    def _handle_cascade_unblock_pending_count(self, params: dict, deadline: float) -> dict:
+        """`cascade_unblock_pending_count` (kind `read`): params exactly {targets}; result {remaining_pending}, the
+        count `engram_revision._cascade_pending_union` gives for them, and nothing else. It walks the store on the
+        heavy tool-read lane's read-only connection; nothing is recorded."""
+        refusal = _unblock_params_refusal("cascade_unblock_pending_count", params, frozenset({"targets"}))
+        if refusal is not None:
+            return refusal
+        lane = self._heavy
+
+        def stopping() -> dict:
+            return _df_rejection("owner_stopping", "the owner is shutting down; its read path is closed",
+                                 "retry once the owner has restarted")
+
+        if self._client_read_gate is None or lane.closed:
+            return stopping()
+        try:
+            core = _engram_core(self.engram_home)
+            import engram_revision
+        except ImportError as exc:
+            return _df_rejection(
+                "cascade_runtime_unavailable", f"the owner could not import the cascade walk: {type(exc).__name__}",
+                "the owner's runtime is incomplete (engram_revision.py and engram_core.py must sit beside "
+                "engramd_owner.py); reinstall the plugin and restart the owner")
+        targets = list(params["targets"])
+
+        def run(execution_deadline: float):
+            if lane.closed:  # looked at again under `lane.lock`: `_retire_lane` may have run since the first look
+                return stopping()
+            try:
+                conn, lent = self._tool_read_connection(core, lane)
+            except Exception as exc:  # noqa: BLE001 -- refused by name
+                return self._read_lane_unavailable(lane, exc)
+            if conn is None:
+                return stopping()
+            refused_before = len(lent.refused_writes)
+            stopped: list = []
+            count = None
+            _arm_read_deadline(conn, execution_deadline, stopped=stopped)
+            try:
+                with core.lend_connection(lambda: lent):
+                    count = len(engram_revision._cascade_pending_union(
+                        lent, targets, engram_revision._cascade_pending_ids(lent)))
+            except sqlite3.OperationalError:
+                raise  # `_run_client_read` maps an interrupt to the deadline rejection
+            except Exception as exc:  # noqa: BLE001 -- a typed rejection, never a dropped connection
+                logging.getLogger("engramd_owner").warning(
+                    "cascade_unblock_pending_count: the walk raised %s", type(exc).__name__, exc_info=True)
+            finally:
+                conn.set_progress_handler(None, 0)
+            if stopped:
+                return self._read_deadline_rejection("the read was aborted at the request deadline")
+            if count is None or len(lent.refused_writes) > refused_before:
+                return _df_rejection("cascade_unblock_pending_count_failed", "the pending count could not be read",
+                                     "see the owner log")
+            return {"status": "ok", "result": {"remaining_pending": count}}
+
+        failure, outcome = self._run_client_read(
+            deadline, run, family="tool_read", lock=lane.lock, record_lockwait=False)
+        return failure if failure is not None else outcome
 
     # -- the owner's third and fourth writes (#3879) ---------------------------------------------
 
@@ -6405,33 +8049,19 @@ class EngramdOwner:
                 reason="model_mismatch")
         texts = [json.dumps(vector) for _nid, vector in items]
         work = [(nid, text, vector) for (nid, vector), text in zip(items, texts)]
-        fingerprint = _fill_embeddings_fingerprint(model, [(nid, text) for nid, text, _v in work])
+        entry = lg.Entry("fill_embeddings", request_id, lg.params_digest(
+            {"model": model, "items": [{"node_id": nid, "vector": vector} for nid, vector in items]}))
 
-        def record(resp: dict) -> None:
-            """Remember a COMMITTED outcome (ok or committed_unverified) so a same-id retry replays it."""
-            self._fill_embeddings_seen[request_id] = {"fp": fingerprint, "response": copy.deepcopy(resp)}
-            self._fill_embeddings_seen.move_to_end(request_id)
-            while len(self._fill_embeddings_seen) > USE_REWARD_DEDUPE_CAP:
-                self._fill_embeddings_seen.popitem(last=False)
-
-        def dedupe_check() -> "dict | None":
-            prior = self._fill_embeddings_seen.get(request_id)
-            if prior is None:
-                return None
-            self._fill_embeddings_seen.move_to_end(request_id)
-            if prior["fp"] != fingerprint:
-                return _fill_rejection(
-                    "request_id_reused", "this request_id was already used for a different payload",
-                    "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
-            replay = copy.deepcopy(prior["response"])
-            if replay.get("status") == "ok":
-                replay["result"]["duplicate"] = True
-            return replay
+        def reused() -> dict:
+            return _fill_rejection(
+                "request_id_reused", "this request_id was already used for a different payload",
+                "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
 
         return self._owner_write(
-            "fill_embeddings", deadline, lambda: _UseRewardGuard(allows=_fill_embeddings_allows, vec_allows=_fill_vec_phase_allows),
-            lambda conn, guard: self._fill_embeddings_execute(conn, guard, work, record),
-            intercept=dedupe_check, after=record)
+            "fill_embeddings", deadline,
+            lambda: _UseRewardGuard(allows=_fill_embeddings_allows, vec_allows=_fill_vec_phase_allows, records=True),
+            lambda conn, guard: self._fill_embeddings_execute(conn, guard, work, entry),
+            intercept=lambda: self._ledger_lookup(entry, reused))
 
     def _fill_vec_ready(self, conn: sqlite3.Connection):
         """The vec mirror's serializer (`sqlite_vec.serialize_float32`, what the direct path uses) if THIS connection
@@ -6465,7 +8095,7 @@ class EngramdOwner:
         return out
 
     def _fill_vec_mirror(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", changed, serialize) -> bool:
-        """Mirror the CHANGED rows into `vec_nodes` (DELETE + INSERT per row, as the direct path does) inside the op's
+        """Mirror the CHANGED rows into `vec_nodes` (each row replaced in place, as the direct path does) inside the op's
         own SAVEPOINT. True iff every row was mirrored. ANY failure (the vec0 module or table missing, a locked
         table, a serializer error, or an authorizer denial of a vec statement) rolls back to the savepoint, drops the
         denials recorded since it opened (a vec denial degrades the mirror, it does not fail the fill) and returns
@@ -6475,9 +8105,10 @@ class EngramdOwner:
         conn.execute(f"SAVEPOINT {sp}")
         guard.vec_phase = True  # opens AFTER the savepoint statement and closes in the finally: only the mirror's own statements
         try:
+            from engram_core import _put_vec_row  # the owner has imported the core by now (`_engram_core`)
+
             for nid, _text, vector in changed:
-                conn.execute("DELETE FROM vec_nodes WHERE node_id = ?", (nid,))
-                conn.execute("INSERT INTO vec_nodes(node_id, embedding) VALUES (?, ?)", (nid, serialize(vector)))
+                _put_vec_row(conn, nid, serialize(vector))
             conn.execute(f"RELEASE {sp}")
             return True
         except Exception as exc:
@@ -6490,10 +8121,9 @@ class EngramdOwner:
         finally:
             guard.vec_phase = False
 
-    def _fill_embeddings_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", work: list, record) -> dict:
+    def _fill_embeddings_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", work: list, entry) -> dict:
         """The transaction body of `_handle_fill_embeddings`; runs with the op allowlist installed and `_owner_lock`
-        held. `work` is [(node_id, stored text, vector)]. A response carrying `_committed: True` is one whose COMMIT
-        happened (the scaffold records it for dedupe and strips the marker)."""
+        held. `work` is [(node_id, stored text, vector)]."""
         op = "fill_embeddings"
         changed: list = []
         not_null = missing = 0
@@ -6516,6 +8146,16 @@ class EngramdOwner:
             mirrored = serialize is not None
             if serialize is not None and changed:
                 mirrored = self._fill_vec_mirror(conn, guard, changed, serialize)
+            response = {
+                "status": "ok",
+                "result": {
+                    "filled": len(changed),
+                    "skipped_not_null": not_null,
+                    "skipped_not_current_or_missing": missing,
+                    "vec_mirrored": bool(mirrored),
+                },
+            }
+            self._ledger_insert(conn, entry, response)
             if guard.denials:
                 _write_abort(conn, guard, op)
                 return _write_denied(guard, op)
@@ -6537,35 +8177,32 @@ class EngramdOwner:
         # COMMITTED. From here the write cannot be undone: every failure below is committed-but-UNVERIFIED.
         try:
             ids = [nid for nid, _t, _v in changed]
-            actual = self._fill_embeddings_readback(conn, ids) if ids else {}
-            bad = [nid for nid, text, _v in changed if actual.get(nid) != text]
-            if bad:
-                resp = {**_df_rejection(
-                    "readback_mismatch",
-                    f"COMMITTED but UNVERIFIED: the committed embedding differs from the one written for id(s) {bad}; the commit cannot be undone",
+
+            def differing(connection) -> list:
+                actual = self._fill_embeddings_readback(connection, ids) if ids else {}
+                return [nid for nid, text, _v in changed if actual.get(nid) != text]
+
+            bad = differing(conn)
+            verdict = self._ledger_verdict(conn, entry, not bad, lambda fresh: not differing(fresh))
+            if verdict != LEDGER_DURABLE:
+                said = (f"the committed embedding differs from the one written for id(s) {bad}" if bad
+                        else "a fresh connection does not confirm the write")
+                response = {**_df_rejection(
+                    "readback_mismatch", f"COMMITTED but UNVERIFIED: {said}; the commit cannot be undone",
                     "do not retry with a new request_id; retry with the SAME request_id to replay this outcome, and inspect the named nodes"),
-                    "commit": "committed_unverified", "_committed": True}
-                return resp
-            return {
-                "status": "ok",
-                "result": {
-                    "filled": len(changed),
-                    "skipped_not_null": not_null,
-                    "skipped_not_current_or_missing": missing,
-                    "vec_mirrored": bool(mirrored),
-                },
-                "_committed": True,
-            }
+                    "commit": "committed_unverified"}
+            self._ledger_settle(conn, guard, entry, response, verdict)
+            return {**response, "verdict": verdict}
         except BaseException as exc:
             unverified = {**_df_rejection(
                 "readback_mismatch",
                 f"COMMITTED but UNVERIFIED: the post-commit verification failed ({type(exc).__name__}); the commit stands and cannot be undone",
                 "do not retry with a new request_id; retry with the SAME request_id to replay this outcome, and inspect the nodes"),
                 "commit": "committed_unverified"}
-            record(unverified)
+            self._ledger_settle(conn, guard, entry, unverified, "indeterminate")
             if not isinstance(exc, Exception):
                 raise
-            return {**unverified, "_committed": True}
+            return {**unverified, "verdict": "indeterminate"}
 
     # -- the owner's seventh write (#4651 part A, slice A2) -----------------------------------------------------------
 
@@ -6664,35 +8301,19 @@ class EngramdOwner:
         refusal = _fill_request_id_refusal(request_id)
         if refusal is not None:
             return refusal
-        fingerprint = _publish_prepared_fingerprint(epoch, items)
+        entry = lg.Entry("publish_prepared_embeddings", request_id, lg.params_digest(params))
         prepared_epoch = pub.EmbeddingEpoch(
             model=epoch["model"], dimension=epoch["dimension"], normalisation=epoch["normalisation"])
 
-        def record(resp: dict) -> None:
-            """Remember a COMMITTED outcome (ok or committed_unverified) so a same-id retry replays it."""
-            self._publish_prepared_seen[request_id] = {"fp": fingerprint, "response": copy.deepcopy(resp)}
-            self._publish_prepared_seen.move_to_end(request_id)
-            while len(self._publish_prepared_seen) > USE_REWARD_DEDUPE_CAP:
-                self._publish_prepared_seen.popitem(last=False)
-
-        def dedupe_check() -> "dict | None":
-            prior = self._publish_prepared_seen.get(request_id)
-            if prior is None:
-                return None
-            self._publish_prepared_seen.move_to_end(request_id)
-            if prior["fp"] != fingerprint:
-                return _fill_rejection(
-                    "request_id_reused", "this request_id was already used for a different payload",
-                    "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
-            replay = copy.deepcopy(prior["response"])
-            if replay.get("status") == "ok":
-                replay["result"]["duplicate"] = True
-            return replay
+        def reused() -> dict:
+            return _fill_rejection(
+                "request_id_reused", "this request_id was already used for a different payload",
+                "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
 
         return self._owner_write(
-            "publish", deadline, lambda: _UseRewardGuard(allows=_publish_prepared_embeddings_allows),
-            lambda conn, guard: self._publish_prepared_execute(conn, guard, pub, prepared_epoch, items, record),
-            intercept=dedupe_check, after=record)
+            "publish", deadline, lambda: _UseRewardGuard(allows=_publish_prepared_embeddings_allows, records=True),
+            lambda conn, guard: self._publish_prepared_execute(conn, guard, pub, prepared_epoch, items, entry),
+            intercept=lambda: self._ledger_lookup(entry, reused))
 
     def _publish_prepared_readback(self, conn: sqlite3.Connection, ids, has_vec: bool) -> dict:
         """{id: (stored `nodes.embedding` text, stored `vec_nodes` bytes)} for each of `ids`, read from the committed
@@ -6708,10 +8329,10 @@ class EngramdOwner:
             out[nid] = (None if row is None else row[0], vbytes)
         return out
 
-    def _publish_prepared_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", pub, epoch, items: list, record) -> dict:
+    def _publish_prepared_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", pub, epoch, items: list,
+                                  entry) -> dict:
         """The transaction body of `_handle_publish_prepared_embeddings`; runs with the op allowlist installed and
-        `_owner_lock` held. `items` is [(node_id, vector, text_sha256)]. A response carrying `_committed: True` is one
-        whose COMMIT happened (the scaffold records it for dedupe and strips the marker)."""
+        `_owner_lock` held. `items` is [(node_id, vector, text_sha256)]."""
         op = "publish"
         results: list = []
         serialize = None
@@ -6737,6 +8358,23 @@ class EngramdOwner:
                     conn, nid, prepared=pub.PreparedVector(vector=vector, text_sha256=sha, epoch=epoch), epoch=epoch_now))
                 if guard.denials:
                     break
+            counts = {"refreshed": 0, "pending": 0, "deferred": 0}
+            for r in results:
+                counts[r.status] += 1
+            response = {
+                "status": "ok",
+                "result": {
+                    "items": [
+                        {"node_id": r.node_id, "status": r.status, "reason": r.reason,
+                         "vector_changed": r.vector_changed, "mirror_changed": r.mirror_changed,
+                         "debt_cleared": r.debt_cleared}
+                        for r in results
+                    ],
+                    "counts": counts,
+                },
+            }
+            if not guard.denials:
+                self._ledger_insert(conn, entry, response)
             if guard.denials:
                 _write_abort(conn, guard, op)
                 return _write_denied(guard, op)
@@ -6759,43 +8397,43 @@ class EngramdOwner:
         try:
             vectors = {nid: vector for nid, vector, _sha in items}
             ids = [r.node_id for r in results if r.status == "refreshed"]
-            actual = self._publish_prepared_readback(conn, ids, serialize is not None) if ids else {}
-            bad = [
-                nid for nid in ids
-                if actual.get(nid) != (json.dumps(vectors[nid]), serialize(vectors[nid]) if serialize is not None else None)
-            ]
-            if bad:
-                return {**_df_rejection(
-                    "readback_mismatch",
-                    f"COMMITTED but UNVERIFIED: the committed embedding or its vec mirror differs from the one written for id(s) {bad}; the commit cannot be undone",
+
+            def differing(connection) -> list:
+                actual = self._publish_prepared_readback(connection, ids, serialize is not None) if ids else {}
+                return [
+                    nid for nid in ids
+                    if actual.get(nid) != (json.dumps(vectors[nid]), serialize(vectors[nid]) if serialize is not None else None)
+                ]
+
+            def fresh_ok(connection) -> bool:
+                if serialize is not None:  # the fresh connection needs vec0 to read the mirror
+                    import sqlite_vec
+                    connection.enable_load_extension(True)
+                    sqlite_vec.load(connection)
+                    connection.enable_load_extension(False)
+                return not differing(connection)
+
+            bad = differing(conn)
+            verdict = self._ledger_verdict(conn, entry, not bad, fresh_ok)
+            if verdict != LEDGER_DURABLE:
+                said = (f"the committed embedding or its vec mirror differs from the one written for id(s) {bad}" if bad
+                        else "a fresh connection does not confirm the write")
+                response = {**_df_rejection(
+                    "readback_mismatch", f"COMMITTED but UNVERIFIED: {said}; the commit cannot be undone",
                     "do not retry with a new request_id; retry with the SAME request_id to replay this outcome, and inspect the named nodes"),
-                    "commit": "committed_unverified", "_committed": True}
-            counts = {"refreshed": 0, "pending": 0, "deferred": 0}
-            for r in results:
-                counts[r.status] += 1
-            return {
-                "status": "ok",
-                "result": {
-                    "items": [
-                        {"node_id": r.node_id, "status": r.status, "reason": r.reason,
-                         "vector_changed": r.vector_changed, "mirror_changed": r.mirror_changed,
-                         "debt_cleared": r.debt_cleared}
-                        for r in results
-                    ],
-                    "counts": counts,
-                },
-                "_committed": True,
-            }
+                    "commit": "committed_unverified"}
+            self._ledger_settle(conn, guard, entry, response, verdict)
+            return {**response, "verdict": verdict}
         except BaseException as exc:
             unverified = {**_df_rejection(
                 "readback_mismatch",
                 f"COMMITTED but UNVERIFIED: the post-commit verification failed ({type(exc).__name__}); the commit stands and cannot be undone",
                 "do not retry with a new request_id; retry with the SAME request_id to replay this outcome, and inspect the nodes"),
                 "commit": "committed_unverified"}
-            record(unverified)
+            self._ledger_settle(conn, guard, entry, unverified, "indeterminate")
             if not isinstance(exc, Exception):
                 raise
-            return {**unverified, "_committed": True}
+            return {**unverified, "verdict": "indeterminate"}
 
     def _handle_finish_embedding_regen(self, params: dict, deadline: float) -> dict:
         """The typed `finish_embedding_regen` write (kind `write`). Wire: params exactly {processed, embedded, skipped,
@@ -6994,26 +8632,42 @@ class EngramdOwner:
                 logging.getLogger("engramd_owner").warning(
                     "lockwait counter failed (%s: %s); reads are unaffected", type(exc).__name__, exc)
 
-    def _run_client_read(self, deadline: float, run, family=LOCKWAIT_OTHER_FAMILY) -> "tuple[dict | None, object]":
-        """The lock / deadline / error tail shared by six methods:
-        `read`, `df`, `chain`, `confidence_by_type`, `user_version` and `store_class`.
+    def _run_client_read(
+        self, deadline: float, run, family=LOCKWAIT_OTHER_FAMILY, *, lock=None, record_lockwait: bool = True,
+        max_wait: "float | None" = None, busy: "dict | None" = None, on_held=None,
+    ) -> "tuple[dict | None, object]":
+        """The lock / deadline / error tail shared by seven methods:
+        `read`, `df`, `chain`, `confidence_by_type`, `user_version`, `store_class` and (#5297, with `lock` and
+        `record_lockwait=False`) the tool-read methods, which wait on their lane's lock
+        and are not counted in the client-read lock-wait rollups.
         -> (failure_reply, outcome): `failure_reply` is a rejection dict (no time
         left, deadline abort, or a SQLite error) and `outcome` is then None;
         otherwise `failure_reply` is None and `outcome` is whatever
         `run(execution_deadline)` returned, computed under
-        `self._client_read_lock`."""
+        `self._client_read_lock` (or `lock`).
+
+        #5297: `max_wait` bounds the wait for the lock below the request deadline; `busy` is the rejection to give
+        when the lock was not acquired (None = the deadline rejection); `on_held(seconds)` is told, after the
+        release, how long the lock was held, by `_hold_clock`."""
+        lock = self._client_read_lock if lock is None else lock
+        record = self._lockwait_record if record_lockwait else (lambda *_a, **_k: None)
         execution_deadline = deadline - READ_RESPONSE_RESERVE
         remaining = execution_deadline - time.monotonic()
         no_time_detail = "no execution time was left inside the request deadline (after reserving time to deliver the response)"
         if remaining <= 0:
-            self._lockwait_record(family, "no_time")  # rejected BEFORE the acquire: no lock wait happened (#4234)
+            record(family, "no_time")  # rejected BEFORE the acquire: no lock wait happened (#4234)
             return self._read_deadline_rejection(no_time_detail), None
+        marks = self._current_marks()
         wait_started = time.monotonic()
-        acquired = self._client_read_lock.acquire(timeout=remaining)
-        wait_ms = (time.monotonic() - wait_started) * 1000.0  # #4234: the acquire itself, nothing else
+        acquired = lock.acquire(timeout=remaining if max_wait is None else min(remaining, max_wait))
+        acquired_at = time.monotonic()
+        wait_ms = (acquired_at - wait_started) * 1000.0  # #4234: the acquire itself, nothing else
+        if marks is not None:  # #4271: the same two reads, not a second clock pair
+            marks.lock_section(acquired, wait_started, acquired_at)
         if not acquired:
-            self._lockwait_record(family, "timed_out", wait_ms)
-            return self._read_deadline_rejection(no_time_detail), None
+            record(family, "timed_out", wait_ms)
+            return (self._read_deadline_rejection(no_time_detail) if busy is None else busy), None
+        held_from = None if on_held is None else self._hold_clock()
         try:
             try:
                 return None, run(execution_deadline)
@@ -7028,11 +8682,443 @@ class EngramdOwner:
             except sqlite3.Error as exc:  # incl. DataError: a cell over SQLITE_LIMIT_LENGTH
                 return self._read_failed(exc), None
         finally:
-            self._client_read_lock.release()
+            if marks is not None:
+                marks.lock_released()
+            lock.release()
+            if on_held is not None:
+                on_held(self._hold_clock() - held_from)
             # #4234: runs on the request thread AFTER the lock release and BEFORE the reply is sent. The
             # family resolution (a sha256 of the SQL, for `read`) and the integer increments are CPU-only,
             # no I/O: near-zero cost on the request path, not zero.
-            self._lockwait_record(family, "acquired", wait_ms)
+            record(family, "acquired", wait_ms)
+
+    # -- the tool-read methods (#5297, S-3a; #5438, S-3b of #2652) -----------------------------------------
+
+    def _tool_read_runtime_unavailable(self, exc: Exception) -> dict:
+        logging.getLogger("engramd_owner").warning("tool read: engram_tool_reads could not be imported: %s", exc)
+        return {
+            "status": "rejected",
+            "reason": "tool_read_runtime_unavailable",
+            "detail": f"the owner could not import its tool-read runtime: {type(exc).__name__}",
+            "remedy": "the owner's runtime is incomplete (engram_tool_reads.py, engram_core.py and the family modules must sit beside engramd_owner.py); reinstall the plugin and restart the owner",
+        }
+
+    def _tool_read_body_failed(self, name: str, exc: BaseException) -> dict:
+        """A tool body raised. The wire carries the exception TYPE and a FIXED message; the detail (which can name
+        paths or row data) goes to the owner's log only, the same no-detail-on-the-wire rule as the pack routes."""
+        if name in INTERNAL_READ_METHODS:
+            # The exception's text and traceback are not logged: its message could quote a parameter, and a read of
+            # this kind is given the caller's own text. No flag governs it, so the remedy names none.
+            logging.getLogger("engramd_owner").warning("tool read %s: the body raised %s", name, type(exc).__name__)
+            return {
+                "status": "rejected",
+                "reason": "tool_read_body_failed",
+                "detail": f"{type(exc).__name__}: the read body raised; the owner log holds the exception type only",
+                "remedy": "see the owner log",
+            }
+        logging.getLogger("engramd_owner").warning(
+            "tool read %s: the body raised %s: %s", name, type(exc).__name__, exc, exc_info=exc)
+        return {
+            "status": "rejected",
+            "reason": "tool_read_body_failed",
+            "detail": f"{type(exc).__name__}: the tool body raised; the detail is in the owner log",
+            "remedy": "see the owner log; set engramd."
+                      + ("embedding_reads_via_owner" if name in EMBEDDING_READ_METHODS else "tool_reads_via_owner")
+                      + " to false in config.json to run the tool in the server process meanwhile",
+        }
+
+    def _tool_read_write_refused(self, name: str, refused) -> dict:
+        """A body tried to WRITE (or to roll back, or to run a script) on the read lender: the lender refused it at the
+        statement, so nothing was written. A rejection of its own, distinct from a body that raised."""
+        logging.getLogger("engramd_owner").warning(
+            "tool read %s: refused %d write attempt(s) on the read connection: %s", name, len(refused),
+            "; ".join(f"{sql!r}" for sql, *_ in refused[:3]))
+        return {
+            "status": "rejected",
+            "reason": "tool_read_write_refused",
+            "detail": f"{name} tried to write on the read-only connection; the statement was refused and nothing was written",
+            "remedy": "this is a defect in the tool body (a read tool must not write); see the owner log",
+        }
+
+    def _tool_read_connection(self, core, lane: _ToolReadLane):
+        """The lazily opened connection of `lane` and its read lender. Called with `lane.lock` held.
+        (None, None) when the lane was retired while the connection was being opened: the caller answers
+        `owner_stopping`."""
+        if lane.conn is None:
+            conn = sqlite3.connect(str(self.store_path), check_same_thread=False)
+            try:
+                conn.row_factory = sqlite3.Row  # the bodies read columns by name, as `_get_db()`'s connection does
+                vec_loaded = _load_tool_read_vec(core, conn, lane.name)  # before the authorizer goes on
+                lent = core.LentConnection.for_read(conn)  # query_only=ON, the authorizer allowlist, the verb check
+            except BaseException:
+                conn.close()
+                raise
+            lane.conn, lane.lent = conn, lent
+            lane.vec_failed = not vec_loaded
+            # #5579: `_retire_lane` sets `closed` before it takes `conn`, so if it gave up on `lane.lock` while
+            # this opened, either it saw the connection or this look sees `closed`.
+            if lane.closed:
+                lane.conn = lane.lent = None
+                if self._displaced:
+                    _DISPLACED_CONNECTIONS_KEEPALIVE.append(conn)  # never closed, as in `_retire_lane`
+                else:
+                    conn.close()
+                return None, None
+        return lane.conn, lane.lent
+
+    def _index_usable(self, core, lane: _ToolReadLane) -> bool:
+        """Whether the vector index can be used on `lane` now: the process flag, the load flag, and one real KNN
+        query with k = 1 (a store without the table, or a query that fails, is only seen by asking)."""
+        if not core._VEC_BACKEND_AVAILABLE or core._sqlite_vec is None or lane.vec_failed:
+            return False
+        probe = struct.pack(f"<{LENT_VECTOR_DIM}f", 1.0, *([0.0] * (LENT_VECTOR_DIM - 1)))
+        try:
+            lane.lent.execute(
+                "SELECT node_id FROM vec_nodes WHERE embedding MATCH ? AND k = 1", (probe,)).fetchall()
+        except Exception:  # noqa: BLE001 -- for any reason: the index cannot be used here
+            return False
+        return True
+
+    def _read_lane_busy(self, name: str, lane: _ToolReadLane) -> dict:
+        return {
+            "status": "rejected",
+            "reason": "read_lane_busy",
+            "detail": f"the {lane.name} read lane is busy: {name} waits at most {SURFACE_LOCK_WAIT_S} s for it, "
+                      "and nothing was searched",
+            "remedy": "retry; the recall of a later prompt asks again",
+        }
+
+    def _read_lane_unavailable(self, lane: _ToolReadLane, exc: BaseException) -> dict:
+        logging.getLogger("engramd_owner").warning(
+            "tool read: the %s lane could not be opened (%s: %s)", lane.name, type(exc).__name__, exc)
+        return {
+            "status": "rejected",
+            "reason": "read_lane_unavailable",
+            "detail": f"the {lane.name} read lane could not be opened: {type(exc).__name__}",
+            "remedy": "see the owner log; restart the owner",
+        }
+
+    def _vector_index_unavailable(self, name: str) -> dict:
+        if name in INTERNAL_READ_METHODS:  # no flag governs it
+            return {
+                "status": "rejected",
+                "reason": "vector_index_unavailable",
+                "detail": f"the vector index could not be used for this call, and {name} does not search by embedding "
+                          "without it in the owner",
+                "remedy": "see the owner log",
+            }
+        return {
+            "status": "rejected",
+            "reason": "vector_index_unavailable",
+            "detail": f"the vector index could not be used for this call, and {name} does not search by embedding "
+                      "without it in the owner",
+            "remedy": "see the owner log; set engramd.embedding_reads_via_owner to false in config.json to run the "
+                      "tool in the server process meanwhile",
+        }
+
+    def _note_light_hold(self, name: str, seconds: float) -> None:
+        """Count and, at most once an hour per tool, warn about a light body that held its lock too long. The line
+        holds the tool's name and the time only."""
+        if seconds <= LIGHT_HOLD_MAX_S:
+            return
+        with self._slow_light_lock:
+            self._slow_light_holds[name] = self._slow_light_holds.get(name, 0) + 1
+        if self._slow_light_log_limiter.admit(
+                name, self._hold_clock(), SLOW_LIGHT_LOG_WINDOW_S, SLOW_LIGHT_LOG_MAX_TOOLS) is not None:
+            logging.getLogger("engramd_owner").warning(
+                "tool read %s held the light lane for %.2f s (the bound is %s s); measure it again or route it to "
+                "the heavy lane", name, seconds, LIGHT_HOLD_MAX_S)
+
+    def _slow_light_report(self) -> dict:
+        with self._slow_light_lock:
+            return {"slow_light_holds": dict(self._slow_light_holds)} if self._slow_light_holds else {}
+
+    def _missing_pattern_texts(self, tool_reads, lent, payload_json: str, vectors: dict, asked: str) -> list:
+        """The texts an `engram_query_pattern` body needs and was not lent, in its order, once each. Raises when the
+        pattern's list does not hold `asked`, the text the body stopped at: list and body disagree."""
+        listed = tool_reads.pattern_texts(lent, payload_json)
+        missing = [text for text in dict.fromkeys(listed) if text not in vectors]
+        if asked not in missing:
+            raise RuntimeError("the pattern's text list does not hold the text its body asked to embed")
+        return missing
+
+    def _run_tool_read_body(self, tool_reads, lane: _ToolReadLane, name: str, args: tuple,
+                            execution_deadline: float, lending=None, held=None, covered=frozenset(),
+                            must_have_index: bool = False):
+        """Run ONE body on `lane`'s connection, under the request deadline; called with `lane.lock` held.
+        -> ("ok", <the body's return value>), ("rejected", <a wire rejection dict>), for
+        `engram_query_pattern` alone ("needs_vectors", <the texts to lend>), or, on the light lane alone,
+        ("heavy", None): no row covers the call in the lane's index state (`covered` = the states a row covers
+        it in), nothing ran, run it on the heavy lane. `must_have_index`: refuse the call if this lane's index is not
+        usable, on either lane. `lending` is None, or
+        (vectors, model, available) to lend the embedder for the call. `held` is None, or a list that takes the
+        body's calibration write (`hold_pattern_telemetry`), for the caller to run if it answers. If the deadline stopped ANY statement of the
+        body, the reply is the deadline rejection, whatever the body returned or raised (a body may swallow the
+        interrupt and answer as if it had found nothing)."""
+        core = sys.modules["engram_core"]
+        stopping = {
+            "status": "rejected",
+            "reason": "owner_stopping",
+            "detail": "the owner is shutting down; its read path is closed",
+            "remedy": "retry once the owner has restarted",
+        }
+        if lane.closed:
+            return "rejected", stopping
+        try:
+            conn, lent = self._tool_read_connection(core, lane)
+        except Exception as exc:  # noqa: BLE001 -- refused by name; never run on the other lane instead
+            return "rejected", self._read_lane_unavailable(lane, exc)
+        if conn is None:
+            return "rejected", stopping
+        # Does this call need the vector index? A payload the body refuses does not.
+        asks_index = (name == "engram_surface" and tool_reads.surface_asks_semantic(args[0])) \
+            or (name == "engram_query" and tool_reads.query_asks_semantic(args[0]))
+        needs_index = name == "engram_query_pattern" and tool_reads.pattern_needs_index(args[0])
+        refused_before = len(lent.refused_writes)
+        stopped: list = []
+        rejection = None
+        result = None
+        needed = None
+        elsewhere = False
+        usable = True
+        loop = None
+        _arm_read_deadline(conn, execution_deadline, stopped=stopped)
+        try:
+            if lane is self._light or asks_index or needs_index:
+                usable = self._index_usable(core, lane)
+            if (must_have_index or needs_index) and not usable:
+                rejection = self._vector_index_unavailable(name)
+            elif lane is self._light and ("usable" if usable else "missing") not in covered:
+                elsewhere = True
+            if rejection is None and not elsewhere:
+                with core.lend_connection(lambda: lent), core.forbid_python_vector_loop() as loop, \
+                        (contextlib.nullcontext() if lending is None else core.lend_vectors(*lending)), \
+                        (contextlib.nullcontext() if held is None else tool_reads.hold_pattern_telemetry(held)):
+                    try:
+                        if name in INTERNAL_READ_METHODS:
+                            result = tool_reads.run_internal_body(
+                                name, *args,
+                                lambda: self._similar_search_window(conn, execution_deadline, stopped),
+                                MAX_READ_RESPONSE_BYTES)
+                        elif name in EMBEDDING_READ_METHODS:
+                            result = tool_reads.run_embedding_body(name, *args)
+                        else:
+                            result = tool_reads.run_body(name, *args)
+                    except core.VectorNotLent as exc:
+                        if name != "engram_query_pattern":
+                            raise
+                        # still on the lent connection and under the armed deadline
+                        needed = self._missing_pattern_texts(tool_reads, lent, args[0], lending[0], exc.text)
+        except core.LentConnectionError:
+            rejection = self._tool_read_write_refused(name, lent.refused_writes[refused_before:])
+        except core.SemanticSearchNotRun:
+            # a search site with no catch of its own: only the refused Python loop raises here
+            rejection = self._vector_index_unavailable(name)
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) == getattr(sqlite3, "SQLITE_INTERRUPT", 9) \
+                    or str(exc) == "interrupted":
+                raise  # `_run_client_read` maps it to the deadline rejection
+            rejection = self._tool_read_body_failed(name, exc)
+        except Exception as exc:  # noqa: BLE001 -- a body's failure is a typed rejection, never a dropped connection
+            rejection = self._tool_read_body_failed(name, exc)
+        finally:
+            conn.set_progress_handler(None, 0)  # no stale deadline for the next call
+        if stopped:
+            return "rejected", self._read_deadline_rejection("the read was aborted at the request deadline")
+        if rejection is not None:
+            return "rejected", rejection
+        if elsewhere:
+            return "heavy", None
+        if len(lent.refused_writes) > refused_before:
+            # the body swallowed the refusal and went on: the lender saw it all the same
+            return "rejected", self._tool_read_write_refused(name, lent.refused_writes[refused_before:])
+        if name == "engram_query_pattern" and loop.refused:
+            return "rejected", self._vector_index_unavailable(name)  # never fewer results
+        if needed is not None:
+            return "needs_vectors", needed
+        if name in ("engram_surface", "engram_query") and (loop.refused or (asks_index and not usable)):
+            result = _with_index_unavailable(result)
+        return "ok", result
+
+    @contextlib.contextmanager
+    def _similar_search_window(self, conn, execution_deadline: float, outer_stopped: list):
+        """The deadline of the similar-observation search inside `engram_add_observation_read`. The runner turns ANY
+        entry of its `stopped` list into a refusal of the whole read, and a connection has one progress handler, so the
+        search gets a handler of its own with a list of its own, and the request's handler and list are put back on
+        the way out, also after an exception. Yields that list, or None when the moment is already past (nothing is
+        searched then)."""
+        until = min(time.monotonic() + SIMILAR_SEARCH_DEADLINE_S, execution_deadline - SIMILAR_SEARCH_MARGIN_S)
+        if until <= time.monotonic():
+            yield None
+            return
+        own: list = []
+        _arm_read_deadline(conn, until, stopped=own)
+        try:
+            yield own
+        finally:
+            _arm_read_deadline(conn, execution_deadline, stopped=outer_stopped)
+
+    def _handle_tool_read(self, name: str, params: dict, deadline: float) -> dict:
+        """One of the tool-read methods (#5297, S-3a of #2652; #5438, S-3b): the tool's BARE body, moved byte for byte to
+        `engram_tool_reads`, run on this owner's dedicated read connection through the connection seam
+        (`engram_core.lend_connection`) with a read `LentConnection` over it.
+
+        Wire: params = {"payload_json": <the tool's raw string argument>} for the tools that take one (engram_stats,
+        engram_list) and {} for the two that take none
+        (engram_list_focused, engram_focus_sets); anything else is a named `invalid_params` and nothing
+        runs. The RAW string, not a parsed dict, so the body's own error replies are byte-equal on both paths. Reply `ok`
+        carries `result` = the body's return string; `engram_query_pattern` may instead reply `needs_vectors` with
+        `texts`, under the same byte limit. The tools in EMBEDDING_READ_METHODS also take `vectors`
+        (`_decode_lent_vectors`: `invalid_vectors` / `model_mismatch`, before any lock or search), which are lent to the
+        embedder for the call.
+
+        Order: (1) validate; (2) the read path must be open (`owner_stopping`); (3) the lazy runtime import, after
+        validation and BEFORE the lock (a cold import must not hold it); (4) the choice of lane (#5297): `light` only
+        for a call a row of MEASURED_LIGHT can cover, or a recall that must have the index; else `heavy`. `light` is
+        asked first, and the index of the lane the call runs on is checked too; (5) the shared lock / deadline / error
+        tail (`_run_client_read`, on the lane's lock; engram_surface waits at most SURFACE_LOCK_WAIT_S in all, then
+        `read_lane_busy`); (6) the answer must be a string within MAX_READ_RESPONSE_BYTES.
+        A body that raises is `tool_read_body_failed` (the exception TYPE and a fixed message on the wire, the detail in
+        the log); a write attempt, swallowed or not, is `tool_read_write_refused`. Not in NO_STORE_METHODS, so the
+        displacement self-check in `_dispatch` guards it.
+
+        The methods of INTERNAL_READ_METHODS (#5473) come through here too and are not tools: their own params are
+        validated first (`_add_observation_read_param_refusal`, then the `vectors` block and its one-text rule), they
+        always run on `heavy`, with no index required, and their body gets a window for the deadline of its own search.
+
+        `tool_timing` stays server-side: the wrapper in `server` times the whole call, this hop included.
+        The owner has no
+        embedding model: the four pure-read bodies never reach the embedder (a cell traps it), and the embedding bodies
+        reach only the vectors lent to them."""
+        internal = name in INTERNAL_READ_METHODS  # #5473: an owner read that is not a tool; params are its own
+        embeds = internal or name in EMBEDDING_READ_METHODS
+        refusal = (_add_observation_read_param_refusal(name, params) if internal
+                   else _embedding_read_param_refusal(name, params) if embeds
+                   else _tool_read_param_refusal(name, TOOL_READ_METHODS[name], params))
+        if refusal is not None:
+            return refusal
+        if self._client_read_gate is None or self._light.closed or self._heavy.closed:
+            return {
+                "status": "rejected",
+                "reason": "owner_stopping",
+                "detail": "the owner is shutting down; its read path is closed",
+                "remedy": "retry once the owner has restarted",
+            }
+        try:
+            tool_reads = _engram_tool_reads(self.engram_home)
+        except ImportError as exc:
+            return self._tool_read_runtime_unavailable(exc)
+        args = ((params["claim"], params["author_id"], params["evidence"]) if internal
+                else (params["payload_json"],) if TOOL_READ_METHODS[name] else ())
+        lending = None
+        if embeds:
+            core = sys.modules["engram_core"]
+            model = core._get_embedding_config().get("model", core.DEFAULT_EMBEDDING_MODEL)
+            refusal, vectors, available = _decode_lent_vectors(params.get("vectors"), model)
+            if refusal is None and internal and list(vectors) != ([params["claim"]] if available else []):
+                # One text only, and it is the claim: nobody can search one text by keyword and another by vector.
+                refusal = _invalid_vectors("the vectors block must hold the claim as its one text, and no text when "
+                                           "available is false")
+            if refusal is not None:
+                return refusal
+            lending = (vectors, model, available)
+
+        held = [] if name == "engram_query_pattern" else None
+        payload_json = args[0] if args and not internal else None
+        covered = _covered_states(tool_reads, name, payload_json)
+        # Recall is refused without the index only if its search would reach it: semantic search asked, an embedder
+        # that is there (`available`), and no `missing` row to answer by keywords. Such a recall asks `light` first,
+        # and the index of the lane it then runs on is checked too.
+        must_have_index = (
+            name == "engram_surface" and lending[2]
+            and not any(row.index == "missing" for row in _rows_for(name))
+            and tool_reads.surface_asks_semantic(payload_json))
+        on_light = bool(covered) or must_have_index
+        wait_ends = time.monotonic() + SURFACE_LOCK_WAIT_S
+
+        def run_on(lane: _ToolReadLane):
+            def run(execution_deadline: float):
+                return self._run_tool_read_body(
+                    tool_reads, lane, name, args, execution_deadline, lending, held, covered, must_have_index)
+
+            bounded = {}
+            if name == "engram_surface":
+                bounded = {"max_wait": max(0.0, wait_ends - time.monotonic()) if lane is self._heavy and on_light
+                           else SURFACE_LOCK_WAIT_S, "busy": self._read_lane_busy(name, lane)}
+            held_s: list = []
+            failure, outcome = self._run_client_read(
+                deadline, run, family="tool_read", lock=lane.lock, record_lockwait=False,
+                on_held=held_s.append if lane is self._light else None, **bounded)
+            if held_s and (outcome is None or outcome[0] != "heavy"):
+                self._note_light_hold(name, held_s[0])
+            return failure, outcome
+
+        try:
+            failure, outcome = run_on(self._light if on_light else self._heavy)
+            if failure is None and outcome[0] == "heavy":
+                failure, outcome = run_on(self._heavy)
+        except ImportError as exc:  # the runtime vanished between the import above and the body
+            return self._tool_read_runtime_unavailable(exc)
+        if failure is not None:
+            return failure
+        kind, outcome = outcome
+        if kind == "rejected":
+            return outcome  # a rejection built above
+        if kind == "needs_vectors":
+            reply = {"status": "needs_vectors", "texts": outcome}
+            wire_bytes = len(json.dumps(reply).encode("utf-8"))
+            return self._tool_read_too_large(wire_bytes) if wire_bytes > MAX_READ_RESPONSE_BYTES else reply
+        if not isinstance(outcome, str):
+            logging.getLogger("engramd_owner").warning(
+                "tool read %s: the body returned a %s, not a string; refusing, not coercing", name, type(outcome).__name__)
+            return _df_rejection(
+                "tool_read_result_malformed", f"{name} returned a {type(outcome).__name__}, not a string",
+                "this is a defect in the tool body; see the owner log")
+        wire_bytes = len(outcome.encode("utf-8", "surrogatepass"))
+        if wire_bytes > MAX_READ_RESPONSE_BYTES:
+            return self._tool_read_too_large(wire_bytes)
+        for write in held or ():
+            write()  # the calibration line of an answered call
+        return {"status": "ok", "result": outcome}
+
+    def _tool_read_too_large(self, wire_bytes: int) -> dict:
+        return {
+            "status": "rejected",
+            "reason": "result_too_large",
+            "detail": f"the result is {wire_bytes} bytes; the maximum is {MAX_READ_RESPONSE_BYTES}; nothing was sent",
+            "remedy": "narrow the request (a smaller limit or filter); do NOT restart the owner, the answer cannot be served through it as asked",
+        }
+
+    def _retire_tool_read_conn(self, park: bool) -> None:
+        """Shutdown of the tool-read connections (#5297): both lanes, within ONE budget of TOOL_READ_CLOSE_WAIT_S;
+        the second lane gets what the first left, never less than 0."""
+        wait_ends = time.monotonic() + TOOL_READ_CLOSE_WAIT_S
+        for lane in (self._light, self._heavy):
+            self._retire_lane(lane, park, max(0.0, wait_ends - time.monotonic()))
+
+    def _retire_lane(self, lane: _ToolReadLane, park: bool, wait_s: float) -> None:
+        """The one place a lane's connection is closed or parked. Takes `lane.lock` (waiting at most `wait_s`) so a
+        body is never closed under; sets `lane.closed` first, under it, so no later request opens a connection
+        nothing would close. `park`: the displaced-substrate case, and a stuck publish build when `_cleanup` could not
+        get `_owner_lock` in time (whoever held it), where a connection must NOT be closed (a clean close of a stale holder checkpoints an orphan
+        WAL over newer data): it goes into `_DISPLACED_CONNECTIONS_KEEPALIVE`, as the other two do. A body still
+        running after the wait parks it too."""
+        got = lane.lock.acquire(timeout=wait_s)
+        try:
+            lane.closed = True
+            conn, lane.conn, lane.lent = lane.conn, None, None
+        finally:
+            if got:
+                lane.lock.release()
+        if conn is None:
+            return
+        if park or not got:
+            _DISPLACED_CONNECTIONS_KEEPALIVE.append(conn)
+            return
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
 
     def _handle_df(self, params: dict, deadline: float) -> dict:
         """The typed `df` method (U6b, #3665): document frequencies for a list of
@@ -7589,12 +9675,14 @@ class EngramdOwner:
                     pass
 
             with self._owner_lock:
+                if self._owner_conn is None:  # #5579: the cleanup ran while this waited for the lock
+                    _cleanup_temp()
+                    return _df_rejection("owner_stopping", "the owner is shutting down; its read path is closed",
+                                         "retry once the owner has restarted")
                 try:
                     dest_conn = sqlite3.connect(str(temp_path))
                     aborted = False
                     try:
-                        assert self._owner_conn is not None
-
                         def _abort_if_past_deadline(status, remaining_pages, total_pages) -> None:
                             # `sqlite3.Connection.backup()`'s `progress`
                             # callback shape: (status, remaining, pages) --
@@ -7986,13 +10074,15 @@ def _main(argv: list[str] | None = None) -> int:
     if owner._displaced or owner._publish_stuck:
         # #3240 item 2: skip interpreter finalization. The connections are
         # parked in _DISPLACED_CONNECTIONS_KEEPALIVE (displaced substrate, or
-        # a snapshot-publish build that did not end, #5100 slice 3), but
-        # finalization would still close them (and the last close
-        # checkpoints an orphan WAL over newer data, or closes under a build
-        # still running on the connection). Socket and pidfile were already
-        # removed by _cleanup(). The exit status tells the supervisor which
-        # case this is: EXIT_DISPLACED means "restart against the new store",
-        # so a stuck build alone exits 0.
+        # a snapshot-publish build that did not end while `_owner_lock` could
+        # not be got, whoever held it, #5100 slice 3), but finalization would still close them (and the last
+        # close checkpoints an orphan WAL over newer data, or closes under a
+        # read still running on the connection). When the lock was
+        # got, the connections were closed (#5514); the build's thread is still
+        # writing files and must not run beside a next owner, so this exit is
+        # the same. Socket and pidfile were already removed by _cleanup(). The
+        # exit status tells the supervisor which case this is: EXIT_DISPLACED
+        # means "restart against the new store", so a stuck build alone exits 0.
         if owner._displaced:
             _stderr_line(
                 f"[engramd] exiting WITHOUT closing the store connections: the "
@@ -8000,6 +10090,12 @@ def _main(argv: list[str] | None = None) -> int:
                 f"owner against the current store"
             )
             code = EXIT_DISPLACED
+        elif getattr(owner, "_publish_stuck_conns_closed", False):
+            _stderr_line(
+                "[engramd] exiting without finalization: a snapshot publish build was still running "
+                "at shutdown; the store connections were closed (exit 0)"
+            )
+            code = 0
         else:
             _stderr_line(
                 "[engramd] exiting WITHOUT closing the store connections: a snapshot publish "

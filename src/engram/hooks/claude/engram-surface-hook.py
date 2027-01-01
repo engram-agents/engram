@@ -18,6 +18,7 @@ import socket
 import sqlite3
 import sys
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -41,7 +42,8 @@ os.environ.setdefault("ENGRAM_HOME", ENGRAM_HOME)
 
 if HOOK_DIR not in sys.path:
     sys.path.insert(0, HOOK_DIR)
-from _hooklib import resolve_runtime_dir, emit_context, write_route_ledger, prompt_fire_key
+from _hooklib import resolve_runtime_dir, emit_context, write_route_ledger, prompt_fire_key, whole_characters
+from _hooklib import DaemonRefusal, read_daemon_reply  # #5463
 from _hooklib import (
     append_shown_record, build_exclusion_resolver, in_context_drop_ids,
     in_context_exclusion_enabled,
@@ -221,8 +223,8 @@ _RENDER_SIZE_SITE = "surface-hook.render_size"
 # window under `surface-owner-flag`).
 
 # The hook is registered with a 10 s timeout (hooks/hooks.json). Owner time for the whole fire is
-# bounded at 3.0 s, each read at 1.0 s (the liveness store read rides the fire's connection and
-# budget); the liveness ping is bounded at 1.0 s on top.
+# bounded at 3.0 s (counted in owner round-trip time only, #5193), each read at 1.0 s (the liveness
+# store read rides the fire's connection and budget); the liveness ping is bounded at 1.0 s on top.
 OWNER_FIRE_BUDGET_S = 3.0
 OWNER_READ_TIMEOUT_S = 1.0
 
@@ -232,6 +234,13 @@ OWNER_READ_TIMEOUT_S = 1.0
 # engramd_client.OWNER_WRITE_CLIENT_TIMEOUT); under OWNER_WRITE_MIN_TIMEOUT_S left, the owner is not called.
 # Worst case with the owner slow: reads <= OWNER_FIRE_BUDGET_S (3.0) + the liveness ping (1.0), then ONE write
 # <= 2.0, so owner time <= 6.0 of 10 s; after the first owner failure no further write is attempted.
+# That is the OWNER's share only. The semantic daemon query (query_daemon, a 10 s socket timeout of its own) is
+# NOT owner time: the fire's connection does not charge it to OWNER_FIRE_BUDGET_S (#5193), and it can use most
+# of the 10 s by itself. What the HOOK DEADLINE guarantees is narrower: the owner adds no READ time past it. The
+# connection is built with hook_deadline = _HOOK_STARTED + HOOK_TIMEOUT_S - OWNER_WRITE_TAIL_RESERVE_S (8.5 s into
+# the fire), every owner read's timeout is capped at the time left until it, and a read asked for at or after it
+# is refused with its own kind `hook_deadline` (nothing sent). It does not bound the daemon's own socket timeout,
+# and the liveness ping (up to 1.0 s, after a read that failed for another reason) is not capped by it.
 HOOK_TIMEOUT_S = 10.0
 OWNER_WRITE_TAIL_RESERVE_S = 1.5
 OWNER_WRITE_MIN_TIMEOUT_S = 0.25
@@ -340,9 +349,13 @@ def _owner_writes_enabled() -> bool:
 
 
 def _new_owner_run() -> dict:
-    """The owner state of ONE fire: both flags read once, each only through flag_on."""
-    reads = _owner_reads_enabled()      # resets the shared flag-failure slot
-    writes = _owner_writes_enabled()
+    """The owner state of ONE fire: both flags read once, each only through flag_on. Inside main() the
+    pair is the one main() already read for the fire records (#5259), so the records and the fire agree."""
+    if _FIRE_FLAGS is not None:
+        reads, writes = _FIRE_FLAGS
+    else:
+        reads = _owner_reads_enabled()      # resets the shared flag-failure slot
+        writes = _owner_writes_enabled()
     return {"on": reads, "writes_on": writes, "conn": None, "failure": None, "write_failure": None, "degraded": []}
 
 
@@ -467,8 +480,13 @@ def _owner_conn():
     if run["conn"] is None:
         ec = _owner_client()
         run["t0"] = time.monotonic()  # #4271: the fire's owner budget starts where its connection does
+        # #5193: the budget counts OWNER time (the daemon's time is not the owner's), and the hook
+        # deadline (the registered hook timeout minus the write tail reserve, counted from process
+        # start) keeps the whole fire inside the registered timeout with its own named refusal.
         run["conn"] = ec.OwnerReadConnection(
-            total_budget=OWNER_FIRE_BUDGET_S, per_call_timeout=OWNER_READ_TIMEOUT_S)
+            total_budget=OWNER_FIRE_BUDGET_S, per_call_timeout=OWNER_READ_TIMEOUT_S,
+            owner_time_only=True,
+            hook_deadline=_HOOK_STARTED + HOOK_TIMEOUT_S - OWNER_WRITE_TAIL_RESERVE_S)
     return run["conn"]
 
 
@@ -518,8 +536,17 @@ def _record_owner_failure(site: str, exc: BaseException) -> bool:
                 elapsed_ms = int(round((time.monotonic() - run["t0"]) * 1000))
         except Exception:
             elapsed_ms = None
+        # #5193: both clocks at the moment of the first failure: the owner time the connection used,
+        # and the wall time since this process started (None when either cannot be read).
+        owner_ms = wall_ms = None
+        try:
+            conn = run.get("conn")
+            owner_ms = 0 if conn is None else int(round(conn.owner_time * 1000))
+            wall_ms = int(round((time.monotonic() - _HOOK_STARTED) * 1000))
+        except Exception:
+            owner_ms = wall_ms = None
         run["failure"] = {"site": site, "kind": kind, "result": result, "cause": cause,
-                          "elapsed_ms": elapsed_ms}
+                          "elapsed_ms": elapsed_ms, "owner_ms": owner_ms, "wall_ms": wall_ms}
     return True
 
 
@@ -532,8 +559,17 @@ def _sanitize_owner_text(text, limit: int) -> str:
 
 
 def _owner_bound_elapsed_text(f: dict) -> str:
-    """#4271: thin call into the one shared formatter, with this hook's own fire budget."""
-    return owner_bound_elapsed_text(f.get("result"), f.get("elapsed_ms"), OWNER_FIRE_BUDGET_S)
+    """#4271: thin call into the one shared formatter, with this hook's own fire budget. #5193: this
+    hook's fire budget counts OWNER time (the time its connection spent inside owner round trips),
+    so the figure printed beside it is the owner time, never the wall time since the fire started
+    (a slow daemon would otherwise read as a 3000 ms budget overrun by 9 s when the owner used 10 ms).
+    The wall time has its own clause in `_owner_failure_text`. `owner_ms` None (unknown) prints no
+    `failed ... fire budget` text; 0 (no connection yet) prints `failed 0 ms`. For the kind
+    `hook_deadline` the fire budget is not what ended the read (the hook's own deadline did, named
+    with both clocks in the clause `_owner_failure_text` adds), so no `failed E ms into the B ms fire
+    budget` text is printed for it."""
+    owner_ms = None if f.get("kind") == "hook_deadline" else f.get("owner_ms")
+    return owner_bound_elapsed_text(f.get("result"), owner_ms, OWNER_FIRE_BUDGET_S)
 
 
 def _owner_failure_text(run: dict) -> str:
@@ -549,9 +585,19 @@ def _owner_failure_text(run: dict) -> str:
     elif f["kind"] == "client_import" and f.get("cause"):
         detail = f", cause: {_sanitize_owner_text(f['cause'], 40)}"
     blocks = ", ".join(_OWNER_BLOCK_NAMES.get(s, s) for s in run["degraded"])
+    # #5193: the clause that tells "owner slow" from "fire slow": owner time used and wall time since the
+    # hook started, in ms (kind `hook_deadline` also names the hook deadline, HOOK_TIMEOUT_S); empty when
+    # either number is unknown.
+    clocks = ""
+    owner_ms, wall_ms = f.get("owner_ms"), f.get("wall_ms")
+    if all(isinstance(v, int) and not isinstance(v, bool) for v in (owner_ms, wall_ms)):
+        clocks = f"; owner time used {owner_ms} ms, wall {wall_ms} ms since hook start"
+        if f["kind"] == "hook_deadline":
+            clocks = (f"; hook deadline reached at {int((HOOK_TIMEOUT_S - OWNER_WRITE_TAIL_RESERVE_S) * 1000)} ms of the "
+                      f"{int(HOOK_TIMEOUT_S * 1000)} ms hook timeout: owner time used {owner_ms} ms, wall {wall_ms} ms since hook start")
     line = (
         f"⚠️  ENGRAM UNAVAILABLE: the engramd owner read failed at "
-        f"{_sanitize_owner_text(f['site'], 60)} ({_sanitize_owner_text(f['kind'], 40)}{detail}{_owner_bound_elapsed_text(f)}). "
+        f"{_sanitize_owner_text(f['site'], 60)} ({_sanitize_owner_text(f['kind'], 40)}{detail}{_owner_bound_elapsed_text(f)}{clocks}). "
         f"This prompt's {blocks} could NOT be read (the read failed; it is NOT empty). "
         f"Do not open knowledge.db directly to work around this. "
         f"To read the store directly meanwhile, set engramd.surface_reads_via_owner to false "
@@ -685,8 +731,8 @@ def _check_db_liveness(db_path: str) -> tuple[bool, str]:
           with its own reason per refusal: `unregistered_template` (version skew: the owner's build
           does not know the template), any other `refused_at_load` (schema skew), otherwise 'the
           store is unreadable: <kind>' (the only text that carries the disk-health advice).
-      read `budget_exhausted`                  -> nothing was learned about the store: owner side,
-        (False, 'engramd owner did not answer the liveness read: budget_exhausted'), no ping.
+      read `budget_exhausted` / `hook_deadline` -> nothing was learned about the store: owner side,
+        (False, 'engramd owner did not answer the liveness read: <kind>'), no ping.
     Every failure is recorded (typed, one loud owner line) and the stage is kept on _OWNER_RUN for
     main(). A read that answers with something unusable (not a list, a row that is not a row, a row
     too short) is a failed read, never healthy. This path never inherits the
@@ -712,7 +758,7 @@ def _check_db_liveness(db_path: str) -> tuple[bool, str]:
             except _ClientImportFailure as cie:
                 exc = cie
         kind = getattr(exc, "kind", "client_import" if isinstance(exc, _ClientImportFailure) else "failure")
-        if kind == "budget_exhausted":
+        if kind in ("budget_exhausted", "hook_deadline"):   # #5193: same shape: the owner was never asked
             _record_owner_failure("_check_db_liveness", exc)
             _OWNER_RUN["liveness_stage"] = _LIVENESS_OWNER_DOWN
             return False, f"engramd owner did not answer the liveness read: {kind}"
@@ -2267,6 +2313,23 @@ def _get_attached_packs() -> list[dict]:
         return []
 
 
+def _packs_only_block(own_graph: str, pack_results: list) -> str:
+    """The recall block for attached-library hits with no own-graph nodes; `own_graph` says why there are none."""
+    pack_lines = [f"[ENGRAM Recall: {own_graph}; attached libraries:"]
+    pack_lines.append("  From attached libraries (read-only — cite, never import):")
+    for pr in pack_results:
+        pack_id = pr.get("pack_id", "?")
+        node_id = pr.get("id", "?")
+        namespaced_entry = dict(pr)
+        namespaced_entry["id"] = f"{pack_id}:{node_id}"
+        line = render_one_node_line(namespaced_entry, conf_prefix=True, type_tag=True)
+        pack_lines.append(f"    {line}")
+    pack_lines.append(
+        "  Deep-read pack nodes: engram-pkg --pkg <pack-path> inspect <node-id> (pack-scoped recall lands in a later slice).]"
+    )
+    return "\n".join(pack_lines)
+
+
 def _query_attached_packs(prompt: str, quota: int = _PACK_SURFACE_QUOTA) -> list[dict]:
     """Query attached external packs for FTS matches.
 
@@ -2533,8 +2596,9 @@ def _should_prepend(prompt: str, conn: sqlite3.Connection, cfg: dict) -> bool:
         return len(scored_prompt) < cfg["short_prompt_threshold_chars"]
 
 
-def query_daemon(prompt: str, top_k: int = 10, embed_query: str | None = None) -> dict | None:
-    """Send query to the daemon via Unix socket. Returns result dict or None.
+def query_daemon(prompt: str, top_k: int = 10, embed_query: str | None = None) -> "dict | DaemonRefusal | None":
+    """Send query to the daemon via Unix socket. Returns the result dict, a DaemonRefusal (#5463), or None when
+    there was no answer.
 
     embed_query: optional separate semantic-search string. When provided,
     semantic search uses it while FTS still uses prompt. Used for short-
@@ -2562,28 +2626,34 @@ def query_daemon(prompt: str, top_k: int = 10, embed_query: str | None = None) -
 
         sock.close()
 
-        response = json.loads(data.decode("utf-8").strip())
-        if response.get("status") == "ok":
-            return response.get("result", {})
-        return None
+        result, refusal = read_daemon_reply(json.loads(data.decode("utf-8").strip()))
+        return result if refusal is None else refusal
 
     except (socket.error, json.JSONDecodeError, OSError):
         return None
 
 
-def query_fts_fallback(prompt: str, top_k: int = 10) -> dict | None:
-    """Fallback: direct engram_surface with FTS-only (no semantic)."""
+def query_fts_fallback(prompt: str, top_k: int = 10) -> "dict | DaemonRefusal | None":
+    """Fallback: direct engram_surface with FTS-only (no semantic). Returns the result dict, a DaemonRefusal
+    (#5463) when the read was refused or failed, or None when the call raised.
+    """
     try:
         os.environ["ENGRAM_NO_EMBEDDINGS"] = "1"
         if PROJECT_DIR not in sys.path:
             sys.path.insert(0, PROJECT_DIR)
         from engram_client import EngramClient
+        from engramd_client import cut_surface_args
         # #3767: hook class -- if another process is running the one-time DB
         # setup, EngramClient raises DbSetupLockBusy after ~2 s instead of
         # waiting minutes; the except below degrades to None (no surface this
         # prompt), the same as every other failure here.
         client = EngramClient(setup_wait="hook")
-        return client.call("engram_surface", {"query": prompt, "top_k": top_k, "semantic": False})
+        # #5297: never fits light; with the owner's embedding reads switched on (off by default, see
+        # engram_tool_reads.py), the cut keeps an owner request under MAX_REQUEST_BYTES.
+        args = cut_surface_args({"query": prompt, "top_k": top_k, "semantic": False})
+        reply = client.call("engram_surface", args)
+        result, refusal = read_daemon_reply({"status": "ok", "result": reply})  # #5463
+        return result if refusal is None else refusal
     except Exception:
         return None
 
@@ -2755,6 +2825,90 @@ def _apply_in_context_exclusion(result: dict, resolver) -> tuple:
         return result, set()
 
 
+# Name-matched person cards (#5287): field clips, so a card line is bounded.
+_CARD_NAME_CHARS = 40
+_CARD_PRONOUNS_CHARS = 30
+_CARD_RELATION_CHARS = 40
+_CARD_NO_PRONOUNS = "pronouns not recorded: use the name"
+
+
+def _card_field(value, limit: int) -> str:
+    """One card field on one line: whitespace collapsed; non-printable
+    characters (controls, bidi overrides) and the recall fence brackets dropped,
+    zero-width (non-)joiners kept; then clipped to `limit` characters plus an
+    ellipsis. "" for anything that is not a string."""
+    if not isinstance(value, str):
+        return ""
+    # Whitespace first: a newline or an ideographic space is not "printable".
+    text = "".join(
+        c for c in " ".join(value.split())
+        if c in "\u200c\u200d" or (c.isprintable() and c not in "⟦⟧")
+    )
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _named_person_card_lines(result: dict) -> tuple:
+    """(lines, ids): the one-line cards for `result["named_persons"]` plus one
+    overflow line, and the ids of the people a card was rendered for.
+
+    The daemon selects the people; this only renders. Cards are outside the
+    specials slots and the per-node ledger: nothing is read from or written to
+    it. A missing or malformed key (an older daemon) renders nothing.
+    """
+    persons = result.get("named_persons")
+    if not isinstance(persons, list):
+        return [], set()
+    lines = []
+    ids = set()
+    for person in persons:
+        if not isinstance(person, dict):
+            continue
+        name = _card_field(person.get("name"), _CARD_NAME_CHARS)
+        if not name:
+            continue
+        pronouns = _card_field(person.get("pronouns"), _CARD_PRONOUNS_CHARS)
+        line = f"  👤 {name} — {pronouns or _CARD_NO_PRONOUNS}"
+        relation = _card_field(person.get("relation"), _CARD_RELATION_CHARS)
+        if relation:
+            line += f" · {relation}"
+        lines.append(line)
+        if isinstance(person.get("id"), str):
+            ids.add(person["id"])
+    overflow = result.get("named_persons_overflow")
+    if lines and isinstance(overflow, int) and overflow > 0:
+        lines.append(f"  👤 (+{overflow} more people named)")
+    return lines, ids
+
+
+def _attached_library_lines(pack_results: list | None) -> list:
+    """The attached-library section of a recall block ([] without pack hits)."""
+    if not pack_results:
+        return []
+    lines = ["  From attached libraries (read-only — cite, never import):"]
+    for pr in pack_results:
+        pack_id = pr.get("pack_id", "?")
+        node_id = pr.get("id", "?")
+        namespaced_entry = dict(pr)
+        namespaced_entry["id"] = f"{pack_id}:{node_id}"
+        line = render_one_node_line(namespaced_entry, conf_prefix=True, type_tag=True)
+        lines.append(f"    {line}")
+    lines.append("    (pack nodes: deep-read via engram-pkg --pkg <path> inspect <id> — engram_inspect reads own-graph only)")
+    return lines
+
+
+def _cards_only_block(total: int, card_lines: list, pack_results: list | None) -> str:
+    """The recall block when there are person cards and nothing else to show
+    ("" without cards)."""
+    if not card_lines:
+        return ""
+    return "\n".join(
+        [f"[ENGRAM Recall: {total} nodes match your query]"]
+        + card_lines
+        + _attached_library_lines(pack_results)
+    )
+
+
 def format_nudge(
     result: dict,
     pack_results: list[dict] | None = None,
@@ -2768,6 +2922,7 @@ def format_nudge(
     Layout (2026-05-19 redesign; suppression tiers added 2026-07-07, #1689;
     injection budget added 2026-07-07, #1692):
       1. Header
+      1b. Name-matched person cards (#5287; outside slots, ledger and budget)
       2. Suppressed-count line (when this render suppressed ≥1 node)
       3. Noteworthy: <type counts> (when specials present)
       4. Specials section (rendered with full content, BEFORE top_claims)
@@ -2877,8 +3032,11 @@ def format_nudge(
         })
 
     total = result.get("match_count", 0)
+    # #5287: built from the daemon's own list, before anything below trims the
+    # result; a named person is shown even when the search matched no node.
+    card_lines, carded_ids = _named_person_card_lines(result)
     if total == 0:
-        return ""
+        return _cards_only_block(total, card_lines, pack_results)
 
     # --- Live in-context exclusion (#3613): drop candidates already in the
     # model's context BEFORE any cap below, so the next candidates backfill.
@@ -2895,7 +3053,8 @@ def format_nudge(
                 + (result.get("matched_meta") or []) + (result.get("matched_ids") or [])
             )
             if not _left:
-                return ""  # everything was in context: no recall block (C8)
+                # everything was in context: no recall block (C8), cards aside
+                return _cards_only_block(total, card_lines, pack_results)
 
     # --- Suppression setup ---------------------------------------------
     suppression_active = session_id is not None
@@ -2980,6 +3139,7 @@ def format_nudge(
 
     lines = []
     lines.append(f"[ENGRAM Recall: {total} nodes match your query]")
+    lines.extend(card_lines)
 
     rendered_ids_this_prompt: set = set()
     # route ledger (#3458 A): render-order record of own-graph ids, and the
@@ -3001,6 +3161,9 @@ def format_nudge(
 
     # Special nodes — rendered BEFORE top_claims
     special = result.get("special_nodes", [])
+    # #5287: a person shown only as a card is not listed again further down. One
+    # with a special_nodes entry (they have moments) renders as that entry.
+    card_only_ids = carded_ids - {s.get("id") for s in special or []}
     special_rendered_count = 0
     if special:
         from collections import Counter
@@ -3174,6 +3337,7 @@ def format_nudge(
                     rendered_ids_this_prompt | suppressed_ids
                     | {d.get("id") for d in demoted_candidates}
                     | suppressed_echo_ids
+                    | card_only_ids
                 )
                 for nid in not_recalled_ids:
                     if len(reserved_lines) >= reserve_n:
@@ -3265,6 +3429,7 @@ def format_nudge(
         | {d.get("id") for d in demoted_candidates}
         | budget_cut_ids
         | suppressed_echo_ids
+        | card_only_ids
     )
     others_candidates: list[dict] = []
     for m in matched_meta:
@@ -3347,7 +3512,7 @@ def format_nudge(
         # excluded_from_others was already snapshotted. Reusing the stale
         # snapshot here would silently readmit exactly the single-match
         # case this fix targets.
-        _fallback_excluded = suppressed_ids | suppressed_echo_ids
+        _fallback_excluded = suppressed_ids | suppressed_echo_ids | card_only_ids
         matched_ids = [
             mid for mid in result.get("matched_ids", [])
             if mid not in _fallback_excluded
@@ -3407,16 +3572,7 @@ def format_nudge(
     # Only rendered when pack results exist; zero packs → section omitted
     # entirely, preserving byte-identical output to current behavior. Pack
     # content is out of scope for suppression (#1689) — separate provenance.
-    if pack_results:
-        lines.append("  From attached libraries (read-only — cite, never import):")
-        for pr in pack_results:
-            pack_id = pr.get("pack_id", "?")
-            node_id = pr.get("id", "?")
-            namespaced_entry = dict(pr)
-            namespaced_entry["id"] = f"{pack_id}:{node_id}"
-            line = render_one_node_line(namespaced_entry, conf_prefix=True, type_tag=True)
-            lines.append(f"    {line}")
-        lines.append("    (pack nodes: deep-read via engram-pkg --pkg <path> inspect <id> — engram_inspect reads own-graph only)")
+    lines.extend(_attached_library_lines(pack_results))
 
     lines.append("  Use engram_inspect(node_id) for details, engram_get_subgraph for full chains.")
 
@@ -4357,18 +4513,111 @@ def _assemble_response(head_blocks: list, body_blocks: list, kept_out=None) -> d
     }
 
 
+# ---------------------------------------------------------------------------
+# Fire records (#5259, part of #2652): one `engram.hook.start` when main() begins and exactly one
+# `engram.hook.fire` from main()'s finally, so every exit the process itself reaches is timed (a kill
+# leaves a start with no fire). Counts and flags only: no prompt, node or person content.
+# Fail-soft: any failure here costs the records and nothing else. The stdin text is read ONCE, by
+# _fire_begin, and handed to _main_impl; sys.stdin itself is left alone.
+# ---------------------------------------------------------------------------
+_FIRE_HOOK_NAME = "engram-surface-hook"
+_SAFE_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_FIRE = None  # this fire's record state (None outside main(), or when the emitter is unavailable)
+_FIRE_FLAGS = None  # (reads, writes) as main() resolved them for this fire (None: not resolved yet)
+_FIRE_RAW = None  # this fire's stdin text, read once by _fire_begin (None: _main_impl reads sys.stdin itself)
+
+
+def _fire_note(**kwargs) -> None:
+    if _FIRE is not None:
+        _FIRE.update(kwargs)
+
+
+def _exit_code_of(exc: SystemExit) -> int:
+    """The process exit status a SystemExit means: None is 0, an int is itself, anything else is 1."""
+    code = exc.code
+    if code is None:
+        return 0
+    if isinstance(code, int):
+        return int(code)
+    return 1
+
+
+def _fire_begin(flags, t0):
+    global _FIRE_RAW
+    raw = None
+    try:
+        raw = sys.stdin.read()
+        _FIRE_RAW = raw  # sys.stdin itself is left alone: a caller may own it across fires
+    except Exception:
+        raw = None
+    reads, writes = flags if flags is not None else (False, False)
+    fire = {"emitter": None, "id": uuid.uuid4().hex, "flag_on": reads is True,
+            "write_flag_on": writes is True, "t0": t0, "code": 1}
+    # Each step has its own try: a failure in one costs only that step, never the start record.
+    sid = "unknown"
+    try:
+        value = json.loads(raw).get("session_id") if raw else None  # a non-object payload raises here
+        if isinstance(value, str) and _SAFE_SESSION_ID.match(value):
+            sid = value
+    except Exception:
+        pass
+    try:
+        from engram_log_emitter import Emitter
+        fire["emitter"] = Emitter.init(session_id=sid, transcript_path="")
+        fire["emitter"].emit(
+            event_type="engram.hook.start", level=1,
+            data={"hook_name": _FIRE_HOOK_NAME, "fire_id": fire["id"], "flag_on": fire["flag_on"],
+                  "write_flag_on": fire["write_flag_on"]},
+            site="surface-hook.hook_start")
+    except Exception:
+        pass
+    return fire
+
+
+def _fire_end(fire) -> None:
+    if fire is None or fire["emitter"] is None:
+        return
+    try:
+        fire["emitter"].emit(
+            event_type="engram.hook.fire", level=1,
+            data={"hook_name": _FIRE_HOOK_NAME, "hook_type": "UserPromptSubmit", "fire_id": fire["id"],
+                  "duration_ms": int((time.perf_counter() - fire["t0"]) * 1000), "exit_code": fire["code"],
+                  "flag_on": fire["flag_on"], "write_flag_on": fire["write_flag_on"]},
+            site="surface-hook.hook_fire")
+    except Exception:
+        pass
+
+
 def main():
     """One fire. The owner state (#3821) lives for exactly this call: set by `_main_impl` and
     reset here on every way out, so a later standalone caller of a site is never left reading
-    through a stale shim."""
+    through a stale shim. The two owner flags are read ONCE per fire, here (#5259); the start record
+    and _main_impl share them. The fire record is written from the finally, so it also covers
+    sys.exit(n) and an escaping exception."""
     global _OWNER_RUN
     global _MOMENT_CURSOR_UNAVAILABLE_SEEN
+    global _FIRE, _FIRE_FLAGS, _FIRE_RAW
+    _t0 = time.perf_counter()
     _MOMENT_CURSOR_UNAVAILABLE_SEEN = False
     try:
+        _FIRE_FLAGS = (_owner_reads_enabled(), _owner_writes_enabled())
+    except Exception:
+        _FIRE_FLAGS = None  # _new_owner_run then reads them itself, exactly as it always did
+    _FIRE = _fire_begin(_FIRE_FLAGS, _t0)
+    try:
         _main_impl()
+    except SystemExit as exc:
+        _fire_note(code=_exit_code_of(exc))
+        raise
+    else:
+        _fire_note(code=0)
     finally:
+        _fire_end(_FIRE)
         _OWNER_RUN = None
         _MOMENT_CURSOR_UNAVAILABLE_SEEN = False
+        _FIRE = None
+        _FIRE_FLAGS = None
+        _FIRE_RAW = None
 
 
 def _main_impl():
@@ -4378,11 +4627,11 @@ def _main_impl():
     write_telemetry_record(manifest_id=_MAIN_MANIFEST_ID, event_type="engram.telemetry.reached", fields={})
 
     try:
-        hook_input = json.load(sys.stdin)
+        hook_input = json.loads(_FIRE_RAW) if _FIRE_RAW is not None else json.load(sys.stdin)
     except (json.JSONDecodeError, EOFError):
         sys.exit(1)
 
-    prompt = hook_input.get("prompt", "").strip()
+    prompt = whole_characters(hook_input.get("prompt", "")).strip()  # #5462: a client can cut inside an emoji
     if not prompt or prompt.startswith("/") or prompt.startswith("!"):
         print(json.dumps({}))
         sys.exit(0)
@@ -4439,7 +4688,7 @@ def _main_impl():
                 _as_cfg["prev_response_tail_chars"],
             )
             if prev_tail:
-                embed_query = f"{prev_tail}\n\n{recall_query}"
+                embed_query = f"{whole_characters(prev_tail)}\n\n{recall_query}"
     except Exception as exc:
         # Any unexpected failure in gate logic must not break the hook.
         # Degrade to no-prepend (embed_query stays None). #3821: an unimportable owner client
@@ -4457,8 +4706,21 @@ def _main_impl():
     # `used_daemon` False, but the daemon-down warning below is gated on
     # `_recall_skipped` so this is not misreported as an outage.
     result = None if _recall_skipped else query_daemon(recall_query, embed_query=embed_query)
+    # #5463: the daemon answered that the recall was refused (or failed). That is not an answer about the graph.
+    # A fallback that is refused too leaves `result` None; only after NO answer is it named (fallback_refusal).
+    refusal, _fallback_ran, fallback_refusal = None, False, None
+    if isinstance(result, DaemonRefusal):
+        refusal, result = result, None
     if _recall_skipped:
         pass
+    elif refusal is not None:
+        # The server has just refused this read, and the fallback would ask through the same route. A failed
+        # call (kind `error`) follows the rule of a missing answer.
+        if refusal.kind == "error" and not _owner_active():
+            _fallback_ran = True
+            result = query_fts_fallback(recall_query)
+            if isinstance(result, DaemonRefusal):
+                result = None  # the first refusal's line stands
     elif result is not None:
         used_daemon = True
     else:
@@ -4478,6 +4740,8 @@ def _main_impl():
         # stay byte-identical.)
         if not _owner_active():
             result = query_fts_fallback(recall_query)
+            if isinstance(result, DaemonRefusal):
+                fallback_refusal, result = result, None
     _daemon_latency_ms = int((time.perf_counter() - _daemon_t0) * 1000)
 
     # Emit engram.surface.fire event for the structured event log.
@@ -4506,20 +4770,26 @@ def _main_impl():
 
     if _emitter is not None and not _recall_skipped:
         _surface_matched = result.get("matched_ids", []) if result else []
+        _data = {
+            "prompt_len_chars": len(prompt),
+            "matched_ids": _surface_matched[:10],
+            "matched_ids_count": len(_surface_matched),
+            "daemon_latency_ms": _daemon_latency_ms,
+            "fallback_to_fts": (not used_daemon),
+            "daemon_returned_none": (result is None),
+            # Richer scoring intermediates (candidates_considered_count,
+            # composite scores, etc.) require server.py-side instrumentation
+            # — Phase 3 fairy F1 scope per DESIGN.md §4.1.
+        }
+        if refusal is not None:  # #5463
+            _data.update(fallback_to_fts=_fallback_ran, daemon_returned_none=False,
+                         recall_refused=f"{refusal.kind}:{refusal.reason}")
+        elif fallback_refusal is not None:  # #5463: the daemon gave no answer, so no `recall_refused`
+            _data["fallback_refused"] = f"{fallback_refusal.kind}:{fallback_refusal.reason}"
         _uid = _emitter.emit(
             event_type="engram.surface.fire",
             level=1,
-            data={
-                "prompt_len_chars": len(prompt),
-                "matched_ids": _surface_matched[:10],
-                "matched_ids_count": len(_surface_matched),
-                "daemon_latency_ms": _daemon_latency_ms,
-                "fallback_to_fts": (not used_daemon),
-                "daemon_returned_none": (result is None),
-                # Richer scoring intermediates (candidates_considered_count,
-                # composite scores, etc.) require server.py-side instrumentation
-                # — Phase 3 fairy F1 scope per DESIGN.md §4.1.
-            },
+            data=_data,
             site="surface-hook.surface_fire",
         )
         write_telemetry_record(
@@ -4615,12 +4885,31 @@ def _main_impl():
                     fields={"outcome": "delivered" if _uid is not None else "dropped"},
                 )
 
+    # #5453: the daemon answered, but the semantic search behind its answer failed.
+    if used_daemon and "semantic_search" in result:
+        head_blocks.append("\u26a0\ufe0f Semantic search failed for this prompt; only keywords were searched.")
+
     # Warn if daemon is down (semantic search degraded).
     # Distinguish a cold-start warmup (recent launch attempt) from a
     # genuinely-down daemon. The daemon writes its PID + binds its socket
     # only AFTER the ~7s model load, so during warmup neither exists; the
     # start script stamps daemon-launch-attempt at launch, before warmup.
-    if not used_daemon and not _recall_skipped:
+    if refusal is not None:
+        # #5463: the daemon replied, so no warm-up line, no relaunch and no "did not answer". A typed refusal
+        # comes from a healthy daemon; for a failed call that is not known, so no advice against a restart.
+        _verb = "failed" if refusal.kind == "error" else "was refused"
+        if refusal.kind != "error":
+            _advice = "The recall daemon answered, so do not relaunch it."
+        else:
+            _advice = "The recall daemon's log may name the error."
+            if result is not None:  # only the keyword fallback can have filled it
+                _advice = ("A keyword-only search was used instead; it can miss what recall would find. "
+                           + _advice)
+        head_blocks.append(
+            f"[ENGRAM: recall {_verb} for this prompt (reason: {refusal.reason}). This does NOT mean the graph "
+            f"has nothing on it: call engram_query yourself later if it matters. {_advice}]"
+        )
+    elif not used_daemon and not _recall_skipped:
         user_name = get_user_name()
         # Resolve the daemon script path relative to this hook's own location.
         # Works for both install paths:
@@ -4709,6 +4998,12 @@ def _main_impl():
                     f"limits) — investigate the root cause before continuing, don't "
                     f"just re-launch. Automatic relaunch failed: {_spawn_error}.]"
                 )
+        if fallback_refusal is not None:  # #5463: the lines above say "lexical-only", and none ran
+            _verb = "failed" if fallback_refusal.kind == "error" else "was refused"
+            head_blocks.append(
+                f"[ENGRAM: the keyword search used in its place {_verb} too (reason: {fallback_refusal.reason}). "
+                f"This does NOT mean the graph has nothing on it.]"
+            )
 
     # MCP write-tool liveness check — deferred from SessionStart to here
     # (UserPromptSubmit) because SessionStart fires before the new server writes
@@ -4863,10 +5158,10 @@ def _main_impl():
                     _build, _rc = _focused_read_conn()
                     if _build:
                         _in_context_resolver = build_exclusion_resolver(
-                            hook_input.get("session_id"), read_conn=_rc,
+                            hook_input, read_conn=_rc,
                             on_failure=lambda _e: _record_owner_failure("_focused_ids", _e))
                 else:
-                    _in_context_resolver = build_exclusion_resolver(hook_input.get("session_id"))
+                    _in_context_resolver = build_exclusion_resolver(hook_input)
         except Exception:
             _in_context_resolver = None
         nudge = format_nudge(
@@ -4882,35 +5177,13 @@ def _main_impl():
             body_blocks.append(nudge)
         elif pack_results:
             # Own-graph returned 0 matches (match_count=0) but we have pack hits
-            # — surface them as a standalone mini-nudge.
-            pack_lines = ["[ENGRAM Recall: 0 own-graph nodes match; attached libraries:"]
-            pack_lines.append("  From attached libraries (read-only — cite, never import):")
-            for pr in pack_results:
-                pack_id = pr.get("pack_id", "?")
-                node_id = pr.get("id", "?")
-                namespaced_entry = dict(pr)
-                namespaced_entry["id"] = f"{pack_id}:{node_id}"
-                line = render_one_node_line(namespaced_entry, conf_prefix=True, type_tag=True)
-                pack_lines.append(f"    {line}")
-            pack_lines.append(
-                "  Deep-read pack nodes: engram-pkg --pkg <pack-path> inspect <node-id> (pack-scoped recall lands in a later slice).]"
-            )
-            body_blocks.append("\n".join(pack_lines))
+            # — surface them as a standalone mini-nudge. #5463: a recall that was refused
+            # or failed did not return 0 matches, whatever the fallback found.
+            body_blocks.append(_packs_only_block(
+                "own-graph unavailable" if refusal is not None else "0 own-graph nodes match", pack_results))
     elif pack_results:
         # Own-graph query failed entirely (result is None) but we have pack hits.
-        pack_lines = ["[ENGRAM Recall: own-graph unavailable; attached libraries:"]
-        pack_lines.append("  From attached libraries (read-only — cite, never import):")
-        for pr in pack_results:
-            pack_id = pr.get("pack_id", "?")
-            node_id = pr.get("id", "?")
-            namespaced_entry = dict(pr)
-            namespaced_entry["id"] = f"{pack_id}:{node_id}"
-            line = render_one_node_line(namespaced_entry, conf_prefix=True, type_tag=True)
-            pack_lines.append(f"    {line}")
-        pack_lines.append(
-            "  Deep-read pack nodes: engram-pkg --pkg <pack-path> inspect <node-id> (pack-scoped recall lands in a later slice).]"
-        )
-        body_blocks.append("\n".join(pack_lines))
+        body_blocks.append(_packs_only_block("own-graph unavailable", pack_results))
 
     # Emit engram.surface.render_size event for the structured event log
     # (recall-triggering blueprint §3-P4, issue #1692). Mirrors the
@@ -4991,7 +5264,8 @@ def _main_impl():
             session_id=hook_input.get("session_id"),
         )
         if usage:
-            nap_warning = format_drowsiness(usage)
+            # #5368: the banner asks whose loop the marker is, so it gets the payload's id.
+            nap_warning = format_drowsiness(usage, session_id=hook_input.get("session_id"))
             if nap_warning:
                 body_blocks.append(nap_warning)
     except ImportError:
@@ -5004,7 +5278,8 @@ def _main_impl():
     # Route ledger (#3458 A): one line per fire when the probe is live for
     # this session (opt-in by presence, fail-open -- see _hooklib). `query` is
     # the text sent to the daemon/FTS (the recall query; embed_query, when set,
-    # only widens the semantic side and is recorded separately).
+    # only widens the semantic side and is recorded separately). It is recorded
+    # whole: the daemon and the FTS fallback cut very long text (#5297).
     if not _recall_skipped:  # empty marker: no recall ran, nothing to record
         # #3821 (row 5): the ledger builds its own in-context resolver when the probe is live for
         # this session -- the same `_focused_ids` read, through the owner when the flag is ON
@@ -5017,14 +5292,31 @@ def _main_impl():
             write_route_ledger(
                 "prompt_surface", hook_input.get("session_id"), prompt_fire_key(prompt),
                 recall_query, result, _route_out.get("shown", []), _route_out.get("cut_reasons", {}),
-                source="daemon" if used_daemon else "fallback",
+                source=("daemon" if used_daemon
+                        else "refused" if refusal is not None and not _fallback_ran else "fallback"),
                 extra={"embed_query": embed_query} if embed_query is not None else None,
+                payload=hook_input,
                 **_ledger_kw,
             )
         # #3613 S1 / #3621: the shown record is written below, after the response
         # was printed, once we know whether the recall block survived emit_context's
         # final cut. (Still after the in-context resolver was built above.)
         _record_shown = True
+
+    # #5368: a loop wake in a session that is certainly not the marker's owner is told so, in the
+    # HEAD (the part the final cut keeps first). Also on the empty-marker path, which every real
+    # loop prompt takes. Presence first, so a dangling link stays "no marker". Fail-open.
+    try:
+        _loop_marker = os.path.join(ENGRAM_HOME, "loop-mode.json")
+        if os.path.exists(_loop_marker):
+            from _hooklib import another_sessions_loop
+            _found = another_sessions_loop(ENGRAM_HOME, _loop_marker, hook_input.get("session_id"))
+            if _found:
+                from tools.loop_prompt import is_loop_wake  # beside engram_loop_marker, on sys.path now
+                if is_loop_wake(prompt):
+                    head_blocks.insert(0, _found[0].other_session_line(_found[1], _found[2]))
+    except Exception:
+        pass
 
     # #3821: the owner-side line (a recorded owner failure, or a failed flag helper), at the head,
     # once per rate-limit window; the stamp is written below only after the response was printed.
@@ -5046,8 +5338,8 @@ def _main_impl():
     # #3621: the ALL-OR-NOTHING shown record, written only now that the response
     # was printed (a print that raised never reaches this). The fire's shown ids
     # are recorded only if the recall block (body index `_nudge_index`) was
-    # rendered IN FULL (`_kept_blocks`, from emit_context); otherwise an EMPTY-ids
-    # line still lands, so prompt_index and the compaction window stay continuous.
+    # rendered IN FULL (`_kept_blocks`, from emit_context); otherwise nothing is
+    # written.
     # Fail-open, same style as the probe-stamp handling below. (Inline, not a
     # helper: the read-scan root config lists every hook function.)
     if _record_shown:
@@ -5061,7 +5353,7 @@ def _main_impl():
                 if isinstance(_nudge_index, int) and _nudge_index in _kept_blocks
                 else []
             )
-            append_shown_record("prompt_surface", hook_input.get("session_id"), _shown_ids)
+            append_shown_record("prompt_surface", hook_input, _shown_ids)
         except Exception:
             pass
     if not response:

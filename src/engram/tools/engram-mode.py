@@ -20,7 +20,10 @@ from pathlib import Path
 # Sibling module — insert the script's own directory so 'presence' resolves
 # whether this script is invoked bare or imported from outside tools/.
 # Same pattern as engram-loop-gate.py → _status_derive.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Appended, not inserted first: this folder holds forum.py, which would hide
+# the src/forum package from every later import in the process (#4471).
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parent))
 import presence  # noqa: E402
 
 

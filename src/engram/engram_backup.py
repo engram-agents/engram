@@ -17,6 +17,9 @@ grow linearly instead of churning a fresh multi-MB blob every nap:
   - vec_nodes          — the sqlite-vec KNN index, if the extension is loaded
                          (install-conditional: absent when sqlite-vec didn't load)
 
+It also leaves out the ROWS (not the table) of ``ROWS_NOT_DUMPED_TABLES``: the engramd owner's write ledger (#5298),
+so a store restored from the dump has an empty ledger.
+
 Restore contract (all three regenerable layers rebuilt, none shipped):
   1. sqlite3 new.db < knowledge.sql          # base rows; embedding NULL; no FTS/vec
   2. backfill embeddings (needs the embed model — lives in the regen tool)
@@ -919,6 +922,10 @@ def _select_dump_iterator(connection):
 _DERIVED_TABLE_PREFIXES = ("nodes_fts",)
 _DERIVED_TABLE_NAMES = ("vec_nodes",)
 
+# Tables whose CREATE TABLE is dumped and whose rows are not. ``engramd_ledger.LEDGER_TABLE`` (a test ties them):
+# its rows are request records that can hold node ids, and git would keep them past the ledger's retention window.
+ROWS_NOT_DUMPED_TABLES = ("owner_write_ledger",)
+
 
 # Canonical nodes_fts column list — SINGLE SOURCE OF TRUTH (#2077).
 #
@@ -1119,6 +1126,9 @@ def dump_stripped(src_db_path: str, out_sql_path: str, dumped_at: "str | None" =
             bk.execute(f"DROP TABLE IF EXISTS {vn}")
         for tn in base:   # nodes_fts (+shadow) / vec_nodes
             bk.execute(f"DROP TABLE IF EXISTS {tn}")
+        for name in ROWS_NOT_DUMPED_TABLES:  # on the snapshot only; an older store may not have the table
+            if bk.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone():
+                bk.execute(f"DELETE FROM {name}")
         bk.commit()
 
         # Read user_version BEFORE closing the snapshot — iterdump() does not
@@ -1801,7 +1811,8 @@ def rebuild_fts_index(db_path: str, *, conn: "sqlite3.Connection | None" = None)
 
 def verify_roundtrip(src_db_path: str) -> dict:
     """Self-check: dump ``src_db_path``, restore to a temp DB, and confirm the
-    base rows survive and the FTS index rebuilds to identical hit counts.
+    base rows survive (``ROWS_NOT_DUMPED_TABLES`` must come back empty) and the
+    FTS index rebuilds to identical hit counts.
 
     Returns a report dict; raises AssertionError on any divergence. Used by the
     test suite and the cleanup script's lossless-verify step (replacing the
@@ -1818,7 +1829,8 @@ def verify_roundtrip(src_db_path: str) -> dict:
             "AND name NOT LIKE 'sqlite_%'"
         ).fetchall()
     ]
-    orig_counts = {t: src.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in base_tables}
+    orig_counts = {t: 0 if t in ROWS_NOT_DUMPED_TABLES else src.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+                   for t in base_tables}
     has_fts = src.execute("SELECT sql FROM sqlite_master WHERE name='nodes_fts'").fetchone()
     fts_sql = has_fts[0] if has_fts else None
     fts_hits_orig = (

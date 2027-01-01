@@ -86,9 +86,10 @@ import os
 import re
 import stat
 import subprocess
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from types import MappingProxyType
+from typing import NamedTuple, Optional
 
 
 def engram_home() -> Path:
@@ -1146,6 +1147,63 @@ def _pr_identity(pr_number: str, repo: str) -> tuple:
     return ("exists", login.strip().lower())
 
 
+_PR_TERMINAL_STATES = {"MERGED": "merged", "CLOSED": "closed", "OPEN": "open"}
+
+
+def pr_terminal_state(pr_number: str, repo: str) -> str:
+    """Is PR ``<repo>#<pr_number>`` merged, closed or open?  ``"merged"`` | ``"closed"`` |
+    ``"open"`` | ``"unknown"``; never raises.
+
+    The same read as the forum board's ``board_projects._gh_pr_state`` (which stays: the
+    board imports it without this module on purpose), through the one spawn point
+    `_gh_read_json`: service identity, scrubbed stderr, 15 s (the board allows 10 s).
+    The slug and the number are validated before any spawn, as `_pr_identity` does.
+    Anything GitHub did not plainly say is ``unknown``.
+    """
+    try:
+        if not _repo_slug_is_valid(repo):
+            return "unknown"
+        if not (isinstance(pr_number, str) and _ascii_digits(pr_number)):
+            return "unknown"
+        body, why = _gh_read_json(["pr", "view", pr_number, "--json", "state", "--repo", repo])
+        if why is not None or not isinstance(body, dict):
+            return "unknown"
+        state = body.get("state")
+        if not isinstance(state, str):
+            return "unknown"
+        return _PR_TERMINAL_STATES.get(state.upper(), "unknown")
+    except Exception:  # noqa: BLE001 -- "never raises": a caller treats unknown as unreadable
+        return "unknown"
+
+
+def pr_author_refusal(repo, number, login, participants, colleague, login_map) -> Optional[str]:
+    """The author check of a new PR baton (#3638), MOVED here from the forum's
+    ``_pr_exists_refusal`` so the forum and the gate helper share ONE copy.
+
+    PURE: no read, no map loading, no logging. ``login`` is the PR author's GitHub login (as
+    `_pr_identity` returns it); ``login_map`` is the loaded agent map or None.  None when the
+    login is empty, there is no map, the map does not know the login, or a mapped owner of
+    the login is a participant or the colleague.  Otherwise the refusal sentence, which the
+    caller may put its own ``<route> <id>: `` in front of.  Best-effort by design: a login
+    the map does not know passes.  ``participants`` None counts as empty and a missing
+    colleague adds nobody.
+    """
+    login = login.strip().lower() if isinstance(login, str) else ""
+    if not login or login_map is None:
+        return None
+    owners = sorted(a for a, logins in login_map.items() if login in logins)
+    if not owners:
+        return None
+    present = {(p or "").strip().lower() for p in (participants or ())}
+    if colleague:
+        present.add(colleague.strip().lower())
+    if present.intersection(owners):
+        return None
+    return (f"PR {repo}#{number} was opened by GitHub user {login!r} "
+            f"({', '.join(owners)}), who is not on this baton's participants. The PR belongs "
+            f"to someone not on the baton -- check the number.")
+
+
 def _rest_review_rows(repo: str, pr_str: str) -> tuple:
     """Walk `pulls/<N>/reviews` by explicit page: ``(rows, None)`` or
     ``(None, (state, reason))`` with state ``unknown`` or ``incomplete``."""
@@ -1357,16 +1415,88 @@ def _check_map_component(st, label: str, trusted: frozenset, *, want_dir: bool) 
 
 
 class LoginMap(dict):
-    """``{agent(lower): [login(lower), ...]}`` plus ``.repos``.
+    """``{agent(lower): [login(lower), ...]}`` plus the repos tables.
 
-    ``repos`` is the admin-owned id-prefix table (#3039 U2b round 4, A2): an
-    UPPER-CASED baton-id prefix (``PR``, ``UMWELT-PR``) -> the lower-cased
-    ``owner/repo`` a baton with that prefix may be anchored to. It is a dict
-    subclass so existing callers that treat the result as the agent map keep
-    working unchanged.
+    ``repos`` is the EFFECTIVE id-prefix table: an UPPER-CASED baton-id prefix
+    (``PR``, ``UMWELT-PR``) -> the lower-cased ``owner/repo`` a baton with that
+    prefix may be anchored to. It is the admin rows plus the accepted agent rows
+    (#5025); ``repos_admin`` is the admin rows alone; ``row_report`` lists every
+    agent row or file that was refused, with the reason. It is a dict subclass so
+    existing callers that treat the result as the agent map keep working unchanged.
     """
 
-    repos: dict = {}
+    # Class-level defaults are immutable: a bare ``LoginMap()`` must not share a
+    # mutable table with every other instance.  ``_validate_login_map`` sets
+    # fresh per-instance dicts / a list.
+    repos = MappingProxyType({})
+    repos_admin = MappingProxyType({})
+    row_report: tuple = ()
+    allowed_orgs = None
+    row_writers = None
+
+
+# ---------------------------------------------------------------------------
+# #5025 -- agent-added repo rows (append-only per-agent files beside the map)
+#
+# Rule: an agent row may DEFINE a prefix, never REDEFINE one.  Logins stay
+# admin-locked.  The attack closed is moving a prefix to borrow another repo's
+# same-number approval: admin rows win, files are append-only (the first row of a
+# prefix wins), and a prefix claimed for two repos is a conflict, refused until
+# the admin adds a row.  An older copy of this loader ignores the two new admin
+# keys and the rows dir, so it sees no agent rows (fails closed).
+# ---------------------------------------------------------------------------
+
+_ROWS_DIR_NAME = "baton-repos.d"
+_ROW_MAX_FILE_BYTES = 64 * 1024
+_ROW_MAX_LINE_BYTES = 4096
+_ROW_KEYS = frozenset({"prefix", "repo", "added_at"})
+FS_APPEND_FL = 0x00000020
+_AGENT_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
+_PREFIX_BODY_RE = re.compile(r"[A-Z0-9][A-Z0-9_.-]*")
+# `_ID_BIND_RE` splits an id at the FIRST digit run, so a prefix holding
+# `-<digits>` followed by `-` or the end can never be the prefix of any id.
+_UNREACHABLE_PREFIX_RE = re.compile(r"-[0-9]+(?:-|$)")
+
+
+class RowRefusal(NamedTuple):
+    file: str
+    line: Optional[int]
+    reason: str
+
+
+class RepoRowError(Exception):
+    """`baton repo-add` refused (the message names the cause); nothing was written."""
+
+
+def _normalize_baton_prefix(prefix) -> Optional[str]:
+    """THE prefix normalizer, shared by admin validation and agent rows: strip,
+    ASCII upper-case, ``[A-Z0-9][A-Z0-9_.-]*``, and not a prefix no id can reach.
+    Returns the normalized prefix, or None."""
+    if not isinstance(prefix, str):
+        return None
+    key = "".join(c.upper() if "a" <= c <= "z" else c for c in prefix.strip())
+    if _PREFIX_BODY_RE.fullmatch(key) is None:
+        return None
+    if _UNREACHABLE_PREFIX_RE.search(key) is not None:
+        return None
+    return key
+
+
+def _normalize_row_repo(repo, allowed_orgs) -> tuple:
+    """(repo, None) or (None, reason) for an agent row's repo: strip, ASCII only,
+    lower, ``_repo_slug_is_valid`` (ASCII; never the Unicode ``_REPO_SLUG_RE``),
+    owner in ``allowed_orgs``."""
+    if not isinstance(repo, str):
+        return None, "repo must be a string"
+    cleaned = repo.strip()
+    if not cleaned.isascii():       # before lower(): U+212A lower-cases to ASCII 'k'
+        return None, f"repo {repo!r} is not an ASCII owner/repo"
+    cleaned = cleaned.lower()
+    if not _repo_slug_is_valid(cleaned):
+        return None, f"repo {repo!r} is not an owner/repo slug"
+    if cleaned.split("/", 1)[0] not in allowed_orgs:
+        return None, f"owner of {cleaned!r} is not in allowed_orgs"
+    return cleaned, None
 
 
 def _validate_repos(raw_repos) -> dict:
@@ -1380,7 +1510,13 @@ def _validate_repos(raw_repos) -> dict:
     for prefix, repo in raw_repos.items():
         if not isinstance(prefix, str) or not prefix.strip():
             raise _login_map_fail(f"'repos' prefix {prefix!r} must be a non-empty string")
-        key = prefix.strip().upper()
+        key = _normalize_baton_prefix(prefix)
+        if key is None:
+            raise _login_map_fail(
+                f"'repos' prefix {prefix!r} is not a valid baton-id prefix (ASCII letters, "
+                "digits, '_', '.', '-', starting with a letter or digit, and no '-<digits>' "
+                "segment, which no baton id can reach)"
+            )
         if key in out:
             raise _login_map_fail(
                 f"'repos' prefix {key!r} appears twice (prefixes are case-insensitive)"
@@ -1393,7 +1529,48 @@ def _validate_repos(raw_repos) -> dict:
     return out
 
 
-def _validate_login_map(data) -> dict:
+def _validate_allowed_orgs(raw) -> list:
+    if not isinstance(raw, list) or not raw:
+        raise _login_map_fail("'allowed_orgs' must be a non-empty list of lower-case owner strings")
+    out = []
+    for org in raw:
+        if (not isinstance(org, str) or not org or not org.isascii() or org != org.lower()
+                or "/" in org or org != org.strip()):
+            raise _login_map_fail(
+                f"'allowed_orgs' entry {org!r} must be a non-empty lower-case ASCII owner string"
+            )
+        out.append(org)
+    return out
+
+
+def _validate_row_writers(raw, trusted) -> dict:
+    if not isinstance(raw, dict):
+        raise _login_map_fail("'row_writers' must be an object of agent -> unix uid")
+    out: dict = {}
+    seen_uids: dict = {}
+    for agent, uid in raw.items():
+        key = agent.strip().lower() if isinstance(agent, str) else None
+        if not key or _AGENT_NAME_RE.fullmatch(key) is None:
+            raise _login_map_fail(
+                f"'row_writers' agent {agent!r} must be a file-name-safe agent name")
+        if key in out:
+            raise _login_map_fail(f"'row_writers' agent {key!r} appears twice (case-insensitive)")
+        if isinstance(uid, bool) or not isinstance(uid, int) or uid <= 0:
+            raise _login_map_fail(f"'row_writers' uid for {key!r} must be a positive integer")
+        if uid in trusted:
+            raise _login_map_fail(
+                f"'row_writers' uid {uid} for {key!r} is root or an admin uid; a row writer "
+                "must not be able to write the admin map")
+        if uid in seen_uids:
+            raise _login_map_fail(
+                f"'row_writers' uid {uid} is shared by {seen_uids[uid]!r} and {key!r}; uids "
+                "must be unique")
+        seen_uids[uid] = key
+        out[key] = uid
+    return out
+
+
+def _validate_login_map(data, *, trusted=frozenset({0})) -> dict:
     """Schema validation; returns a :class:`LoginMap`
     ({agent(lower): [login(lower), ...]} with ``.repos``)."""
     if not isinstance(data, dict):
@@ -1433,8 +1610,312 @@ def _validate_login_map(data) -> dict:
                 cleaned.append(low)
         out[key] = cleaned
     result = LoginMap(out)
-    result.repos = _validate_repos(data.get("repos"))
+    result.repos_admin = _validate_repos(data.get("repos"))
+    result.repos = dict(result.repos_admin)
+    result.row_report = []
+    # #5025: both keys optional; absent = agent rows OFF. Present but malformed
+    # fails the whole map like any other bad key.
+    result.allowed_orgs = (_validate_allowed_orgs(data["allowed_orgs"])
+                           if "allowed_orgs" in data else None)
+    result.row_writers = (_validate_row_writers(data["row_writers"], trusted)
+                          if "row_writers" in data else None)
     return result
+
+
+def _parse_row_line(line: bytes, allowed_orgs) -> tuple:
+    """One untrusted row line -> ((prefix, repo), None) or (None, reason)."""
+    if len(line) > _ROW_MAX_LINE_BYTES:
+        return None, f"line is longer than {_ROW_MAX_LINE_BYTES} bytes (4096)"
+    try:
+        text = line.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "line is not valid UTF-8"
+
+    def _no_dupes(pairs):
+        keys = [k for k, _v in pairs]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate key")
+        return dict(pairs)
+
+    try:
+        obj = json.loads(text, object_pairs_hook=_no_dupes)
+    except (ValueError, RecursionError):
+        return None, "line is not valid JSON (or repeats a key)"
+    if not isinstance(obj, dict):
+        return None, "line is not a JSON object"
+    if set(obj) != _ROW_KEYS:
+        return None, "keys must be exactly prefix, repo, added_at"
+    if not all(isinstance(obj[k], str) for k in _ROW_KEYS):
+        return None, "prefix, repo and added_at must all be strings"
+    prefix = _normalize_baton_prefix(obj["prefix"])
+    if prefix is None:
+        return None, f"prefix {obj['prefix']!r} is not a valid baton-id prefix"
+    repo, why = _normalize_row_repo(obj["repo"], allowed_orgs)
+    if repo is None:
+        return None, why
+    return (prefix, repo), None
+
+
+def _split_row_lines(raw: bytes) -> list:
+    """[(1-based line number, bytes)] for the non-blank lines of a rows file."""
+    pieces = raw.split(b"\n")
+    if pieces and pieces[-1] == b"":
+        pieces.pop()
+    return [(i, p) for i, p in enumerate(pieces, 1) if p.strip()]
+
+
+def _row_fd_fstat(fd):
+    return os.fstat(fd)
+
+
+def _row_fd_flags(fd) -> int:
+    """FS_IOC_GETFLAGS for an open fd; 0 when the platform cannot say (so the
+    append check fails closed there)."""
+    import struct
+    try:
+        import fcntl
+        req = (2 << 30) | (struct.calcsize("l") << 16) | (ord("f") << 8) | 1
+        buf = fcntl.ioctl(fd, req, b"\0" * 8)
+        return struct.unpack("=i", buf[:4])[0]
+    except (ImportError, OSError, struct.error):
+        return 0
+
+
+def _row_fd_after_stat(fd) -> None:
+    """Test seam: runs after a row file's fstat checks and before its bytes are read."""
+    return None
+
+
+def _row_file_refusal(fd, st, name, uid_to_agent, flags_of) -> tuple:
+    """The file-level checks on ONE open row-file fd, shared by the loader and the
+    writer: (agent, None) or (None, reason).  ``uid_to_agent`` maps the uids that
+    may own a row file to their agent; the file name must be ``<agent>.jsonl``."""
+    if not stat.S_ISREG(st.st_mode):
+        return None, "is not a regular file"
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return None, f"is group- or world-writable (mode {oct(stat.S_IMODE(st.st_mode))})"
+    agent = uid_to_agent.get(st.st_uid)
+    if agent is None:
+        return None, f"has owner uid {st.st_uid}, which is not the row_writers uid for this file"
+    if name != f"{agent}.jsonl":
+        return None, f"file name does not match its owner's agent ({agent}.jsonl)"
+    if not (flags_of(fd) & FS_APPEND_FL):
+        return None, "does not carry the append-only flag (chattr +a)"
+    if st.st_size > _ROW_MAX_FILE_BYTES:
+        return None, f"is larger than 64 KiB ({_ROW_MAX_FILE_BYTES} bytes)"
+    return agent, None
+
+
+def _read_row_file(dfd, name, uid_to_agent, seams) -> tuple:
+    """(bytes, agent) or (None, reason).  Every check is on ONE fd.  An OSError
+    from fstat, the flags read or the read itself is a refusal of THIS file, never
+    an exception out of the loader."""
+    fstat, flags_of, after = seams
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | cloexec, dir_fd=dfd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "is a symlink (symlinks are refused)"
+        return None, f"cannot be opened: {exc.strerror}"
+    try:
+        st = fstat(fd)
+        agent, why = _row_file_refusal(fd, st, name, uid_to_agent, flags_of)
+        if agent is None:
+            return None, why
+        after(fd)
+        chunks, got = [], 0
+        while got <= _ROW_MAX_FILE_BYTES:
+            chunk = os.read(fd, _ROW_MAX_FILE_BYTES + 1 - got)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            got += len(chunk)
+        if got > _ROW_MAX_FILE_BYTES:
+            return None, "is larger than 64 KiB (grew while being read)"
+        return b"".join(chunks), agent
+    except OSError as exc:
+        return None, f"could not be read: {exc.strerror or exc}"
+    finally:
+        os.close(fd)
+
+
+def _load_agent_rows(parent_fd, result, trusted, seams) -> None:
+    """Merge the accepted agent rows into ``result.repos`` (admin rows win) and
+    append every refusal to ``result.row_report``.  Never raises for a bad rows
+    dir or file: those are refused and reported, and the admin rows stay."""
+    if result.allowed_orgs is None or result.row_writers is None:
+        return
+    report = result.row_report
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    try:
+        dfd = os.open(_ROWS_DIR_NAME, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                      | os.O_NOFOLLOW | cloexec, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return
+        why = ("is a symlink or not a directory (symlinks are refused)"
+               if exc.errno in (errno.ELOOP, errno.ENOTDIR) else f"cannot be opened: {exc.strerror}")
+        report.append(RowRefusal(_ROWS_DIR_NAME, None, why))
+        return
+    try:
+        try:
+            _check_map_component(os.fstat(dfd), _ROWS_DIR_NAME, trusted, want_dir=True)
+        except LoginMapError as exc:
+            report.append(RowRefusal(_ROWS_DIR_NAME, None, str(exc)))
+            return
+        try:
+            names = sorted(os.listdir(dfd))
+        except OSError as exc:
+            report.append(RowRefusal(_ROWS_DIR_NAME, None, f"cannot be listed: {exc.strerror}"))
+            return
+        uid_to_agent = {uid: agent for agent, uid in result.row_writers.items()}
+        claims: dict = {}      # prefix -> {repo: [(file, line)]}
+        for name in names:
+            raw, agent_or_why = _read_row_file(dfd, name, uid_to_agent, seams)
+            if raw is None:
+                report.append(RowRefusal(name, None, agent_or_why))
+                continue
+            first_line: dict = {}
+            for lineno, line in _split_row_lines(raw):
+                parsed, why = _parse_row_line(line, result.allowed_orgs)
+                if parsed is None:
+                    report.append(RowRefusal(name, lineno, why))
+                    continue
+                prefix, repo = parsed
+                if prefix in result.repos_admin:
+                    report.append(RowRefusal(
+                        name, lineno, f"prefix {prefix!r} already has an admin row; an agent "
+                        "row may define a prefix, never redefine one"))
+                elif prefix in first_line:
+                    report.append(RowRefusal(
+                        name, lineno, f"duplicate of line {first_line[prefix]} (the earlier "
+                        "line wins)"))
+                else:
+                    first_line[prefix] = lineno
+                    claims.setdefault(prefix, {}).setdefault(repo, []).append((name, lineno))
+        for prefix, by_repo in claims.items():
+            if len(by_repo) > 1:
+                shown = ", ".join(sorted(by_repo))
+                for where in by_repo.values():
+                    for fname, lineno in where:
+                        report.append(RowRefusal(
+                            fname, lineno, f"conflict: prefix {prefix!r} is claimed for more "
+                            f"than one repo ({shown}); refused until the admin adds a row"))
+                continue
+            result.repos[prefix] = next(iter(by_repo))
+    finally:
+        os.close(dfd)
+
+
+def _unverified_admin_data(map_path, trusted=frozenset({0})) -> LoginMap:
+    """The writer's read of the admin map: NOT trust-checked (the loader re-checks
+    and re-validates every row it reads, so the writer's view is advisory)."""
+    try:
+        with open(str(map_path), "rb") as fh:
+            raw = fh.read(_LOGIN_MAP_MAX_BYTES + 1)
+        if len(raw) > _LOGIN_MAP_MAX_BYTES:
+            raise RepoRowError(f"{map_path} is larger than {_LOGIN_MAP_MAX_BYTES} bytes")
+        return _validate_login_map(json.loads(raw.decode("utf-8")), trusted=trusted)
+    except OSError as exc:
+        raise RepoRowError(f"cannot read the login map {map_path}: {exc.strerror}")
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise RepoRowError(f"the login map {map_path} is not valid JSON: {exc}")
+    except LoginMapError as exc:
+        raise RepoRowError(str(exc))
+
+
+def append_agent_repo_row(map_path, agent: str, prefix, repo, *, now=None,
+                          extra_trusted_uids=(), _row_fstat=None, _row_flags=None):
+    """`baton repo-add`: validate like the loader, then ONE ``O_APPEND`` write of
+    one line to ``<map dir>/baton-repos.d/<agent>.jsonl``.  No GitHub call.  The
+    file must already exist (root creates it with ``chattr +a``); it is never
+    created, truncated or followed through a symlink.  Before writing, the SAME
+    file-level checks the loader runs are made on the writer's own fd (regular,
+    not group/world-writable, owned by this agent's ``row_writers`` uid, append
+    flag), plus the loader's directory check on the rows dir; any failure refuses
+    and writes nothing.  ``extra_trusted_uids`` are the admin uids besides root
+    (the loader's ``extra_trusted_uids``).  If the file's last line lacks a
+    newline, a leading newline rides in the SAME write, and the sum of the file
+    and the write is held to the loader's 64 KiB cap.  Returns the file path.  The
+    writer cannot see other agents' files, so a row it accepts may still conflict
+    with theirs and be refused by the loader."""
+    if not isinstance(agent, str) or _AGENT_NAME_RE.fullmatch(agent) is None:
+        raise RepoRowError(f"agent {agent!r} is not a valid agent name")
+    trusted = frozenset({0}) | frozenset(int(u) for u in (extra_trusted_uids or ()))
+    admin = _unverified_admin_data(map_path, trusted)
+    if admin.allowed_orgs is None or admin.row_writers is None:
+        raise RepoRowError(
+            "agent repo rows are off: the admin map has no 'allowed_orgs' and 'row_writers' keys")
+    if agent not in admin.row_writers:
+        raise RepoRowError(f"agent {agent!r} is not in the admin map's 'row_writers'")
+    norm = _normalize_baton_prefix(prefix)
+    if norm is None:
+        raise RepoRowError(f"prefix {prefix!r} is not a valid baton-id prefix")
+    if norm in admin.repos_admin:
+        raise RepoRowError(
+            f"prefix {norm!r} already has an admin row; an agent row may define a prefix, "
+            "never redefine one")
+    repo_norm, why = _normalize_row_repo(repo, admin.allowed_orgs)
+    if repo_norm is None:
+        raise RepoRowError(why)
+    stamp = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    line = (json.dumps({"prefix": norm, "repo": repo_norm, "added_at": stamp},
+                       separators=(",", ":")) + "\n").encode("utf-8")
+    if len(line) - 1 > _ROW_MAX_LINE_BYTES:
+        raise RepoRowError(f"the row is longer than {_ROW_MAX_LINE_BYTES} bytes (4096)")
+    fstat = _row_fstat or _row_fd_fstat
+    flags_of = _row_flags or _row_fd_flags
+    rows_dir = os.path.join(os.path.dirname(os.path.abspath(str(map_path))), _ROWS_DIR_NAME)
+    name = f"{agent}.jsonl"
+    target = os.path.join(rows_dir, name)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    try:
+        dfd = os.open(rows_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | cloexec)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise RepoRowError(f"{rows_dir} does not exist; the admin creates it")
+        raise RepoRowError(f"cannot open {rows_dir}: {exc.strerror}")
+    try:
+        try:
+            _check_map_component(os.fstat(dfd), rows_dir, trusted, want_dir=True)
+        except LoginMapError as exc:
+            raise RepoRowError(f"{exc}; the admin must fix the directory")
+        try:
+            fd = os.open(name, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | cloexec, dir_fd=dfd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise RepoRowError(
+                    f"{target} does not exist; the admin creates the per-agent file (append-only)")
+            raise RepoRowError(f"cannot open {target}: {exc.strerror}")
+        try:
+            try:
+                st = fstat(fd)
+                ok, why = _row_file_refusal(fd, st, name, {admin.row_writers[agent]: agent}, flags_of)
+            except OSError as exc:
+                raise RepoRowError(f"cannot check {target}: {exc.strerror or exc}")
+            if ok is None:
+                raise RepoRowError(f"{target} {why}; the admin must fix the file")
+            existing = os.pread(fd, _ROW_MAX_FILE_BYTES + 1, 0)
+            for _no, old in _split_row_lines(existing):
+                parsed, _why = _parse_row_line(old, admin.allowed_orgs)
+                if parsed is not None and parsed[0] == norm:
+                    raise RepoRowError(
+                        f"prefix {norm!r} is already defined in your file ({parsed[1]}); the "
+                        "earlier line wins and rows are never edited")
+            payload = (b"\n" if existing and not existing.endswith(b"\n") else b"") + line
+            if len(existing) + len(payload) > _ROW_MAX_FILE_BYTES:
+                raise RepoRowError(
+                    f"{target} would exceed 64 KiB ({_ROW_MAX_FILE_BYTES} bytes) with this row; "
+                    "the loader would refuse the whole file")
+            written = os.write(fd, payload)
+            if written != len(payload):
+                raise RepoRowError(f"short write to {target} ({written} of {len(payload)} bytes)")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+    return target
 
 
 # A baton id binds its anchor (#3039 U2b round 4, A2): ``<prefix>-<N>[-suffix]``.
@@ -1447,8 +1928,9 @@ def _anchor_id_binding_refusal(project_id: str, anchor_repo: str, anchor_number:
                                repos: dict, anchor_shown: Optional[str] = None) -> Optional[str]:
     """None when the PR anchor is the one the baton id names, else the refusal text.
 
-    The id must carry a number; its prefix must have an entry in the admin-owned
-    ``repos`` table; the anchor's number must equal the id's number AND its
+    The id must carry a number; its prefix must have an entry in ``repos``, which
+    callers pass as the effective table (``LoginMap.repos``: admin rows plus
+    accepted agent rows); the anchor's number must equal the id's number AND its
     ``owner/repo`` must equal that table entry (case-insensitive). PURE.
 
     ``anchor_shown`` (round 6, D1): when the caller DERIVED ``anchor_repo`` from
@@ -1488,8 +1970,16 @@ def _load_login_map(
     extra_trusted_uids=(),
     trust_anchor: str = "/",
     _before_leaf_open=None,
+    _row_fstat=None,
+    _row_flags=None,
+    _row_after_stat=None,
 ) -> dict:
     """Load + validate the protected agent -> GitHub-login map.  Fails closed.
+
+    #5025: the effective ``repos`` table is merged HERE, once, for every consumer:
+    the admin rows plus the accepted agent rows from ``baton-repos.d/`` beside the
+    map (see the block above ``_ROWS_DIR_NAME``).  A bad agent row or file never
+    fails the map; it is refused and listed in ``.row_report``.
 
     Integrity rules (the forum server runs as an AGENT unix account, so
     "owned by the server's own uid" is NOT acceptable -- the file would be
@@ -1508,7 +1998,10 @@ def _load_login_map(
     (which cannot chown to root) can root the walk at a scratch directory; it
     must be an ancestor of `path`, and components at or above it are not
     checked.  `_before_leaf_open` is a test seam run after the directory walk
-    and before the leaf is opened.
+    and before the leaf is opened.  ``_row_fstat`` / ``_row_flags`` /
+    ``_row_after_stat`` are the test seams of the agent-row reader (the fstat of a
+    row file, its FS_IOC_GETFLAGS, and a hook between its checks and its read);
+    the defaults are the module's ``_row_fd_*`` functions, looked up at call time.
     """
     if path is None or not str(path).strip():
         raise _login_map_fail(
@@ -1574,20 +2067,26 @@ def _load_login_map(
             raise _login_map_fail(f"{leaf} is larger than {_LOGIN_MAP_MAX_BYTES} bytes")
         with os.fdopen(os.dup(leaf_fd), "rb") as fh:
             raw = fh.read(_LOGIN_MAP_MAX_BYTES + 1)
+        if len(raw) > _LOGIN_MAP_MAX_BYTES:
+            raise _login_map_fail(f"{leaf} is larger than {_LOGIN_MAP_MAX_BYTES} bytes")
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise _login_map_fail(f"{leaf} is not valid JSON")
+        result = _validate_login_map(data, trusted=trusted)
+        # `cur` is still the open fd of the map's own directory: the rows dir is
+        # opened beside the map through it, never by path.
+        _load_agent_rows(
+            cur, result, trusted,
+            (_row_fstat or _row_fd_fstat, _row_flags or _row_fd_flags,
+             _row_after_stat or _row_fd_after_stat))
     finally:
         for fd in fds:
             try:
                 os.close(fd)
             except OSError:
                 pass
-
-    if len(raw) > _LOGIN_MAP_MAX_BYTES:
-        raise _login_map_fail(f"{leaf} is larger than {_LOGIN_MAP_MAX_BYTES} bytes")
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        raise _login_map_fail(f"{leaf} is not valid JSON")
-    return _validate_login_map(data)
+    return result
 
 
 _REPO_SLUG_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
@@ -1711,3 +2210,272 @@ def _reviewer_approval_state(pr_number, repo, reviewer_login) -> tuple:
     if state == "DISMISSED":
         return ("dismissed", f"{reviewer_login}'s latest review was dismissed")
     return ("unknown", f"unrecognized review state {state!r}")
+
+
+# ---------------------------------------------------------------------------
+# The strict ``peer -> merge`` gate composition (shared by the forum and any
+# other caller that must reach the identical verdict).
+# ---------------------------------------------------------------------------
+
+# Per-login verdicts that refuse an advance even when ANOTHER mapped login of the
+# same colleague is `approved_current` (R4).
+APPROVAL_BLOCKERS = frozenset({"changes_requested", "ambiguous", "unknown", "incomplete"})
+
+
+def bound_repo(pid: str, login_map_cfg: Optional[dict]) -> Optional[str]:
+    """The ``owner/repo`` (lower-case) the baton id's prefix maps to in the admin
+    ``repos`` table, or None when that cannot be known: no map configured / map
+    unreadable or untrusted / the id carries no ``<PREFIX>-<N>`` / the prefix is
+    not in the table. None keeps the narrow pre-round-5 behaviour (state it: with
+    no table there is nothing to check a repo against)."""
+    m = _ID_BIND_RE.fullmatch(pid or "")
+    cfg = login_map_cfg or {}
+    if m is None or not cfg.get("path"):
+        return None
+    try:
+        login_map = _load_login_map(
+            cfg.get("path"),
+            extra_trusted_uids=cfg.get("admin_uids") or (),
+            trust_anchor=cfg.get("trust_anchor") or "/",
+        )
+    except LoginMapError:
+        return None
+    return (getattr(login_map, "repos", None) or {}).get(m.group("prefix").upper())
+
+
+def advance_gate(pid: str, fields: dict, body: str, to_agent: str,
+                 login_map_cfg: Optional[dict], *, github_off: bool, off_texts: dict, warn):
+    """The ONE strict gate for the edge ``phase: peer -> phase: merge`` (#3039 U2b).
+
+    Called by BOTH spellings the forum offers -- ``POST /api/projects/<pid>/advance``
+    and a ``POST .../flip`` that resolves as this transition -- so a refusal is
+    identical (same text, same status) whichever door was used, and there is
+    no skip path. Any other caller that must reach the same verdict calls this
+    same function.
+
+    The caller owns what is deployment-specific: ``github_off`` is the
+    decision whether GitHub integration is off (nothing is read from GitHub);
+    ``off_texts`` is a dict with the three texts the off ticket carries
+    (``detail``, ``warning``, ``log_note``); ``warn(fmt, *args)`` is the
+    logging callable for the gate's advisory lines. A caller whose store can
+    hold a repeated frontmatter key refuses that BEFORE calling this.
+
+    Returns ``(refusal, ticket)``: ``refusal`` is ``(message, status)`` or
+    None; ``ticket`` (on pass) carries what the check-and-set write must
+    re-verify under the lock plus the two verdicts. ``ticket["noop"]`` is True
+    when the baton is already at ``merge`` (nothing to check, nothing to write).
+
+    Order: local checks first (anchor, phase, target, colleague, map), then CI
+    (red/pending refuse; ``unknown`` stays ADVISORY and is reported as a
+    warning), then the approval verdict (ONLY ``approved_current`` passes;
+    ``unknown``/``incomplete`` refuse). The two verdicts are kept separate in
+    the ticket and in the refusal text.
+    """
+    github_anchor = (fields.get("github") or "").strip().lower()
+    parsed = _parse_github_anchor(github_anchor)
+    if not github_anchor:
+        # Round 6 (R-b): no anchor => no PR to verify. Refused here, before any
+        # status/phase/gh work, naming the missing anchor.
+        return (
+            (f"'{pid}' has no github anchor, so there is no PR whose CI/approval the "
+             "peer->merge advance can verify. The anchor can only be set while the baton is "
+             "in 'fairy' (it is write-once afterwards); it cannot be added at peer/merge.", 422),
+            None,
+        )
+    if parsed is None or parsed[0] != "pr":
+        return (
+            (f"'{pid}' is not a PR baton (its github anchor must be "
+             "pr/<owner>/<repo>/<N>); the peer->merge advance applies only to PR batons.", 422),
+            None,
+        )
+    pr_num, pr_repo = parsed[2], parsed[1]
+    anchor_shown = None
+    if pr_repo is None:
+        # Round 6 (D1): DERIVE, never write. An unqualified ``pr/<N>`` is read as
+        # ``pr/<repos[prefix]>/<N>`` -- the repo comes from the admin login map by
+        # the baton id's prefix, never from the request -- so a legacy unqualified
+        # peer baton can still advance without any anchor write. The number is
+        # still bound to the id below. No map / unmapped prefix => refused, as ever.
+        anchor_shown = github_anchor
+        pr_repo = bound_repo(pid, login_map_cfg)
+    if pr_repo is None:
+        # Same refusal as the weak flip gate has always given (#1918/#2511).
+        return (
+            (f"'{pid}' has no repo-qualified github anchor -- refusing to "
+             f"guess which repo's PR #{pr_num} to verify "
+             "CI/approval/colleague state against. Run "
+             f"'baton anchor {pid} --github pr/<owner>/<repo>/{pr_num}' "
+             "first.", 422),
+            None,
+        )
+    status = (fields.get("status") or "").strip().lower()
+    if status in ("merged", "cancelled"):
+        return ((f"'{pid}' is {status}; cannot advance a closed baton.", 422), None)
+
+    try:
+        cur_phase, _legacy = _resolve_phase(fields, is_bunch=False)
+    except PoolSentinelUnresolved as e:
+        return ((f"cannot evaluate flip gate for {pid}: {e}", 422), None)
+    if cur_phase == "merge":
+        return (None, {"noop": True})
+    if cur_phase not in ("peer", ""):
+        # #3914: message-only. A 'fairy' baton WITH a colleague reaches 'peer' only
+        # via a flip to that colleague (it writes fairy->peer), so say so, naming the
+        # baton id and the colleague. Fairy without a colleague (no such route) and
+        # every other phase keep the text below exactly. Status stays 409.
+        msg = (f"'{pid}' is in phase {cur_phase!r}, not 'peer'; the peer->merge "
+               "advance applies only to a baton in the peer phase.")
+        hint_colleague = (fields.get("colleague") or "").strip().lower()
+        if cur_phase == "fairy" and hint_colleague:
+            msg += (f" To reach peer, flip it to its colleague first "
+                    f"(baton flip {pid} {hint_colleague}), which writes the "
+                    "fairy->peer transition; then advance.")
+        return ((msg, 409), None)
+
+    to_agent = (to_agent or "").strip().lower()
+    current_holder = (fields.get("turn") or "").strip().lower()
+    colleague_name = (fields.get("colleague") or "").strip().lower()
+    author_name = (fields.get("author") or "").strip().lower() or _derive_legacy_author(body)
+    participants = [
+        p.strip().lower()
+        for p in re.split(r"[,\[\]]", fields.get("participants", ""))
+        if p.strip()
+    ]
+    try:
+        is_sentinel = _is_legacy_pool_sentinel(to_agent)
+        is_merge_target = _is_maintainer_flip(to_agent, current_holder, colleague_name, author_name)
+    except PoolSentinelUnresolved as e:
+        return ((f"cannot evaluate flip gate for {pid}: {e}", 422), None)
+    if not is_sentinel and to_agent not in participants:
+        return (
+            (f"'{to_agent}' is not a participant in {pid} (participants: {participants}); "
+             "name the merge seat.", 422),
+            None,
+        )
+    if not is_merge_target:
+        return (
+            (f"'{to_agent}' is not a merge-seat target for {pid}: it is the current "
+             "holder, the colleague, or the author.", 422),
+            None,
+        )
+
+    if not colleague_name:
+        return (
+            (f"{pid} has no colleague assigned, so there is no reviewer whose approval "
+             "the peer->merge advance can check. Set one: "
+             f"'baton set-colleague {pid} <agent>'.", 422),
+            None,
+        )
+    cfg = login_map_cfg or {}
+    if github_off:
+        # #3568 OFF: nothing is read from GitHub, so no login map is REQUIRED and no
+        # approval can be checked. The id<->anchor binding is not a GitHub read: it
+        # still applies whenever a map (the only home of the ``repos`` table) loads.
+        try:
+            off_map = _load_login_map(
+                cfg.get("path"),
+                extra_trusted_uids=cfg.get("admin_uids") or (),
+                trust_anchor=cfg.get("trust_anchor") or "/",
+            )
+        except LoginMapError:
+            off_map = None
+        if off_map is not None:
+            off_binding = _anchor_id_binding_refusal(
+                pid, pr_repo, pr_num, getattr(off_map, "repos", None), anchor_shown=anchor_shown)
+            if off_binding is not None:
+                return ((off_binding, 422), None)
+        warn(
+            "advance gate: GitHub integration is off -- advancing %s without reading CI or approval", pid)
+        return (
+            None,
+            {
+                "noop": False,
+                "anchor": github_anchor,
+                "colleague": colleague_name,
+                "pr": pr_num,
+                "repo": pr_repo,
+                "ci": {"state": "unknown", "detail": off_texts["detail"]},
+                "approval": {"state": "unknown", "detail": off_texts["detail"]},
+                "warnings": [off_texts["warning"]],
+                "log_note": off_texts["log_note"],
+            },
+        )
+    try:
+        login_map = _load_login_map(
+            cfg.get("path"),
+            extra_trusted_uids=cfg.get("admin_uids") or (),
+            trust_anchor=cfg.get("trust_anchor") or "/",
+        )
+    except LoginMapError as e:
+        return ((str(e), 422), None)
+    # A2 (round 4): the baton id binds the anchor's number AND repo -- checked
+    # BEFORE any GitHub call, so a re-pointed or mis-anchored baton never even
+    # causes a query against the wrong PR.
+    binding_refusal = _anchor_id_binding_refusal(
+        pid, pr_repo, pr_num, getattr(login_map, "repos", None), anchor_shown=anchor_shown)
+    if binding_refusal is not None:
+        return ((binding_refusal, 422), None)
+    logins = login_map.get(colleague_name)
+    if not logins:
+        return (
+            (f"colleague '{colleague_name}' has no entry in the baton login map, so their "
+             "GitHub approval cannot be identified. The admin must add the mapping.", 422),
+            None,
+        )
+
+    ci_state, ci_detail = _pr_ci_state(pr_num, repo=pr_repo)
+    if ci_state in ("red", "pending"):
+        return (
+            (f"CI is {ci_state} on PR #{pr_num} ({ci_detail}) -- the current "
+             "tip is not merge-ready. Re-flip when checks are green.", 422),
+            None,
+        )
+    warnings = []
+    if ci_state == "unknown":
+        warn(
+            "advance gate: could not verify CI state for PR #%s (%s) -- proceeding anyway",
+            pr_num, ci_detail,
+        )
+        warnings.append(f"could not verify CI state for PR #{pr_num} ({ci_detail}); CI is advisory here")
+
+    # R4 (round 4): EVERY mapped login is read (no stopping at the first
+    # approval). Pass = at least one `approved_current` AND no login's verdict is
+    # a blocker -- `changes_requested` / `ambiguous` (an objection or an
+    # unorderable pair of opinions) or `unknown` / `incomplete` (we could not
+    # tell whether that login objects: unknown must not render as permitted).
+    # `no_review` / `dismissed` / `stale_head` / `self_review` beside an
+    # approving login are fine -- they hold no standing objection.
+    verdicts = []
+    approval = None
+    for login in logins:
+        state, detail = _reviewer_approval_state(pr_num, pr_repo, login)
+        verdicts.append((login, state, detail))
+        if state == "approved_current" and approval is None:
+            approval = (state, detail)
+    blockers = [v for v in verdicts if v[1] in APPROVAL_BLOCKERS]
+    if approval is None or blockers:
+        shown = "; ".join(f"{login}: {state} ({detail})" for login, state, detail in verdicts)
+        why = (
+            "a mapped login of the colleague objects or cannot be read"
+            if approval is not None else "no current approval"
+        )
+        return (
+            (f"approval check refused on PR #{pr_num}: {why} by "
+             f"{colleague_name}'s mapped GitHub account(s) ({shown}). Only an APPROVED review on the "
+             "current head, still that account's latest opinionated review, with no other mapped "
+             "login objecting, advances peer -> merge.", 422),
+            None,
+        )
+    return (
+        None,
+        {
+            "noop": False,
+            "anchor": github_anchor,
+            "colleague": colleague_name,
+            "pr": pr_num,
+            "repo": pr_repo,
+            "ci": {"state": ci_state, "detail": ci_detail},
+            "approval": {"state": approval[0], "detail": approval[1]},
+            "warnings": warnings,
+        },
+    )

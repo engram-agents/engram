@@ -40,6 +40,8 @@ export type RigOptions = {
   readThrows?: boolean
   /** env the mod sees; default ENGRAM_HOME=/eh */
   env?: Record<string, string>
+  /** what `prompt.submit` beneath does: accept (default), throw, or resolve with a `drop` (a hook above refused it) */
+  submit?: 'ok' | 'throw' | 'drop'
 }
 
 export type Seen = {
@@ -47,14 +49,20 @@ export type Seen = {
   /** the inputs the engine's `session.compact` received, oldest first */
   compactCalls: { trigger?: string; instructions?: string }[]
   logs: string[]
-  /** ordered: `write:<basename>[:consumed]` and `compact` */
+  /** ordered: `write:<basename>[:consumed]`, `compact` and `submit` */
   events: string[]
+  /** the text of every `prompt.submit` the mod made, oldest first */
+  submits: string[]
+  /** the keys of every `prompt.submit` payload, parallel to `submits` */
+  submitKeys: string[][]
+  /** the `origin` every `prompt.submit` carried when it reached the engine's hook, parallel to `submits` */
+  submitOrigins: unknown[]
 }
 
 export function rig(on: On, options: RigOptions = {}) {
   const clock = mock.clock(on, { now: T0 })
   mock.env(on, options.env ?? { ENGRAM_HOME: EH })
-  const seen: Seen = { writes: new Map(), compactCalls: [], logs: [], events: [] }
+  const seen: Seen = { writes: new Map(), compactCalls: [], logs: [], events: [], submits: [], submitKeys: [], submitOrigins: [] }
 
   on('session.start', async (_$, e) => ({ cwd: e.cwd }))
   on('turn.complete', async (_$, e) => ({ text: e.answer }))
@@ -87,6 +95,15 @@ export function rig(on: On, options: RigOptions = {}) {
     if (options.compact === 'reject') throw new Error('refused while a turn runs')
     if (options.compact === 'skip') return { skip: 'vetoed by another hook' } as never
     return { messages: [ENGINE_MSG] } as never
+  })
+  on('prompt.submit', async (_$, e) => {
+    seen.events.push('submit')
+    seen.submits.push(e.text)
+    seen.submitKeys.push(Object.keys(e))
+    seen.submitOrigins.push((e as { origin?: unknown }).origin)
+    if (options.submit === 'throw') throw new Error('submit refused beneath\nsecond line ' + 'x'.repeat(600))
+    if (options.submit === 'drop') return { drop: 'x' } as never
+    return { text: e.text }
   })
   return { clock, seen }
 }

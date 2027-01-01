@@ -39,19 +39,21 @@ Request (client -> owner), one JSON object per line::
 `contract_version` is sent on every request (not a separate handshake step).
 `request_id` is null/omitted for reads, always a non-null string for writes.
 
-Response (owner -> client), one JSON object per line -- only two wire-level
+Response (owner -> client), one JSON object per line -- two wire-level
 states, because "unavailable" is never something the owner sends (if it can
 respond at all, it is by definition not unavailable -- that state is purely
-the CLIENT's own conclusion from a transport failure or timeout)::
+the CLIENT's own conclusion from a transport failure or timeout). The one
+method of NEEDS_VECTORS_METHODS can also be answered `needs_vectors`::
 
     {"status": "ok", "result": <any-json-value>}
     {"status": "rejected", "reason": "<short-code>", "detail": "<human-readable>", "remedy": "<what-to-do>"}
+    {"status": "needs_vectors", "texts": ["<text to embed>", ...]}
 
 ## Result types
 
 Three states, distinct at the TYPE level -- `Ok` / `Unavailable` /
 `Rejected` -- never collapsed into one error class with a discriminator
-field. `Unavailable` and `Rejected` have opposite remedies (restart the
+field (and `NeedsVectors`, which only a method of NEEDS_VECTORS_METHODS receives). `Unavailable` and `Rejected` have opposite remedies (restart the
 owner vs. fix the call); a caller that cannot tell them apart at the type
 level will retry a permanent rejection forever.
 """
@@ -65,7 +67,6 @@ import platform
 import socket
 import time
 import uuid
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -88,7 +89,9 @@ import engram_pidfile
 # as loud). It takes no request_id: the compare-and-set makes a replay harmless.
 # "1.4" (#2652 row 43): the typed `user_version` read; the typed reads `df`, `chain` and `confidence_by_type` landed within 1.3 without a bump (drift, not a second rule).
 # "1.5" (#5098, ledger row 84): the typed `store_class` read (the config-missing refusal's classification); an added method, so MINOR.
-CONTRACT_VERSION = "1.5"
+# "1.6" (#5318): the `ping` result may also carry `build_stamp` and `build_commit` -- an added reply key, additive, so
+# MINOR. An older owner omits both, which engram_build_identity reads as unknown (the field, not this number, is the test).
+CONTRACT_VERSION = "1.6"
 # The `use_reward` write (#3822): the timeout a caller passes, and the slice of it reserved for the reply to
 # travel. The owner's total waiting budget (engramd_owner.OWNER_WRITE_LOCK_WAIT, 1.0 s) must stay strictly below
 # OWNER_WRITE_CLIENT_TIMEOUT - OWNER_WRITE_REPLY_RESERVE (1.5 s), so a `busy` refusal ARRIVES before the client
@@ -168,6 +171,55 @@ MAX_REQUEST_BYTES = 1 * 1024 * 1024  # 1 MiB
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB -- generous for a JSON control-plane response,
 # small enough to bound a misbehaving owner that never completes a line (round-5 should-fix 1).
 
+# The longest `engram_surface` call the owner's `light` lane takes: characters of `query`, and UTF-8 bytes of
+# `payload_json`. MEASURED values, those of the one row of `engramd_owner.MEASURED_LIGHT`, which reads them from here.
+# Raise them only on a new measurement (#5297).
+SURFACE_QUERY_MAX_CHARS = 64_000
+SURFACE_PAYLOAD_MAX_BYTES = 130_362
+
+
+def cut_surface_args(args: dict) -> dict:
+    """`args` of an `engram_surface` call with very long search text cut to the two limits above, for the callers
+    that build a prompt's recall (the surface daemon and the hook's keyword fallback). It does not depend on any
+    setting: with every `engramd` setting off it still applies.
+
+    With the owner's embedding reads switched on (off by default, see engram_tool_reads.py), the daemon's call then
+    fits the owner's `light` row. The fallback's call (`semantic: false`) never does: it runs on `heavy`, where the cut
+    keeps the request under `MAX_REQUEST_BYTES`. With them off the search runs in the caller's process and neither applies.
+
+    The START of the text is kept. `query` becomes its longest prefix for which both limits hold; an `embed_query`
+    string (tail + blank line + query) loses the same text from its end, so it keeps that form. The byte limit counts
+    `json.dumps(args)`, the `payload_json` that `EngramClient.call` writes.
+
+    Returns `args` itself when both limits already hold, when `query` is not a string, or when not even one character
+    fits (a huge tail): the owner, where it does the read, then uses its other lane. The query is never emptied.
+    Never changes `args`, never logs."""
+    query = args.get("query")
+    if not isinstance(query, str):
+        return args
+    embed = args.get("embed_query")
+    extra = max(0, len(embed) - len(query)) if isinstance(embed, str) else 0
+
+    def fits(candidate: dict) -> bool:
+        return len(json.dumps(candidate).encode()) <= SURFACE_PAYLOAD_MAX_BYTES
+
+    def cut(n: int) -> dict:
+        candidate = {**args, "query": query[:n]}
+        if isinstance(embed, str):
+            candidate["embed_query"] = embed[: n + extra]
+        return candidate
+
+    if len(query) <= SURFACE_QUERY_MAX_CHARS and fits(args):
+        return args
+    low, high = 0, min(len(query), SURFACE_QUERY_MAX_CHARS)
+    while low < high:  # the payload grows with n: find the largest n that fits
+        mid = (low + high + 1) // 2
+        if fits(cut(mid)):
+            low = mid
+        else:
+            high = mid - 1
+    return cut(low) if low else args
+
 
 # ---------------------------------------------------------------------------
 # Result types -- Ok / Unavailable / Rejected, distinct at the type level
@@ -175,28 +227,74 @@ MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB -- generous for a JSON control-p
 #
 # Deliberately NOT implemented on Unavailable/Rejected: __len__, __iter__,
 # __eq__ against None/empty containers, or any __bool__ override. Plain
-# dataclass instances are truthy by default with no code needed here; adding
+# plain-class instances are truthy by default with no code needed here; adding
 # any of the above risks accidentally making an error result look like
 # "empty-but-present" data to a caller who does `if result:` instead of an
 # isinstance() check -- exactly the manufactured-null failure mode
 # docs/internal/2652-engrammanager-design.md SS5.1 forbids. Leave this section alone.
 
 
-@dataclass(frozen=True)
-class Ok:
+class _Reply:
+    """Shared value-object behaviour for the three reply types below.
+
+    Plain classes with __slots__, not dataclasses (#5275): importing
+    `dataclasses` pulls in `inspect`, `ast` and `dis`, which every hook process
+    that imports this module would pay for. Behaviour matches the former
+    `@dataclass(frozen=True)`: positional/keyword construction in `_FIELDS`
+    order, equality on same class and same field values, a hash over the field
+    values (so an instance holding a list is unhashable, as before), a repr that
+    shows every field, and immutability after construction. Deliberately no
+    __bool__ / __len__ (see the comment block above)."""
+
+    __slots__ = ()
+    _FIELDS: tuple = ()
+
+    def _set(self, *values: Any) -> None:
+        for name, value in zip(self._FIELDS, values):
+            object.__setattr__(self, name, value)
+
+    def _values(self) -> tuple:
+        return tuple(getattr(self, name) for name in self._FIELDS)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"cannot assign to field {name!r}: {type(self).__name__} is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"cannot delete field {name!r}: {type(self).__name__} is immutable")
+
+    def __eq__(self, other: object) -> bool:
+        if other.__class__ is self.__class__:
+            return self._values() == other._values()  # type: ignore[attr-defined]
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self._values())
+
+    def __repr__(self) -> str:
+        body = ", ".join(f"{n}={getattr(self, n)!r}" for n in self._FIELDS)
+        return f"{type(self).__name__}({body})"
+
+    def __reduce__(self) -> tuple:
+        return (type(self), self._values())
+
+
+class Ok(_Reply):
     """The operation completed and the owner read the committed row back
     (for writes) or answered (for reads)."""
 
-    result: Any
-    request_id: str | None = None  # non-None for writes, None for reads
+    __slots__ = ("result", "request_id")
+    _FIELDS = __slots__
+
+    def __init__(self, result: Any, request_id: str | None = None) -> None:
+        # request_id: non-None for writes, None for reads
+        self._set(result, request_id)
 
     @property
     def value(self) -> Any:
         return self.result
 
 
-@dataclass(frozen=True)
-class Unavailable:
+class Unavailable(_Reply):
     """The owner could not be reached, or did not answer within the bound.
 
     This is purely the CLIENT's own conclusion from a transport failure or
@@ -205,16 +303,27 @@ class Unavailable:
     unavailable).
     """
 
-    socket_path: str
-    bound: float  # the timeout, in seconds, that was exceeded
-    agent_steps: list[str]  # non-empty: what the agent can try itself
-    human_steps: list[str]  # non-empty: what only the user can do
-    detail: str = ""
-    request_id: str | None = None
-    # Why the owner was unavailable, as a code a caller can act on without
+    # Fields, in positional order: socket_path: str; bound: float (the timeout,
+    # in seconds, that was exceeded); agent_steps: list[str] (non-empty: what
+    # the agent can try itself); human_steps: list[str] (non-empty: what only
+    # the user can do); detail: str = ""; request_id: str | None = None; then
+    # reason and owner_pid, documented below.
+    __slots__ = (
+        "socket_path", "bound", "agent_steps", "human_steps",
+        "detail", "request_id", "reason", "owner_pid",
+    )
+    _FIELDS = __slots__
+
+    # `reason`: why the owner was unavailable, as a code a caller can act on without
     # parsing prose (#3707), by MEANING:
-    #   "down"          no owner listening (ENOENT/ENOTSOCK/refused, no live owner);
-    #                   restart it.
+    #   "down"          no live owner was reached and nothing answered (ENOENT /
+    #                   ENOTSOCK / refused); restart it.
+    #   "permission"    this caller cannot reach the socket: EACCES / EPERM from
+    #                   connect() on the socket file or a parent directory (#5164).
+    #                   No request was sent and NOTHING is known about the owner: one
+    #                   may be live and serving. Never read this as "no owner"; fix the
+    #                   socket's mode or its directories' search permission for this
+    #                   user. Restarting the owner will not help.
     #   "path_too_long" the socket path is over the AF_UNIX limit, so nothing was sent
     #                   and NOTHING is known about the owner (#4868): one started under a
     #                   shorter spelling of the same ENGRAM_HOME may be live. Never read
@@ -233,10 +342,23 @@ class Unavailable:
     #                   then stop it and restart.
     # Added LAST, defaulted, so positional construction and equality
     # of existing callers are unchanged (the Rejected.commit pattern).
-    reason: str | None = None
-    # The live owner's pid when reason == "busy_or_stuck" and the pidfile was
-    # found; None on every other path.
-    owner_pid: int | None = None
+    # `owner_pid`: the live owner's pid when reason == "busy_or_stuck" and the
+    # pidfile was found; None on every other path.
+    def __init__(
+        self,
+        socket_path: str,
+        bound: float,
+        agent_steps: list[str],
+        human_steps: list[str],
+        detail: str = "",
+        request_id: str | None = None,
+        reason: str | None = None,
+        owner_pid: int | None = None,
+    ) -> None:
+        self._set(
+            socket_path, bound, agent_steps, human_steps,
+            detail, request_id, reason, owner_pid,
+        )
 
     @property
     def value(self) -> Any:
@@ -246,22 +368,28 @@ class Unavailable:
         )
 
 
-@dataclass(frozen=True)
-class Rejected:
+class Rejected(_Reply):
     """The owner was reached and refused the request (schema, contract
     version, validation, ...)."""
 
-    reason: str
-    detail: str
-    remedy: str
-    request_id: str | None = None
-    # The owner's optional top-level `commit` key, verbatim. Today only
+    __slots__ = ("reason", "detail", "remedy", "request_id", "commit")
+    _FIELDS = __slots__
+
+    # `commit`: the owner's optional top-level `commit` key, verbatim. Today only
     # snapshot()'s timeout response sets it, to "indeterminate" (a commit was
     # reserved before the deadline; dest is atomically old or new). None on
     # every other rejection -- for a `deadline_exceeded` rejection that means
     # the destination was not touched. Added LAST, defaulted, so positional
     # construction and equality of existing callers are unchanged.
-    commit: str | None = None
+    def __init__(
+        self,
+        reason: str,
+        detail: str,
+        remedy: str,
+        request_id: str | None = None,
+        commit: str | None = None,
+    ) -> None:
+        self._set(reason, detail, remedy, request_id, commit)
 
     @property
     def value(self) -> Any:
@@ -271,7 +399,23 @@ class Rejected:
         )
 
 
-EngramdResult = Ok | Unavailable | Rejected
+class NeedsVectors(_Reply):
+    """The owner can answer once the caller lends it the vectors of `texts` (#5438). `texts` is what the owner sent,
+    unchecked (None if the key was missing): the caller validates it. Only the methods of `NEEDS_VECTORS_METHODS`
+    receive this type."""
+
+    __slots__ = ("texts", "request_id")
+    _FIELDS = __slots__
+
+    def __init__(self, texts: Any, request_id: str | None = None) -> None:
+        self._set(texts, request_id)
+
+
+# The methods whose owner handler can answer `needs_vectors`. For any other method that status is unrecognized.
+NEEDS_VECTORS_METHODS = frozenset({"engram_query_pattern"})
+
+
+EngramdResult = Ok | Unavailable | Rejected | NeedsVectors
 
 
 # ---------------------------------------------------------------------------
@@ -429,6 +573,10 @@ def socket_path_too_long_reason(
 #   path_too_long  the socket path cannot be addressed (#4868). No request was sent;
 #             nothing is known about the owner, and restarting it cannot help, so
 #             the remedy is a shorter ENGRAM_HOME, never a restart.
+#   permission  this caller cannot reach the socket (#5164). No request was sent;
+#             nothing is known about the owner, and restarting it cannot help, so
+#             the remedy is the socket's mode and its directories' search
+#             permission for this user, never a restart.
 # `busy` and `busy_or_stuck` keep their own builders (the latter has pid
 # variants); `_BUILDER_REASONS` names them so the reason set stays complete.
 _REMEDY_STEPS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -494,6 +642,20 @@ _REMEDY_STEPS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             "spelling the running owner uses; restarting the owner will not help.",
         ),
     ),
+    "permission": (
+        (
+            "This process cannot reach the owner socket {socket_path} (the detail gives "
+            "the errno: EACCES or EPERM), so no request was sent and nothing is known "
+            "about the owner; it may be running. Check the socket file's mode and the "
+            "search permission of every directory on its path for this user. Do not "
+            "restart the owner for this: restarting the owner will not help.",
+        ),
+        (
+            "Fix the permissions on the owner socket file and its directories so this "
+            "user can reach it (the owner may be running; restarting the owner will not "
+            "help).",
+        ),
+    ),
     # #3717: the last-resort guard in _call(). A CLIENT defect: an exception no
     # mapped clause expected. It says nothing about the owner and carries no
     # restart step; it is a signal to report, not a state to recover from.
@@ -524,7 +686,7 @@ def _unavailable(
     SS5.5: guidance travels in the payload, not a log line, and the two kinds
     -- agent-actionable vs. human-only -- are distinguishable without parsing
     prose). `reason` is REQUIRED (no default): it is set by what the site
-    MEANS -- "down", "path_too_long", "timeout", "protocol", "local" or "internal" (see
+    MEANS -- "down", "permission", "path_too_long", "timeout", "protocol", "local" or "internal" (see
     Unavailable.reason) -- so a new call site cannot silently inherit the wrong
     code (#3707).
 
@@ -690,15 +852,17 @@ def _call(
     request_id: str | None,
     timeout: float,
     socket_path: Path,
+    late_params=None,
 ) -> EngramdResult:
     """The one place that touches the socket. NEVER RAISES (#3717): it returns Ok,
     Unavailable or Rejected on every path, by construction. Every transport
-    failure maps to Unavailable (eight reason codes: down, path_too_long, timeout,
+    failure maps to Unavailable (nine reason codes: down, permission, path_too_long, timeout,
     protocol, busy, busy_or_stuck, local, internal); a request that cannot be serialized,
     or a `timeout` that is not a finite number, maps to Rejected
     (request_not_serializable / invalid_timeout) before any socket exists; every
     owner-sent {"status":"rejected",...} maps to Rejected; every
-    {"status":"ok",...} maps to Ok. This is the ONLY function with `except`
+    {"status":"ok",...} maps to Ok; a {"status":"needs_vectors",...} answer to a
+    method of NEEDS_VECTORS_METHODS maps to NeedsVectors. This is the ONLY function with `except`
     clauses around socket I/O in this module.
 
     The bound, enumerated by EXCEPTION per statement (Python docs for each call),
@@ -724,9 +888,12 @@ def _call(
       sock.settimeout / connect: socket.timeout         -> Unavailable(timeout)
         EAGAIN/EWOULDBLOCK on connect                   -> Unavailable(busy)
         ECONNREFUSED on Darwin + live pidfile           -> Unavailable(busy_or_stuck)
+        PermissionError before connect returned         -> Unavailable(permission) (#5164: EACCES / EPERM on
+          the socket file or a directory on its path; nothing was sent)
         any other OSError before connect returned       -> Unavailable(down)
       sendall / recv: socket.timeout                    -> Unavailable(timeout)
         any other OSError after connect returned        -> Unavailable(protocol)
+          (a PermissionError after connect returned is this row too: `protocol`, not `permission`)
       response over MAX_RESPONSE_BYTES, no newline,
         or closed with no data                          -> Unavailable(protocol)
       json.loads: ValueError (JSONDecodeError, and an
@@ -762,7 +929,8 @@ def _call(
     # closed by _call_mapped's own `finally`, so this path cannot leak it.
     try:
         return _call_mapped(
-            method, params, request_id=request_id, timeout=timeout, socket_path=socket_path
+            method, params, request_id=request_id, timeout=timeout, socket_path=socket_path,
+            late_params=late_params,
         )
     except Exception as exc:  # noqa: BLE001 -- the guard is the point
         try:
@@ -782,6 +950,30 @@ def _call(
         )
 
 
+def _late_payload(request: dict, late_params) -> "tuple[bytes | None, Rejected | None]":
+    """(the request line with `late_params()` added to its params, None), or (None, the refusal): the callable
+    raised, gave no dict, gave a key that is no text or is already in `params`, or the line cannot be encoded or is
+    too large. The detail names no value."""
+    def refused(what: str):
+        return None, Rejected(reason="late_params_refused", detail=what,
+                              remedy="nothing was sent: report this with the detail text",
+                              request_id=request["request_id"])
+
+    try:
+        extra = late_params()
+        if not isinstance(extra, dict):
+            return refused(f"late_params gave a {type(extra).__name__}, not a dict")
+        params = request["params"]
+        if any(not isinstance(key, str) or key in params for key in extra):
+            return refused("late_params gave a key that is no text or is already in params")
+        line = (json.dumps({**request, "params": {**params, **extra}}, allow_nan=False) + "\n").encode("utf-8")
+    except Exception as exc:  # noqa: BLE001 -- the caller's code runs here: never a raise out of the client
+        return refused(f"the late part of the request failed ({type(exc).__name__})")
+    if len(line) > MAX_REQUEST_BYTES:
+        return refused(f"request is {len(line)} bytes, over the {MAX_REQUEST_BYTES}-byte cap")
+    return line, None
+
+
 def _call_mapped(
     method: str,
     params: dict,
@@ -789,6 +981,7 @@ def _call_mapped(
     request_id: str | None,
     timeout: float,
     socket_path: Path,
+    late_params=None,
 ) -> EngramdResult:
     """`_call`'s body: every known exception is mapped here (see `_call`'s table).
     Call `_call`, never this, so the last-resort guard applies."""
@@ -924,6 +1117,10 @@ def _call_mapped(
         )
         if exhausted is not None:
             return exhausted
+        if late_params is not None:  # after the connect, directly before the bytes go out
+            payload, refusal = _late_payload(request, late_params)
+            if refusal is not None:
+                return refusal
         sock.sendall(payload)
 
         data = b""
@@ -958,6 +1155,22 @@ def _call_mapped(
             detail="owner did not respond within the bound",
             request_id=request_id,
             reason="timeout",
+        )
+    except PermissionError as exc:
+        # #5164: EACCES / EPERM. PermissionError is an OSError subclass, so this
+        # clause MUST come after the timeout clause above and BEFORE the generic
+        # OSError clause below -- an OSError-first ordering would fold it into
+        # `down`, which callers read as "nothing is listening, safe to open the
+        # store directly". Before connect() returned this caller cannot reach the
+        # socket and nothing is known about the owner: `permission`. After it, the
+        # owner WAS reached and the exchange failed: `protocol`, as for any other
+        # post-connect OSError.
+        return _unavailable(
+            socket_path=sp,
+            bound=timeout,
+            detail=str(exc),
+            request_id=request_id,
+            reason="protocol" if connected else "permission",
         )
     except (ConnectionRefusedError, FileNotFoundError, OSError) as exc:
         # socket.timeout (== TimeoutError as of Python 3.10) is itself an
@@ -1013,6 +1226,8 @@ def _call_mapped(
             request_id=request_id,
             commit=response.get("commit"),
         )
+    if status == "needs_vectors" and method in NEEDS_VECTORS_METHODS:
+        return NeedsVectors(texts=response.get("texts"), request_id=request_id)
     return _unavailable(
         socket_path=sp,
         bound=timeout,
@@ -1073,14 +1288,22 @@ def write(
     request_id: str | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     socket_path: Path | None = None,
+    late_params=None,
 ) -> EngramdResult:
     """A WRITE that comes back `Unavailable` (reason `timeout` or `protocol`) is INDETERMINATE: the owner may have
     committed before the reply was lost, so it is never "failed". The one remedy is ONE retry with the
     SAME request_id (an owner-side dedupe store answers it with the stored outcome, `duplicate=True`, without a
-    second bump); the id is echoed on every result type for exactly this. A `Rejected` is determinate only up to the COMMIT:
-    before it nothing was committed; `readback_mismatch` (reason, `commit == "committed_unverified"`) is the one
-    refusal that comes AFTER it (any failure while verifying a committed write lands there too), and a retry with
-    the SAME request_id replays it without a second bump.
+    second bump; see below for which ops have one); the id is echoed on every result type for exactly this. A `Rejected` is determinate only up to the COMMIT:
+    before it nothing was committed. Three reasons come AFTER it: `readback_mismatch` (`commit ==
+    "committed_unverified"`; any failure while verifying a committed write lands there too),
+    `replayed_unreproducible` (a replay whose stored reply was too large to keep) and
+    `committed_reply_unbuildable` (a tool write whose reply could not be built); for the last two `commit` is
+    "committed" or "committed_unverified". A creating tool's replay of a write with no read-back verdict is instead
+    `Ok` (its reply holds the new id; the owner's envelope says `indeterminate`, which the server must honour).
+    On a retry, a `Rejected` with no `commit` speaks for that attempt only:
+    it does not say what the earlier one did. For a recording op whose ledger row was committed, a retry with the SAME request_id replays the outcome
+    without a second write. That does not hold for `advance_moment_cursor` and `finish_embedding_regen`, which are
+    off the ledger, nor for an unblock-run write stopped between the run file and the ledger commit: it re-runs.
 
     Always ensures a request_id exists before constructing the wire
     message -- caller-supplied (for an explicit retry of a specific prior
@@ -1088,6 +1311,12 @@ def write(
     request_id used is echoed back on EVERY returned result type (Ok,
     Unavailable, AND Rejected) so a caller that got Unavailable can retry
     by passing that same id back in.
+
+    `late_params`: a callable without arguments that gives a dict. It is called at most once, after the connect
+    and after the timeout is armed, directly before the bytes go out, and its keys are added to the `params` sent
+    (the caller's `params` is not changed). If it never ran, the connect did not happen. A dict that cannot go out
+    is `Rejected(reason="late_params_refused")` and nothing is sent. A resend passes the same dict in `params`
+    and no callable.
 
     Raises ValueError (naming the value) when socket_path=None and ENGRAM_HOME is RELATIVE (#3863 step 2),
     before any request_id is minted or any byte is sent."""
@@ -1098,6 +1327,7 @@ def write(
         request_id=rid,
         timeout=timeout,
         socket_path=_resolve_socket_path(socket_path),
+        late_params=late_params,
     )
 
 
@@ -1118,8 +1348,9 @@ _monotonic = time.monotonic  # module-level so tests can drive the budget clock
 class OwnerReadError(Exception):
     """An owner read did not produce rows. `.kind` is one of
     unavailable / rejected / unusable_answer / budget_exhausted /
-    client_failure; `.result` is the exact Unavailable/Rejected object (else
-    None). str() is one short line and never carries SQL text or row data."""
+    hook_deadline / client_failure; `.result` is the exact Unavailable/Rejected
+    object (else None). `hook_deadline` (#5193): the connection was given the
+    calling hook's own deadline and it had been reached; nothing was sent. str() is one short line and never carries SQL text or row data."""
 
     def __init__(self, kind, result=None):
         self.kind = kind
@@ -1206,17 +1437,75 @@ class OwnerReadConnection:
 
     `total_budget` is the whole-fire seconds for ALL reads together; each
     execute() uses min(per_call_timeout or total_budget, remaining). `.calls`
-    counts owner round trips attempted (a budget refusal is not one)."""
+    counts owner round trips attempted (a budget refusal is not one).
 
-    __slots__ = ("_total", "_per_call", "_socket_path", "_start", "_closed", "calls")
+    Two optional keyword-only arguments (#5193; the defaults are today's behaviour exactly):
+    `owner_time_only=True` charges `total_budget` with the time spent INSIDE this
+    connection's own owner round trips (also when one raises; see `.owner_time`) instead of
+    the wall time since the connection was made, so time the caller spends elsewhere (a
+    semantic-daemon query) is never charged to the owner. `hook_deadline` is an absolute
+    instant on this module's `_monotonic` clock: at or past it a read is refused
+    `OwnerReadError("hook_deadline")` before anything is sent (checked BEFORE the budget, so
+    the named result is the deadline when both hold), and every read's timeout is also capped
+    at the time left until it."""
 
-    def __init__(self, total_budget, per_call_timeout=None, *, socket_path=None):
+    __slots__ = ("_total", "_per_call", "_socket_path", "_start", "_closed", "calls",
+                 "_owner_only", "_hook_deadline", "_owner_time")
+
+    def __init__(self, total_budget, per_call_timeout=None, *, socket_path=None,
+                 owner_time_only=False, hook_deadline=None):
         self._total = total_budget
         self._per_call = per_call_timeout
         self._socket_path = socket_path
+        self._owner_only = owner_time_only
+        self._hook_deadline = hook_deadline
+        self._owner_time = 0.0
         self._start = _monotonic()
         self._closed = False
         self.calls = 0
+
+    @property
+    def owner_time(self):
+        """Seconds spent inside this connection's own owner round trips so far (#5193)."""
+        return self._owner_time
+
+    def _gate(self):
+        """The prologue of every budgeted read -> the call timeout, or raise OwnerReadError:
+        `hook_deadline` first (the named result when both hold), then `budget_exhausted`.
+        Sends nothing and counts nothing."""
+        now = _monotonic()
+        deadline_left = None
+        if self._hook_deadline is not None:
+            deadline_left = self._hook_deadline - now
+            if deadline_left <= 0:
+                raise OwnerReadError("hook_deadline")
+        if self._owner_only:
+            remaining = self._total - self._owner_time
+        else:
+            remaining = self._total - (now - self._start)
+        if remaining <= 0:
+            raise OwnerReadError("budget_exhausted")
+        timeout = min(self._per_call or self._total, remaining)
+        if deadline_left is not None:
+            timeout = min(timeout, deadline_left)
+        return timeout
+
+    def _round_trip(self, method, payload, timeout):
+        """ONE counted owner round trip: `.calls` up, the elapsed time added to the owner sum
+        even when `read` raises (a raise maps to client_failure)."""
+        self.calls += 1
+        began = _monotonic()
+        try:
+            return read(
+                method,
+                payload,
+                timeout=timeout,
+                socket_path=self._socket_path,
+            )
+        except (Exception, SystemExit) as exc:
+            raise OwnerReadError("client_failure") from exc
+        finally:
+            self._owner_time += max(0.0, _monotonic() - began)
 
     def execute(self, sql, params=()):
         if self._closed:
@@ -1225,9 +1514,7 @@ class OwnerReadConnection:
             raise TypeError("sql must be a str")
         if not isinstance(params, (tuple, list)):
             raise TypeError("params must be a tuple or list")
-        remaining = self._total - (_monotonic() - self._start)
-        if remaining <= 0:
-            raise OwnerReadError("budget_exhausted")
+        timeout = self._gate()
         method, payload = "read", {"sql": sql, "args": list(params)}
         df_terms = _idf_df_terms(sql, params)
         if df_terms is not None and len(df_terms) <= _DF_TERMS_MAX:
@@ -1240,17 +1527,7 @@ class OwnerReadConnection:
             if not df_terms:
                 return _OwnerCursor([])  # nothing can score: no round trip, no `.calls`
             method, payload = "df", {"terms": df_terms}
-        timeout = min(self._per_call or self._total, remaining)
-        self.calls += 1
-        try:
-            result = read(
-                method,
-                payload,
-                timeout=timeout,
-                socket_path=self._socket_path,
-            )
-        except (Exception, SystemExit) as exc:
-            raise OwnerReadError("client_failure") from exc
+        result = self._round_trip(method, payload, timeout)
         if isinstance(result, Ok):
             rows = result.result
             if not isinstance(rows, list) or not all(_cells_ok(r) for r in rows):
@@ -1281,20 +1558,8 @@ class OwnerReadConnection:
         CHAIN_MAX_DEPTH_CAP and of the function's own default (a cell pins both)."""
         if self._closed:
             raise RuntimeError("closed")
-        remaining = self._total - (_monotonic() - self._start)
-        if remaining <= 0:
-            raise OwnerReadError("budget_exhausted")
-        timeout = min(self._per_call or self._total, remaining)
-        self.calls += 1
-        try:
-            result = read(
-                "chain",
-                {"node_id": node_id, "max_depth": max_depth},
-                timeout=timeout,
-                socket_path=self._socket_path,
-            )
-        except (Exception, SystemExit) as exc:
-            raise OwnerReadError("client_failure") from exc
+        timeout = self._gate()
+        result = self._round_trip("chain", {"node_id": node_id, "max_depth": max_depth}, timeout)
         if isinstance(result, Ok):
             if not isinstance(result.result, dict):
                 raise OwnerReadError("unusable_answer")
@@ -1316,20 +1581,8 @@ class OwnerReadConnection:
         nothing is validated here, the owner refuses a bad `modes` by name."""
         if self._closed:
             raise RuntimeError("closed")
-        remaining = self._total - (_monotonic() - self._start)
-        if remaining <= 0:
-            raise OwnerReadError("budget_exhausted")
-        timeout = min(self._per_call or self._total, remaining)
-        self.calls += 1
-        try:
-            result = read(
-                "confidence_by_type",
-                {"modes": modes},
-                timeout=timeout,
-                socket_path=self._socket_path,
-            )
-        except (Exception, SystemExit) as exc:
-            raise OwnerReadError("client_failure") from exc
+        timeout = self._gate()
+        result = self._round_trip("confidence_by_type", {"modes": modes}, timeout)
         if isinstance(result, Ok):
             if not isinstance(result.result, dict):
                 raise OwnerReadError("unusable_answer")

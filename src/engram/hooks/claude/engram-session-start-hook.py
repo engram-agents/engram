@@ -90,6 +90,7 @@ from _hooklib import mark_probe_notice, probe_notice_due
 from _hooklib import import_owner_flags as _hooklib_import_owner_flags
 from _hooklib import engram_home_or_exit
 from _harness import detect_harness, get_harness_budgets
+import _session_probe
 
 ENGRAM_HOME = str(engram_home_or_exit())
 
@@ -219,7 +220,8 @@ def _owner_reads_enabled() -> bool:
 
 
 def _import_engramd_client():
-    """Lazy import (flag OFF must never import it), resolved layout-agnostically via the
+    """Lazy import (the owner-backed readers import it only with their flag ON; the #5318 probe
+    whenever an owner socket exists), resolved layout-agnostically via the
     shared resolver -- plugin root first, then a walk-parents search; never a fixed
     parents[N] (project CLAUDE.md, "Plugin build restructures code paths")."""
     runtime_dir = resolve_runtime_dir(ENGRAM_HOME, "engramd_client.py")
@@ -452,6 +454,21 @@ def _pending_owner_health():
         return [], None
 
 
+def _run_session_probe(deadline: float):
+    """-> (lines, restart count to store): the #5318 probe (_session_probe.py). Never raises."""
+    try:
+        try:
+            any_flag = _import_owner_flags().any_owner_flag_on(os.path.join(ENGRAM_HOME, "config.json")) is True
+        except (Exception, SystemExit):  # noqa: BLE001 -- unreadable flags read OFF, as elsewhere
+            any_flag = False
+        return _session_probe.probe(
+            ENGRAM_HOME, deadline=deadline, mono=_mono,
+            load_client=_import_engramd_client, any_owner_flag_on=any_flag)
+    except Exception as exc:  # noqa: BLE001 -- advisory: never block session start
+        sys.stderr.write(f"engram-session-start-hook: build probe failed: {type(exc).__name__}\n")
+        return [], None
+
+
 def _write_owner_stderr_lines() -> None:
     """The per-run stderr lines (every run, class/kind and site only): a failed flag helper,
     and the first owner failure. Never raises."""
@@ -508,6 +525,16 @@ try:
 except Exception as _backlog_exc:  # noqa: BLE001
     _read_snapshot_backlog = None
     _BACKLOG_IMPORT_ERROR = _backlog_exc
+
+# #3142: own resolver call for engram_vec_probe.py (gh#2570). A tree without the module
+# must still start; _check_vec then reports "unknown".
+try:
+    _VEC_PROBE_RUNTIME_DIR = resolve_runtime_dir(ENGRAM_HOME, "engram_vec_probe.py")
+    if _VEC_PROBE_RUNTIME_DIR not in sys.path:
+        sys.path.insert(0, _VEC_PROBE_RUNTIME_DIR)
+    from engram_vec_probe import probe_vec as _probe_vec
+except Exception:  # noqa: BLE001
+    _probe_vec = None
 
 # alpha #2574 WS3: this hook's TRIGGER-ENTRY site literal (participation
 # manifest_id) for engram.telemetry.reached -- see main()'s first line.
@@ -1097,6 +1124,26 @@ def _check_json1(connect=None) -> tuple[str, str | None]:
                 pass
 
 
+def _check_vec() -> tuple[str, str | None]:
+    """Can the sqlite-vec backend load in this interpreter (#3142)?
+
+    This hook runs under the same venv Python as the MCP server. Returns
+    ("ok", None), ("off", cause) or ("unknown", reason); never raises and
+    never touches knowledge.db.
+    """
+    if _probe_vec is None:
+        return "unknown", "probe module not available"
+    try:
+        status, reason = _probe_vec()
+    except Exception as exc:  # advisory -- must never break session start
+        return "unknown", type(exc).__name__
+    if status == "ok":
+        return "ok", None
+    if status in ("no_loader", "no_module", "load_failed"):
+        return "off", reason
+    return "unknown", reason
+
+
 # ── Viz-server health probe (#2783) ─────────────────────────────────────────
 # The MCP probe above is deliberately tri-state (#1754); the viz server needs
 # a REQUIRED fourth state -- see _check_viz_server_health's docstring for why
@@ -1560,7 +1607,8 @@ FOCUS_LIST_CAP = 15  # mirrors engram_focus.FOCUS_LIST_CAP (write-side enforced 
 # tiny -- _P_MUST now sits ahead of _P_FOCUS per #127 r3, so it is no
 # longer at risk from this mechanism the way _P_REST still is).
 #
-# FOCUS_FLOOR: the minimum focus_cap this hook will ever compute, even when
+# FOCUS_FLOOR: the minimum focus_cap, except with a handed budget
+# (antigravity), where there is no floor (see _main_impl). It applies even when
 # the OTHER blocks (_P_HEALTH/_P_MUST/_P_REST minus tool-caps) alone already
 # consume more than the budget. 1,500 chars is roughly 15-20 short
 # focus-entry lines -- enough for the reader to see WHAT is pinned even in a
@@ -2073,14 +2121,13 @@ def _focus_cut_marker(k: int) -> str:
     is gone.
 
     A fixed, one-line format (never multi-line, never carries a path -- the
-    overflow file is always named on the trailer, which is always line 1 of
-    the emitted additionalContext, so repeating the path here would be
-    redundant with a fact the reader already has by the time they reach
-    this marker).
+    overflow file is named on the trailer, which is line 1 of the emitted
+    additionalContext except inside the antigravity adapter's text, so
+    repeating the path here would be redundant).
     """
     return (
         f"  …(+{k} more focused nodes cut — full focus list is in the "
-        "overflow file named on the first line)"
+        f"overflow file {_overflow_file_place()})"
     )
 
 
@@ -2803,6 +2850,15 @@ def tool_capability_index_block() -> str:
 TOOL_SHORT_BLOCK_MAX = 1200
 
 
+def _overflow_file_place() -> str:
+    """How a line of this text says where the overflow file's path is."""
+    if _runtime_platform() == "antigravity":
+        # #3074: there the first line is the adapter's count, which names no file. This text's own count
+        # line reads "... cut — see <path>". Not longer than the other phrase: room is short there.
+        return "named after 'cut — see'"
+    return "named on the first line"
+
+
 def tool_capability_short_block() -> str:
     """Render a SHORT, names-only index of every registered ENGRAM tool.
 
@@ -2847,8 +2903,8 @@ def tool_capability_short_block() -> str:
 
         return (
             f"ENGRAM tools ({len(names)}; fetch a tool's schema before first "
-            "use; one-line purposes for each are in the overflow file named "
-            "on the first line): " + ", ".join(names)
+            "use; one-line purposes for each are in the overflow file "
+            f"{_overflow_file_place()}): " + ", ".join(names)
         )
     except Exception:
         # Hook discipline: never surface tool-capability-index errors at
@@ -3469,7 +3525,7 @@ def auto_sleep_must_line() -> str:
         "[Auto-sleep: call CronList on your FIRST prompt; if no job's prompt "
         'contains "AUTO-SLEEP NIGHTLY", register it with the full cron prompt '
         "in the full auto-sleep block below, or, if that block was cut, "
-        "in the overflow file named on the first line.]"
+        f"in the overflow file {_overflow_file_place()}.]"
     )
 
 
@@ -3944,6 +4000,7 @@ def _main_impl() -> None:
     write_telemetry_record(manifest_id=_MAIN_MANIFEST_ID, event_type="engram.telemetry.reached", fields={})
 
     _t0 = time.perf_counter()
+    _fire_start = _mono()  # #5318: the session-start probe's deadline counts from here
 
     try:
         hook_input = json.load(sys.stdin)
@@ -4038,11 +4095,15 @@ def _main_impl() -> None:
             f"transcript at {marker['transcript_path']}]"
         )))
     if source == "startup":
+        if _runtime_platform() == "antigravity":
+            # #3074: that harness reads no CLAUDE.md, so the line names the files.
+            _reading = f"read {WARM_BRIEFING_PATH}, then the newest history file"
+        else:
+            _reading = "follow your Session Start Reading list in ~/.claude/CLAUDE.md"
         _blocks.append((_P_MUST, (
             "[Session start reading — before responding to the first task "
-            "(even if a user task is already waiting), follow your Session "
-            "Start Reading list in ~/.claude/CLAUDE.md. Read first, respond "
-            "second.]"
+            f"(even if a user task is already waiting), {_reading}. Read first, "
+            "respond second.]"
         )))
     else:
         _blocks.append((_P_MUST, (
@@ -4141,6 +4202,7 @@ def _main_impl() -> None:
     json1_status, json1_reason = _check_json1()  # #3327
     json1_missing = json1_status == "missing"
     json1_unknown = json1_status not in ("ok", "missing")
+    vec_status, vec_reason = _check_vec()  # #3142
 
     # Tri-state (#1754): False = confirmed absent (hard alarm); None =
     # indeterminate probe (soft note, no "tell the user immediately" — a
@@ -4170,6 +4232,7 @@ def _main_impl() -> None:
     if (
         mcp_offline or not stale_ok or backlog_status != "ok" or viz_down
         or viz_inconclusive or embed_restore_ok is False or json1_missing
+        or vec_status == "off"
     ):
         _health_lines.append("⚠️  ENGRAM substrate health:")
         if mcp_offline:
@@ -4223,6 +4286,12 @@ def _main_impl() -> None:
                 "  Not checked: only this hook's interpreter was probed, not "
                 "the MCP server's or the surface hook's."
             )
+        if vec_status == "off":
+            _health_lines.append(f"  sqlite-vec: OFF ({str(vec_reason)[:160]})")
+            _health_lines.append(
+                "  → semantic search still works, on the slower pure-Python fallback; "
+                "owner-served reads (embedding_reads_via_owner) do not use it."
+            )
     if embed_restore_ok is None:
         # #3521: unknown is informational, NOT a ⚠️ warning (the #3202
         # convention) — and never silent-ok. Type/reason class only, never the
@@ -4237,6 +4306,11 @@ def _main_impl() -> None:
         _health_lines.append(
             f"ℹ️  ENGRAM substrate health: JSON1 probe: unknown "
             f"({str(json1_reason)[:100]})"
+        )
+    if vec_status == "unknown":
+        _health_lines.append(
+            f"ℹ️  ENGRAM substrate health: sqlite-vec probe: unknown "
+            f"({str(vec_reason)[:100]})"
         )
     if mcp_inconclusive:
         # #3202: unknown liveness is informational, NOT a ⚠️ alarm -- seats
@@ -4407,6 +4481,11 @@ def _main_impl() -> None:
         #     docstring for the measured 54% figure behind this gate.
         if not _injected_through_before or source == "compact":
             _persist_injected_through(ENGRAM_HOME, marker["session_id"], _checkpoint_advance_now)
+
+    # ── Build / schema probe (#5318) ──────────────────────────────────────
+    # After the last cheap store reader, so a cold-starting owner has been waited for; before
+    # calibration, the expensive tail. Its lines join the health lines near the end.
+    _probe_lines, _probe_restart_count = _run_session_probe(_fire_start + OWNER_FIRE_BUDGET_S)
 
     # ══ ORDERING INVARIANT (#1819, extended #2150) ══════════════════════════
     # This hook runs under a 5s harness timeout. If it overruns, the process is
@@ -4725,6 +4804,9 @@ def _main_impl() -> None:
     # #3735: the owner line(s), now that every reader of the fire has run. They join the
     # substrate-health lines (priority class _P_HEALTH), so they are folded into `head` or
     # queued as the highest-priority body item exactly like every other health line.
+    if _probe_lines:  # #5318
+        _health_lines.extend(_probe_lines)
+        _health_text = "\n".join(_health_lines)
     _owner_lines, _owner_stamp_key = _pending_owner_health()
     if _owner_lines:
         _health_lines.extend(_owner_lines)
@@ -4732,6 +4814,14 @@ def _main_impl() -> None:
 
     _harness_name = detect_harness()
     _budgets = get_harness_budgets(_harness_name)
+    _handed_budget = False
+    if _runtime_platform() == "antigravity":
+        # #3074: there the adapter puts its own lines and other hooks' lines around this text and names
+        # the space that is left.  Only ever smaller; anything else is ignored.
+        _left = hook_input.get("engram_context_budget")
+        if type(_left) is int and 1 <= _left <= _budgets["budget"]:
+            _budgets = {**_budgets, "budget": _left, "head_budget": min(_budgets["head_budget"], _left)}
+            _handed_budget = True
 
     # `head` -- a short tl;dr naming the session id and every _P_HEALTH
     # warning line (the "what was cut" half of the tl;dr is the trailer's
@@ -4801,12 +4891,20 @@ def _main_impl() -> None:
     # two joins on either side of wherever focus itself lands -- are
     # covered by TRAILER_RESERVE's own margin (see that constant's
     # docstring for the exact accounting), not recomputed here.
+    # With a handed budget only the health and must-keep blocks are counted.
     _reserve = sum(len(_text) for _, _text in _blocks)
     if len(_blocks) > 1:
         _reserve += len(_blocks) - 1
 
+    _focus_floor = FOCUS_FLOOR
+    if _handed_budget:
+        # #3074: a handed budget is small. Focus goes before the other blocks, so room is kept for the
+        # health and must-keep blocks only. No floor: a focus block that does not fit is dropped
+        # whole, its "+K more" line with it.
+        _reserve = sum(len(_text) + 1 for _class, _text in _blocks if _class <= _P_MUST)
+        _focus_floor = 0
     _focus_cap = _budgets["budget"] - len(_head_text) - _reserve - TRAILER_RESERVE
-    _focus_cap = max(_focus_cap, FOCUS_FLOOR)
+    _focus_cap = max(_focus_cap, _focus_floor)
 
     # `_pending_full_focus`: the FULL, untruncated focus text, appended as
     # its own extra body item (see below) placed just BEFORE the
@@ -4861,6 +4959,14 @@ def _main_impl() -> None:
     }
     output_str = json.dumps(output_obj)
     print(output_str)
+
+    if _probe_restart_count is not None:
+        # #5318: the baseline moves only once this fire's output was written.
+        try:
+            sys.stdout.flush()
+            _session_probe.store_restart_count(ENGRAM_HOME, _probe_restart_count)
+        except Exception:
+            pass
 
     if _owner_stamp_key:
         # #3735: the rate-limit window is consumed only once the line has actually been

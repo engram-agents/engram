@@ -5,7 +5,7 @@ Extracted from server.py as part of #872 wave 7.
 Family H covers the two read-only reporting tools:
   - ``engram_stats``: time-windowed graph statistics (structure, edges,
     confidence distribution, open questions/predictions, reasoning breakdown,
-    weakest nodes, memory tiers).
+    weakest nodes, memory).
   - ``engram_diagnose``: seven-dimension quantitative health audit (structure,
     epistemic, memory, provenance, experience, calibration, read-tool
     contention) plus a 0-100 health score.
@@ -105,6 +105,9 @@ def _confidence_by_type(conn: sqlite3.Connection, created_at_filter: str, filter
         " AND (status IS NULL OR status != 'retracted')"
     )
     by_type: dict = {}
+    # #4271: this statement is served by the partial covering index engram_core.CALIBRATION_INDEX_SQL,
+    # whose WHERE is this filter. Rewording the filter makes the read slow again with no error
+    # (tests/test_calibration_index_4271.py pins the plan).
     for ntype in _CONFIDENCE_BEARING_TYPES:
         rows = conn.execute(
             "SELECT confidence FROM nodes WHERE type = ?"
@@ -445,7 +448,7 @@ def _stats_impl(mode: str = "all", sections=None) -> str:
         if _want("memory"):
             result["memory"] = {
                 "current_turn": core._get_current_turn(),
-                "tier2_threshold": core._get_tier_threshold(conn, 2),
+                "importance_anchor": core._importance_anchor(conn),
                 # #3075 C5 round 2 (Borges's design ruling): the numeric
                 # embedding_coverage percentage alone is NOT a substitute for
                 # this explicit count+cause (Lei's ruling) — read from the
@@ -767,7 +770,7 @@ def _diagnose_impl() -> str:
             f"""SELECT COUNT(*) as c FROM edges e
                 JOIN nodes s ON e.source_id = s.id
                 JOIN nodes t ON e.target_id = t.id
-                WHERE s.created_at < t.created_at
+                WHERE {core.created_before_sql("s", "t")}
                   AND e.relation NOT IN ({exempt_placeholders})""",
             tuple(core.DAG_EXEMPT_RELATIONS),
         ).fetchone()["c"]
@@ -930,18 +933,16 @@ def _diagnose_impl() -> str:
         # here and in engram_lifecycle.py with a hardcoded 'supported_by'
         # literal before the pairing edge split to `predicted_by`.
         _pred_pairing_sql, _pred_pairing_params = core.prediction_pairing_exemption_sql("n.id")
+        # #5325: the "no derivation or theory cites it" test is one shared
+        # helper that joins the source node on its primary key, not an id list.
+        _cited_sql, _cited_params = core.no_citing_derivation_sql("n.id")
         uncited = conn.execute(f"""
             SELECT COUNT(*) as c FROM nodes n
             WHERE n.type IN ('observation_factual', 'observation_predictive')
               AND n.is_current = 1
-              AND NOT EXISTS (
-                  SELECT 1 FROM edges e
-                  WHERE e.target_id = n.id
-                    AND e.relation IN ({_CITATION_SUPPORT_PLACEHOLDERS})
-                    AND e.source_id IN (SELECT id FROM nodes WHERE type IN ('derivation', 'theory'))
-              )
+              AND {_cited_sql}
               AND {_pred_pairing_sql}
-        """, tuple(_CITATION_SUPPORT_RELATIONS_SORTED) + _pred_pairing_params).fetchone()["c"]
+        """, _cited_params + _pred_pairing_params).fetchone()["c"]
         epistemic["uncited_observations"] = uncited
 
         # Resolution rates
@@ -985,20 +986,12 @@ def _diagnose_impl() -> str:
         current_turn = core._get_current_turn()
         memory["current_turn"] = current_turn
 
-        t2 = core._get_tier_threshold(conn, 2)
-        # tier2_queryable counts the SEARCHABLE population only (evidence is
-        # out of search and out of the tier budget -- core.SEARCH_EXCLUDED_TYPES);
-        # tier3_total below still counts every current node, evidence included.
-        tier2_count = conn.execute(
-            f"SELECT COUNT(*) as c FROM nodes WHERE {core._searchable_where_sql()} "
-            "AND COALESCE(importance_score, 0) >= ?",
-            (t2,),
-        ).fetchone()["c"]
-        memory["tiers"] = {
-            "tier2_queryable": tier2_count,
-            "tier2_threshold": round(t2, 4),
-            "tier3_total": total_current,
+        # counts.total_current counts every current node, evidence included.
+        memory["counts"] = {
+            "searchable": core._count_searchable(conn),
+            "total_current": total_current,
         }
+        memory["importance_anchor"] = round(core._importance_anchor(conn), 4)
 
         # Importance score distribution
         imp_rows = conn.execute(
@@ -1647,7 +1640,6 @@ def _diagnose_impl() -> str:
 
         # ── Config Summary (the dream-mode context-hunger observation: prevent doc-config drift) ──────────
         mem = core._get_memory_config()
-        test_config = mem.get("test", {})
         # Utility scoring stats
         util_rows = conn.execute(
             "SELECT COUNT(*) as c, AVG(utility_score) as avg_u, MAX(utility_score) as max_u "
@@ -1658,8 +1650,6 @@ def _diagnose_impl() -> str:
             "tier2_max_nodes": mem.get("tier2_max_nodes", core.DEFAULT_TIER2_MAX_NODES),
             "decay_base": mem.get("decay_base", 1.014),
             "current_turn": mem.get("current_turn", 0),
-            "ab_test_enabled": test_config.get("enabled", False),
-            "ab_test_tier2": test_config.get("tier2_max_nodes") if test_config.get("enabled") else None,
             "utility_scoring": {
                 "alpha_by_action": core.USE_ALPHA,
                 "util_beta": core.UTIL_BETA,

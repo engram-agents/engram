@@ -148,19 +148,20 @@ ALLOW_LIST: dict = {
     ('engram_core.py', '_rebuild_incidents_cache'): (1, 'derived-cache rebuild: one-hop listing of live neighbours; not a cycle judge or a walk'),
     ('engram_core.py', '_rebuild_principle_triggers'): (2, 'derived-cache rebuild: one-hop listing of live neighbours; not a cycle judge or a walk'),
     ('engram_core.py', '_run_db_one_time_setup'): (1, 'startup consistency scan over stored edges and creation order (the timestamp proxy of #2357), not the live-structure gate'),
+    ('engram_core.py', 'no_citing_derivation_sql'): (1, 'SQL fragment for citation coverage: does a derivation or theory cite this node; not a walk or judge (moved here from the two callers below, #5325)'),
     ('engram_core.py', 'prediction_pairing_exemption_sql'): (1, 'SQL fragment for citation coverage over predicted_by pairing; not a walk or judge'),
     ('engram_cornerstone.py', '_add_edge_impl'): (1, 'point-existence check of one named edge triple (edge CRUD)'),
     ('engram_cornerstone.py', '_outgrow_cornerstone_impl'): (3, "carries a retired cornerstone's supported_by / generalizes edges to its successor (a migration of stored edges, subject is the retired node)"),
     ('engram_cornerstone.py', '_remove_edge_impl'): (2, 'point read and delete of one named edge triple (edge CRUD)'),
     ('engram_cornerstone.py', '_retype_edge_impl'): (3, 'point-existence checks of one named edge triple (edge CRUD); K2 trips only because the same function reads the cascade premise count, which goes through dag_edge_set'),
     ('engram_epistemic.py', '_scan_emergence_impl'): (1, 'one-hop read over the about relation (not an acyclicity relation)'),
-    ('engram_lifecycle.py', '_reflect_impl'): (5, 'one-hop live-support / existence count over non-DAG relations; not a walk'),
+    ('engram_lifecycle.py', '_reflect_impl'): (4, 'one-hop live-support / existence count over non-DAG relations; not a walk'),
     ('engram_query.py', '_build_topology_entries'): (1, _D),
     ('engram_query.py', '_get_neighbors'): (1, _D),
     ('engram_query.py', '_get_neighbors_enriched'): (1, _D),
     ('engram_query.py', '_list_impl'): (2, 'bears_on roll-up counts for list ordering (bears_on is not an acyclicity relation)'),
     ('engram_query.py', '_pattern_cornerstone_candidate'): (1, 'surfacing pattern: one-hop cite counts; not a cycle judge or a walk'),
-    ('engram_query.py', '_pattern_recent_resolution_echo'): (1, 'surfacing pattern over the resolves relation (not an acyclicity relation)'),
+    ('engram_query.py', '_recent_resolution_rows'): (1, 'surfacing pattern over the resolves relation (not an acyclicity relation)'),
     ('engram_query.py', '_visible_protection_channels'): (2, _N),
     ('engram_revision.py', '_bears_on_replacement_hints'): (1, 'one-hop read over bears_on (not an acyclicity relation)'),
     ('engram_revision.py', '_bears_on_resolve_fields'): (1, 'one-hop read over bears_on (not an acyclicity relation)'),
@@ -171,7 +172,7 @@ ALLOW_LIST: dict = {
     # so this function no longer names a DAG constant, and its three K2-only
     # sites (raw reads of other relations, flagged only by that co-occurrence) left.
     ('engram_revision.py', '_supersede_impl'): (2, _P),
-    ('engram_stats.py', '_diagnose_impl'): (9, 'diagnose metric counts (orphans, degree, uncited); the DAG audit in this function is check_dag_conformance, routed through dag_edge_set'),
+    ('engram_stats.py', '_diagnose_impl'): (8, 'diagnose metric counts (orphans, degree, uncited); the DAG audit in this function is check_dag_conformance, routed through dag_edge_set'),
     ('engram_trust.py', '_update_person_impl'): (1, 'one-hop listing of nodes that cite a person (about/cites/derives_from); not a walk'),
     ('health/engine.py', 'supersede_edges_since'): (1, 'activity count of supersedes edges since a cutoff; not a walk or judge'),
     ('tools/ack_recompute_sweep.py', 'sweep'): (1, 'one-off maintenance sweep: lists nodes holding an acknowledgement edge; not a cycle judge or a walk'),
@@ -190,7 +191,7 @@ ALLOW_LIST: dict = {
 }
 
 # The ratchet: total sites the allow-list may excuse. Lower, never raise.
-_MAX_ALLOWED_SITES = 77
+_MAX_ALLOWED_SITES = 76
 
 
 # --------------------------------------------------------------------------

@@ -31,8 +31,8 @@ _VALID_EXEMPLAR_TARGET_TYPES = frozenset({"lesson", "cornerstone"})
 # only behavior. "shadow" is a candidate for blocking: still always allows
 # the call, but the hook logs every would-have-blocked fire so a promotion
 # gate can measure precision before anything actually blocks. "blocking"
-# denies the first matching call and requires a single-use
-# ENGRAM_OVERRIDE token to let an identical retry through (see
+# refuses a matching ENGRAM tool call until a retry carries
+# `override_lesson` in payload_json; every other call is only advised (see
 # engram-lesson-tripwire-hook.py). Promotion path is advisory -> shadow ->
 # blocking, earned by a measured zero-false-positive shadow window, never
 # declared at mint.
@@ -267,7 +267,8 @@ def _add_axiom_impl(
              json.dumps([{"timestamp": now, "value": 1.0, "reason": "axiom — assumed true"}])),
         )
 
-        context = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
+        context = core._without_self_id(
+            [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()], node_id)
         for cid in context:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
             if exists:
@@ -292,7 +293,9 @@ def _add_axiom_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
@@ -336,6 +339,11 @@ def _add_axiom_impl(
         return json.dumps(_result)
     finally:
         conn.close()
+
+
+def _definition_claim(term: str, definition: str) -> str:
+    """The claim a definition stores, and so the head of the text its vector is made from. Nothing is stripped."""
+    return f"{term}: {definition}"
 
 
 def _add_definition_impl(
@@ -384,7 +392,7 @@ def _add_definition_impl(
         node_id = core._next_id(conn, "definition")
         now = core._now()
 
-        combined_claim = f"{term}: {definition}"
+        combined_claim = _definition_claim(term, definition)
         meta = json.dumps({"term": term, "definition": definition})
 
         core._refuse_ncb_confidence("definition", None)  # #2252 Stage 1.3 write-path guard
@@ -401,7 +409,8 @@ def _add_definition_impl(
             ),
         )
 
-        context = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
+        context = core._without_self_id(
+            [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()], node_id)
         for cid in context:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
             if exists:
@@ -426,7 +435,9 @@ def _add_definition_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
@@ -562,7 +573,8 @@ def _add_conjecture_impl(
              1 if _summary_missing else 0),
         )
 
-        context = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
+        context = core._without_self_id(
+            [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()], node_id)
         for cid in context:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
             if exists:
@@ -579,7 +591,9 @@ def _add_conjecture_impl(
         # Durability read-back guard (alpha#2097, #1947 incident) — verify the
         # commit actually landed on THIS connection before reporting
         # status:created. See core.verify_write_durability (dual read, alpha#2193).
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             return json.dumps(core.durability_failure_response(
                 _verdict, _durability, "conjecture_id", node_id, "#2097"))
@@ -600,6 +614,49 @@ def _add_conjecture_impl(
         return json.dumps(_result)
     finally:
         conn.close()
+
+
+# The one place the candidate-pool cap for engram_scan_emergence lives (#5323).
+# Every scope (self, person:<id>, all) reads at most this many nodes.
+SCAN_EMERGENCE_POOL_LIMIT = 500
+
+
+def _scan_similarity_matrix(vecs):
+    """Return the full pairwise cosine-similarity matrix of ``vecs`` (list of
+    lists). A zero-norm vector has similarity 0 with everything.
+
+    Uses numpy when it imports (normalise rows once, one matrix product);
+    otherwise a pure-Python path that normalises each vector once and takes
+    plain dot products. Vectors of unequal length use the pure path.
+    """
+    n = len(vecs)
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    if np is not None and len({len(v) for v in vecs}) == 1:
+        m = np.asarray(vecs, dtype=np.float64)
+        norms = np.linalg.norm(m, axis=1)
+        norms[norms == 0] = 1.0  # zero rows stay zero, so their dot products are 0
+        m = m / norms[:, None]
+        return (m @ m.T).tolist()
+    unit = []
+    for v in vecs:
+        norm = sum(x * x for x in v) ** 0.5
+        unit.append([x / norm for x in v] if norm else None)
+    sim = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        ui = unit[i]
+        if ui is None:
+            continue
+        for j in range(i + 1, n):
+            uj = unit[j]
+            if uj is None:
+                continue
+            s = sum(x * y for x, y in zip(ui, uj))
+            sim[i][j] = s
+            sim[j][i] = s
+    return sim
 
 
 def _scan_emergence_impl(
@@ -641,8 +698,10 @@ def _scan_emergence_impl(
                - "self"         : only nodes linked via `about` to the
                                   self-anchor. Requires
                                   self-anchor to exist.
-               - "all"          : all nodes matching node_type_filter
-                                  (expensive on large graphs).
+               - "all"          : all nodes matching node_type_filter.
+               Every scope considers at most SCAN_EMERGENCE_POOL_LIMIT
+               nodes, the highest-importance ones; the response's
+               `pool_capped` says when the store held more.
                - "person:pn_XY" : only nodes linked via `about` to the given
                                   person node (the recall-summary calibration question relationship
                                   accretion).
@@ -690,6 +749,7 @@ def _scan_emergence_impl(
 
         # ── Fetch candidate pool ────────────────────────────────────────────
         placeholders = ",".join("?" * len(type_set))
+        pool_limit = SCAN_EMERGENCE_POOL_LIMIT
         if scope_person_id:
             rows = conn.execute(
                 f"""SELECT n.id, n.type, n.claim, n.embedding, n.created_at
@@ -698,8 +758,9 @@ def _scan_emergence_impl(
                     WHERE e.target_id = ? AND e.relation = 'about'
                       AND n.is_current = 1
                       AND n.type IN ({placeholders})
-                      AND n.embedding IS NOT NULL""",
-                [scope_person_id] + list(type_set),
+                      AND n.embedding IS NOT NULL
+                    ORDER BY n.importance_score DESC, n.id LIMIT ?""",
+                [scope_person_id] + list(type_set) + [pool_limit + 1],
             ).fetchall()
         else:
             rows = conn.execute(
@@ -708,9 +769,11 @@ def _scan_emergence_impl(
                     WHERE is_current = 1
                       AND type IN ({placeholders})
                       AND embedding IS NOT NULL
-                    ORDER BY importance_score DESC LIMIT 500""",
-                list(type_set),
+                    ORDER BY importance_score DESC, id LIMIT ?""",
+                list(type_set) + [pool_limit + 1],
             ).fetchall()
+        pool_capped = len(rows) > pool_limit
+        rows = rows[:pool_limit]
 
         candidates = []
         for r in rows:
@@ -727,6 +790,7 @@ def _scan_emergence_impl(
         if len(candidates) < min_cluster_size:
             return json.dumps({
                 "status": "ok", "focus": focus, "pool_size": len(candidates),
+                "pool_limit": pool_limit, "pool_capped": pool_capped,
                 "clusters": [],
                 "note": f"Pool size {len(candidates)} < min_cluster_size {min_cluster_size}.",
             })
@@ -744,13 +808,11 @@ def _scan_emergence_impl(
             if ra != rb:
                 parent[ra] = rb
 
-        sim_matrix = [[0.0] * n for _ in range(n)]
+        sim_matrix = _scan_similarity_matrix([c["vec"] for c in candidates])
         for i in range(n):
+            row = sim_matrix[i]
             for j in range(i + 1, n):
-                sim = core._embedder.cosine_similarity(candidates[i]["vec"], candidates[j]["vec"])
-                sim_matrix[i][j] = sim
-                sim_matrix[j][i] = sim
-                if sim >= similarity_threshold:
+                if row[j] >= similarity_threshold:
                     union(i, j)
 
         # ── Fetch self-link sets for signature 2 ────────────────────────────
@@ -811,6 +873,8 @@ def _scan_emergence_impl(
             "status": "ok",
             "focus": focus,
             "pool_size": n,
+            "pool_limit": pool_limit,
+            "pool_capped": pool_capped,
             "threshold": similarity_threshold,
             "min_cluster_size": min_cluster_size,
             "cluster_count": len(clusters),
@@ -822,6 +886,18 @@ def _scan_emergence_impl(
         })
     finally:
         conn.close()
+
+
+#: The `analysis` of a success reply when the call gave none; the owner path refills it.
+_NOT_ANALYZED = "Not analyzed yet"
+
+
+def _goal_tension_claim(description: str, analysis) -> str:
+    """The claim a goal tension stores, and so the text of its vector: the description, with `analysis` joined on
+    when it is truthy. Nothing is stripped."""
+    if analysis:
+        return f"{description}\n\nRoot cause analysis: {analysis}"
+    return description
 
 
 def _goal_tension_impl(
@@ -897,9 +973,7 @@ def _goal_tension_impl(
         if goal_id_a == goal_id_b:
             return json.dumps({"error": "Cannot create tension between a goal and itself."})
 
-        full_desc = description
-        if analysis:
-            full_desc += f"\n\nRoot cause analysis: {analysis}"
+        full_desc = _goal_tension_claim(description, analysis)
 
         node_id = core._next_id(conn, "goal_tension")
         now = core._now()
@@ -929,7 +1003,9 @@ def _goal_tension_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
@@ -973,7 +1049,7 @@ def _goal_tension_impl(
                 "goal_b": {"id": goal_id_b, "claim": goal_b["claim"]},
             },
             "description": description,
-            "analysis": analysis or "Not analyzed yet",
+            "analysis": analysis or _NOT_ANALYZED,
         }
         _emb_block = core._embedding_response_block(_emb_outcome)  # #345 PR3 B4
         if _emb_block:
@@ -1045,9 +1121,9 @@ def _add_lesson_impl(
         context_ids: Optional comma-separated node IDs for context references
             (e.g., definitions, related derivations). Creates about edges.
         situation_pattern: Optional regex matched against the pending Bash
-            command / MCP call at action-moment by the PreToolUse tripwire
-            hook (see engram_add_lesson's docstring for the exact matched
-            surface). Must compile; must not read as English prose unless
+            command, MCP call or sub-agent dispatch at action-moment by the
+            PreToolUse tripwire hook (see engram_add_lesson's docstring for
+            the exact matched surface). Must compile; must not read as English prose unless
             bypass_prose_check=True (#1864).
         bypass_prose_check: Default False. Overrides the prose-shape gate on
             situation_pattern — see engram_add_lesson's docstring for the
@@ -1183,6 +1259,8 @@ def _add_lesson_impl(
                 "error": f"Incident nodes must be claim-bearing. "
                          f"Cannot cite: {', '.join(wrong_type)}.",
             })
+        # One edge per incident. After the refusals, which name a repeated bad id as often as it was given.
+        ids = list(dict.fromkeys(ids))
 
         # `generalized_by` validation (#2753 epic WS1, D4) — STRICT,
         # fail-before-insert: unlike incident_ids/context_ids (which either
@@ -1233,10 +1311,15 @@ def _add_lesson_impl(
         # that floor has since been removed). Since #3058 it applies no
         # importance floor and reaches every current lesson, so an old
         # near-duplicate is found.
+        probe_vector = core._similarity_probe_vector(claim)
+        # Starts as "did not run", so a path that never fills it says so (#5473).
+        _similar_outcome = {"ran": "none", "reason": "search_failed"}
         similar_lessons = core._similar_existing_matches(
             conn, claim,
+            probe_vector=probe_vector,
             type_filter={"lesson"},
             extra_metadata_keys=("scaffolding_nudge",),
+            outcome=_similar_outcome,
         )
 
         # Lessons are non-claim-bearing (alpha#2252) — no confidence is
@@ -1303,7 +1386,8 @@ def _add_lesson_impl(
             )
 
         # Create about edges for context (#2243: cites is observation->evidence only)
-        ctx = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
+        ctx = core._without_self_id(
+            [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()], node_id)
         for cid in ctx:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
             if exists:
@@ -1421,6 +1505,10 @@ def _add_lesson_impl(
                 "and linking all incidents to the new, consolidated version. "
                 "More incidents = more matching surface area."
             )
+        # An empty similar_existing_lessons is only "nothing similar" when the search ran in full.
+        if _similar_outcome["ran"] != "full":
+            result["similar_existing_incomplete"] = {
+                "ran": _similar_outcome["ran"], "reason": _similar_outcome["reason"]}
 
         # #345 PR3 B4: _strip_agent_facing globally removes any key LITERALLY
         # named "embedding" (it exists to drop a node's raw vector payload
@@ -1861,7 +1949,8 @@ def _register_exemplar_impl(
                 (json.dumps(target_meta), target_id, target_row["metadata"]),
             )
             if _guarded.rowcount != 1:
-                conn.rollback()
+                # Nothing to undo: the UPDATE matched no row, and close() ends its transaction. No rollback()
+                # here, which would also undo the edge under the owner's one transaction (#5437).
                 discharge_skipped = True
             else:
                 core._log_edit(conn, "support_lost_cleared", target_id,

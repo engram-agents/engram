@@ -531,8 +531,8 @@ def clean_env(monkeypatch, tmp_path):
 
 
 def test_bg1_a_relative_home_raises_the_servers_typed_error_naming_the_value(clean_env, monkeypatch):
-    """DECISION (PR body): baton_gate raises PoolSentinelUnresolved, not ValueError, because the 11 handlers in
-    src/forum/server.py map that type to a fail-closed 422; a ValueError would be a Flask 500.
+    """DECISION (PR body): baton_gate raises PoolSentinelUnresolved, not ValueError, because the handlers in
+    src/forum/server.py and in src/engram/tools/baton_gate.py map that type to a fail-closed 422; a ValueError would be a Flask 500.
     Mutation: accept the relative value -> the planted cwd/rel/x/config.json is read -> red."""
     gate = _load_gate()
     _config_at(clean_env / "rel" / "x")
@@ -577,14 +577,25 @@ def test_bg4_an_explicit_home_argument_wins_over_a_relative_env(clean_env, monke
 
 
 def test_bg5_the_server_handler_maps_the_refusal_to_a_fail_closed_status(clean_env, monkeypatch):
-    """Every caller in src/forum/server.py catches `gate.PoolSentinelUnresolved`; pin that the type raised for a
-    relative home is the very class those handlers name (the server loads this file as `gate`)."""
+    """Every handler of the refusal names the class the gate raises, wherever the handler lives. The handlers are in
+    two files, each with the spelling valid there: src/forum/server.py loads the gate module as `gate` and writes
+    `except gate.PoolSentinelUnresolved`; src/engram/tools/baton_gate.py defines the class itself and writes
+    `except PoolSentinelUnresolved`. Each file's count is pinned on its own so a dropped handler on either side goes
+    red, and the wrong spelling in either file (a different name, or a NameError at runtime) is refused."""
     gate = _load_gate()
     monkeypatch.setenv("ENGRAM_HOME", REL)
     with pytest.raises(gate.PoolSentinelUnresolved):
         gate._is_legacy_pool_sentinel("lei")
-    handlers = (REPO / "src" / "forum" / "server.py").read_text().count("except gate.PoolSentinelUnresolved")
-    assert handlers >= 11, handlers
+    server_text = (REPO / "src" / "forum" / "server.py").read_text()
+    gate_text = (REPO / "src" / "engram" / "tools" / "baton_gate.py").read_text()
+    server_n = server_text.count("except gate.PoolSentinelUnresolved")
+    gate_n = gate_text.count("except PoolSentinelUnresolved")
+    counts = "server.py=%d baton_gate.py=%d" % (server_n, gate_n)
+    assert server_n >= 9, counts
+    assert gate_n >= 2, counts
+    assert server_n + gate_n >= 11, counts
+    assert "except PoolSentinelUnresolved" not in server_text, "server.py names the class without `gate.`: " + counts
+    assert "except gate.PoolSentinelUnresolved" not in gate_text, "baton_gate.py names the class with `gate.`: " + counts
 
 
 def test_inspect_raw_import_never_raises_on_a_relative_home_and_points_below_a_file(tmp_path):

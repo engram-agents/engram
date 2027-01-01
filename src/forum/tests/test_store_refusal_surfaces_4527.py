@@ -245,7 +245,7 @@ def test_c3_board_updates_fails_loud_on_a_failed_scan(tmp_path, monkeypatch):
     # to advance its cursor to (#4534).
     assert resp.status_code == 503
     data = json.loads(resp.data)
-    assert "scan exploded" in data["error"]
+    assert data["error"].startswith("coordination store read failed (") and "scan exploded" not in data["error"]  # #4703
     assert "as_of" not in data and "updates" not in data
 
 

@@ -93,7 +93,8 @@ Local serial timings: inspect 83ms, query 183ms, list 160ms, add_observation
   three forum-backed prompt hooks (baton 59ms + forum 57ms + inter-agent 49ms),
   each doing its own forum_api import-walk + live HTTP round-trip per prompt →
   **#1680** (consolidate to one round-trip; coordinate with the town-square
-  unified cursor, forum #170; M1 is the structural end-state).
+  unified cursor, forum #170; M1 was the planned structural end-state, now superseded: see its
+  status).
 - **H5b (surface ~84s stall class): CONFIRMED + root-caused (F4, 2026-07-06).**
   The constant is the HuggingFace Hub etag-check retry ladder — 6 × 10s
   DEFAULT_ETAG_TIMEOUT + backoff sleeps (1+2+4+8+8) = exactly 83s — triggered by
@@ -136,7 +137,7 @@ Priority order (expected impact × risk):
 7. **#1674** — query MMR rerank: decode-once vector cache / numpy vectorization /
    push top-k into sqlite-vec; equivalence-oracle-checked ordering.
 8. **QW-open-a** Hook-spawn end-to-end measurement (H4) — if >500ms/prompt, it
-   becomes the next headline and motivates M1.
+   becomes the next headline and motivates M1 (see the status at M1).
 9. **QW-open-b** Surface-stall forensics (H5b, ~84s constant) + surface error-rate
    diagnosis (3.65%, 320 rows).
 10. **QW-open-c** `engram_inspect` batch mode (fan-out reduction for dream/audit
@@ -146,21 +147,37 @@ Priority order (expected impact × risk):
 
 ## 4. Medium-term (weeks)
 
-- **M1** One persistent **substrate daemon** serving MCP server *and* hooks (today: 19
+- **M1** Status 2026-12-30: not built in this form. What was built instead is a persistent
+  owner process for the store (`src/engram/engramd_owner.py`). It can hold the database
+  connection and serve reads and writes for the MCP server and the hooks, each path behind its
+  own `engramd.*_via_owner` flag. By default only `store_read_reads_via_owner` is on. It covers
+  the reads made by `tools/store_read.py` (the installer's node count, the health exam and two
+  agent documents), so the MCP server and the hooks still open the store themselves. The MCP
+  server and the surface daemon are still separate processes, and each hook is still its own
+  process. **The one-process design below is superseded.** Anyone who still wants it opens a new
+  issue with a measured cost.
+
+  Original design: one persistent **substrate daemon** serving MCP server *and* hooks (today: 19
   interpreter spawns per event class + an MCP process + a surface daemon). Hooks become
   thin socket clients (~ms); models loaded once per host.
-  - *Note (2026-07-10, Kepler ruling):* **#1680's fat-hook merge (fix-a, "Slice-2") is
+  - *Note (2026-07-10, Kepler ruling; no longer a standing bar since 2026-12-30, see the end of
+    this note):* **#1680's fat-hook merge (fix-a, "Slice-2") is
     superseded by M1 — do NOT re-pick it.** M1 eliminates the spawn+import cost class the
     merge targeted and restructures the hook layer into thin clients anyway, so the merge
     was a higher-cost interim win for a soon-restructured layer (and its blast-radius — the
     identity_coupled fixtures + the #713 anti-regression test + ~13 docs — makes the twice-over
     rewrite not worth it). Kept: #1680 **Slice-1** (`_prompthooklib` shared-prologue extraction,
     merged) — it's a down-payment on M1 (thin clients reuse the shared prologue).
+    **Since 2026-12-30:** the reasons were that M1 would restructure the hook layer, that the
+    safety fixture should be rewritten only once, and that a soak was starting. The first has not
+    come true, the second depended on it, and the third is long past. So the ruling no longer
+    bars the merge, and it is not a decision to build it either: whoever wants the merge opens an
+    issue with a new measurement of what starting the hooks costs per prompt.
 - **M2** Replace torch/sentence-transformers with **ONNXRuntime int8** (or GGUF/
   llama.cpp embedder). *Demoted from latency-play to footprint-play by F1*: models
   aren't the per-call bottleneck, but torch is still the heaviest dependency
   (install size, memory, cold-start), and a lighter embedder makes M1's
-  one-daemon-per-host model cheaper to keep resident.
+  one-daemon-per-host model cheaper to keep resident (see the status at M1).
 - **M3** Quantized vectors in sqlite-vec (int8/bit) — smaller index, faster scan;
   sqlite-vec is already C, the win is representation.
 - **M4** Prepared-statement + connection discipline; split read vs write connection;
@@ -176,7 +193,8 @@ Priority order (expected impact × risk):
 - **L1** **Compiled hot kernel**: vec search + recall scoring + graph walk as a Rust
   (pyo3) or C extension behind the existing Python semantic layer. Python stays the
   orchestration/semantics owner (guarantees legible), the kernel does the math. Only
-  pursue after M1/M2 — most of today's cost is likely architectural, not language.
+  pursue after M2 (M1 is superseded, see its status) — most of today's cost is likely
+  architectural, not language.
 - **L2** Full compiled MCP server (Rust MCP SDK) reading the same knowledge.db —
   schema-as-contract makes this a parallel implementation, A/B-testable per tool.
   Higher risk to guarantee-fidelity; needs the §6 harness as a semantic-equivalence

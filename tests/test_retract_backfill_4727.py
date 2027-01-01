@@ -183,7 +183,7 @@ def g(monkeypatch):
 
 def test_c0_rung_constant_and_latest_schema_version():
     assert engram_core.RETRACT_BACKFILL_RUNG == RUNG
-    assert engram_core.LATEST_SCHEMA_VERSION == RUNG
+    assert engram_core.LATEST_SCHEMA_VERSION == 12  # rung 12 (#5298) is on top of this one
     src = Path(engram_core.__file__).read_text(encoding="utf-8")
     assert "_rung_ready(conn, RETRACT_BACKFILL_RUNG," in src
 
@@ -195,7 +195,7 @@ def test_c0_rung_constant_and_latest_schema_version():
 def test_cell1_marks_exactly_the_live_claim_bearing_dependents(g):
     core = g["core"]
     assert _retract_marked(core, g["R"]) == {}, "fixture: R must start unmarked"
-    assert _ladder(core) == RUNG
+    assert _ladder(core) == engram_core.LATEST_SCHEMA_VERSION
 
     got = _retract_marked(core, g["R"])
     # By hand: D1 (direct), D2 (via D1), A (acknowledged edge). Not N (cites, NCB),
@@ -395,7 +395,7 @@ def test_cell11_a_fault_after_the_inserts_rolls_back_markers_and_version(g, monk
     assert _retract_marked(core, g["R"]) == {}, "a failed rung must leave no backfill marker"
 
     monkeypatch.setattr(core, "_backfill_pre_machine_retract_markers", real)
-    assert _ladder(core) == RUNG
+    assert _ladder(core) == engram_core.LATEST_SCHEMA_VERSION
     assert set(_retract_marked(core, g["R"])) == {g["D1"], g["D2"], g["A"]}
 
 
@@ -409,7 +409,7 @@ def test_cell12_the_rung_runs_when_edit_history_does_not_exist_yet(g):
         c.commit()
     finally:
         c.close()
-    assert _ladder(core) == RUNG
+    assert _ladder(core) == engram_core.LATEST_SCHEMA_VERSION
     assert set(_retract_marked(core, g["R"])) == {g["D1"], g["D2"], g["A"]}
 
 
@@ -469,5 +469,5 @@ def test_cell14_a_walk_too_deep_for_the_interpreter_rolls_back_like_a_database_e
     assert _retract_marked(core, g["R"]) == {}, "a failed rung must leave no backfill marker"
 
     monkeypatch.setattr(core, "_walk_cascade_from_root", real)
-    assert _ladder(core) == RUNG
+    assert _ladder(core) == engram_core.LATEST_SCHEMA_VERSION
     assert set(_retract_marked(core, g["R"])) == {g["D1"], g["D2"], g["A"]}

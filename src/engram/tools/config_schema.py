@@ -196,8 +196,8 @@ SCHEMA: list[dict] = [
     # tier1_max_nodes is retired — removed from schema (#1220)
     {"key": "memory.tier2_max_nodes", "section": "memory", "tier": TIER_B,
      "type": "integer", "control": "int", "min": 100, "max": 100000,
-     "label": "Tier-2 max nodes",
-     "tooltip": "Sets the importance floor of the auto-surface: about this many nodes can auto-surface, and the rest count as faded. Importance decays for every node regardless of this cap (see decay_base). Deliberate query (engram_query) searches every current node. The cap does not bound recall latency much, because the semantic search scans every row regardless (default 10000).",
+     "label": "Importance anchor size",
+     "tooltip": "Sets the anchor that normalises importance in the ranking; it limits nothing. The anchor is the smallest positive importance among this many most important searchable notes (all of them when there are fewer). Importance decays for every node whatever the value (see decay_base) (default 10000).",
      "editable": True, "restart_required": False},
     {"key": "memory.decay_base", "section": "memory", "tier": TIER_B,
      "type": "float", "control": "float", "min": 1.0, "max": 1.5,

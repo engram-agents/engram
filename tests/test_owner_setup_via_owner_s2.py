@@ -256,7 +256,7 @@ def test_2_flag_on_a_failed_rung_is_exit_7_naming_the_rung_and_the_socket_is_nev
     later_ran = []
     core = _core()
     monkeypatch.setattr(core, rung_name, boom)
-    if fault_at < latest:
+    if fault_at < engram_core.RETRACT_BACKFILL_RUNG:
         real_later = core._backfill_pre_machine_retract_markers
         monkeypatch.setattr(core, "_backfill_pre_machine_retract_markers",
                             lambda *a, **k: (later_ran.append(1), real_later(*a, **k))[1])
@@ -309,7 +309,7 @@ def test_3_flag_on_a_failed_backup_is_exit_7_naming_the_backup_and_no_rung_runs(
 @requires_linux_owner
 def test_4_flag_on_the_backup_is_complete_before_the_first_rung_and_opens_no_second_connection(home, monkeypatch):
     latest = engram_core.LATEST_SCHEMA_VERSION
-    _real_store_at(home, latest - 2)
+    _real_store_at(home, engram_core.RETRACT_BACKFILL_RUNG - 2)
     _write_config(home, flag=True)
     core = _core()
     seen = {}
@@ -331,7 +331,7 @@ def test_4_flag_on_the_backup_is_complete_before_the_first_rung_and_opens_no_sec
     conn = sqlite3.connect(backup.absolute().as_uri() + "?mode=ro", uri=True)
     try:
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == latest - 2  # the PRE-migration version
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == engram_core.RETRACT_BACKFILL_RUNG - 2  # the PRE-migration version
     finally:
         conn.close()
 
@@ -395,7 +395,7 @@ def test_10_flag_on_the_owner_heals_a_stale_nodes_fts_as_today_does(home):
 def test_9_concurrent_start_each_rung_once_one_backup_both_end_at_latest(home, monkeypatch):
     import threading
     latest = engram_core.LATEST_SCHEMA_VERSION
-    db = _real_store_at(home, latest - 2)
+    db = _real_store_at(home, engram_core.RETRACT_BACKFILL_RUNG - 2)
     _write_config(home, flag=True)
     core = _core()
     core._configure_paths(str(home))
@@ -470,7 +470,7 @@ def test_14_lock_order_maintenance_then_setup_and_setup_never_takes_maintenance(
 @requires_linux_owner
 def test_2c_the_refusal_message_is_capped_and_carries_no_path(home, monkeypatch):
     latest = engram_core.LATEST_SCHEMA_VERSION
-    _real_store_at(home, latest - 1)
+    _real_store_at(home, engram_core.RETRACT_BACKFILL_RUNG - 1)
     _write_config(home, flag=True)
     secret = str(home / "knowledge.db")
 
@@ -619,7 +619,7 @@ def test_19_a_stuck_setup_lock_is_exit_7_within_the_owner_budget_naming_the_lock
 @requires_linux_owner
 def test_20_main_logs_exit_7_with_the_code_and_the_capped_reason_in_one_line(home, monkeypatch, capsys):
     latest = engram_core.LATEST_SCHEMA_VERSION
-    _real_store_at(home, latest - 1)
+    _real_store_at(home, engram_core.RETRACT_BACKFILL_RUNG - 1)
     _write_config(home, flag=True)
     monkeypatch.setenv("ENGRAM_HOME", str(home))
     monkeypatch.setattr(_core(), "_backfill_pre_machine_retract_markers",

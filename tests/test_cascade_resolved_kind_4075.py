@@ -708,7 +708,7 @@ def core(monkeypatch):
 
 
 def test_cell8_latest_schema_version_is_10_and_the_rung_constant_is_tied_to_the_ladder():
-    assert engram_core.LATEST_SCHEMA_VERSION == 11
+    assert engram_core.LATEST_SCHEMA_VERSION == 12
     assert engram_core.CASCADE_RESOLVED_KIND_RUNG == 10 > engram_core.TEXT_NUL_GUARD_RUNG == 9
     src = Path(engram_core.__file__).read_text(encoding="utf-8")
     block = src.split("# Migration version 10 (#4075", 1)[1].split("# #2732 (A)", 1)[0]

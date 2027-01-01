@@ -154,7 +154,7 @@ def _resolve_agent_config(agent_name: str) -> dict:
     DEFAULTS, and `source` says so, so the page never presents them as that seat's settings.
     Never raises.
     """
-    defaults = {"tier2_max_nodes": 10000, "decay_base": 1.014}
+    defaults = {"decay_base": 1.014}
     default_note = (f"default ({NOT_FROM_SNAPSHOT}; these are viz's defaults, not that seat's "
                     "settings)")
     config_path = _own_config_path(agent_name)
@@ -165,7 +165,6 @@ def _resolve_agent_config(agent_name: str) -> dict:
             config = json.load(f)
         mem = config.get("memory", {})
         return {
-            "tier2_max_nodes": int(mem.get("tier2_max_nodes", defaults["tier2_max_nodes"])),
             "decay_base": float(mem.get("decay_base", defaults["decay_base"])),
             "source": "config",
         }

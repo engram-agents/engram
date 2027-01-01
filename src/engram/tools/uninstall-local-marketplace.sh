@@ -140,6 +140,7 @@ EOF
 
 DRY_RUN=0
 SKIP_CLI=0
+NOTHING_TO_UNINSTALL=0   # set where the early "Nothing to uninstall" path starts; read by host_cli_remove_runs
 INCLUDE_VIZ=0
 PURGE_VENV=0
 TARGET="claude-code"
@@ -853,6 +854,13 @@ uninstall_codex_agents() {
 # python3 for the two JSON checks (a plain system python is enough; no venv needed).
 _files_python() { command -v python3 || true; }
 
+# Whether the host CLI remove step (section 1 below) will run for the claude-code target. The step itself
+# and B8's dry-run answer both ask this, so a dry run cannot promise a removal that the real run, with no CLI
+# step, would not make (#4940). The early "Nothing to uninstall" path exits before that step.
+host_cli_remove_runs() {
+  [[ $SKIP_CLI -eq 0 && $NOTHING_TO_UNINSTALL -eq 0 ]] && command -v claude >/dev/null 2>&1
+}
+
 # B8: the host CLI's orphaned plugin cache. Runs AFTER the CLI remove step.
 uninstall_plugin_cache() {
   [[ "$TARGET" == "claude-code" ]] || return 0
@@ -895,7 +903,15 @@ else:
       if [[ $SKIP_CLI -eq 1 ]]; then
         files_left B8 "$d" "$km still lists engram-local and --skip-cli was passed"
       elif [[ $DRY_RUN -eq 1 ]]; then
-        files_left B8 "$d" "(dry-run) removed only if the CLI remove step clears engram-local from $km; it is still listed now"
+        # The CLI step is only announced in a dry run, so the registry still lists engram-local here. When the
+        # real run will run that step, it is the step that decides: answer as the real run would, with the condition.
+        if host_cli_remove_runs; then
+          files_done B8 "$d" "removed only if the CLI remove step clears engram-local from $km"
+        elif [[ $NOTHING_TO_UNINSTALL -eq 1 ]]; then
+          files_left B8 "$d" "(dry-run) $km still lists engram-local and the CLI remove step does not run when there is nothing to uninstall"
+        else
+          files_left B8 "$d" "(dry-run) $km still lists engram-local and claude is not on PATH, so the CLI remove step will not run"
+        fi
       else
         files_left B8 "$d" "$km still lists engram-local (the host CLI remove did not clear it)"
       fi ;;
@@ -1029,6 +1045,7 @@ uninstall_services
 
 # ── Nothing to do? ──────────────────────────────────────────────────────────
 if [[ ! -d "$MARKETPLACE_ROOT" && ! -f "$VERSION_MARKER" ]]; then
+  NOTHING_TO_UNINSTALL=1
   log "Nothing to uninstall — marketplace and version marker both absent."
   # A leftover .pre-engram backup must still be restored (the restore has no dependence on
   # the marketplace tree); with no backup this logs "left untouched" and changes nothing. The block
@@ -1065,7 +1082,7 @@ elif [[ "$TARGET" == "codex" ]]; then
     warn "  Remove manually: codex plugin remove engram@engram-local"
   fi
 else
-  if command -v claude >/dev/null 2>&1; then
+  if host_cli_remove_runs; then
     log "Unregistering marketplace from Claude Code..."
     if [[ $DRY_RUN -eq 0 ]]; then
       claude plugin marketplace remove engram-local 2>/dev/null \

@@ -16,8 +16,9 @@ unix-socket query to the (already-running) recall daemon.
 Uses the REAL ENGRAM_HOME (real knowledge.db via mode=ro connection -- no
 write path exists through that connection; real live recall-daemon.sock) so
 numbers reflect actual production cost. The one production side effect the
-function has (writing in-turn-recall-state.json) is redirected to a scratch
-path post-import so this run never perturbs live cooldown/dedup state.
+function has (writing the recall memory of the calling mind) is redirected to a
+scratch data directory post-import so this run never perturbs live
+cooldown/dedup state.
 
 Three scenarios:
   A. baseline (enabled=False, today's default) -- expected near-zero.
@@ -190,10 +191,16 @@ def run(engram_home: str, n_calls: int, concurrency_levels: list[int],
     # so the second run measures a genuine stampede with locking effectively
     # disabled -- an artifact of shared /tmp, not the hook or the #1714 fix).
     # mkdtemp gives each run its own directory; rmtree in finally cleans up the
-    # state file AND its derived lockfile together, so nothing outlives this run.
+    # memory file AND its lockfile together, so nothing outlives this run.
     scratch_dir = Path(tempfile.mkdtemp(prefix="bench-in-turn-recall-"))
-    scratch_state = scratch_dir / "state.json"
-    mod.STATE_PATH = scratch_state
+    mod.MEMORY_HOME = str(scratch_dir)
+    payload = {"session_id": "bench-in-turn-recall", "tool_name": "Bash"}  # one mind
+
+    def recall(target: str) -> str:
+        return mod.check_in_turn_recall(target, payload)
+
+    def forget() -> None:
+        shutil.rmtree(scratch_dir / "state", ignore_errors=True)
 
     try:
         # Wrap _query_recall_daemon to count real daemon hits per level, so a
@@ -214,12 +221,12 @@ def run(engram_home: str, n_calls: int, concurrency_levels: list[int],
             "enabled": False, "cooldown_seconds": 60, "max_lines": 3,
             "min_idf": min_idf, "min_idf_ratio": min_idf_ratio,
         }
-        scratch_state.unlink(missing_ok=True)
+        forget()
         targets = [_SAMPLE_TARGETS[i % len(_SAMPLE_TARGETS)] for i in range(n_calls)]
         a_results = {}
         for nw in concurrency_levels:
             daemon_counter.reset()
-            durations = _time_calls(mod.check_in_turn_recall, targets, nw)
+            durations = _time_calls(recall, targets, nw)
             a_results[nw] = {
                 "p50_ms": round(_percentile(durations, 50), 4),
                 "p95_ms": round(_percentile(durations, 95), 4),
@@ -235,12 +242,12 @@ def run(engram_home: str, n_calls: int, concurrency_levels: list[int],
         }
         b_results = {}
         for nw in concurrency_levels:
-            scratch_state.unlink(missing_ok=True)  # reset cooldown/seen-terms each level
+            forget()  # reset cooldown/seen-terms each level
             daemon_counter.reset()
             # Force novelty every call: unique numeric token appended so the
             # seen-terms set from a prior call in this batch never suppresses it.
             unique_targets = [f"{_SAMPLE_TARGETS[i % len(_SAMPLE_TARGETS)]} uniquetoken{i}" for i in range(n_calls)]
-            durations = _time_calls(mod.check_in_turn_recall, unique_targets, nw)
+            durations = _time_calls(recall, unique_targets, nw)
             b_results[nw] = {
                 "p50_ms": round(_percentile(durations, 50), 4),
                 "p95_ms": round(_percentile(durations, 95), 4),
@@ -256,9 +263,9 @@ def run(engram_home: str, n_calls: int, concurrency_levels: list[int],
         }
         c_results = {}
         for nw in concurrency_levels:
-            scratch_state.unlink(missing_ok=True)
+            forget()
             daemon_counter.reset()
-            durations = _time_calls(mod.check_in_turn_recall, targets, nw)
+            durations = _time_calls(recall, targets, nw)
             c_results[nw] = {
                 "p50_ms": round(_percentile(durations, 50), 4),
                 "p95_ms": round(_percentile(durations, 95), 4),

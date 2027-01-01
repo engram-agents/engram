@@ -58,6 +58,13 @@
       ]
     },
     {
+      "key": "26346124bed20d2d72b78c19dff76e287bab83524e08ecffd936b21c24c72f65",
+      "sql": "SELECT o.id, o.status, o.is_current, CASE WHEN substr(e.source_url, 1, 7) = 'file://' THEN e.source_url END, CASE WHEN substr(e.source_url, 1, 7) = 'file://' THEN o.quoted_text END, CASE WHEN substr(e.source_url, 1, 7) = 'file://' THEN o.metadata END FROM nodes o LEFT JOIN nodes e ON e.id = o.evidence_id AND e.type = 'evidence' WHERE substr(o.type, 1, 12) = 'observation_' ORDER BY o.id",
+      "sites": [
+        "tools/inspect_raw.py:read_audit_rows"
+      ]
+    },
+    {
       "key": "2743db24b60c27d0ad4e70e440219d2904a12aa08d4fdca11760b8445b3fdc9c",
       "sql": "SELECT id, recall_summary FROM nodes WHERE id IN (SELECT value FROM json_each(?))",
       "sites": [
@@ -164,10 +171,10 @@
       ]
     },
     {
-      "key": "6b8a8373e14ff561366c89e57e0e982e4d416d952e467ae44ef2e13e9eb0cd42",
-      "sql": "SELECT id, type, claim, quoted_text, interpretation, recall_summary, predicted_event, resolution_timeframe FROM nodes WHERE id IN (SELECT value FROM json_each(?))",
+      "key": "6501ba386be546ebe2fbe7ad82a73cc378c811db286c73b2aba166a400a947a8",
+      "sql": "SELECT id, is_current, type, claim, source_title, predicted_event FROM nodes WHERE id IN (SELECT value FROM json_each(?))",
       "sites": [
-        "tools/cohort_dispatch.py:_fetch_nodes"
+        "server.py:_summaries_node_rows"
       ]
     },
     {
@@ -299,6 +306,13 @@
       ]
     },
     {
+      "key": "cb5935e76c58d8a97dfed2b72ec5c0028f39f3258d47ef6dc3eaa5a46a350cda",
+      "sql": "SELECT id, type, claim, quoted_text, interpretation, recall_summary, predicted_event, resolution_timeframe, status, resolved_by FROM nodes WHERE id IN (SELECT value FROM json_each(?))",
+      "sites": [
+        "tools/cohort_dispatch.py:_fetch_nodes"
+      ]
+    },
+    {
       "key": "cce0379e6be90389fc1b92611982267d65296a8ddf93d705cbc28dc27ebbf82f",
       "sql": "SELECT id FROM nodes WHERE id IN (SELECT value FROM json_each(?))",
       "sites": [
@@ -427,6 +441,8 @@
     }
   ],
   "authorizer_governed": [
+    "hooks/claude/_session_probe.py:_store_version",
+    "hooks/claude/_session_probe.py:_store_version",
     "hooks/claude/engram-session-start-hook.py:_main_impl",
     "hooks/claude/engram-surface-hook.py:_check_db_liveness"
   ],

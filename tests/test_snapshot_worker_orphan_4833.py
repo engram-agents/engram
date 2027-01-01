@@ -19,6 +19,7 @@ Cells:
   6. guard: no test or src file clears a worker token by a known spelling (tripwire)
 """
 
+import contextlib
 import json
 import os
 import re
@@ -171,6 +172,21 @@ def _make_job(server):
     return wk, jobs[0], snap
 
 
+def _settle_gitignore(d, git):
+    """Commit .gitignore as the first snapshot would leave it (#5394).
+
+    The first snapshot adds the line /knowledge.sql, and only the pass that wrote the line stages the file. With two
+    passes at once, the other one can commit the snapshot first, and .gitignore follows in a commit of its own. This
+    test counts commits of the snapshot, so the file is settled before the passes start. It runs after _make_job,
+    because the checkpoint writes .gitignore too.
+    """
+    with open(os.path.join(d, ".gitignore"), "a", encoding="utf-8") as f:
+        f.write("/knowledge.sql\n")
+    for a in (["add", ".gitignore"], ["commit", "-q", "-m", "settle .gitignore"]):
+        r = git(*a)
+        assert r.returncode == 0, f"rig: git {a[0]}: {r.stderr}"
+
+
 def test_concurrent_duplicate_of_one_real_job_commits_once(monkeypatch):
     monkeypatch.setenv("ENGRAM_NO_EMBEDDINGS", "1")
     # Importing `server` sets env vars at import time (e.g. HF_HUB_ETAG_TIMEOUT);
@@ -182,22 +198,34 @@ def test_concurrent_duplicate_of_one_real_job_commits_once(monkeypatch):
     sys.path.insert(0, _REPO_ROOT)
     dirs = []
     try:
-        for trial in range(3):
+        # Trials 0 to 2: both passes commit at the same moment. git's own lock then usually stops the second one, so
+        # these trials would hardly notice a second pass that commits again. Trial 3: both have taken the job, and the
+        # second commits only after the first is done, so git's lock cannot hide a second commit (#5394). The second
+        # pass must then find nothing to commit and still mark the job done. That trial turns off git's listing of
+        # untracked files: with them in the status it is never empty, and the pass takes the failing path instead.
+        for trial in range(4):
             server, d = _fresh(f"t{trial}")
             dirs.append(d)
             wk, job, snap = _make_job(server)
             git = lambda *a: subprocess.run(["git", "-C", d, *a], capture_output=True, text=True)
+            _settle_gitignore(d, git)
+            if trial == 3:
+                assert git("config", "status.showUntrackedFiles", "no").returncode == 0
             before = int(git("rev-list", "--count", "HEAD").stdout.strip())
             bar = threading.Barrier(2)
             real_commit = wk._commit_snapshot_files
 
-            def commit(mode, msg, _real=real_commit, _bar=bar):
+            turn = threading.Lock() if trial == 3 else contextlib.nullcontext()
+
+            def commit(mode, msg, _real=real_commit, _bar=bar, _turn=turn):
                 _bar.wait(timeout=10)
-                return _real(mode, msg)
+                with _turn:
+                    return _real(mode, msg)
 
             wk._commit_snapshot_files = commit
+            done = []
             try:
-                ts = [threading.Thread(target=wk._process_job, args=(job,)) for _ in (0, 1)]
+                ts = [threading.Thread(target=lambda: done.append(wk._process_job(job))) for _ in (0, 1)]
                 [t.start() for t in ts]
                 [t.join(30) for t in ts]
                 assert not any(t.is_alive() for t in ts), "rig: a process thread hung"
@@ -205,6 +233,10 @@ def test_concurrent_duplicate_of_one_real_job_commits_once(monkeypatch):
                 wk._commit_snapshot_files = real_commit
             after = int(git("rev-list", "--count", "HEAD").stdout.strip())
             assert after - before == 1, f"trial {trial}: {after - before} new commits"
+            if trial == 3:
+                assert done == [True, True], f"trial {trial}: a pass failed: {done}"
+                marks = [e for e in wk._read_queue_lines() if e.get("type") == "done"]
+                assert len(marks) == 2, f"trial {trial}: done marks: {len(marks)}"
             assert wk._pending_jobs() == [], f"trial {trial}: queue not drained"
             assert not os.path.exists(os.path.join(d, ".git", "index.lock"))
             assert not snap.exists(), f"trial {trial}: snapshot file left"

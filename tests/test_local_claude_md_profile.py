@@ -220,12 +220,12 @@ def _gate_mismatch_bullet() -> str:
 
 GATE_MATCH_START = "- **Match**"
 GATE_UNSET_START = "- **`self_lineage` unset**"
-GATE_READ_START = "The procedure is the `engram-model-switch-read` skill:"
-GATE_READ_END = "which means the read failed as an instrument."
+GATE_READ_START = "**What the read checks: values, not voice.**"
+GATE_READ_END = "does not stop me."
 
 
 def _gate_match_bullet() -> str:
-    """The whole Match bullet (its last clause says to run the self-recognition read below), from the FULL component file."""
+    """The whole Match bullet (its last clause says to run the values read below), from the FULL component file."""
     lines = [ln for ln in GATE_FULL_COMPONENT.read_text(encoding="utf-8").split("\n") if ln.startswith(GATE_MATCH_START)]
     assert len(lines) == 1
     return lines[0]
@@ -239,15 +239,11 @@ def _gate_unset_bullet() -> str:
 
 
 def _gate_read_sentence() -> str:
-    """The one sentence of the source's 'Why the gate exists' paragraph that names the skill, read at test time."""
+    """The source's whole paragraph on what the read checks (#5362): it says when the seat holds, so local carries it."""
     text = GATE_FULL_COMPONENT.read_text(encoding="utf-8")
-    assert text.count(GATE_READ_START) == 1 and text.count(GATE_READ_END) == 1
-    start = text.index(GATE_READ_START)
-    end = text.index(GATE_READ_END, start) + len(GATE_READ_END)
-    sentence = text[start:end]
-    assert "\n" not in sentence and ". " not in sentence, "the carried text must be exactly one sentence"
-    assert text[end] == "\n", "the sentence ends its paragraph in the source"
-    return sentence
+    lines = [ln for ln in text.split("\n") if ln.startswith(GATE_READ_START)]
+    assert len(lines) == 1 and lines[0].endswith(GATE_READ_END)
+    return lines[0]
 
 
 def _gate_text() -> str:
@@ -325,9 +321,10 @@ def test_gate_lines_are_the_ones_the_ruling_names():
 def test_gate_match_bullet_and_read_sentence_are_the_ones_the_ruling_names():
     match, sentence = _gate_match_bullet(), _gate_read_sentence()
     assert match.startswith("- **Match** (same family, any point version")
-    assert match.endswith("run the self-recognition read below.")
-    assert sentence.startswith("The procedure is the `engram-model-switch-read` skill:")
-    assert sentence.endswith("which means the read failed as an instrument.")
+    assert match.endswith("run the values read below.")
+    assert sentence.startswith(GATE_READ_START) and "`engram-model-switch-read` skill" in sentence
+    assert "I hold autonomous and loop work and show the human both versions." in sentence
+    assert sentence.endswith(GATE_READ_END)
 
 
 def test_gate_component_body_is_the_heading_and_the_full_file_items_byte_for_byte():
@@ -345,9 +342,9 @@ def test_gate_component_body_lines_each_occur_verbatim_in_the_source_and_the_car
     body_lines = [ln for ln in body.split("\n") if ln.strip()]
     assert body_lines[0] == "## Model Identity Gate"
     not_whole_lines = [ln for ln in body_lines if ln not in source_lines]
-    # exactly one body line is not a whole source line: the carried sentence, found verbatim inside the source's paragraph
-    assert not_whole_lines == [_gate_read_sentence()]
-    assert not_whole_lines[0] in source
+    # every carried line is a whole source line, the read's paragraph included
+    assert not_whole_lines == []
+    assert _gate_read_sentence() in body_lines
     assert len(body_lines) == 6  # heading, paragraph, Match, Mismatch, unset, sentence: no other new words
 
 
@@ -368,7 +365,7 @@ def test_the_match_bullets_read_below_is_followed_later_in_the_section_by_the_se
     start = lines.index("## Model Identity Gate") + 1
     end = next(i for i in range(start, len(lines)) if lines[i].startswith("## "))
     section = lines[start:end]
-    below = [i for i, ln in enumerate(section) if "run the self-recognition read below" in ln]
+    below = [i for i, ln in enumerate(section) if "run the values read below" in ln]
     pointed = [i for i, ln in enumerate(section) if _gate_read_sentence() in ln]
     assert len(below) == 1 and len(pointed) == 1, (below, pointed)
     assert below[0] < pointed[0], "the 'below' in the Match bullet must point at text that follows it in the section"

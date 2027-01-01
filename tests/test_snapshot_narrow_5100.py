@@ -136,6 +136,7 @@ def _make_store(tmp_path, *, canary=None, name="store"):
             trust_signal_kind=cn, standpoint_author_id=cn, standpoint_collection_id=cn,
             standpoint_override_tag=cn, standpoint_lineage=cn, standpoint_architecture=cn,
             fs_class=cn,
+            lifetime=cn,
             embedding=(f"emb {cn}" if i % 2 else None),
             recall_summary=summaries[i % len(summaries)],
             recall_keywords=keywords[i % len(keywords)],

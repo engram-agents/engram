@@ -26,14 +26,15 @@ walk is kept as ``_resolved_dag_edges`` and feeds ONE informational field,
 resolving endpoints (``_resolve_current``) describes that retained informational
 walk; the gate itself no longer resolves.
 
-Why this needs a real walk, not the timestamp comparison every other
+Why this needs a real walk, not the creation-order comparison every other
 dag-flag consumer uses (``_supersede_impl``, ``_add_edge_impl``'s generic
-guard, the startup consistency scan): all three of those check creation-order
+guard, the startup consistency scan; by the numbers in the ids or by the
+stamps, #4019): all three of those check creation-order
 (now ``temporal_causal``), which was a sound acyclicity PROXY only as long as
 every dag-bearing edge also pointed backwards in creation time. The
 ``acknowledged_derives_from`` relation (#2013's cascade-frontier machine)
 breaks that correlation on purpose — it points FORWARD in time by
-construction, so a timestamp check cannot protect it, but a real cycle
+construction, so a creation-order check cannot protect it, but a real cycle
 still needs catching (see its EDGE_CLASSIFICATIONS entry for the concrete
 construction: base -> P, X derives_from P, P-prime derives_from X, supersede
 P -> P-prime, acknowledge X closes X -> P-prime -> X).

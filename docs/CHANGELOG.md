@@ -9,6 +9,426 @@ with an `-alpha` suffix during the alpha phase.
 
 ## [Unreleased]
 
+## [v0.5.9] - 2027-01-01
+
+A patch release. The changes merged on `dev` since v0.5.8 ship with it. Read
+"Upgrading" first: the store's schema goes to version 12. The entries below cover
+the user-facing changes; changes to tests and CI alone are not listed.
+
+### Upgrading
+
+- The store's schema goes to version 12 (one new table, `owner_write_ledger`). The usual one-time setup adds it,
+  after the usual pre-migration backup. An engramd owner of this version does not start on an older store unless
+  `engramd.setup_via_owner` is on, in which case it runs that setup itself. That refusal now names the step that
+  migrates the store and the owner restart for the detected install shape, or says `shape unknown` (part of #5318).
+- Three things you may notice after the first start. `engram_resolve` on a question now needs `coverage`. The first
+  start can change the status of an old conjecture or prediction whose answer was retracted or superseded. And
+  `backup_ok` now reads false when git is absent or switched off. Details are under "Changed".
+
+### Added
+
+- A new observation can say how long it is worth showing: the optional field `lifetime`, one of `LASTING`,
+  `STATE` or `LOG`, on `engram_add_observation` and on each item of `engram_add_observation_batch`. It is stored
+  and can be filtered with `engram_list`; recall, confidence and forgetting do not read it. A write without it is
+  accepted, and its reply asks for it in one line (`lifetime_missing`). Older rows stay empty. The labelling rules
+  are in the engram-observe skill (part of #5357).
+- The engramd owner now runs tool reads on two connections, each with its own lock, so a slow tool no longer holds up a
+  recall that is inside the limits it was measured at (part of #5297). Only the server settings
+  `engramd.tool_reads_via_owner` and `engramd.embedding_reads_via_owner` reach this; both stay off. An `engram_surface`
+  call inside the limits it was measured at runs on the first (`light`) connection; every other tool read runs on the
+  second (`heavy`). `engram_surface` waits at most 0.5 s for a connection and then answers `read_lane_busy`. The owner
+  no longer runs the slow Python similarity loop: without a usable vector index, `engram_surface` with semantic search
+  and the two embedding patterns of `engram_query_pattern` are refused as `vector_index_unavailable`, `engram_query`
+  searches by keywords and says so. `engram_surface` with `"semantic": false` needs no index; it runs on `heavy`, so
+  while a slow tool holds that connection it gets `read_lane_busy` after 0.5 s (before, it waited). Without an
+  embedding vector (embedder off or failing) recall is not refused for the index, it answers by keywords. A `light`
+  call that holds its connection over 0.5 s is logged at most once an hour per tool and counted in the ping reply
+  (`slow_light_holds`).
+- `engram_surface` can now run in the engramd owner (first part of unit S-3b of #2652, part of #5438). The setting is
+  `engramd.embedding_reads_via_owner` in `config.json`; it is off unless the value is the boolean `true`, and it is
+  independent of `engramd.tool_reads_via_owner`. With it on, the server checks that the owner serves this home's
+  store, computes the query's vector with its own model, and the owner runs the search with it (the owner loads no
+  model). An owner that is down, slow or refuses gives the same kind of reply as for the four read tools below, never a
+  direct read or a keyword-only answer. If the owner cannot load the sqlite-vec extension the reply carries
+  `"vector_index": "unavailable"`. `engram_query` has an owner method that the server does not use yet. For every tool read the owner runs, a request whose deadline
+  stopped a database statement is now answered with the deadline refusal, also when the tool code had caught the
+  interruption and would have reported nothing found. With the flag on, a `query` or `embed_query` that is not a
+  string is refused when it would be embedded. Only an embedding model with 384-value vectors works with the flag on.
+  When the embedding model cannot be loaded, or embedding the query raises an error, the owner path answers from
+  keywords alone. With the flag on, the text that is embedded (`embed_query` if given, else `query`) is sent a second
+  time in the same request, and a request over the client's 1 MiB cap is refused as `request_too_large`; the direct
+  path has no such limit.
+- With `engramd.embedding_reads_via_owner` on, `engram_query_pattern` runs in the engramd owner too (second part of
+  unit S-3b of #2652, part of #5438). The setting stays off unless written as `true`. For the two patterns that search
+  by embedding, the owner names the texts it needs, the server embeds them and calls again, in at most three tool
+  calls; if the owner still asks after the third, the call is refused as `vectors_unstable`. A request over the
+  client's 1 MiB cap is refused as `request_too_large`; nothing is split or dropped. An error, or no result, while the
+  server prepares the vectors is answered `vectors_not_prepared`; with embeddings switched off or not installed the
+  reply is the direct path's. Three refusal texts that all tool reads run by the owner share no longer say that
+  nothing was read (a refused request and a failed owner client say "there is no answer"; an owner that did not answer
+  is named without that clause), so those replies of `engram_surface` and the four read tools change too when their
+  own setting is on. The server still records the usage event once per answered call. The owner writes the calibration
+  line in `pattern_query_telemetry.jsonl`, for the calls it answers. With the setting on or off, `stale_load_bearing`
+  reads the skill files that protect a node from `$CLAUDE_PLUGIN_ROOT/skills`, or, when that is not a directory, from
+  the `skills` folder beside its own code, so an owner started without the variable reads the installed skill files
+  too. The `CLAUDE.md` it reads is still found through the owner process's own `HOME` and `ENGRAM_CLAUDE_MD_PATH`.
+  Measured on a copy of a store with 19,343 current nodes, without the owner's deadline: `open_question_answerable`
+  holds the owner's read lock for up to 1.98 s with the vector index loaded and 42.4 s without it,
+  `recent_resolution_echo` for up to 0.87 s and 3.46 s, and the other four patterns for under 0.15 s, though two of
+  those four had nothing to examine there.
+- `engramd.updates_via_owner` in `config.json` (default off): with it on, the fourteen tools that change an existing
+  node or an edge (the task, lesson, person, trust-tier, lineage, special-moment, goal, about-link, edge and
+  exemplar tools) run inside the engramd owner, in one transaction each, recorded in the owner's write ledger.
+  With it off they behave as before [part of #5437].
+- `engramd.focus_via_owner` in `config.json` (default off): with it on, the six tools that change the focus list or
+  the saved focus sets (focus, unfocus, save, load, swap, delete set) run inside the engramd owner, in one
+  transaction each, recorded in the owner's write ledger. With it off they behave as before [part of #2652]
+  [addresses #5449].
+- `engramd.creates_via_owner` in `config.json` (default off): with it on, `engram_ask` creates its question,
+  `engram_goal_tension` its tension, `engram_add_conjecture` its conjecture, `engram_contradict` its contradiction,
+  `engram_add_axiom` its axiom, `engram_add_definition` its definition, `engram_add_goal` its goal,
+  `engram_derive` its derivation, `engram_add_trust_signal` its trust signal, `engram_add_person` its person,
+  `engram_add_cornerstone` its cornerstone, `engram_add_task` its task (with the parent task's scope) and
+  `engram_report_feeling` its feeling report inside the engramd owner, each in one transaction, recorded in the
+  owner's write ledger (thirteen tools of unit S-4.3 of #2652; the other node-creating tools are not moved yet). For
+  a feeling report the server reads the session, the operating-file commits and the nudge marker, and the owner
+  checks the form of those values, not their truth; the server sends null for a session, turn or commit value of a
+  form the owner refuses. The marker is taken only once the owner is reached, and put back
+  when the report was definitely not written. A refused `engram_derive` starts its unblock run from the server,
+  as before. The server computes the vector before the call and the owner
+  refuses one that is not of the node's text or not of the store's current embedding model; both refuse a vector
+  with no cosine distance (all zero, or a norm beyond float32); only an embedding model
+  with 384-value vectors works with the flag on, and the owner needs Python 3.12 or newer for it. If the write committed but the reply could not give the new id, it
+  says to search with `engram_query` before repeating the call. With the setting off these tools behave as before,
+  with these differences that hold either way: `engram_add_person` refuses a `trust_tier` that is not a string
+  (`false`, `0`, `[]` and `{}` used to be taken as empty), and answers a refused `trust_tier` before it looks at
+  the types of `aliases` and `pronouns`; `engram_add_trust_signal` treats a claim of white
+  space only, or a number that is not finite, as missing; and a claim that is a decimal number of more than 15
+  significant digits may be stored with another last digit than before [part of #5473].
+- `engramd.summaries_via_owner` in `config.json` (default off): with it on, `engram_set_recall_summaries` writes each
+  entry (its summary, its keywords and its vector, or the mark that the vector is still to be made) inside the
+  engramd owner, one entry in one transaction, recorded in the owner's write ledger (part of unit S-4.3 of #2652).
+  The server reads the nodes through the owner, computes each entry's vector before its write, and sends one write
+  per entry, so a refused or failed entry does not hold up the others. If the owner cannot be reached, serves
+  another store or does not know the tool, the entry that met it says so and every entry after it says `not attempted`
+  with nothing sent. An entry that was sent and not confirmed is never sent again: if it was committed but not read
+  back, it says so and its node goes into `needs_reembed`; if nothing says what was done, it says `outcome unknown:
+  it may have been written` and the later entries are not attempted. Three differences from the setting off: a node
+  whose metadata is not a JSON object is refused by name, not given new metadata; a vector of another dimension
+  refuses that entry, where with the setting off the summary is written and the vector marked pending; and a dead
+  embedder may be started again once per cooldown, so an entry can say `refreshed` where with the setting off it says
+  `pending`. With the setting off the tool behaves as before [part of #5473].
+- The first install writes its six seed nodes itself, whatever `engramd.creates_via_owner` says, and takes the
+  store-maintenance lock while it backs up, links and seeds: with that lock held (an engramd owner still running on
+  the store) it refuses with exit status 6 before any memory is seeded or any file replaced [part of #5473].
+- `baton repo-list`, a read-only verb that prints the effective prefix-to-repo table and every refused agent repo
+  row or file with the reason (part of #5354).
+- In the Antigravity bundle, the session-start text and the recall hints for each user turn are injected by a
+  SessionStart and a PreInvocation hook, and the session-start line names the warm briefing instead of CLAUDE.md there
+  [part of #3074]. The end-of-turn write reminder, the credit for used memories and the speaker switch do not run there
+  yet. It is built from the vendor's documentation; no model has seen it.
+- In the Antigravity bundle, a PostToolUse hook records which model made each newly created node, in
+  `model-record/agy.jsonl` under the ENGRAM home, and `engram-model-record-report.py` reports from it [part of #3074].
+  It is built from the vendor's documentation and has not been run inside Antigravity. It is a record after the write,
+  not a guard. A node from a model name the gate's parser does not know reads UNKNOWN, as does one whose
+  name only adds or changes a word after the seat's own family (`claude-opus-5-6-medium`), and a write outside the MCP
+  tools reads NO RECORD. The file is readable only by the seat's own user, who can also change it, so it is no evidence
+  against forging. It grows by one line per node and is not pruned in this version. The claude-code and codex bundles
+  get neither file.
+- The build engine can produce an Antigravity bundle with `--target antigravity` [part of #3074]. The bundle carries
+  the skills, the memory server config and the hook scripts; no agents ship, and the hooks wired are the ones in
+  the two entries above. It is built and
+  tested by the build tests, and has not yet been run inside Antigravity. The installer does not offer it yet.
+- A declared list of ENGRAM's internal state and one module that reads and writes it (`engram_state_list.py`,
+  `engram_state.py`, described in `docs/ENGRAM_STATE.md`). In the Claude Code and Codex builds, at each session
+  start one hook has a main session record its transcript's path under `state/minds/<session id>/`
+  in the ENGRAM home and then removes the state folders of long-quiet sessions; transcripts are never touched
+  (part of #5368).
+- The engramd owner's `ping` reply may carry `build_stamp` and `build_commit`, the build it was started from, and the
+  build records `build_commit` in its manifest (part of #5318). Session start now says when the running owner or the
+  store is behind the installed version.
+- A local sign that the seat still works, not switched on yet: `engram-seat-stamp-hook.py` would keep
+  `state/seat/seat-stamp.json` fresh after each finished turn and tool result of the interactive terminal session.
+  No hook list names it, so nothing writes the file. `python3 engram_seat_stamp.py DATA_DIR` reads it and says
+  `fresh` or `STALE` with the reason (part of #4766).
+- Four read tools can now run in the engramd owner instead of the server (unit S-3a of #2652, part of #5297):
+  `engram_stats`, `engram_list_focused`, `engram_focus_sets` and `engram_list`. The setting is
+  `engramd.tool_reads_via_owner` in `config.json`; it
+  is off unless the value is the boolean `true`. With it on, the server first checks that the owner serves this
+  home's store, then asks the owner, and returns the owner's answer unchanged. An owner that is down or too slow gives
+  an `unavailable` reply with steps for the agent and for you; an owner that refuses, or serves another store, gives a
+  `rejected` reply. The server does not read the store itself in either case (the one exception is the timing wrapper's once-per-process schema bootstrap, which stays server-side). The tool names, arguments and
+  descriptions did not change, and with the setting off each tool runs as before. `engram_query_pattern`,
+  `engram_surface`, `engram_sign` and `engram_cascade_frontier` are not part of this change. Three more read tools stay
+  on the server: `engram_scan_emergence` (a pure-Python loop that the owner's statement deadline cannot stop; its
+  loop is bounded now, and the tool joins the owner route in its own unit, tracked in #5323),
+  `engram_embedding_cluster` (it now uses the one-pass similarity matrix, and joins the owner route in a later unit) and
+  `engram_diagnose` (it is not a pure store read: it starts a `git ls-files` subprocess when the data home is a git repository, and reads inputs of the calling process; issue 5297). Because the setting name
+  ends in `_via_owner`, the SessionStart owner launcher starts an owner when it is on.
+- A person named in a prompt (by name, or by an alias of 3 or more characters, or of 2 Chinese, Japanese or Korean characters, that is not an everyday word) now gets
+  a one-line card in auto-recall with their pronouns and relation, whether or not the search matched their node
+  (#5287). Matching ignores case, so a name that is also a word ("sol") is matched too. At most 4 cards per prompt. A person with a card is no longer also
+  listed among the specials, unless they have special moments: then the entry stays, so the moment still shows.
+
+### Changed
+
+- A nap or a turn advance now takes the backup snapshot first and writes the turn counter after it (part of #2652).
+  A process that dies during the snapshot leaves the counter unchanged, so the call can be made again. The
+  checkpoint waits at most 60 seconds for the snapshot; a failed or late one is reported in `version_control` and
+  does not stop the advance. A checkpoint that finds an earlier snapshot still running, and younger than
+  60 seconds, waits for it within those same 60 seconds and then takes its own. Once a snapshot has run past
+  60 seconds, later checkpoints report it and start no other; restarting the server clears it. The daily `git gc` now runs last. `backup_ok` in `compact/last-checkpoint.json` is now true
+  only when this checkpoint left a complete capture of the database (the per-turn snapshot or the full SQL dump)
+  and the daily copy did not fail. A checkpoint with git unavailable, or with a failed SQL dump, used to read as
+  backed up and now reads as not. With git absent, or with `ENGRAM_DISABLE_GIT` set, `backup_ok` is now false,
+  so `compact-request.py` refuses to self-compact. Two turn advances that overlap within one server process now
+  advance once: the second replies `turn_advanced: false` and writes nothing. Across processes the turn
+  counter is no longer moved backwards: a call that finds the turn moved after its snapshot replies
+  `turn_advanced: false` and writes no counter and no log line. A window of a few lines stays open between
+  processes until a later unit.
+- `engram_resolve` on a question now needs `coverage`: `"full"` when the resolver answers the whole question,
+  `"partial"` when a part stays open. A call without it is refused, writes nothing, and names both values. Only a
+  `full` answer at or above the threshold resolves the question. Old answers count as `full`, so no question that
+  names its resolver changes at the upgrade. A resolved node of any kind with an empty `resolved_by` (from before that
+  field was filled) gets the rule at the next start, which can also change its status; each change leaves a history
+  row. `tools/question_coverage_report.py` reads a copy of a store and lists old answers that sound partial
+  (addresses #1824).
+- The latest verdict on a conjecture or prediction now decides its status and its `resolved_by` together, also after a
+  retract or supersede. A second `engram_resolve` with another value updates the link (`resolution_updated`). The first
+  start after the upgrade can change the status of a conjecture or prediction whose `resolved_by` names a retracted or
+  superseded node. Calling `engram_resolve` again with what is already stored repairs a result that does not follow
+  from the live answers, and says so. When a retract or supersede leaves only an answer without a recorded verdict,
+  the status is kept, and the reply says it may be the verdict of the node just removed (addresses #5562).
+
+- The engramd owner now holds its write lock only while a snapshot publish reads the store, not while it reads the
+  event log or writes and syncs the view files, so a write is no longer refused as `busy` for the length of those
+  steps. A stop or a displaced store found between two files leaves the later ones unwritten. A second publish while
+  one is running is `busy` at once. The build's 120 s deadline now counts the lock wait. After a stop whose publish
+  thread does not end, the store connections are closed if the lock can be got in time; they are left open (parked)
+  if it cannot, or if the store is displaced. The publish log line adds `lock_held_ms` (#5514, part of #5100).
+- The automatic hints, `engram_surface` and the nightly review search every current note (part of #5501). Before,
+  a graph with more searchable notes than `memory.tier2_max_nodes` (default 10,000) left its least important ones
+  out of the hints and out of `engram_reflect`'s scans for weakly grounded notes, single-source derivations and
+  same-source or uncited observations. The setting now hides nothing: it only sets the anchor that normalises
+  importance in the ranking (next entry). A graph under the limit sees the same hints. The `tier_ab`
+  report of `engram_surface`, the `ab_test_enabled` and `ab_test_tier2` fields of `engram_diagnose` and the
+  `memory.test` config block are gone; a config that still has the block loads as before and nothing reads it. The review's report shows only a few entries
+  per list, so old notes appear there only when few others outrank them: weakly grounded, single-source and uncited
+  nodes are listed most important first. The totals count every one.
+- `memory.tier2_max_nodes` now has one job (part of #5501): it sets the anchor that normalises importance in the
+  ranking; it limits nothing. The ranking and its scores are unchanged.
+  - Counts are of every searchable current note, under new names. Checkpoint and `engram_advance_turn`:
+    `memory_tiers.tier2_queryable` / `tier3_total` / `decay_base` are now `memory_counts.searchable` /
+    `total_current` / `decay_base`; `engram_reflect` likewise (`current_turn` stays in the block).
+    `engram_diagnose`: `memory.tiers` is now `memory.counts`, and its `tier2_threshold` is
+    `memory.importance_anchor`. `engram_stats`: `memory.tier2_threshold` is now `memory.importance_anchor`.
+    The session log line reads `**Memory:** searchable=A, total=B`. On a graph over the old limit the count
+    goes up once.
+  - `engram_reflect`'s same-source list is ordered by the source's highest importance, then by id, on every graph.
+  - `below_tier_floor` is gone from `engram_query` results.
+  - The recall-set continuity number is retired: no `diagnostic_snapshot.recall_set_continuity` in checkpoint
+    replies. New rows of the history table carry `count_basis: "all_searchable"`; older rows stay, and the stored
+    id list of the newest older row is removed at the next checkpoint, best effort.
+  - The graph viewer has one tier: the tier labels, tier counts and "Tier opacity" switch are gone, and
+    `/api/meta` no longer sends `tier2_max_nodes`.
+
+- The recall of a very long prompt searches only its beginning. The recall daemon and the prompt hook's keyword
+  fallback cut the search text to at most 64,000 characters and 130,362 bytes of arguments. Text in a script such as
+  Chinese or Cyrillic reaches the byte limit first, at about 21,700 characters, or at about 10,600 when the end of the
+  previous reply is searched with it (the text is then sent twice). Words after the cut do not take part in the
+  recall. The daemon logs the lengths, not the text. This applies with every setting. With
+  `engramd.embedding_reads_via_owner` on, the daemon's call for such a prompt now fits the owner's `light` connection;
+  the keyword fallback, where it runs, still uses `heavy`. `engram_query` and direct `engram_surface` calls are not cut
+  (part of #5297).
+- `engram_embedding_cluster` compares its nodes in one similarity matrix instead of one cosine call per pair, so
+  large inputs are much faster. Pairs within 1e-9 of the threshold are still decided by the old per-pair
+  calculation, so the clusters are unchanged (part of #5297).
+- Counting uncited observations is faster. `engram_diagnose` and `engram_reflect` now look up the citing
+  derivation or theory with a join, which took seconds on a store of about 20,000 nodes and now takes
+  milliseconds. The counts and the reflect list are identical to before (part of #5325).
+- With `engramd.setup_via_owner` on, the server no longer sends `ensure_setup` to an owner on this home's socket
+  that serves a different store or names none. It sets nothing up beside that owner, reads the schema version
+  read-only, and refuses with its own message if the store is behind (part of #5297).
+- The loop marker tool now refuses a marker that is not one readable regular file holding a JSON object. It no
+  longer reads through a link at the marker's path, so another file's content is not copied into the marker.
+  With a link, a hard-linked file or a special file there, every command refuses and changes nothing. With a
+  file it cannot read or parse, `start` and `remove` refuse too, and the message says how to remove it by hand.
+  "Last written" is now always the time of the file whose content was read (#5431).
+- A session that is certainly not the owner of the loop marker (both ids known and different) is no longer treated
+  as in a loop: no loop-mode drowsiness banner, no arm reminder and no reply check from the loop-arm Stop hook, no
+  deference detection, and `compact-request.py` does not take the marker as a wake. It is told so in one line at
+  session start and on a loop-wake prompt, with the `claim` command. With no owner, or no known session id, the
+  marker is honoured as before. No reader follows a link at the marker's path or blocks on a FIFO there, and the
+  loop-arm hook no longer ends with a traceback on a marker that is not a JSON object [part of #5368].
+- The loop marker names the session that owns it (`owner_session`). `tools/loop_marker_set.py` has the verbs
+  `start`, `claim`, `remove` and `show`; setting a key, `start` and `remove` refuse another session's marker, and
+  every write happens under one lock, the directory `loop-mode.lockdir` beside it. The loop skills and the Claude
+  boot charges use these verbs, and sleep claims the marker before it removes it. [part of #5368].
+- The read after a model change inside one family now checks values, not voice: your own axioms, goals and a sample of
+  cornerstones, mixed blind with planted reversals someone else wrote. `model_switch_read.py draw` takes `--planted`
+  and an optional `--baseline`; `--decoys` and `--allow-short` are gone, and old draws cannot be unblinded
+  by this version. `principles --out` writes the principle list for that writer to a file, and `clear` releases a
+  held-out card only with `--confirm`. A `void`, `hold` or `not_checked` result writes `model-read-hold.json` in the
+  ENGRAM home. The skill and the template's gate paragraph say the same (part of #5362).
+- While `model-read-hold.json` exists, the loop gate answers `defer 3600`, the model-gate prompt hook shows the hold
+  with each prompt, and the loop-arm stop hook stops its arm and loop nudges. Writes to the graph are not blocked, an already armed
+  wake still arrives, and only the human removes the file (part of #5362).
+
+- The engramd owner remembers committed writes in the store instead of in memory (#5298, part of #2652), so a retry
+  with the same request_id after an owner restart replays the recorded outcome and writes nothing. In three cases that
+  is not the first reply: a reply over 16 KiB is not stored (`use_reward` crosses that at roughly 170 ids) and its
+  replay is answered `replayed_unreproducible`; a record still pending (no read-back verdict) is answered
+  `readback_mismatch`; and an unblock-run write whose owner crashed between the run-file write and the record's commit
+  left no record, so the retry runs it again. It covers
+  `use_reward`, `fill_embeddings`, `publish_prepared_embeddings` and the two unblock-run writes. Records are kept for
+  7 days of wall-clock time and there is no longer a count limit. The pruning deletes nothing when more than 7 days have
+  passed since its last run (a forward clock jump or an idle gap); a smaller forward jump counts as real age, so it can
+  remove a record that much early. Each of these replies now carries the read-back verdict, and a
+  write that a fresh connection cannot confirm is answered `readback_mismatch`, not `ok`. A store without the table
+  refuses these writes as `ledger_unavailable`. The two unblock-run writes can now also answer `busy`.
+- The fairy-orchestration skill says how to notice and recover a helper that stalls without any notice (part of #5446).
+
+### Fixed
+
+- `monitor-supervisor.py` refuses a `--purpose` that its forum monitors would refuse (exit 2, nothing started),
+  instead of restarting them without end (addresses #5378).
+- Dream findings are routed by a structured `action` field with a `target_id`, no longer by the report category or
+  by patterns over the suggestion text. A finding without a known `action`, or a write action without a
+  `target_id`, goes to the log-only `unknown` bucket (#3536).
+- A filter with `case_sensitive: true` now really compares letter case for `contains`, `starts_with` and `ends_with`
+  (before, it returned the same rows as without it), and a `case_sensitive` that is not true or false is refused
+  (addresses #5292).
+- The engramd owner stops at once instead of waiting for its poll. A request in progress still gets its answer, up
+  to 0.2 s after the cleanup, and a snapshot that comes too late leaves no temporary file. An accept error or a handler
+  thread that cannot start no longer leaves an owner that is up and answers nobody (addresses #5579).
+- The Codex wake bridge now signs in to the Umwelt world the same way the other Umwelt clients do, and tells the
+  world which version of the engine interface it speaks. If your seat has an identity key and sign-in is not possible,
+  the bridge sends nothing and tries again later. When it checks places one by one, a place that refuses it no longer
+  stops it from checking the others, and a round in which every place refuses shows as a failed poll (#5571).
+- A damaged feeling-nudge marker (not a JSON object, a source that is no string, a turn or lifetime that is no
+  integer, or bytes that are not UTF-8) no longer makes `engram_report_feeling` fail on every call: it is removed
+  and counts as no nudge (part of #5473). The marker is now taken in one step, so two reports at once cannot both
+  use it.
+- With `engramd.focus_via_owner` on, a repeated `engram_focus` or `engram_unfocus` call no longer leaves ids out of
+  its reply when the id letters or an id list of the stored ledger row are damaged. The letters are checked on write
+  and on read, and on read each id list must have its key in the row (for `engram_add_cornerstone` too): such a row
+  is answered as committed with no list, and a write with wrong letters stores nothing (part of #5473).
+- A replaced vector in the vector index now stays where it is, so `publish_prepared_embeddings` no longer refuses a
+  whole batch when a replacement would open or drop a sqlite-vec chunk (part of #5530). The step looks for the row
+  first: a node with no row gets an insert, a node with a row gets an `UPDATE` of its vector. A row that is not found
+  again, or an update that does not report exactly one row, is an error, never a second row. The direct path, the
+  fill op and the regenerate script use the same step. The prepared-publish list now admits that `UPDATE` and the two
+  chunk inserts and no deletes on the vector tables. The create ops admit no `UPDATE` there: a stray index row under a
+  new id still refuses the create, and the list loses its delete on `vec_nodes`.
+- `engram_supersede`, and `engram_retract` with a `replacement_id`, no longer refuse a correct replacement when the
+  machine's clock was set back between the creation of the two nodes. For two nodes with the same id prefix, the number
+  in the id now decides which one is older, not the time stamp. After such a step, or with equal stamps, the node with
+  the smaller number is now refused as the replacement; before, it was accepted. For two different prefixes the stamps
+  still decide, and the refusal now says how to go on. The `dag_violations` count of `engram_diagnose` and the warning
+  at startup use the same rule. `engram_add_edge`, `engram_retype_edge` and `engram-surgical` still compare the stamps,
+  so after a clock step the two reports can name an edge that one of these accepted (part of #4019).
+- Missing embeddings are repaired again after a hook starts first (#5474). The session-start hook took the repair
+  lease and exited, so a server started in the next ten minutes skipped the repair for its whole life. A hook now
+  only counts what is missing and takes no lease, and it no longer imports the embedding model for this. The recall
+  hook no longer marks the store `embedder-unavailable` for its own setting. A process that would repair the store
+  itself and meets a fresh lease now waits until the lease is old or gone, and then repairs what is missing. It gives
+  up after three failed tries.
+- When the semantic search behind `engram_surface` or `engram_query` fails (the embedding model gives no vector for a
+  non-empty text, or the search ends in an error), the reply no longer drops the keyword hits and reads as if nothing
+  matched: it ranks them by keywords and carries `"semantic_search": "failed; only keywords were searched"`, also when
+  `engramd.embedding_reads_via_owner` is on. The recall hook then adds a warning line. A search that is switched off, or
+  that ran and found nothing, answers as before. An empty text to embed is not a failed search and gets no such field:
+  with `embed_query: ""` beside a real `query`, `engram_surface` used to drop the keyword hits, and now ranks them by
+  keywords and reports `semantic_available: false`. An empty `query` finds nothing, as before (only `engram_query` with
+  `return_debug` now reports `semantic_available: false` for it). Recall during tool use marks a failed search too, in
+  the heading of what it shows and in its fire ledger. `engram_query_pattern` and the similar-entry hints on writes are
+  not changed (part of #5453).
+- A recall that is refused or fails is no longer shown as "nothing matched" (#5463). With
+  `engramd.embedding_reads_via_owner` on, a refusal by the engramd owner reached both hooks that read the recall
+  daemon as an answer with no matches. The daemon now sends it as `refused`, and the hooks also recognise the old
+  wrapped form. The prompt hook prints one line with the reason and does not ask for a daemon relaunch. It takes the
+  keyword fallback only for a failed call, and only when the owner read setting is off. The tool-time hook shows
+  nothing and records `daemon_refused`.
+  A tool-time recall with no answer (a timeout, for one) records `no_answer`, not `no_matches`. A failed recall says
+  when keywords were used instead, the daemon logs each refusal, and a refused keyword search after no answer is named.
+- `engram_focus_swap` refuses a repeat of a swap that already landed (the `load` set is already active and a set named `save_as` exists): it returns an error and writes nothing. Before, the repeat returned `ok` and saved the loaded set's nodes under `save_as`, losing that set. A repeat made after the focus list changed is not caught. Nor is one made after the active set name was cleared by open issue #5410, where a superseded node left pinned lets a no-op focus call clear it. (part of #5449)
+- The deference detector's note belongs to the session whose reply it describes. It is kept in that
+  session's state folder, so a second session on the same data directory is no longer shown it and no longer
+  uses it up. A session with no usable id, or without the state module, still uses the old shared file
+  `deference-detected.json`. A session with its own place deletes such a file unshown, unless the loop is
+  another session's. The prompt hook also no longer ends with a traceback on a note or a stored loop prompt of
+  the wrong form [part of #5441].
+- `compact-request.py` now refuses a `--session` that is not a full session id (a shortened id, capitals, a
+  placeholder). Before, it could write a request that no session uses, and the nap backstop hook then took
+  the nap's compaction as already asked for. The deference prompt hook no longer ends with a traceback on a loop marker
+  that holds no JSON object when the shared module cannot be loaded [part of #5441].
+- The `stale_load_bearing` pattern of `engram_query_pattern` ranked only the 200 current nodes with the highest
+  `importance_base`, so on a large graph it could not return a derivation, and finished tasks and definitions took
+  places. It now ranks every current node above the importance floor. Definitions, axioms, cornerstones, feeling
+  reports, closed nodes and paused goals are excluded, and each type gets at most a third of the places unless places
+  would stay empty. A node also counts as cited in a doc only when its whole id appears there, no longer when the id
+  is part of a longer one [addresses #5316].
+- The search box of the graph page finds a node whose text holds every word you type, in any order. Before, two words
+  that did not stand next to each other found nothing (addresses #5447). A `_` or `%` in the search is now searched as
+  typed: before, `content_hash` was searched as `contenthash`.
+- A Python hook started with stderr closed no longer writes its diagnostic lines into its response, so the response
+  stays valid JSON (#5408). The lines go to the null device. With a relative `ENGRAM_HOME` five hooks still end with
+  exit code 1 and no response, as before. The daemon, the server and the shell hooks are not changed by this.
+- `engram_query_pattern` shows the stored confidence of every node it returns. For patterns that did not read it, such
+  as `cornerstone_candidate` and `stale_load_bearing`, the answer said `null` (addresses #5413). A `null` now means
+  that the node has no confidence; `tainted_still_valid` showed `0` for such a node.
+- The text of `engram_add_lesson` said that a `situation_pattern` never matches a sub-agent dispatch. It does, on the
+  agent type, the description and the first 500 characters of the prompt, and the text now says so (addresses #5400).
+- The fairy-orchestration skill asked for reviewer rounds without a limit. It now states the limit of three rounds
+  before the peer review; the reviewer agent and the user guide say the same (addresses #5485).
+- The session-start calibration read now comes from a covering index, `idx_nodes_calibration`, so it no longer has to
+  load whole node rows; on a large store that is what could push it past its time bound when the file was not in the
+  page cache. The index is built by the usual start-up setup, once the store has a row it covers, and the schema
+  version does not change. If it cannot be
+  built, one line on stderr names it, start-up goes on and the next start tries again (part of #4271).
+- The `engram-baton` skill now names the command to run when `baton` is not on PATH, as on a Mac seat (#5306).
+- `monitor-supervisor.py` waits up to one second for a child's last output lines before it prints that the child
+  exited. The last line often gives the reason, and it could come out after the exit or in a separate notice
+  (addresses #4143).
+- The deference Stop hook ends quietly when its input is JSON but not an object, or is nested too deeply to parse.
+  Before, it ended with a traceback and exit code 1. No harness is known to send such input (#5451).
+- A damaged line in the session's transcript no longer ends two Stop hooks (the utility credit for mentioned nodes
+  and the deference detector) with a traceback. The line is skipped and the others are used; where only one byte or
+  one text block is damaged, the rest of that line is used too (part of #5457).
+- A prompt that holds half an emoji, as a client sends when it cuts a text inside a character, gets its recall again
+  (#5462). The recall hook ended with an error and printed nothing for that turn. It now reads each half as U+FFFD, in
+  the prompt and in the part of the last reply that it adds to the search.
+- A long prompt of common words repeated as separate words no longer stalls recall: the keyword search that is used
+  when no distinctive keyword is found now sends each word once, and is skipped above 2,000 different words (the
+  search by meaning still runs where embeddings are available). For prompts with repeated words, keyword hits get
+  a lower score and can change order, so the memories recall returns can change (part of #5477).
+- A tool that takes `payload_json` now checks the value of `override_lesson`, the key a retry carries to pass a
+  lesson's tripwire: a string or a list of strings. Any other value was dropped without a word; it is now refused with
+  an error that names the field, and nothing is written to the graph. `engram_set_recall_summaries`, which reads its
+  own payload, applies the same rule and no longer keeps the key (part of #3944).
+- `engram_reflect`'s summary now gives true totals for uncited observations, weakly grounded nodes and recent feeling
+  reports. Before, each was the length of a list cut at 15, 10 and 5, so these numbers can jump on a large graph. The
+  new `summary.listed` says how many entries of each list the reply shows. With more than 5 feeling reports,
+  `recent_feeling_reports` is an object `{shown, total, truncated, hint}`; otherwise it is a plain list. What
+  "uncited" means is explained in `uncited_observations_note` (#5153).
+- A "blocking" lesson can now be passed. The retry that the refusal printed was refused again for an ENGRAM tool,
+  whose arguments arrive as one string. The tripwire hook now refuses only where the retry works: an ENGRAM tool call
+  with a `payload_json` object, on Claude Code. The override is read by parsing, from the top-level
+  `override_lesson` key of that object. Bash, Agent and other MCP calls, and other harnesses, only get the nudge; the
+  Bash override form is gone. Every matching blocking lesson is judged, and one refusal names all that block. The line to
+  copy comes first in the refusal, before the lessons. A lesson that was demoted after repeated overrides joins
+  the nudges of a call that is let through. A refused call is now written to the prevention ledger, marked `denied`, and does not count towards
+  auto-demotion. When a blocking lesson's pattern does not compile, or the check itself fails, a call that is let
+  through now shows a notice instead of passing in silence (part of #3945).
+- The snapshot worker's push to the off-disk remote has its own time limit, 300 s in place of 15 s, so a slow answer
+  from the host (a size refusal, for example) is recorded as what it is. A push that still runs out of time is
+  recorded in `backup-push-status.json` with the new `result` `timeout`, no longer as `error`; the session-start line,
+  `engram_checkpoint` and `engram_diagnose` then name the next step (`next_step` in the last two). A snapshot commit
+  made without the worker keeps the 15 s limit and says `timeout` in `remote_push`. Jobs left over from an earlier
+  server are committed before the new one goes on, but no longer pushed there: the worker makes one push for all of
+  them right after, so the start waits for no push. If the server ends before that push, the next commit's push
+  carries them (part of #5017).
+
 ## [v0.5.8] - 2026-12-12
 
 A patch release. The changes merged on `dev` since v0.5.7 ship with it. Read

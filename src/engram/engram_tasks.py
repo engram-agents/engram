@@ -41,6 +41,61 @@ TASK_IMPORTANCE = {
 # J-local helpers
 # ---------------------------------------------------------------------------
 
+#: The fields of the context fingerprint, in the order a reply holds them.
+_FINGERPRINT_KEYS = ("ctx_claude_md_sha", "ctx_skill_md_sha", "ctx_turn", "ctx_session_id",
+                     "ctx_had_prior_summary")
+
+
+def _feeling_claim(state: str) -> str:
+    """The claim of a report of `state`. #1952 PR2 / #1875: no truncation — the claim is the FULL report text. The
+    hedge prefix is a structural honesty guarantee (the feeling-schema ruling of #1875, 2026-08-19: never let a
+    feeling node read as an unhedged truth-claim) and is mechanically applied here; no caller can omit or shorten
+    it."""
+    return f"I reported feeling: {state.strip()}"
+
+
+def _feeling_tag(categorical_tag):
+    """The stored tag of a `categorical_tag` as a caller typed it."""
+    return categorical_tag.strip() if categorical_tag else None
+
+
+def _feeling_intensity(intensity_hint) -> "tuple[Optional[float], Optional[str]]":
+    """(the stored intensity, None), or (None, the refusal reply) for an `intensity_hint` as a caller typed it."""
+    # Coerce intensity_hint if a non-default value came in as a string (some
+    # MCP clients emit numeric fields as strings). Without this, the
+    # `intensity_hint >= 0.0` comparison below raises TypeError on str vs
+    # float instead of a clean validation error. Mirrors the PR #67 fix for
+    # engram_add_conjecture.initial_confidence (same shape).
+    #
+    # Reading-clarification: the `intensity_hint != -1.0` clause only
+    # short-circuits the actual-float-sentinel case (`-1.0`). For string
+    # values it always trips (str != float is True), but those still exit
+    # harmlessly via the range check below (`-1.0 >= 0.0` is False, no
+    # state mutation). The clause is correct but the load-bearing work is
+    # done by the isinstance check.
+    if intensity_hint is not None and intensity_hint != -1.0 and not isinstance(intensity_hint, (int, float)):
+        try:
+            intensity_hint = float(intensity_hint)
+        except (TypeError, ValueError):
+            return None, json.dumps({
+                "error": (
+                    f"intensity_hint must be a number in [0.0, 1.0] or -1.0 "
+                    f"to omit, got {type(intensity_hint).__name__}: "
+                    f"{intensity_hint!r}."
+                )
+            })
+
+    # Validate intensity_hint range. -1.0 = sentinel for "not provided".
+    intensity_value: Optional[float] = None
+    if intensity_hint is not None and intensity_hint >= 0.0:
+        if intensity_hint > 1.0:
+            return None, json.dumps({
+                "error": f"intensity_hint must be in [0.0, 1.0], got {intensity_hint}.",
+            })
+        intensity_value = float(intensity_hint)
+    return intensity_value, None
+
+
 def _capture_feeling_context() -> dict:
     """Capture the operating-context fingerprint for a new feeling report.
 
@@ -145,7 +200,8 @@ def _add_goal_impl(
             (node_id, claim, now, motivation, meta),
         )
 
-        context = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
+        context = core._without_self_id(
+            [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()], node_id)
         for cid in context:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
             if exists:
@@ -170,7 +226,9 @@ def _add_goal_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
@@ -214,6 +272,12 @@ def _add_goal_impl(
         return json.dumps(_result)
     finally:
         conn.close()
+
+
+def _task_implements_ids(implements_ids) -> list:
+    """The ids an `implements_ids` value names: a list or a comma string, blanks left out, repeats kept. The body and
+    the owner path's reply both use this."""
+    return [s.strip() for s in core._as_csv(implements_ids).split(",") if s.strip()]
 
 
 def _add_task_impl(
@@ -282,10 +346,10 @@ def _add_task_impl(
                 "SELECT id, claim, is_current FROM nodes WHERE id = ?", (goal_id,)
             ).fetchone()
             if not goal:
-                conn.rollback()
+                # No rollback() in these refusals: nothing is committed, so closing (direct) or the owner's
+                # abort (lent) discards the staged row and the id, and a lent connection refuses a rollback.
                 return json.dumps({"error": f"Goal '{goal_id}' not found."})
             if not goal["id"].startswith("gl_"):
-                conn.rollback()
                 return json.dumps({"error": f"'{goal_id}' is not a goal node."})
             if not goal["is_current"]:
                 non_current_goal_id = goal_id
@@ -296,7 +360,7 @@ def _add_task_impl(
                 )
 
         # Edges: task implements conjectures/questions
-        impl_ids = [s.strip() for s in core._as_csv(implements_ids).split(",") if s.strip()]
+        impl_ids = core._without_self_id(_task_implements_ids(implements_ids), node_id)
         for iid in impl_ids:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (iid,)).fetchone()
             if exists:
@@ -311,8 +375,8 @@ def _add_task_impl(
             parent = conn.execute(
                 "SELECT id, type, is_current, metadata FROM nodes WHERE id = ?", (parent_task_id,)
             ).fetchone()
-            if not parent or parent["type"] != "task":
-                conn.rollback()
+            # #5548: the new task is already inserted, so its own id is found here; it counts as unknown.
+            if not parent or parent["type"] != "task" or parent_task_id == node_id:
                 return json.dumps({"error": f"Parent task '{parent_task_id}' not found or not a task."})
             if not parent["is_current"]:
                 non_current_parent_task_id = parent_task_id
@@ -359,7 +423,9 @@ def _add_task_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
@@ -582,6 +648,7 @@ def _report_feeling_impl(
     categorical_tag: str = "",
     intensity_hint: float = -1.0,
     context_ids: str = "",
+    server_facts: Optional[dict] = None,
 ) -> str:
     """Internal implementation — see engram_report_feeling MCP tool for the
     public payload schema. Kept callable with named kwargs for in-server
@@ -659,6 +726,13 @@ def _report_feeling_impl(
         context_ids: Optional comma-separated node IDs the report cites
             (e.g. an observation or exchange that precipitated it).
             Creates 'about' edges (cites is observation->evidence only).
+        server_facts: the nudge source and the context fingerprint as the
+            MCP server read them: `nudge_source` and the five `ctx_*` keys.
+            None: they are read here, in this process. Given: this function
+            reads no environment, no git and no marker for them. Inside an
+            owner write None is an error, so the owner's own environment is
+            never stored. The owner checks type, length and vocabulary of the
+            block, NOT truth: nothing security-relevant may gate on it.
 
     Returns:
         JSON with the new feeling node ID, formatted claim, captured
@@ -669,56 +743,28 @@ def _report_feeling_impl(
     if not trigger or not trigger.strip():
         return json.dumps({"error": "trigger is required and cannot be empty."})
 
-    # Coerce intensity_hint if a non-default value came in as a string (some
-    # MCP clients emit numeric fields as strings). Without this, the
-    # `intensity_hint >= 0.0` comparison below raises TypeError on str vs
-    # float instead of a clean validation error. Mirrors the PR #67 fix for
-    # engram_add_conjecture.initial_confidence (same shape).
-    #
-    # Reading-clarification: the `intensity_hint != -1.0` clause only
-    # short-circuits the actual-float-sentinel case (`-1.0`). For string
-    # values it always trips (str != float is True), but those still exit
-    # harmlessly via the range check below (`-1.0 >= 0.0` is False, no
-    # state mutation). The clause is correct but the load-bearing work is
-    # done by the isinstance check.
-    if intensity_hint is not None and intensity_hint != -1.0 and not isinstance(intensity_hint, (int, float)):
-        try:
-            intensity_hint = float(intensity_hint)
-        except (TypeError, ValueError):
-            return json.dumps({
-                "error": (
-                    f"intensity_hint must be a number in [0.0, 1.0] or -1.0 "
-                    f"to omit, got {type(intensity_hint).__name__}: "
-                    f"{intensity_hint!r}."
-                )
-            })
+    intensity_value, refusal = _feeling_intensity(intensity_hint)
+    if refusal is not None:
+        return refusal
 
-    # Validate intensity_hint range. -1.0 = sentinel for "not provided".
-    intensity_value: Optional[float] = None
-    if intensity_hint is not None and intensity_hint >= 0.0:
-        if intensity_hint > 1.0:
-            return json.dumps({
-                "error": f"intensity_hint must be in [0.0, 1.0], got {intensity_hint}.",
-            })
-        intensity_value = float(intensity_hint)
-
-    tag = categorical_tag.strip() if categorical_tag else None
+    tag = _feeling_tag(categorical_tag)
 
     # Auto-format the claim — schema-level enforcement of "I reported" framing.
-    # #1952 PR2 / #1875: no truncation — claim is the FULL report text. The
-    # hedge prefix below is a structural honesty guarantee (per Lei's
-    # feeling-schema ruling (#1875, 2026-08-19) — never let a feeling node
-    # read as an unhedged truth-claim) and is mechanically applied here; no
-    # caller can omit or shorten it.
     state_clean = reported_state.strip()
-    formatted_claim = f"I reported feeling: {state_clean}"
+    formatted_claim = _feeling_claim(reported_state)
 
-    # Mechanical nudge_source determination — read-and-clear the marker.
-    # Done BEFORE any DB writes so a corrupt marker can't half-create a node.
-    nudge_source = core._read_and_clear_feeling_nudge() or "voluntary"
+    if server_facts is None:
+        if core.in_owner_write():
+            raise RuntimeError("engram_report_feeling: an owner write needs the server's facts")
+        # Mechanical nudge_source determination — read-and-clear the marker.
+        # Done BEFORE any DB writes so a corrupt marker can't half-create a node.
+        nudge_source = core._read_and_clear_feeling_nudge() or "voluntary"
 
-    # Context fingerprint — best-effort, never raises.
-    fingerprint = _capture_feeling_context()
+        # Context fingerprint — best-effort, never raises.
+        fingerprint = _capture_feeling_context()
+    else:
+        nudge_source = server_facts["nudge_source"]
+        fingerprint = {key: server_facts[key] for key in _FINGERPRINT_KEYS}
 
     conn = core._get_db()
     try:
@@ -773,7 +819,8 @@ def _report_feeling_impl(
 
         # Optional context_ids → 'about' edges (new → old convention; an ev_ id
         # from an observation source would stay 'cites', see _insert_context_edge).
-        context = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
+        context = core._without_self_id(
+            [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()], node_id)
         cited_ids: list = []
         for cid in context:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
@@ -792,41 +839,43 @@ def _report_feeling_impl(
 
         conn.commit()
 
-        # Durability dual read-back (alpha#2193; supersedes the single
-        # same-connection read of #2074/#1947). Same-conn alone is BLIND to
-        # writer-side displacement; fresh-conn alone FALSE-ALARMS on
-        # reader-side corruption. Disagreement is reported, not guessed.
-        # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
-        if _verdict != core.DURABILITY_DURABLE:
-            _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
-            return json.dumps({
-                "status": (
-                    "durability_indeterminate" if _indeterminate
-                    else "failed_not_durable"
-                ),
-                "feeling_id": node_id,
-                "durability": _durability,
-                "error": (
-                    (
-                        "Write COMMITTED but its durability cannot be "
-                        "confirmed: the writing connection and a fresh "
-                        "connection DISAGREE about whether the row is "
-                        "present, and nothing available here says which "
-                        "view is correct. The node id above may or may not "
-                        "resolve. Do NOT cite it until re-verified, and do "
-                        "NOT retry automatically -- a retry risks a "
-                        "double-write if the row did land. Re-read after a "
-                        "checkpoint, or escalate. See alpha#2193."
-                    ) if _indeterminate else (
-                        "Write did not verify as durable on read-back after "
-                        "commit -- the row is missing or its claim is empty "
-                        "on BOTH the writing connection and a fresh one. Do "
-                        "NOT retry automatically; a retry after a partial "
-                        "commit risks a double-write. See alpha#1947, #2142."
-                    )
-                ),
-            })
+        # The owner's write reads its own commit back (the row is not committed yet here).
+        if not core.in_owner_write():
+            # Durability dual read-back (alpha#2193; supersedes the single
+            # same-connection read of #2074/#1947). Same-conn alone is BLIND to
+            # writer-side displacement; fresh-conn alone FALSE-ALARMS on
+            # reader-side corruption. Disagreement is reported, not guessed.
+            # See core.verify_write_durability.
+            _verdict, _durability = core.verify_write_durability(conn, node_id)
+            if _verdict != core.DURABILITY_DURABLE:
+                _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
+                return json.dumps({
+                    "status": (
+                        "durability_indeterminate" if _indeterminate
+                        else "failed_not_durable"
+                    ),
+                    "feeling_id": node_id,
+                    "durability": _durability,
+                    "error": (
+                        (
+                            "Write COMMITTED but its durability cannot be "
+                            "confirmed: the writing connection and a fresh "
+                            "connection DISAGREE about whether the row is "
+                            "present, and nothing available here says which "
+                            "view is correct. The node id above may or may not "
+                            "resolve. Do NOT cite it until re-verified, and do "
+                            "NOT retry automatically -- a retry risks a "
+                            "double-write if the row did land. Re-read after a "
+                            "checkpoint, or escalate. See alpha#2193."
+                        ) if _indeterminate else (
+                            "Write did not verify as durable on read-back after "
+                            "commit -- the row is missing or its claim is empty "
+                            "on BOTH the writing connection and a fresh one. Do "
+                            "NOT retry automatically; a retry after a partial "
+                            "commit risks a double-write. See alpha#1947, #2142."
+                        )
+                    ),
+                })
 
         _result = {
             "status": "created",

@@ -249,6 +249,48 @@ mechanically — if a returned confidence feels wrong against them, that is
 usually a signal to re-check which `quote_type` you chose, not to force the
 number.
 
+### A.6 — Set `lifetime` on every observation: LASTING, STATE or LOG
+
+The field is optional and goes in the payload (in a batch, on each item). Only observations take it:
+`engram_derive` refuses the whole write if given it. Any letter case is accepted; another value is
+refused; the stored value cannot be changed later.
+
+### How to label a note
+
+Read **the claim only**. Go through the list in this order and stop at the first yes. The list decides, nothing else.
+
+1. **LASTING.** Does any part of the claim say one of these, as still true beyond one change or one piece of our work?
+   - how something works, or what causes what
+   - a rule, decision or preference in force, with no end named
+   - a finding of a measurement or study
+   - a fact about the world outside our own work (a paper, a tool, a person)
+   - a moment between people, kept for its own sake
+2. **STATE.** Does it say how things stand for now, so that the next step of the work, or a named end, makes it outdated? (waiting, running, open, claimed, next step, a rule with a named end, the behaviour of a change that is not merged)
+3. **LOG.** Everything else: something in our own work happened, and it is over.
+
+Four rules for the edges:
+
+- **Checks of one change are not a finding.** Tests, planted faults, CI and review verdicts about one change only say "this change passed", however many numbers they carry.
+- **What one change does is not "how something works"**, unless the claim says it as still true beyond that change. "We merged X, which does Y" is LOG.
+- **"It could change one day" does not make a STATE.** "The default is 900 seconds" says how something works.
+- **In doubt between LASTING and the others, LASTING.**
+
+| claim (shortened) | label | why |
+|---|---|---|
+| PR 12 was approved; 20 planted faults, 18 caught | LOG | numbers about one change |
+| We merged PR 12, which makes the tool refuse empty names | LOG | what one change does |
+| The tool refuses empty names | LASTING | how it works, said without the change |
+| On the open PR the tool refuses empty names | STATE | not merged yet |
+| PR 12 is rebased and waits for CI | STATE | the next step outdates it |
+| The team adopted tests-before-code on 30 September | LASTING | told as an event, but the rule is in force |
+| While the lead is away: no restarts | STATE | a rule with a named end |
+| Tonight we stop at 11 PM; tomorrow back to normal | STATE | also a rule with a named end |
+| The lead ended the day at 11 PM | LOG | it happened, and it is over |
+| `copy2` kept the file's access list, `copyfile` did not | LASTING | one test, but it says how a tool works |
+| Of 639 isolated pairs in the September copy, 40% were older than 8 weeks | LASTING | a finding; the date is part of it |
+| Fold pushed, 22 of 22 checked; the site can show the old commit for some seconds after a push | LASTING | the second half says how a tool behaves |
+| The lead said he was glad to see the agent write unprompted | LASTING | a moment kept for its own sake |
+
 ## 3. Node grain — atomic vs compound (summary)
 
 See A.3 above for the full rule and worked examples. In short:
@@ -313,9 +355,9 @@ cost for any of its other clauses that stay unextracted.
 
 ## 6. Response keys that carry their own remedy
 
-Three advisory keys can come back on an `engram_add_observation` response, and none needs anything
-from you at call time. The first two are documented only here, not in the tool description; the
-third is also named in the description of each write tool that returns it:
+Five advisory keys can come back on an `engram_add_observation` response. Only the fifth asks
+something of you at call time. The first, second and fourth are documented only here, not in the tool
+description; the third is also named in the description of each write tool that returns it:
 
 - **`anchoring_advisory`** — measures how many of the claim's hard facts (node ids, issue/PR refs,
   hex shas, 3+-digit numbers, dates/times) are literal substrings of `quoted_text`. When
@@ -334,3 +376,12 @@ third is also named in the description of each write tool that returns it:
   created. The same key comes back from `engram_derive`, `engram_add_definition`,
   `engram_add_conjecture` and `engram_add_lesson`. The remedy is to write the next summary at or
   under 140, or tighten this one; the sleep cycle's summary pass also picks it up.
+- **`lifetime_missing`** — appears when an observation is written without `lifetime`; a batch carries
+  it once, on the batch reply, naming the items. Advisory only; the node is created. Nothing to do
+  for this observation: the stored value cannot be set later by an edit. Give `lifetime` on the next one
+  ("How to label a note", above).
+- **`similar_existing_incomplete`** — appears when the search for similar notes did not run in full;
+  `ran` says which half did, `reason` why the other did not. A missing `similar_existing` then does
+  not mean "nothing similar": run `engram_query` with the claim if a duplicate would matter. The note
+  is created either way. It comes with every note while embeddings are off or still loading, and
+  from `engram_add_lesson` too.

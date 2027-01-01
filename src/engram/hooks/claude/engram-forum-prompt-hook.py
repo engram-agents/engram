@@ -764,6 +764,7 @@ def _apply_sleep_guard(
     if _read_loop_mode is None:
         return state, activity, queue, cadence
 
+    # NO owner check, on purpose (#5368): the question is whether the SEAT is in a loop.
     loop = _read_loop_mode()
     if loop is not None:
         # Loop marker present — genuine wake. No guard needed.

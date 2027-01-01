@@ -8,7 +8,8 @@ line that an agent appends to every external communication:
 
 (the separator is U+00B7 MIDDLE DOT). When the harness reports no marketing
 name, the middle part is just ``<model id>``. When the deployed build is
-tagged and clean, the version renders as ``ENGRAM <version> (<alpha_tag>)``.
+tagged and clean, the version renders as ``ENGRAM <version> (<tag>)``, one tag
+chosen from the stamp's ``alpha_tag`` list (see ``_shown_tag``).
 The final ``<site>`` segment is the project website (default ``PROJECT_SITE``),
 so a reader of an externally posted signature can find where to get ENGRAM; it
 is omitted when ``signature_site`` is set to the empty string. ``<human>`` is
@@ -70,13 +71,77 @@ is DECLARED provenance, not attestation or cryptographic proof.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field as _dc_field
 from pathlib import Path
 
 SEP = " · "
+
+# --- The model-id printer (#5319): ONE rule for any model id the gate, or the seat-side id list, prints from a
+# transcript.  Standard library only (re, hashlib): it ships at the model gate hook's own tier and the hook adds no
+# import of its own to reach it.  The text a reader sees is the stripped id when it fits the charset and the length
+# bound, else a short sha placeholder: path separators, spaces, newlines, control characters and anything over 120
+# characters never reach a message.
+_DISPLAYABLE_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,120}$")
+# A raw id shown beside its stripped form may differ only by the gate's trailing suffix; its bracket content must
+# pass the same charset, or the raw is omitted.
+# At most one plain ASCII space may sit before the bracket: any other whitespace (newline, tab, U+2028, NBSP) would
+# reach the text output and could split a row, so such a raw is omitted.
+# The bracket content is length-bounded as well (at most 40 characters), so a raw id is at most 120 + 1 + 42 long.
+# (Only tools/model_ids_seen.py prints a raw form; the gate prints the stripped id alone.)
+_RAW_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,120} ?\[[A-Za-z0-9._:@-]{0,40}\]$")
+
+
+def displayable(stripped_id: str) -> bool:
+    """True only if the stripped id fits the model-id charset and length bound.
+
+    That rules out path separators, spaces, control characters and anything longer than 120 characters.  It does not
+    rule out a dotted non-model string such as a host name, which fits the charset and can still print.  Keeps
+    ``fullmatch``: with ``match`` the ``$`` would accept a trailing newline.
+    """
+    return bool(_DISPLAYABLE_RE.fullmatch(stripped_id))
+
+
+def placeholder(stripped_id: str) -> str:
+    h = hashlib.sha256(stripped_id.encode("utf-8", "replace")).hexdigest()[:12]
+    return f"<withheld id sha256:{h}>"
+
+
+# The clause a text appends when it printed the placeholder instead of the id (#5333; same words as #5331).
+NOT_SHOWN = ("The id is outside the allowed form (characters or length) and is not shown; do not add a row "
+             "for it.")
+
+
+def strip_model_id(model_id: str) -> str:
+    """The id as the gates judge it: surrounding whitespace and one trailing ``[...]`` suffix removed."""
+    return re.sub(r"\[[^\]]*\]\s*$", "", model_id.strip()).strip()
+
+
+def shown_model_id(model_id: str) -> tuple[str, bool]:
+    """``(text, raw)``: what a gate text prints for ``model_id`` (the printer rule of #5319 C3, shared by the
+    write gate and the prompt hook so they cannot drift, #5333).
+
+    The bracket suffix is never printed.  The stripped id prints as it is only if it is ``displayable``, else
+    as its ``placeholder`` (``raw`` False); a text that printed the placeholder appends ``NOT_SHOWN``.
+    """
+    sid = strip_model_id(model_id)
+    if displayable(sid):
+        return sid, True
+    return placeholder(sid), False
+
+
+def shown_lineage(lineage: str) -> str:
+    """What a gate text prints in the family slot for ``lineage`` (#5333, part of #5319).
+
+    ``lineage`` as it is if it is ``displayable``, else its ``placeholder``.  Display-time only: the gates still
+    compare and map the raw lineage, so a long suffix cannot change a decision, only what is printed.
+    """
+    return lineage if displayable(lineage) else placeholder(lineage)
+
 
 # The project's own public address. A constant is honest here: it is identical
 # for every install and shipped by the project, so it is not a per-seat fact and
@@ -381,39 +446,11 @@ def read_model_tail(transcript, max_bytes: int) -> TailResult:
     newest entry larger than the bound lands here): never an older row's id, and
     never a guess.  Never raises.  Opens non-blocking and refuses anything that is
     not a regular file, so a FIFO cannot hang a hook."""
-    import errno
-    import stat
-    try:
-        fd = os.open(os.fspath(transcript), os.O_RDONLY | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return TailResult(reason="transcript_not_found")
-    except NotADirectoryError:
-        return TailResult(reason="transcript_not_found")
-    except OSError:
-        return TailResult(reason="transcript_unreadable")
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return TailResult(reason="transcript_unreadable")
-        size = st.st_size
-        start = max(0, size - max(0, int(max_bytes)))
-        os.lseek(fd, start, os.SEEK_SET)
-        chunks, left = [], size - start
-        while left > 0:
-            b = os.read(fd, min(left, 1 << 20))
-            if not b:
-                break
-            chunks.append(b)
-            left -= len(b)
-        data = b"".join(chunks)
-    except OSError as e:
-        return TailResult(reason="transcript_unreadable" if e.errno != errno.ENOENT else "transcript_not_found")
-    finally:
-        os.close(fd)
-    truncated = start > 0
-    if truncated:
-        nl = data.find(b"\n")
-        data = b"" if nl < 0 else data[nl + 1:]
+    # #4635: the one bounded read shared with the calling-entry scan (``_read_window_sized``), so a
+    # hardening fix to the open / regular-file check / chunked read / partial-line drop reaches both.
+    data, truncated, reason, _size = _read_window_sized(transcript, max(0, int(max_bytes)))
+    if reason is not None:
+        return TailResult(reason=reason)
     text = data.decode("utf-8", errors="replace")
     if not text.strip():
         return TailResult(reason="window_exceeded" if truncated else "no_model_row")
@@ -701,6 +738,30 @@ def _read_plugin_version(plugin_root: Path) -> str:
     return v.strip()
 
 
+_RELEASE_TAG = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-rc([0-9]+))?")
+
+
+def _shown_tag(recorded: str) -> str | None:
+    """The one tag to show from the stamp's ``alpha_tag`` value.
+
+    The installer records every deployable tag on the commit, comma-joined, and
+    the sentinel ``none`` for an untagged build (#5247). Order of preference:
+    the highest final release ``vX.Y.Z``, else the highest candidate
+    ``vX.Y.Z-rcN`` (both compared as numbers), else the first tag listed.
+    """
+    tags = [t for t in (p.strip() for p in recorded.split(","))
+            if t and t != "none"]
+    releases = []
+    for t in tags:
+        m = _RELEASE_TAG.fullmatch(t)
+        if m:
+            x, y, z, rc = m.groups()
+            releases.append(((rc is None, int(x), int(y), int(z), int(rc or 0)), t))
+    if releases:
+        return max(releases)[1]
+    return tags[0] if tags else None
+
+
 def _alpha_tag(data_dir: Path) -> str | None:
     """The deploy tag, only when the stamp says the build was clean.
 
@@ -718,8 +779,8 @@ def _alpha_tag(data_dir: Path) -> str | None:
         k, sep, v = ln.partition("=")
         if sep and k.strip():
             kv[k.strip()] = v.strip()
-    if kv.get("alpha_dirty") == "clean" and kv.get("alpha_tag"):
-        return kv["alpha_tag"]
+    if kv.get("alpha_dirty") == "clean":
+        return _shown_tag(kv.get("alpha_tag", ""))
     return None
 
 

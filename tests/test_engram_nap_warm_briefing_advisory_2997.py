@@ -82,6 +82,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 TEST_DIR = tempfile.mkdtemp(prefix="engram_test_nap_warm_briefing_advisory_")
@@ -125,6 +127,35 @@ def _ts(dt: datetime) -> str:
     just a plain timestamp string now, no marker-file fixture needed."""
     assert dt.tzinfo is not None, "_ts requires a tz-aware datetime (state the UTC instant explicitly)"
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _logged_checkpoint(server) -> datetime:
+    """The time of the last checkpoint in session_log.md, as the server reads it."""
+    stamp = server._last_checkpoint_timestamp(server.core.LOG_PATH)
+    return datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc)
+
+
+def _wait_past_mtime(path, limit=10.0):
+    """Wait until the wall clock is at least 2 seconds past the whole second
+    of ``path``'s mtime, or fail after ``limit`` seconds of monotonic time.
+
+    A fixed sleep is not enough: ``time.sleep`` follows the monotonic clock,
+    the mtime and the checkpoint timestamp follow the wall clock, and time
+    sync can step the wall clock back. The margin is 2 seconds, not 1, so
+    that a one-second step back after this returns still leaves the next
+    checkpoint in a later second than the mtime.
+    """
+    target = int(os.path.getmtime(path)) + 2
+    deadline = time.monotonic() + limit
+    while time.time() < target:
+        if time.monotonic() >= deadline:
+            clock = datetime.fromtimestamp(time.time(), tz=timezone.utc)
+            awaited = datetime.fromtimestamp(target, tz=timezone.utc)
+            pytest.fail(
+                f"wall clock did not reach {awaited.isoformat()} within "
+                f"{limit} s (it reads {clock.isoformat()})"
+            )
+        time.sleep(0.05)
 
 
 # ---------------------------------------------------------------------------
@@ -848,19 +879,21 @@ def test_three_nap_regression_note_wording_true_under_both_anchors():
     r1 = json.loads(server.engram_nap(payload_json=json.dumps({"message": "first nap"})))
     assert "error" not in r1, f"nap #1 returned an error: {r1}"
 
-    # --- Step 5b performed once, immediately after nap #1 (mtime = real
-    #     "now", which postdates nap #1's own just-written checkpoint). A
-    #     real (not simulated) sleep follows, crossing at least one whole
-    #     second boundary -- checkpoint timestamps truncate to whole
-    #     seconds (core._now()[:19]), so nap #2's checkpoint must be
-    #     forced to land in a LATER second than this write, or nap #2's
-    #     real-time checkpoint could tie or precede it and defeat the
+    # --- Step 5b performed once, right after nap #1. The mtime is set to
+    #     nap #1's own checkpoint time, the earliest that still counts as
+    #     written since it, so no clock read decides that side. Then a real
+    #     (not simulated) wait until the wall clock is at least 2 seconds
+    #     past it -- checkpoint timestamps truncate to whole seconds
+    #     (core._now()[:19]), so nap #2's checkpoint must land in a LATER
+    #     second, or it could tie or precede the mtime and defeat the
     #     ordering this test depends on. ---
     wb_path.write_text(
         "# Warm Briefing\n\n## From this session\n\nRotated once, right after nap #1.\n",
         encoding="utf-8",
     )
-    time.sleep(1.1)
+    nap1_ts = _logged_checkpoint(server)
+    _touch_at(wb_path, nap1_ts)
+    _wait_past_mtime(wb_path)
 
     # --- Nap #2: sanity check -- the rotation above must register as
     #     written-since-nap-#1 (confirms the fixture is set up correctly
@@ -877,8 +910,13 @@ def test_three_nap_regression_note_wording_true_under_both_anchors():
         f"silent; got {wb2}"
     )
 
-    # --- warm-briefing.md is deliberately left untouched between nap #2
-    #     and nap #3 (Step 5b skipped after nap #2). ---
+    # --- warm-briefing.md is not written between nap #2 and nap #3 (Step
+    #     5b skipped after nap #2). Its mtime moves to one second before
+    #     nap #2's checkpoint, still not before nap #1's, so a comparison
+    #     that is one second too lenient turns this test red. ---
+    nap2_ts = _logged_checkpoint(server)
+    assert nap2_ts - timedelta(seconds=1) >= nap1_ts
+    _touch_at(wb_path, nap2_ts - timedelta(seconds=1))
 
     # --- Nap #3: THE discriminating case. warm-briefing's mtime is after
     #     nap #1's checkpoint (written "this session") but before nap #2's
