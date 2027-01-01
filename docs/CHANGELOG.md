@@ -11,6 +11,11 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Added
 
+- A signed release-candidate tag `vX.Y.Z-rcN` is a new state, `soak`, in the `engram-selfreload` mod: any seat may
+  upgrade to it, and the mod records it as `soak (candidate)`, never as green. It needs the same signature by a pinned
+  release key and the same match with the installed tree as the other two states, and no tester line. A seat can only
+  take this way a candidate that was signed after it has this change; a candidate tag that was pushed unsigned stays
+  upgradable by hand only [part of #5618].
 - The engramd owner now has an op that writes one `engram_add_observation` call in one transaction: the observation,
   its evidence row (new, or reused by url or id), its prediction when the call has a predictive event, each with the
   vector of its own role, recorded in the owner's write ledger (part of unit S-4.3 of #2652). The server does not

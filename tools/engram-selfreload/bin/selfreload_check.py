@@ -32,11 +32,12 @@ digest <root> [--lines]
     digest as the last line, for debugging and for the tests.
 
 verify-tag <repo> <tagname> <fingerprint>=<holder>[,<fingerprint>=<holder>...] [--seat-home <dir>]
-    Two states, ONE path. `deploy/YYYY-MM-DD` is the TAGGED state (only the seat the
+    Three states, ONE path. `deploy/YYYY-MM-DD` is the TAGGED state (only the seat the
     annotation names as the tester may take it); `deploy/YYYY-MM-DD-green` is the GREEN
-    state (any seat). Both names go through the identical checks below; there is no
-    second, weaker path for green. Exit 0 prints `tag=<tag object id>`, `tree=<tree id>`,
-    `commit=<commit id>`, `state=tagged|green`, `tester=<name>` (tagged only),
+    state (any seat); `vX.Y.Z-rcN`, a signed release candidate, is the SOAK state (any
+    seat, no tester line; one that is present is ignored). All three names go through the
+    identical checks below, the tester rules aside; there is no second, weaker path. Exit 0 prints `tag=<tag object id>`, `tree=<tree id>`,
+    `commit=<commit id>`, `state=tagged|green|soak`, `tester=<name>` (tagged only),
     `annotation_digest=<64 hex>` and `signer=<holder>`. The pin is the argument: a comma-separated list of
     `<fingerprint>=<holder>` entries, the same shape as PINNED_KEYS (example:
     `AAAA...40hex=holder-a,BBBB...40hex=holder-b`). EITHER key verifies; `signer` is the holder whose key did,
@@ -55,8 +56,8 @@ verify-tag <repo> <tagname> <fingerprint>=<holder>[,<fingerprint>=<holder>...] [
     The annotation is parsed ONLY AFTER the signature verifies, and only the signed part
     of the message (nothing from the signature block on). Key lines, exactly
     `key: value`, one per line: `tester: <seat name>` (tagged tags), `commit: <40 hex>`,
-    `tree: <40 or 64 hex>`, `digest: <64 hex>`, `tier: essential|convenience|dev` (required in both
-    states; `Release` carries it). A duplicate key refuses; a line that begins with
+    `tree: <40 or 64 hex>`, `digest: <64 hex>`, `tier: essential|convenience|dev` (required in every
+    state; `Release` carries it). A duplicate key refuses; a line that begins with
     a known key and is not exactly `key: value` with a valid value refuses; a required key
     that is missing refuses; `commit` and `tree` must be the ones the tag points at. An
     UNKNOWN key is ignored (never trusted, never printed): the green annotation also names
@@ -66,7 +67,7 @@ verify-tag <repo> <tagname> <fingerprint>=<holder>[,<fingerprint>=<holder>...] [
     this repo records it. The home is the ARGUMENT `--seat-home <absolute dir>` (the mod passes
     the home it already resolved); this file reads no ENGRAM_HOME variable itself. No argument, a
     relative path, an unreadable file, an empty value or a non-string: the seat is NOT the
-    tester. The match is exact, case-sensitive, never a substring. Green needs no identity.
+    tester. The match is exact, case-sensitive, never a substring. Green and soak need no identity.
 
 diff <rootA> <rootB>
     The same comparison between two directories (tree_rows on each). Prints one line per path that is
@@ -94,7 +95,7 @@ gate <update|reload> --seat-home <absolute dir> --mod-root <absolute dir>
          record; `digest`, `diff` and `export-and-compare` never look at the position;
       3. `<seat_home>/.deployed-version` (`key=value` lines) is readable, with `alpha_tag` set and
          not `none` (it may be the comma-joined set of deployable tags: `select_deploy_tag` picks the one
-         deploy tag name in it), `alpha_sha` 7 to 40 hex (compared in lower case) and `alpha_dirty` equal to `clean`;
+         deploy tag name in it, or, in a record with no `deploy/` part, the one `vX.Y.Z-rcN` name), `alpha_sha` 7 to 40 hex (compared in lower case) and `alpha_dirty` equal to `clean`;
       4. `selfreload_source_clone` in `<seat_home>/config.json` is an absolute path to a git repository;
       5. `verify_tag(clone, <the selected deploy tag>, pin, seat_home)` passes (its refusals pass through; a tag
          that is not in that clone has its own reason);
@@ -148,7 +149,9 @@ PINNED_KEYS: dict[str, str] = {
     "9824A06B7C711A242663B2A756C24FF1D0FDAC5F": "ariadne",
 }
 
-# The two accepted tag names. `fullmatch` only: no trailing LF, no trailing space, no suffix.
+# The three accepted tag names. `fullmatch` only: no trailing LF, no trailing space, no suffix.
+# The signed release candidate `vX.Y.Z-rcN` is the soak state; the final `vX.Y.Z` is not accepted.
+SOAK_TAG_NAME = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+-rc[0-9]+")
 BASE_TAG_NAME = re.compile(r"deploy/[0-9]{4}-[0-9]{2}-[0-9]{2}")
 GREEN_TAG_NAME = re.compile(r"deploy/[0-9]{4}-[0-9]{2}-[0-9]{2}-green")
 # The annotation's key lines: a known key, then exactly `: ` and a value of this shape.
@@ -322,7 +325,7 @@ def seat_identity(seat_home: str | None) -> str:
     tester. That bounds an accident and leaves a trace in the record. It is not a fleet control:
     widening the tagged state to another seat needs the release key (the tester name is in
     the signed annotation), and a seat that claims the name early only upgrades itself.
-    Green, the only fleet path, needs no identity.
+    Green and soak, the any-seat states, need no identity.
     """
     if not seat_home or not os.path.isabs(seat_home):
         return ""
@@ -375,7 +378,7 @@ class Release(NamedTuple):
     tag: str
     tree: str
     commit: str
-    state: str  # "tagged" or "green"
+    state: str  # "tagged", "green" or "soak"
     tester: str | None  # the annotation's tester, tagged state only
     annotation_digest: str
     tier: str  # "essential", "convenience" or "dev", from the signed annotation
@@ -420,6 +423,13 @@ MAX_NAMED_TAGS = 5  # the record is agent-writable: a refusal names at most this
 DEPLOYABLE_TAG = re.compile(r"(v|deploy/)")  # the installer's deployable predicate (deploy_tag.py)
 
 
+def _named_bounded(names: list[str]) -> str:
+    """The candidates a refusal names: at most MAX_NAMED_TAGS, each cut and quoted, then `and K more`."""
+    shown = ", ".join(repr(p[:64]) for p in names[:MAX_NAMED_TAGS])
+    more = f" and {len(names) - MAX_NAMED_TAGS} more" if len(names) > MAX_NAMED_TAGS else ""
+    return shown + more
+
+
 def select_deploy_tag(raw: str) -> str:
     """The deploy record's `alpha_tag` is the comma-joined set of deployable tags at the installed commit, so a release
     commit lists its `v*` tags beside the signed `deploy/*` tag (#5248). Split on commas, trim, drop empty parts; every
@@ -427,7 +437,9 @@ def select_deploy_tag(raw: str) -> str:
     (#5256): exactly two deploy names that are `deploy/D` and `deploy/D-green` for the same D (the optional tagged state
     before green names one commit twice) are one deployable state, and the GREEN name is returned, in whatever order the
     record lists them. Any other two (different dates, two greens, two bases, a repeat), three or more, or none, is a
-    refusal; order never decides. The record is agent-writable, so anything echoed is bounded."""
+    refusal; order never decides. A record with NO `deploy/` part at all is read for a release candidate instead
+    (#5618): exactly one `vX.Y.Z-rcN` name is returned, two or more refuse. Any `deploy/` part, accepted or not, keeps
+    the rc names plain `v*` parts. The record is agent-writable, so anything echoed is bounded."""
     parts = [p.strip() for p in raw.split(",")]
     parts = [p for p in parts if p]
     if not parts:
@@ -435,6 +447,12 @@ def select_deploy_tag(raw: str) -> str:
     for part in parts:
         if not DEPLOYABLE_TAG.match(part):
             raise Refused(f"the deploy record lists a part that is not a deployable tag (v* or deploy/*): {part[:64]!r}")
+    if not any(p.startswith("deploy/") for p in parts):
+        candidates = [p for p in parts if SOAK_TAG_NAME.fullmatch(p)]
+        if len(candidates) == 1:
+            return candidates[0]
+        if candidates:
+            raise Refused(f"the deploy record lists more than one release candidate tag: {_named_bounded(candidates)}")
     found = [p for p in parts if BASE_TAG_NAME.fullmatch(p) or GREEN_TAG_NAME.fullmatch(p)]
     if not found:
         raise Refused(f"the deploy record lists no deploy tag (deploy/YYYY-MM-DD or deploy/YYYY-MM-DD-green): {raw[:200]!r}")
@@ -446,9 +464,7 @@ def select_deploy_tag(raw: str) -> str:
         if len(bases) == 1 and len(greens) == 1 and greens[0] == bases[0] + "-green":
             return greens[0]
     if len(found) > 1:
-        shown = ", ".join(repr(p[:64]) for p in found[:MAX_NAMED_TAGS])
-        more = f" and {len(found) - MAX_NAMED_TAGS} more" if len(found) > MAX_NAMED_TAGS else ""
-        raise Refused(f"the deploy record lists more than one deploy tag: {shown}{more}")
+        raise Refused(f"the deploy record lists more than one deploy tag: {_named_bounded(found)}")
     return found[0]
 
 
@@ -456,14 +472,17 @@ def verify_tag(repo: str, name: str, pin, seat_home: str | None = None) -> Relea
     """`pin`: fingerprint -> holder (see PINNED_KEYS). EITHER pinned key verifies; the matched holder rides on the
     Release as `signer`. In the tagged state, after the signature verifies and the annotation parses, and BEFORE
     the seat-identity check: a tag whose `tester` is the signing holder's own seat is refused (a holder never
-    signs a release its own seat tests)."""
+    signs a release its own seat tests). The soak state (`vX.Y.Z-rcN`) needs no tester line and no seat identity;
+    a tester line on it is ignored, and every other check is the same."""
     keys = _pinned_keys(pin)
     if BASE_TAG_NAME.fullmatch(name):
         state = "tagged"
     elif GREEN_TAG_NAME.fullmatch(name):
         state = "green"
+    elif SOAK_TAG_NAME.fullmatch(name):
+        state = "soak"
     else:
-        raise Refused("tag name must match deploy/YYYY-MM-DD or deploy/YYYY-MM-DD-green")
+        raise Refused("tag name must match deploy/YYYY-MM-DD, deploy/YYYY-MM-DD-green or vX.Y.Z-rcN")
     _need_repo(repo)
     # Resolve the name ONCE. From here on only the object id is named.
     found = _git(repo, "rev-parse", "--verify", "-q", f"refs/tags/{name}")
