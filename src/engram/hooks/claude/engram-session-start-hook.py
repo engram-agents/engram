@@ -2990,9 +2990,11 @@ def _session_id_names_a_file(session_id) -> bool:
     try:
         from engram_log_emitter import is_safe_session_id
     except Exception:
-        # No runtime module: the hook stays fail-soft and keeps writing, but never a path.
-        return isinstance(session_id, str) and not session_id.startswith(".") and not any(
-            c in session_id for c in "/\\\0")
+        # Degraded mirror for an install where the runtime module cannot be imported.
+        # It is the same rule as is_safe_session_id (pinned by the parity cell in
+        # tests/test_safe_session_id_5467.py).
+        return isinstance(session_id, str) and re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", session_id) is not None
     return is_safe_session_id(session_id)
 
 

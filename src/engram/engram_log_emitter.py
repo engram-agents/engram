@@ -69,6 +69,7 @@ def _warn_dir_fsync_once(stderr_fn, exc: OSError) -> None:
     _DIR_FSYNC_WARNED = True
     stderr_fn(f"directory fsync failed ({exc!r}); durability not guaranteed")
 
+
 # The one definition of a session_id that may become part of a file name (#5467).
 # Use it through is_safe_session_id(): fullmatch, so a trailing newline is refused.
 _SAFE_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -102,8 +103,8 @@ def _warn_unsafe_session_id_once(stderr_fn, session_id: Any) -> None:
 
 
 # Event-type namespace check. All event types must match engram.<domain>.<action>.
-# Cheap regex equivalent without importing re — three dots required, all
-# segments non-empty, starts with "engram.".
+# Plain string checks: at least three dot-separated segments, all non-empty,
+# starting with "engram.".
 def _is_valid_event_type(et: str) -> bool:
     if not isinstance(et, str) or not et.startswith("engram."):
         return False
