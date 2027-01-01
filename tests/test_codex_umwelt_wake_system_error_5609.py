@@ -167,6 +167,17 @@ def _event(ref, kind="message"):
     }
 
 
+def _notice(thread_id):
+    return {
+        "id": "codex-collab-completed:1",
+        "kind": "child-completed",
+        "source": "codex",
+        "target_thread_id": thread_id,
+        "terminal_agent_count": 1,
+        "status_summary": "completed=1",
+    }
+
+
 @pytest.fixture
 def seat(tmp_path, monkeypatch):
     codex = FakeCodex()
@@ -270,6 +281,62 @@ def test_a_refused_start_is_spaced_too(seat):
     assert seat.cycle().status == "delivered"
 
 
+def test_after_a_refused_start_a_newer_session_gets_the_messages(seat):
+    seat.codex.person_types("thread-1", fails=True)
+    seat.state["queue"] = [_event("9")]
+    seat.cycle()
+    seat.codex.reject_start = "server overloaded"
+    seat.now += 60
+    assert seat.cycle().status == "wake_failed"
+    seat.codex.reject_start = None
+    seat.codex.add_thread("thread-2")
+    seat.session("thread-2", "2026-12-31T10:00:00+00:00")
+    result = seat.cycle()
+    assert (result.status, result.thread_id) == ("delivered", "thread-2")
+
+
+def test_a_start_without_an_answer_stays_with_its_thread(seat, monkeypatch):
+    # The turn may be running, so the batch is not offered to another thread.
+    seat.codex.person_types("thread-1", fails=True)
+    seat.state["queue"] = [_event("9")]
+    seat.cycle()
+    real = seat.codex.call
+
+    def call(method, params):
+        if method == "turn/start":
+            raise TimeoutError("no answer")
+        return real(method, params)
+
+    monkeypatch.setattr(seat.codex, "call", call)
+    seat.now += 60
+    assert seat.cycle().status == "wake_failed"
+    assert seat.state["inflight_batch"]["thread_id"] == "thread-1"
+
+
+def test_a_stopped_wake_turn_does_not_end_the_count(seat):
+    seat.codex.person_types("thread-1", fails=True)
+    seat.state["queue"] = [_event("9")]
+    seat.cycle()
+    seat.now += 60
+    assert seat.cycle().status == "delivered"
+    seat.codex.end_turn("thread-1", "interrupted")
+    assert seat.cycle().status == "idle"
+    assert seat.state["error_wait"]["failures"] == 1
+
+
+def test_a_stopped_wake_turn_found_after_a_restart_does_not_end_the_count(seat):
+    seat.codex.person_types("thread-1", fails=True)
+    seat.state["queue"] = [_event("9")]
+    seat.cycle()
+    seat.now += 60
+    saved = {}
+    seat.cycle(after_inflight_persist=lambda state, _batch: saved.update(copy.deepcopy(state)))
+    seat.state = saved
+    seat.codex.end_turn("thread-1", "interrupted")
+    assert seat.cycle().status == "delivered"
+    assert seat.state["error_wait"]["failures"] == 1
+
+
 def test_a_failed_wake_turn_waits_although_the_server_says_idle(seat):
     # An app-server restart forgets the mark but keeps the failed turn.
     seat.state["queue"] = [_event("9")]
@@ -345,6 +412,9 @@ def test_a_clock_set_back_does_not_stretch_the_wait(seat):
     {"thread_id": "thread-1", "failures": True, "next_try_at": T0},
     {"thread_id": "", "failures": 2, "next_try_at": T0},
     {"thread_id": "thread-1", "failures": 2, "next_try_at": float("nan")},
+    {"thread_id": "thread-1", "failures": 2, "next_try_at": float("inf")},
+    {"thread_id": "thread-1", "failures": 2, "next_try_at": 10**400},
+    {"thread_id": "thread-1", "failures": 2, "next_try_at": -1},
 ])
 def test_an_unusable_saved_wait_is_dropped(saved):
     assert wake.normalize_state({"error_wait": saved})["error_wait"] is None
@@ -474,8 +544,85 @@ def test_a_wake_turn_missing_from_a_thread_in_system_error_counts_as_failed(seat
     seat.cycle()
     seat.codex.fail("thread-1")
     seat.codex.threads["thread-1"]["turns"].clear()
+    assert seat.cycle().status == "waiting_for_idle"
+    seat.now += 59
+    assert seat.cycle().status == "waiting_for_idle"
+    assert seat.queued() == []
+    seat.now += 1
     assert seat.cycle().status == "waiting_after_error"
     assert seat.queued() == [_event("9")["id"]]
+
+
+def test_a_wake_turn_that_shows_up_late_is_not_sent_twice(seat):
+    seat.state["queue"] = [_event("9")]
+    seat.cycle()
+    thread = seat.codex.threads["thread-1"]
+    thread["status"], turns, thread["turns"] = "systemError", thread["turns"], []
+    assert seat.cycle().status == "waiting_for_idle"
+    thread["status"], thread["turns"] = "active", turns
+    seat.now += 60
+    assert seat.cycle().status == "waiting_for_idle"
+    assert "missing_since" not in seat.state["active_wake"]
+    seat.codex.end_turn("thread-1", "completed")
+    assert seat.cycle().status == "idle"
+    assert len(seat.codex.started) == 1
+
+
+@pytest.mark.parametrize("old_thread", ["not loaded", "loaded"])
+def test_a_returned_child_notice_does_not_hold_the_queue_to_its_thread(seat, old_thread):
+    seat.state["queue"] = [_notice("thread-1")]
+    assert seat.cycle().status == "delivered"
+    seat.codex.fail("thread-1")
+    seat.cycle()
+    assert seat.queued() == ["codex-collab-completed:1"]
+
+    seat.state["queue"].append(_event("9"))
+    if old_thread == "not loaded":
+        seat.codex.threads["thread-1"]["status"] = "notLoaded"
+    seat.codex.add_thread("thread-2")
+    seat.session("thread-2", "2026-12-31T10:00:00+00:00")
+    result = seat.cycle()
+    assert (result.status, result.thread_id) == ("delivered", "thread-2")
+    assert [event["id"] for event in seat.state["active_wake"]["accepted_events"]] == [_event("9")["id"]]
+    assert seat.queued() == []
+    assert "dropped 1 child-completion notices of a failed turn: now on thread thread-2" in seat.log()
+
+
+def test_a_returned_child_notice_alone_starts_nothing_in_another_thread(seat):
+    seat.state["queue"] = [_notice("thread-1")]
+    seat.cycle()
+    seat.codex.fail("thread-1")
+    seat.cycle()
+    seat.codex.add_thread("thread-2")
+    seat.session("thread-2", "2026-12-31T10:00:00+00:00")
+    assert seat.cycle().status == "idle"
+    assert seat.queued() == []
+    assert len(seat.codex.started) == 1
+
+
+def test_a_returned_child_notice_is_sent_again_in_its_own_thread(seat):
+    seat.state["queue"] = [_notice("thread-1")]
+    seat.cycle()
+    seat.codex.fail("thread-1")
+    assert seat.cycle().status == "waiting_after_error"
+    seat.now += 60
+    assert seat.cycle().status == "delivered"
+    assert [thread for thread, _ in seat.codex.started] == ["thread-1", "thread-1"]
+
+
+def test_a_new_child_notice_still_goes_to_its_own_thread(seat):
+    seat.codex.add_thread("thread-2")
+    seat.session("thread-2", "2026-12-31T10:00:00+00:00")
+    seat.state["queue"] = [_notice("thread-1")]
+    assert seat.cycle().thread_id == "thread-1"
+
+
+def test_a_damaged_number_of_tries_counts_as_none(seat):
+    seat.state["queue"] = [{**_event("9"), "failed_tries": "x"}]
+    assert seat.cycle().status == "delivered"
+    seat.codex.fail("thread-1")
+    seat.cycle()
+    assert seat.state["queue"][0]["failed_tries"] == 1
 
 
 def test_a_turn_a_person_stopped_is_not_sent_again(seat):

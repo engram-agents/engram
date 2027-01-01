@@ -483,7 +483,8 @@ def normalize_error_wait(value: Any) -> dict[str, Any] | None:
         return None
     if type(failures) is not int or failures < 1:
         return None
-    if type(next_try_at) not in (int, float) or not math.isfinite(next_try_at):
+    # A bound and not isfinite(): that raises on an int too large for a float. NaN fails it too.
+    if type(next_try_at) not in (int, float) or not 0 <= next_try_at <= 10**11:
         return None
     return value
 
@@ -857,13 +858,19 @@ def render_prompt(event: dict[str, Any]) -> str:
     return render_batch_prompt([event])
 
 
+def failed_tries(event: dict[str, Any]) -> int:
+    """How many failed turns this event was in; 0 for an event that was in none."""
+    tries = event.get("failed_tries")
+    return tries if type(tries) is int and tries > 0 else 0
+
+
 def batch_token(events: list[dict[str, Any]]) -> str:
     """Text the client message id is made from. An event that was in a failed turn
     carries its number of tries, so that each try has its own id and a search for
     one try cannot find the turn of an earlier one."""
     parts = []
     for event in events:
-        tries = event.get("failed_tries")
+        tries = failed_tries(event)
         parts.append(f"{event['id']}#{tries}" if tries else event["id"])
     return "|".join(parts)
 
@@ -914,10 +921,25 @@ def return_failed_events(state: dict[str, Any], events: Any) -> int:
     """Put the events of a failed turn back in front of the queue."""
     events = [event for event in events or [] if isinstance(event, dict) and isinstance(event.get("id"), str)]
     ids = {event["id"] for event in events}
-    returned = [{**event, "failed_tries": int(event.get("failed_tries") or 0) + 1} for event in events]
+    returned = [{**event, "failed_tries": failed_tries(event) + 1} for event in events]
     state["queue"] = returned + queue_without_event_ids(state.get("queue", []), ids)
     state["delivered_event_ids"] = [x for x in state.get("delivered_event_ids", []) if x not in ids]
     return len(returned)
+
+
+def drop_returned_notices_of_other_threads(state: dict[str, Any], thread_id: str, logger: Logger) -> None:
+    """A child-completion notice only says "read on in this thread", so it is of no use in another one. One that came
+    back from a failed turn is dropped when the bridge goes on to another thread."""
+    ids = {
+        event["id"]
+        for event in state.get("queue", [])
+        if isinstance(event, dict) and isinstance(event.get("id"), str)
+        and event_source(event) == "codex" and failed_tries(event)
+        and str(event.get("target_thread_id") or "").strip() not in {"", thread_id}
+    }
+    if ids:
+        ack_event_ids(state, ids)
+        logger.log(f"dropped {len(ids)} child-completion notices of a failed turn: now on thread {thread_id}")
 
 
 def ack_event_ids(
@@ -1684,6 +1706,11 @@ def turn_failed(turn: dict[str, Any] | None) -> bool:
     return status == "failed" or (status == "interrupted" and bool((turn or {}).get("error")))
 
 
+def turn_ended_well(turn: dict[str, Any] | None) -> bool:
+    """Not true for a turn a person stopped: it does not show that turns work again."""
+    return (turn_status_text(turn) or "").casefold() == "completed"
+
+
 def turn_error_name(turn: dict[str, Any] | None) -> str | None:
     """The kind of error, never its message, which can hold text of the session."""
     error = (turn or {}).get("error")
@@ -1732,7 +1759,15 @@ def good_turn_since_failure(turns: list[dict[str, Any]], failed_turn_id: str | N
     list, only the latest turn can tell."""
     ids = [turn.get("id") for turn in turns]
     later = turns[ids.index(failed_turn_id) + 1:] if failed_turn_id in ids else turns[-1:]
-    return any(turn_status_text(turn) == "completed" for turn in later)
+    return any(turn_ended_well(turn) for turn in later)
+
+
+def missing_long_enough(active_wake: dict[str, Any]) -> bool:
+    """True when the wake turn has been missing from a thread in system error for ERROR_RETRY_FIRST_S."""
+    now, since = _now(), active_wake.get("missing_since")
+    if type(since) not in (int, float) or not 0 <= since <= now:
+        since = active_wake["missing_since"] = now
+    return now - since >= ERROR_RETRY_FIRST_S
 
 
 def hold_after_error(
@@ -2273,6 +2308,9 @@ def queued_codex_target_thread_ids(state: dict[str, Any]) -> set[str]:
             continue
         if event_source(event) != "codex":
             continue
+        # Back from a failed turn: it must not hold the queue to a thread that may be gone (#5609).
+        if failed_tries(event):
+            continue
         thread_id = str(event.get("target_thread_id") or "").strip()
         if thread_id:
             thread_ids.add(thread_id)
@@ -2543,7 +2581,7 @@ def attempt_delivery(
                     state["inflight_batch"] = None
                     if turn_is_active(found_turn):
                         state["active_wake"] = active_wake_from_turn(inflight, found_turn, accepted_events)
-                    else:
+                    elif turn_ended_well(found_turn):
                         end_error_wait(state, inflight["thread_id"], "the wake turn ended", logger)
                     if persist_state is not None:
                         persist_state(state)
@@ -2605,6 +2643,17 @@ def attempt_delivery(
                         if persist_state is not None:
                             persist_state(state)
 
+                if wake_turn is not None:
+                    active_wake.pop("missing_since", None)
+                elif thread_status == "systemError" and not missing_long_enough(active_wake):
+                    # The mark of the turn before can still stand just after a start.
+                    if persist_state is not None:
+                        persist_state(state)
+                    return DeliveryResult(
+                        status="waiting_for_idle",
+                        detail="the wake turn is not in the thread yet",
+                        thread_id=active_wake["thread_id"],
+                    )
                 if turn_failed(wake_turn) or (wake_turn is None and thread_status == "systemError"):
                     count = return_failed_events(state, active_wake.get("accepted_events"))
                     logger.log(f"wake turn {active_wake.get('wake_turn_id')} failed; {count} events back in the queue")
@@ -2734,7 +2783,8 @@ def attempt_delivery(
                         thread_id=active_wake["thread_id"],
                     )
                 else:
-                    end_error_wait(state, active_wake["thread_id"], "the wake turn ended", logger)
+                    if turn_ended_well(wake_turn):
+                        end_error_wait(state, active_wake["thread_id"], "the wake turn ended", logger)
                     close_active_wake_interval(state, active_wake, logger=logger)
                     if persist_state is not None:
                         persist_state(state)
@@ -2758,6 +2808,11 @@ def attempt_delivery(
                         detail=f"thread status is {resolution.status or 'unknown'}",
                         thread_id=resolution.thread_id,
                     )
+                drop_returned_notices_of_other_threads(state, resolution.thread_id, logger)
+                if not state.get("queue"):
+                    if persist_state is not None:
+                        persist_state(state)
+                    return DeliveryResult(status="idle", detail="queue empty")
                 held = hold_after_error(state, rpc, resolution.thread_id, resolution.status, logger)
                 if held is not None:
                     return held
@@ -2777,9 +2832,13 @@ def attempt_delivery(
                         "input": [{"type": "text", "text": inflight["prompt"]}],
                     },
                 )
-            except Exception:
+            except Exception as exc:
                 if state.get("error_wait") is not None:
                     note_thread_failure(state, inflight["thread_id"], None, logger)
+                    if isinstance(exc, RpcError):
+                        # Refused, so no turn has started: the next try may go to another
+                        # thread. After any other error the turn may be running.
+                        state["inflight_batch"] = None
                 raise
     except Exception as exc:
         return DeliveryResult(
