@@ -2385,11 +2385,8 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
         # cornerstone are exempt on THIS route: a tripwire's job is
         # action-time salience, so it re-shows even what is in context.
         try:
-            _build, _rc = _focused_read_conn() if in_context_exclusion_enabled(ENGRAM_HOME) else (False, None)
-            if _build:
-                _resolver = build_exclusion_resolver(
-                    hook_input, read_conn=_rc,
-                    on_failure=lambda _e: _record_owner_failure("focused_ids", _e))
+            if in_context_exclusion_enabled(ENGRAM_HOME):
+                _resolver = build_exclusion_resolver(hook_input)
                 _drop = in_context_drop_ids(
                     [n for n in pool if isinstance(n, dict)], _resolver,
                     exempt_types=("lesson", "cornerstone"))
@@ -2488,18 +2485,17 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
             return
         try:
             _build, _rc = _focused_read_conn()
-            if not _build:
-                return
-            write_route_ledger(
-                "tool_recall", hook_input.get("session_id"),
-                tool_fire_key(hook_input.get("tool_name"), hook_input.get("tool_input")),
-                recall_query, result_, shown_, cut_,
-                source=turn["source"], default_cut="not_in_pool",
-                extra={"novel_terms": list(novel)},
-                read_conn=_rc,
-                on_failure=lambda _e: _record_owner_failure("focused_ids", _e),
-                payload=hook_input,
-            )
+            if _build:  # False: no ledger line, but what was shown is still recorded below (#5418)
+                write_route_ledger(
+                    "tool_recall", hook_input.get("session_id"),
+                    tool_fire_key(hook_input.get("tool_name"), hook_input.get("tool_input")),
+                    recall_query, result_, shown_, cut_,
+                    source=turn["source"], default_cut="not_in_pool",
+                    extra={"novel_terms": list(novel)},
+                    read_conn=_rc,
+                    on_failure=lambda _e: _record_owner_failure("focused_ids", _e),
+                    payload=hook_input,
+                )
         except Exception as exc:  # e.g. an unserialisable tool_input: fail-open
             print(f"route-ledger: {type(exc).__name__}: {exc}"[:300], file=sys.stderr)
         # #3613 S1 / #3670: the shown record is NOT appended here (this runs

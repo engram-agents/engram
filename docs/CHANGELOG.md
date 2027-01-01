@@ -22,6 +22,15 @@ with an `-alpha` suffix during the alpha phase.
   or the store's current model, and a call whose evidence row, author or turn it cannot confirm, each by its own
   word [part of #5473].
 
+### Fixed
+
+- With `recall_in_context_exclusion.enabled` on (default off), recall no longer leaves a node out because it is newer
+  than the session's start or because it is pinned. A node that a helper made, and a pin that the start text cut, now
+  reach the main session. What was shown in this context window, or stands in the last compaction summary, is still
+  left out. On the prompt route the separate `same_session_echo` guard still holds a new node back for its first
+  10 minutes. On the tool route, what was shown is now recorded also when the owner's client cannot be loaded; before,
+  the same hint could come again (addresses #5418).
+
 ## [v0.5.9] - 2027-01-01
 
 A patch release. The changes merged on `dev` since v0.5.8 ship with it. Read

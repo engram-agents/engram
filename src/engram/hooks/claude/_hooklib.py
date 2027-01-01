@@ -2269,8 +2269,18 @@ def _in_helper_context(node_id, created_at, *, shown_ids, shown_ok):
     return (False, None) if shown_ok else (None, None)
 
 
+def _in_live_context(node_id, created_at, *, shown_ids, shown_ok, summary_ids, summary_ok):
+    """`_in_context_for` for the main mind on the live routes: `summary`, then `shown`.
+    A new or a pinned node is not evidence that this mind has read it (#5418)."""
+    if node_id in summary_ids:
+        return True, "summary"
+    if node_id in shown_ids:
+        return True, "shown"
+    return (False, None) if shown_ok and summary_ok else (None, None)
+
+
 def make_in_context_resolver(session_id, routes_dir: Path, marker=None, read_conn=None,
-                             on_failure=None, agent_id=None):
+                             on_failure=None, agent_id=None, live=False):
     """Build `resolve(node_id, created_at) -> (in_context, why)` for ONE ledger
     write. Reads the sources once, so call it BEFORE appending the line
     being written (a node is never "already shown" by the very fire being
@@ -2290,6 +2300,13 @@ def make_in_context_resolver(session_id, routes_dir: Path, marker=None, read_con
     here when omitted). `read_conn` is passed to `_focused_ids` (the only
     source that reads the store; see there); `on_failure` rides with it (only when given).
 
+    `live=True` (the live exclusion, `build_exclusion_resolver`) leaves out `created`
+    and `focused` (#5418): `created` does not ask who made a node, so a node that a
+    helper made would be dropped for the main mind, which never saw it, and
+    `focused` counts every pin, also a pin that the start text cut. The store is
+    then not read at all. The probe ledger keeps all four sources, with that
+    limit, so its rows compare with older ones.
+
     All of the above is the main mind (`agent_id` None). A helper has `shown`
     only, from its own shown record and its own ledger rows, with no window: its
     compaction is not signalled. The parent's marker, pins and summary say
@@ -2298,9 +2315,7 @@ def make_in_context_resolver(session_id, routes_dir: Path, marker=None, read_con
     Limits (engram 5368). A helper that is a fork starts with its parent's whole
     conversation, so it can be shown again some hints that it has. A helper that
     compacts loses its early hints and they stay dropped for the rest of its
-    life. A known gap, #5418: `created` does not ask who made a node, so a node
-    that a helper made is dropped for the main mind, which never saw it.
-    `focused` counts every pin as in context, also a pin that the start text cut."""
+    life."""
     if agent_id is not None:
         shown_ids, shown_ok = _earlier_shown_ids(routes_dir, agent_id=agent_id)
         rec_ids, rec_ok = _shown_record_ids(session_id, agent_id=agent_id)
@@ -2315,13 +2330,16 @@ def make_in_context_resolver(session_id, routes_dir: Path, marker=None, read_con
     rec_ids, rec_ok = _shown_record_ids(session_id, count)
     shown_ids = set(shown_ids) | rec_ids
     shown_ok = shown_ok and rec_ok
-    started = _parse_iso_utc(marker.get("started_at")) if marker else None
-    focused, focused_ok = (_focused_ids(read_conn=read_conn) if on_failure is None
-                           else _focused_ids(read_conn=read_conn, on_failure=on_failure))
     if count:
         summary_ids, summary_ok = _last_summary_ids(marker.get("transcript_path"))
     else:
         summary_ids, summary_ok = set(), True
+    if live:
+        return functools.partial(_in_live_context, shown_ids=shown_ids, shown_ok=shown_ok,
+                                 summary_ids=summary_ids, summary_ok=summary_ok)
+    started = _parse_iso_utc(marker.get("started_at")) if marker else None
+    focused, focused_ok = (_focused_ids(read_conn=read_conn) if on_failure is None
+                           else _focused_ids(read_conn=read_conn, on_failure=on_failure))
     return functools.partial(
         _in_context_for, shown_ids=shown_ids, shown_ok=shown_ok,
         started=started, focused=focused, focused_ok=focused_ok,
@@ -2350,22 +2368,22 @@ def in_context_exclusion_enabled(engram_home=None) -> bool:
         return False
 
 
-def build_exclusion_resolver(payload, read_conn=None, on_failure=None):
+def build_exclusion_resolver(payload):
     """`resolve(node_id, created_at) -> (in_context, why)` for the live
     exclusion, for the mind of the hook payload, or None when it cannot be built
-    or the payload names no mind (fail-open: None = drop nothing). Same resolver
-    the probe ledger uses; the probe routes dir is read only when the probe is
-    live for this session. `read_conn`, `on_failure`: see `_focused_ids`."""
+    or the payload names no mind (fail-open: None = drop nothing). Only what this
+    mind was shown or has in its last summary counts (`live` in
+    `make_in_context_resolver`), so the store is not read; the probe routes dir is
+    read only when the probe is live for this session."""
     try:
         mind = _state_module().Mind.from_hook(payload)
         if mind is None:
             return None
         sid = mind.session_id
         marker = _read_session_marker(sid)
-        kw = {} if on_failure is None else {"on_failure": on_failure}
         return make_in_context_resolver(
             sid, route_probe_dir() / sid / "routes", marker=marker,
-            read_conn=read_conn, agent_id=mind.agent_id, **kw)
+            agent_id=mind.agent_id, live=True)
     except Exception:
         return None
 

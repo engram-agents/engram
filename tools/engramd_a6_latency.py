@@ -55,7 +55,8 @@ exit 1; it is exit 4.
 lesson-tripwire hook's main() on a fixed payload -- all four of its store-read sites run --
 baseline = the engramd.lesson_tripwire_reads_via_owner flag OFF (the hook opens the store),
 owner = flag ON with a REAL owner process. `--exclusion on` turns the in-context exclusion
-on (config flag + a live probe directory under the hook process's HOME). The result also
+on (config flag + a live probe directory under the hook process's HOME). The pins are read by
+the probe's ledger only, not by the exclusion itself (#5418). The result also
 carries the direct store opens counted per fire (the gate quantity is `opens_flag_on == 0`).
 
 `--hook surface` (A6 arm for the surface hook's owner reads, #3821 contract item 4) measures ONE FULL FIRE of the
@@ -3170,7 +3171,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                    help="which hook's owner read to measure (default: user-identity)")
     p.add_argument("--exclusion", choices=("off", "on"), default=None,
                    help="(--hook tripwire only) the in-context exclusion: 'on' sets "
-                        "recall_in_context_exclusion.enabled and makes the probe dir live (default: off)")
+                        "recall_in_context_exclusion.enabled and makes the probe dir live; only the probe's ledger "
+                        "reads the pins (default: off)")
     p.add_argument("--real-store", type=Path, default=None, metavar="PATH",
                    help="(--hook surface only) the store to COPY for the real-store (gate) cell: a read-only backup "
                         "into a scratch directory, never measured or written in place (default: the seat's own "

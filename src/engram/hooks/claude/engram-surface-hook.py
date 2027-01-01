@@ -5152,16 +5152,7 @@ def _main_impl():
         _in_context_resolver = None
         try:
             if in_context_exclusion_enabled(os.path.dirname(CONFIG_PATH)):
-                if _owner_active():
-                    # #3821 (row 5): the focused-ids read goes through the owner (U8's
-                    # read_conn), never a direct open; no connection -> no resolver.
-                    _build, _rc = _focused_read_conn()
-                    if _build:
-                        _in_context_resolver = build_exclusion_resolver(
-                            hook_input, read_conn=_rc,
-                            on_failure=lambda _e: _record_owner_failure("_focused_ids", _e))
-                else:
-                    _in_context_resolver = build_exclusion_resolver(hook_input)
+                _in_context_resolver = build_exclusion_resolver(hook_input)
         except Exception:
             _in_context_resolver = None
         nudge = format_nudge(

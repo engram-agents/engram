@@ -270,10 +270,58 @@ def test_cell3_the_parents_sources_do_not_silence_a_helper(seat, source, route):
 
 
 @pytest.mark.parametrize("route", ROUTES)
-@pytest.mark.parametrize("source", SOURCES, ids=["created", "focused", "summary"])
-def test_cell4_the_same_sources_still_drop_the_node_for_the_parent(seat, source, route):
-    source(seat)
+def test_cell4_a_node_in_the_last_summary_is_dropped_for_the_parent(seat, route):
+    _in_summary(seat)
     assert seat.shown(route) == []
+
+
+# ---------------------------------------------------------------- 4b: new or pinned is not "seen" (#5418)
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_node_a_helper_made_after_the_start_reaches_the_parent_once(seat, route):
+    """The case of the issue: `created_at` is after the session's start, and only the helper has seen the node."""
+    _made_after_start(seat)
+    assert seat.shown(route, agent="h1") == [X]
+    assert seat.shown(route) == [X]
+    assert seat.shown(route) == []  # now it was shown
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_pinned_node_reaches_the_parent_once(seat, route):
+    """The start text can cut a pin, so a pin is no evidence that the parent has read it."""
+    _pinned(seat)
+    assert seat.shown(route) == [X]
+    assert seat.shown(route) == []
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_the_parents_check_never_reads_the_pins(seat, route, monkeypatch):
+    asked = []
+    monkeypatch.setattr(_hooklib, "_focused_ids", lambda *a, **kw: asked.append(1) or (set(), True))
+    assert seat.shown(route) == [X]
+    assert seat.shown(route) == []  # the check did run
+    assert asked == []
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_without_the_owners_client_a_node_that_was_shown_is_still_dropped(seat, route):
+    """`(False, None)` is the answer of `_focused_read_conn` when the owner's client cannot be imported."""
+    mod = seat.surface if route == "prompt" else seat.tripwire
+    seat.mp.setattr(mod, "_focused_read_conn", lambda: (False, None))
+    if route == "prompt":
+        seat.mp.setattr(mod, "_owner_active", lambda: True)
+    assert seat.shown(route) == [X]
+    assert seat.shown(route) == []
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("source,why", [(_made_after_start, "created"), (_pinned, "focused")],
+                         ids=["created", "focused"])
+def test_the_probe_ledger_still_names_the_source_of_a_node_that_is_shown(seat, source, why, route):
+    source(seat)
+    seat.probe()
+    assert seat.shown(route) == [X]
+    assert [c["in_context_why"] for row in seat.ledger(route) for c in row["candidates"]] == [why]
 
 
 def test_a_helpers_check_opens_no_store_and_no_marker(seat, monkeypatch):

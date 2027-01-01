@@ -9,7 +9,7 @@ S1  both hooks append one JSONL line, for each fire that showed ids, to the reco
     of the mind, OUTSIDE the probe dir (the mind state `shown`); the in-context
     resolver's `shown` set is the union of that record (windowed by
     compaction_count exactly as the probe-ledger reader is) and the probe ledger.
-C1  in_context True (any why) -> dropped.   C2  None / False -> kept.
+C1  in_context True (any why) -> dropped. The live resolver knows two whys, `shown` and `summary` (#5418).   C2  None / False -> kept.
 C3  resolver build/call raises -> nothing dropped, output == switch-off output.
 C4  dropped ids stay in the probe ledger with cut `in_context`, rank intact.
 C5  exclusion runs BEFORE the caps (backfill).
@@ -522,8 +522,8 @@ def test_c1_surface_drops_in_context_ids(monkeypatch):
     assert not (set(_surface_ids(out)) & set(_ids(1, 3)))
 
 
-def test_c1_any_why_drops_not_only_shown(monkeypatch, tmp_path):
-    """`created` (node filed since session start) is an in-context source too."""
+def test_c1_a_node_filed_since_the_start_is_not_dropped_for_its_age(monkeypatch, tmp_path):
+    """Nothing says that this mind made it or saw it (#5418)."""
     _marker()
     _cfg(enabled=True)
     resp = _surface_response(tops=_ids(1), others=_ids(2))
@@ -533,7 +533,7 @@ def test_c1_any_why_drops_not_only_shown(monkeypatch, tmp_path):
             e["created_minutes_ago"] = 100000               # keep the echo guard out
     sm = _load_surface("c1b")
     out, _ = _run_surface(sm, monkeypatch, resp)
-    assert _ids(1)[0] not in _surface_ids(out) and _ids(2)[0] in _surface_ids(out)
+    assert _ids(1)[0] in _surface_ids(out) and _ids(2)[0] in _surface_ids(out)
 
 
 def test_c1_tool_drops_in_context_ids(monkeypatch):
@@ -550,27 +550,23 @@ def test_c1_tool_drops_in_context_ids(monkeypatch):
 # ======================================================================
 
 def test_c2_unknown_none_is_not_dropped_surface(monkeypatch):
-    _marker()                                            # no knowledge.db -> focused unreadable
+    _marker()
     resp = _surface_response(tops=_ids(1, 2), others=_ids(3))
-    assert _hooklib.make_in_context_resolver(
-        SESSION, _eh() / "r", marker=_hooklib._read_session_marker(SESSION))(
-            _ids(1)[0], OLD) == (None, None)
     sm = _load_surface("c2a0")
     off, _ = _run_surface(sm, monkeypatch, resp)
     _cfg(enabled=True)
     _record_path().unlink()          # the off run's own record must not make these "shown"
+    _record_path().mkdir()           # a shown record that cannot be read: unknown
+    assert _hooklib.build_exclusion_resolver(_payload())(_ids(1)[0], OLD) == (None, None)
     sm2 = _load_surface("c2a")
     on, _ = _run_surface(sm2, monkeypatch, resp)
     assert _surface_ids(on) == _surface_ids(off)
 
 
 def test_c2_false_is_not_dropped_surface(monkeypatch):
-    _marker()
-    _give_db_focused_column()
+    _marker()                                            # no knowledge.db: the live check needs none
     resp = _surface_response(tops=_ids(1, 2), others=_ids(3))
-    assert _hooklib.make_in_context_resolver(
-        SESSION, _eh() / "r", marker=_hooklib._read_session_marker(SESSION))(
-            _ids(1)[0], OLD) == (False, None)
+    assert _hooklib.build_exclusion_resolver(_payload())(_ids(1)[0], OLD) == (False, None)
     sm = _load_surface("c2b0")
     off, _ = _run_surface(sm, monkeypatch, resp)
     _cfg(enabled=True)
@@ -584,10 +580,10 @@ def test_c2_unknown_and_false_not_dropped_tool(monkeypatch):
     _marker()
     tm = _setup_tripwire("c2c")
     _cfg(enabled=True)
-    out, _ = _fire(tm, monkeypatch, _tool_response(_ids(1, 2)))          # unknown (None)
+    _record_path().mkdir(parents=True)                                   # unreadable: unknown (None)
+    out, _ = _fire(tm, monkeypatch, _tool_response(_ids(1, 2)))
     assert _tool_ids(out) == _ids(1, 2)
-    _give_db_focused_column()
-    _record_path().unlink()          # fire 1's own record must not make these "shown"
+    _record_path().rmdir()
     out, _ = _fire(tm, monkeypatch, _tool_response(_ids(1, 2)))          # False
     assert _tool_ids(out) == _ids(1, 2)
 
