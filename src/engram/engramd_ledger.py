@@ -71,11 +71,15 @@ FOCUS_WRITE_OPS = frozenset({
 CREATE_WRITE_OPS = frozenset({"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict",
                               "engram_add_axiom", "engram_add_definition", "engram_add_goal", "engram_derive",
                               "engram_add_trust_signal", "engram_add_person", "engram_add_cornerstone",
-                              "engram_add_task", "engram_report_feeling"})
+                              "engram_add_task", "engram_report_feeling", "engram_add_observation"})
 
 #: The tool ops whose call carries a vector block (`embedding`) and runs under the index-table guard. Every create op
 #: does, and the recall-summaries op, which is no create.
 VECTOR_WRITE_OPS = frozenset(CREATE_WRITE_OPS) | {SUMMARIES_WRITE_OP}
+
+#: The create ops whose call carries its vectors as `blocks`, one block per role of the rows it can make, and not as
+#: one `embedding` block. Each has its own exact wire set, and is refused `embedding`; the others are refused `blocks`.
+BLOCKS_WRITE_OPS = frozenset({"engram_add_observation"})
 
 #: The tool ops whose call also carries `server_facts`, a closed block of what the server read about its own process.
 #: It is part of the params digest.

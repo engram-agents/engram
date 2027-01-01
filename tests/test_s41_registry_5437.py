@@ -200,7 +200,10 @@ def test_post_commit_membership_is_generated_from_what_the_bodies_do(env, monkey
                "engram_add_cornerstone": cs_plain,
                "engram_add_task": tk_goal,  # a goal: without one the body has no post-commit call
                "engram_report_feeling": fl_plain}
-    assert set(creates) == set(tool_writes().CREATE_WRITES), "a creating tool has no payload to measure it with"
+    # The observation op takes the owner's own payload and vector blocks, which this file's calls (the server's
+    # tools, with their own arguments) cannot send; its post-commit part is measured in test_s43_observation_owner_5473.
+    assert set(creates) | {"engram_add_observation"} == set(tool_writes().CREATE_WRITES), (
+        "a creating tool has no payload to measure it with")
     seen, current = set(), [None]
     for name in ("_write_json_cache_atomic", "_reset_principle_enactments"):
         real = getattr(env.core, name)

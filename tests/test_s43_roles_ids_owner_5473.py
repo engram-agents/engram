@@ -66,10 +66,13 @@ def test_control_every_create_still_declares_one_id_and_follows_it(env, store):
     """CONTROL (R7). For every tool in CREATE_WRITES `created_ids` is the one id of `CREATED_ID_KEYS`; a reply
     without it is the KeyError it was."""
     tw = tool_writes()
-    assert tw.MENTIONED_ID_KEYS == {}
+    assert tw.MENTIONED_ID_KEYS == {"engram_add_observation": ("evidence_id", "prediction_id")}
     any_id = store.execute("SELECT id FROM nodes LIMIT 1").fetchone()[0]
     for tool in sorted(tw.CREATE_WRITES):
-        assert tw.created_ids(store, tool, {tw.CREATED_ID_KEYS[tool]: any_id, "evidence_id": "ignored"}) == [any_id]
+        # an id a tool declares as MENTIONED must be a real node id; any other `evidence_id` is not read
+        reply = {tw.CREATED_ID_KEYS[tool]: any_id, "evidence_id": "ignored",
+                 **{key: any_id for key in tw.MENTIONED_ID_KEYS.get(tool, ())}}
+        assert tw.created_ids(store, tool, reply) == [any_id]
         with pytest.raises(KeyError):
             tw.created_ids(store, tool, {})
 

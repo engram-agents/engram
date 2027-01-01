@@ -9,6 +9,19 @@ with an `-alpha` suffix during the alpha phase.
 
 ## [Unreleased]
 
+### Added
+
+- The engramd owner now has an op that writes one `engram_add_observation` call in one transaction: the observation,
+  its evidence row (new, or reused by url or id), its prediction when the call has a predictive event, each with the
+  vector of its own role, recorded in the owner's write ledger (part of unit S-4.3 of #2652). The server does not
+  call it yet and no setting reaches it, so a seat sees no change; the setting `engramd.observation_single_via_owner`
+  (default off) arrives with the server part and will cover the single tool only, not `engram_add_observation_batch`.
+  The owner works out the confidence, whether the source is a file, and the state of the evidence row's metadata
+  inside the transaction, and checks the author again there; it refuses a value the direct path would refuse and that
+  the text alone can show (an invented url scheme, a recall flag that contradicts its text), a vector block that is not of the row's text
+  or the store's current model, and a call whose evidence row, author or turn it cannot confirm, each by its own
+  word [part of #5473].
+
 ## [v0.5.9] - 2027-01-01
 
 A patch release. The changes merged on `dev` since v0.5.8 ship with it. Read

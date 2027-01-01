@@ -2827,6 +2827,7 @@ TOOL_WRITE_ALLOWS = {
     "engram_goal_tension": _NEW_NODE_NO_REWARD,
     "engram_add_trust_signal": _NEW_NODE_NO_REWARD,
     "engram_report_feeling": _NEW_NODE_NO_REWARD,
+    "engram_add_observation": _NEW_NODE_NO_REWARD + _NODE_METADATA,  # the evidence row's metadata gets its scope
     "engram_focus": _FOCUS + _RESTAMP,
     "engram_unfocus": _FOCUS,
     "engram_focus_save": _SAVE_SET + _SET_ACTIVE,
@@ -2973,7 +2974,8 @@ def _tool_write_param_refusal(tool: str, params) -> "dict | None":
     if (not isinstance(params, dict) or set(params) != {"payload_json", "request_id"}
             or not isinstance(params["payload_json"], str)):
         return _df_rejection(
-            "invalid_params", f"{tool} takes exactly two parameters, payload_json (a string) and request_id",
+            "invalid_params", f"{tool} takes exactly two parameters, payload_json (a string) and request_id"
+            + (" (it takes no blocks)" if isinstance(params, dict) and "blocks" in params else ""),
             'send {"payload_json": "<the tool\'s argument string>", "request_id": "<a fresh id>"}')
     return _fill_request_id_refusal(params["request_id"])
 
@@ -3021,9 +3023,36 @@ def _create_write_param_refusal(tool: str, params) -> "dict | None":
         return _df_rejection(
             "invalid_params",
             f"{tool} takes exactly three parameters, payload_json (a string), request_id and embedding (one of "
+            "{vector, text_sha256, epoch}, {failure} or {skipped: true}); it takes no blocks"
+            if isinstance(params, dict) and "blocks" in params else
+            f"{tool} takes exactly three parameters, payload_json (a string), request_id and embedding (one of "
             "{vector, text_sha256, epoch}, {failure} or {skipped: true})",
             "put the MCP server and the owner on the same build")
     return _fill_request_id_refusal(params["request_id"])
+
+
+def _blocks_write_param_refusal(tool: str, params) -> "dict | None":
+    """None = valid: exactly {payload_json: str, request_id, blocks}, `blocks` a dict by role whose roles are
+    known and whose every block that is not None is one of the three kinds. `embedding` is refused here. Nothing the
+    caller sent is echoed, not a role name either."""
+    if (not isinstance(params, dict) or set(params) != {"payload_json", "request_id", "blocks"}
+            or not isinstance(params["payload_json"], str) or not isinstance(params["blocks"], dict)):
+        return _df_rejection(
+            "invalid_params",
+            f"{tool} takes exactly three parameters, payload_json (a string), request_id and blocks (a set of "
+            "vector blocks by role); it takes no embedding",
+            "put the MCP server and the owner on the same build")
+    return _fill_request_id_refusal(params["request_id"])
+
+
+def _blocks_digest_form(blocks: dict) -> dict:
+    """What a set of vector blocks stands for in the digest of a request: each role's key, kind, text hash and
+    epoch, and a failure's values. Only the arrays of numbers are left out: they follow from the text and the
+    model, and a retry that embeds again may differ in a bit. A role sent as null stays different from a role not
+    sent."""
+    return {role: ({key: value for key, value in block.items() if key != "vector"} | (
+        {"vector": True} if isinstance(block, dict) and "vector" in block else {})) if isinstance(block, dict) else block
+            for role, block in blocks.items()}
 
 
 def _server_facts_refusal(tool: str, detail: str) -> dict:
@@ -7317,19 +7346,33 @@ class EngramdOwner:
         Only a call that changed at least one row is committed and recorded: a refusal or an "already there"
         answer is rolled back, leaves no row, and is answered with the body's own reply."""
         has_vector = tool in lg.VECTOR_WRITE_OPS
+        has_blocks = tool in lg.BLOCKS_WRITE_OPS
         has_facts, facts = tool in lg.FACT_WRITE_OPS, None
         if isinstance(params, dict) and ("server_facts" in params) != has_facts:
             return _server_facts_refusal(tool, f"{tool} {'needs' if has_facts else 'takes no'} server_facts")
         if has_facts and isinstance(params, dict):
             params = dict(params)
             facts = params.pop("server_facts")
-        refusal = (_create_write_param_refusal if has_vector else _tool_write_param_refusal)(tool, params)
+        refusal = (_blocks_write_param_refusal if has_blocks else
+                   _create_write_param_refusal if has_vector else _tool_write_param_refusal)(tool, params)
         if refusal is not None:
             return refusal
         text, request_id = params["payload_json"], params["request_id"]
-        # The vector block is left out of the digest: it follows from the payload, and a retry that embeds
+        # The numbers of a vector are left out of the digest: they follow from the payload, and a retry that embeds
         # again may differ in a bit.
-        block = params["embedding"] if has_vector else None
+        block = params["embedding"] if has_vector and not has_blocks else None
+        blocks = params["blocks"] if has_blocks else None
+        if blocks is not None:
+            try:
+                tw_core = _engram_tool_writes(self.engram_home).core
+                tw_core.check_prepared_blocks(blocks)
+            except Exception as exc:  # noqa: BLE001 -- a named refusal, or the import failure answered below
+                if getattr(exc, "reason", None) is not None:
+                    return _df_rejection(exc.reason, exc.detail, exc.remedy)
+            if any(b is not None and not _create_block_ok(b) for b in blocks.values()):
+                return _df_rejection(
+                    "invalid_blocks", "a vector block of the call is not one the owner can use; nothing was "
+                    "written", "put the MCP server and the owner on the same build and repeat the call")
         try:
             tw = _engram_tool_writes(self.engram_home)
         except Exception as exc:  # noqa: BLE001 -- named, never a half-run
@@ -7342,7 +7385,8 @@ class EngramdOwner:
             return _server_facts_refusal(tool, f"the server_facts block of {tool} is not the closed block of it")
         # The facts are stored with the node, so they are part of what a request id stands for.
         entry = lg.Entry(tool, request_id, lg.params_digest(
-            {"payload_json": text, **({"server_facts": facts} if has_facts else {})}))
+            {"payload_json": text, **({"server_facts": facts} if has_facts else {}),
+             **({"blocks": _blocks_digest_form(blocks)} if has_blocks else {})}))
 
         def reused() -> dict:
             return _df_rejection(
@@ -7358,18 +7402,17 @@ class EngramdOwner:
         answer = self._owner_write(
             tool, deadline,
             lambda: _UseRewardGuard(allows=_tool_write_allows(tool), records=True),
-            lambda conn, guard: self._tool_write_execute(conn, guard, tw, entry, text, block, facts),
+            lambda conn, guard: self._tool_write_execute(conn, guard, tw, entry, text, block, facts, blocks),
             intercept=replay_check,
             busy_remedy="retry with the SAME request_id (nothing was written, so the retry runs fresh)")
-        return self._tool_write_finish(tw, entry, text, answer, deadline, block, facts)
+        return self._tool_write_finish(tw, entry, text, answer, deadline, blocks if has_blocks else block, facts)
 
     def _tool_write_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", tw, entry, text: str,
                             block: "dict | None" = None, facts: "dict | None" = None,
                             blocks: "dict | None" = None) -> dict:
         """The transaction of one tool write; runs with the tool's allowlist installed and `_owner_lock` held.
         `block`: the vector block of a tool in `lg.VECTOR_WRITE_OPS`. `facts`: that of `lg.FACT_WRITE_OPS`.
-        `blocks`: a SET of vector blocks keyed by role, for a call that makes more than one vector (#5473); no tool
-        sends one yet, and no wire field carries it."""
+        `blocks`: a SET of vector blocks keyed by role, for a tool in `lg.BLOCKS_WRITE_OPS` (#5473)."""
         tool = entry.method
         core = tw.core
         finished = []
@@ -7416,12 +7459,13 @@ class EngramdOwner:
             shadow_guard_before = _set_shadow_table_guard(conn, True)
             if shadow_guard_before is None:
                 summaries = tool == lg.SUMMARIES_WRITE_OP
+                flag = (tw.SUMMARIES_FLAG_KEY if summaries else
+                        tw.OBSERVATION_FLAG_KEY if tool in lg.BLOCKS_WRITE_OPS else "creates_via_owner")
                 return _df_rejection(
                     "create_guard_unavailable",
                     f"this Python cannot protect the index tables while a {'vector write' if summaries else 'create'} "
                     "runs; nothing was written",
-                    "run the owner with Python 3.12 or newer, or turn engramd."
-                    f"{tw.SUMMARIES_FLAG_KEY if summaries else 'creates_via_owner'} off")
+                    f"run the owner with Python 3.12 or newer, or turn engramd.{flag} off")
         try:
             try:
                 # As `_get_db` sets it on the direct path. A PRAGMA has no effect inside a transaction, so it runs
