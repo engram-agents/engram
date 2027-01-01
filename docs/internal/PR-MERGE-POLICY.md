@@ -387,10 +387,36 @@ seat can run it and any other seat can check that it ran.
 
 1. **A reviewer-fairy round is on the PR's own record, it preceded the peer
    pass, and it converged** (the order is a rule, not a diagram — CLAUDE.md § PR review convention).
-   Converged means one of three, and the merge comment states which: the round
+   Converged means one of four, and the merge comment states which: the round
    returned APPROVE; or it returned COMMENT with zero blockers and every actionable
    suggestion either folded (commit named, from 2026-11-04) or answered in writing on the PR; or the
-   three-round cap was reached with the open findings listed in the PR body. The PR body
+   three-round cap was reached with the open findings listed in the PR body; or the
+   last round returned REQUEST_CHANGES and **every** blocker in it is one of exactly
+   two states of the branch that GitHub itself reports: a merge conflict with the
+   base, or no completed run of the required check on the head (none started, or the
+   only one was cancelled). A check that ran and failed
+   never qualifies, whatever made it fail; neither does any blocker about code, tests
+   or text: those need their round, or the cap with the open findings listed. This
+   case has two moments. **Before the peer:** the round counts as converged, and the
+   peer pass may start, once the head sent to the peer no longer conflicts with the
+   base, the required check has run green on that head, and the round's suggestions
+   are folded or answered as in the second case. Nothing else may differ from the
+   head that round read: only the rebase or merge itself, conflicts resolved by hand
+   in a plain record, and the folds of that round's suggestions. A plain record is
+   the changelog, or other prose that no test, tool, hook or agent reads; a manifest,
+   a map, a config, a template or a ledger is not one. A conflict resolved by hand
+   anywhere else (source, a test, a skill, an agent spec, a workflow, `test-map.json`,
+   the tiers manifest, this policy, `CLAUDE.md`), or any other commit (an edit
+   made to turn a first red run green, for one), is content no round has read, and
+   the PR takes another round. The author says on the PR which of these happened and
+   names every file with a conflict resolved by hand, or writes "none". **At the press:** the merge seat
+   reads `mergeStateStatus` `CLEAN` on the head being merged, and the merge comment
+   names the blockers and the reads that show them cleared. *(Kepler, 2026-12-30,
+   ruled for PR #5577, whose round 2 blocked only on a conflict with `dev` and a
+   missing CI run and said in its own verdict that the search code needed no change;
+   the conflict was in the changelog. Why: a posted round cannot update itself, the
+   machine that reported the state is the better witness of its clearing, and a round
+   whose only input is a rebase is the process reviewing itself.)* The PR body
    also names which of its commits a fairy made (or says none): the cap's reset test
    reads the git author, and a fairy's commit under another name would otherwise read
    as a contributor's and reset the count. When the body is silent, the merge seat
