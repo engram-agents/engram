@@ -1,6 +1,8 @@
 """#5467: a session_id becomes a file name only if it passes `engram_log_emitter.is_safe_session_id`.
 
 Covers the log emitter, the three hooks' fire records and the session-start hook's write sites.
+The hooks, by file name so the per-PR test selector picks this file when one changes:
+engram-surface-hook.py, engram-user-identity-hook.py, engram-lesson-tripwire-hook.py, engram-session-start-hook.py.
 Every file lives under pytest's tmp_path; the ENGRAM home is nested a few levels down so that a
 `../../..` escape still lands inside the tree each cell compares.
 """
