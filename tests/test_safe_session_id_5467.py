@@ -39,6 +39,10 @@ UNSAFE = {
     "empty": "",
     "too-long": "x" * 129,
     "none": None,
+    "non-ascii-letter": "caf\u00e9",
+    "non-ascii-digit": "a\u0663",
+    "leading-dash": "-abc",
+    "leading-underscore": "_abc",
 }
 SAFE = {
     "uuid": "0c0de000-1b2c-4d3e-8f40-5a6b7c8d9e0f",
@@ -258,3 +262,19 @@ def test_write_sites_still_refuse_a_path_when_the_runtime_import_fails(start_hoo
     assert _tree(tmp_path) == before
     assert start_hook.write_marker(_hook_input("sess_A", tmp_path)) is not None
     assert (home / "sessions" / "sess_A.json").is_file()
+
+
+# --- the degraded mirror accepts exactly what the one definition accepts -------------------
+
+_PARITY = [(v, True) for v in SAFE.values()] + [(v, False) for v in UNSAFE.values()] + [
+    (v, False) for v in ("a\nb", "a b", "\u00e9")
+]
+
+
+@pytest.mark.parametrize("blocked", [False, True], ids=["normal-import", "blocked-import"])
+@pytest.mark.parametrize("value,accepted", _PARITY, ids=[ascii(v)[:24] for v, _ in _PARITY])
+def test_session_start_check_matches_the_helper(value, accepted, blocked, start_hook, monkeypatch):
+    if blocked:
+        monkeypatch.setitem(sys.modules, "engram_log_emitter", None)  # any import of it now raises
+    assert el.is_safe_session_id(value) is accepted
+    assert start_hook._session_id_names_a_file(value) is accepted
