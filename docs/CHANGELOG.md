@@ -37,6 +37,12 @@ with an `-alpha` suffix during the alpha phase.
 - The log writer and the session start hook put a `session_id` into a file name only if it is 1 to 128 ASCII letters,
   digits, `.`, `_` or `-` and starts with a letter or digit. For any other id the log writer writes nothing and says
   so in one stderr line, and the session start hook writes no session file (addresses #5467).
+- The Codex wake bridge (`codex-umwelt-wake.py`) no longer stops at a thread that Codex marked `systemError`, for
+  example after a usage limit. It starts a turn there after a delay that grows from 1 to 30 minutes, puts the
+  messages of a wake turn that failed back in the queue, does not pass over a newer thread in error for an older idle
+  one (only a new child-completion notice still goes to its own thread first), and names the state in `status`
+  (`waiting_after_error`) and in its log. Messages whose start a thread refused are no longer tied to that thread. It
+  acts only while a message is queued (addresses #5609).
 
 ## [v0.5.9] - 2027-01-01
 
