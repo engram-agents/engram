@@ -147,7 +147,6 @@ the user-facing changes; changes to tests and CI alone are not listed.
   `state/seat/seat-stamp.json` fresh after each finished turn and tool result of the interactive terminal session.
   No hook list names it, so nothing writes the file. `python3 engram_seat_stamp.py DATA_DIR` reads it and says
   `fresh` or `STALE` with the reason (part of #4766).
-
 - Four read tools can now run in the engramd owner instead of the server (unit S-3a of #2652, part of #5297):
   `engram_stats`, `engram_list_focused`, `engram_focus_sets` and `engram_list`. The setting is
   `engramd.tool_reads_via_owner` in `config.json`; it
@@ -334,11 +333,6 @@ the user-facing changes; changes to tests and CI alone are not listed.
   hook no longer marks the store `embedder-unavailable` for its own setting. A process that would repair the store
   itself and meets a fresh lease now waits until the lease is old or gone, and then repairs what is missing. It gives
   up after three failed tries.
-- `check_stubbed_signatures.py` no longer takes a `def` line that only moved its indentation for a changed signature,
-  which could select every test file that names the module. A signature written over several lines, a move to or from
-  column 0, and a `def` line that the diff removes and adds at the same indentation in one hunk still count. The same
-  `def` line at another depth in another indented scope no longer does, even when it belongs to a different function
-  (part of #5481).
 - When the semantic search behind `engram_surface` or `engram_query` fails (the embedding model gives no vector for a
   non-empty text, or the search ends in an error), the reply no longer drops the keyword hits and reads as if nothing
   matched: it ranks them by keywords and carries `"semantic_search": "failed; only keywords were searched"`, also when
