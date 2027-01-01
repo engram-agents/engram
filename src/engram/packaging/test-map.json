@@ -1550,6 +1550,7 @@
       "path_prefix_or_glob": "src/engram/viz/static/",
       "test_globs": [
         "tests/test_viz_d3_local_4447.py",
+        "tests/test_viz_html_sinks_5100s4r5.py",
         "tests/test_viz_quickfix_2257_2566_2770.py",
         "tests/test_viz_url_for.py"
       ],
@@ -1559,9 +1560,24 @@
       "path_prefix_or_glob": "src/engram/viz/templates/",
       "test_globs": [
         "tests/test_viz_d3_local_4447.py",
+        "tests/test_viz_html_sinks_5100s4r5.py",
         "tests/test_viz_quickfix_2257_2566_2770.py"
       ],
       "note": "census 2026-11-18: narrow-directory enumerators of this directory; a new or edited file in it must select them"
+    },
+    {
+      "path_prefix_or_glob": "src/engram/*.json",
+      "test_globs": [
+        "tests/test_baton_hook.py"
+      ],
+      "note": "2027-01-01 count: test_baton_hook.py reads every .json under src/engram/ (at any depth; the star crosses slashes) for a registration of the baton hook"
+    },
+    {
+      "path_prefix_or_glob": "src/engram/hooks/*.json",
+      "test_globs": [
+        "tests/test_seat_stamp_hook_4766.py"
+      ],
+      "note": "2027-01-01 count: test_seat_stamp_hook_4766.py reads every .json under src/engram/hooks/ (at any depth; the star crosses slashes) for the lists that register the state-start hook"
     },
     {
       "path_prefix_or_glob": "src/forum/deploy/",
@@ -1569,6 +1585,13 @@
         "tests/test_stray_master_ref_check.py"
       ],
       "note": "census 2026-11-18: narrow-directory enumerators of this directory; a new or edited file in it must select them"
+    },
+    {
+      "path_prefix_or_glob": "tools/engram-selfreload/hooks/",
+      "test_globs": [
+        "tests/test_selfreload_check_4327.py"
+      ],
+      "note": "2027-01-01 count: test_selfreload_check_4327.py reads every non-test .ts file of this directory"
     },
     {
       "path_prefix_or_glob": "tools/probes/mods-recall/hooks/",
