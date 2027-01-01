@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
+import subprocess
 
 import pytest
 
@@ -192,6 +192,68 @@ def test_c1b_a_null_in_an_optional_text_field_is_taken_and_stores_the_same_row(e
     the null goes to the op as it is (the call is refused)."""
     off, on = same(env, monkeypatch, tool_payload(**{field: None}))
     assert on["status"] == "created", on
+
+
+def committed_file(env) -> str:
+    """The url of a file that is committed in a git repository of its own, so that its version is stored."""
+    folder = env.base / "committed"
+    path = folder / "page.md"
+    if not path.exists():
+        folder.mkdir()
+        path.write_text(f"Header line.\n{QUOTE}\nFooter line.\n", encoding="utf-8")
+        for args in (["init", "-q"], ["add", "page.md"],
+                     ["-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-q", "-m", "page"]):
+            subprocess.run(["git", "-C", str(folder), *args], check=True, capture_output=True)
+    return "file://" + str(path)
+
+
+@pytest.mark.parametrize("form", ["url", "id"])
+def test_c1c_the_version_of_a_committed_file_is_stored_as_today(env, monkeypatch, form):
+    """(1) The commit and the hash of the cited file reach the stored row, by url and by id. Wrong build: one of the
+    two left out of the request, or sent empty (every other source here has neither)."""
+    url = committed_file(env)
+    if form == "url":
+        payload, setup = tool_payload(url=url, title="a local page"), None
+    else:
+        def setup(env):
+            env.call(TOOL, json.dumps(tool_payload(url=url, title="a local page", claim="An earlier claim.")))
+        env.arm()
+        env.set_flag(ABSENT, key=FLAG)
+        install_embedder(env, monkeypatch)
+        setup(env)
+        payload = tool_payload(url="", title="", evidence_id=evidence_id_of(env, url))
+    _off, on = same(env, monkeypatch, payload, setup=setup)
+    assert on["status"] == "created", on
+    head = subprocess.run(["git", "-C", url[len("file://"):].rsplit("/", 1)[0], "rev-parse", "HEAD"], check=True,
+                          capture_output=True, text=True).stdout.strip()
+    [stored] = query(env.home, "SELECT metadata FROM nodes WHERE id = ?", (on["observation_id"],))
+    assert head in stored[0] and '"content_hash"' in stored[0], stored
+
+
+def test_c1d_the_domain_and_date_the_caller_gave_are_the_ones_stored(env, monkeypatch):
+    """(1) Wrong build: the domain worked out from the url although the caller gave one; the date dropped."""
+    _off, on = same(env, monkeypatch, tool_payload(domain="given.example.net", source_date="2026-01-02"))
+    [row] = query(env.home, "SELECT source_domain, source_date FROM nodes WHERE id = ?", (on["evidence_id"],))
+    assert tuple(row) == ("given.example.net", "2026-01-02"), tuple(row)
+
+
+def test_c1e_the_outcome_of_the_search_goes_to_the_owner_as_the_read_gave_it(env, monkeypatch):
+    """(1) The owner's stored reply says whether the list is complete. Wrong build: the request always says `full`."""
+    plant = Plant(lambda env: [], "keywords", "no_query_vector")
+    with monkeypatch.context() as m:
+        _on, _home, _fake, seen = run_on(env, m, json.dumps(tool_payload()), plant=plant)
+    sent = json.loads(dict(seen.calls)[TOOL]["payload_json"])
+    assert sent["similar_outcome"] == {"ran": "keywords", "reason": "no_query_vector"}, sent["similar_outcome"]
+
+
+@pytest.mark.parametrize("changes", [{}, dict(quote_type="bogus"), dict(standpoint_author_id=GHOST_PN)],
+                         ids=["success", "free_refusal", "late_refusal"])
+def test_c1f_the_warning_about_a_degraded_store_is_on_every_answer_as_today(env, monkeypatch, changes):
+    """(1) Wrong build: the answer rebuilt on the server, or a refusal of the prepare step, without the warning."""
+    monkeypatch.setattr(env.srv, "_walguard_degraded_banner", lambda *a, **k: "PLANTED WARNING")
+    off, on, off_home, on_home, *_ = both(env, monkeypatch, tool_payload(**changes))
+    assert json.loads(on)["_walguard_warning"] == "PLANTED WARNING", on
+    assert normalised(on, on_home) == normalised(off, off_home)
 
 
 # --- 2. every refusal of prepare, ON = OFF text for text ------------------------------------------------------------------
@@ -520,6 +582,47 @@ def test_c7_an_owner_that_does_not_know_the_read_says_restart_it_or_switch_this_
     no_id_leak(reply)
 
 
+def test_c7_a_refused_read_carries_the_warning_about_a_degraded_store(env, monkeypatch):
+    """(7) Wrong build: the one refusal the server words itself leaves the warning out."""
+    monkeypatch.setattr(env.srv, "_walguard_degraded_banner", lambda *a, **k: "PLANTED WARNING")
+    assert refusal_for(env, monkeypatch, *WORDS[0])["_walguard_warning"] == "PLANTED WARNING"
+
+
+GOOD_AUTHOR = {"shape_ok": True, "current": True, "hint": None}
+BAD_FACTS = {
+    "no_author_key": (True, lambda a: a.pop("author")),
+    "author_null_though_sent": (True, lambda a: a.update(author=None)),
+    "author_a_list": (True, lambda a: a.update(author=[GOOD_AUTHOR])),
+    "author_without_current": (True, lambda a: a.update(author={"shape_ok": True, "hint": None})),
+    "author_though_none_sent": (False, lambda a: a.update(author=GOOD_AUTHOR)),
+    "no_evidence_key": (False, lambda a: a.pop("evidence")),
+    "evidence_a_list": (False, lambda a: a.update(evidence=[])),
+    "evidence_without_url": (False, lambda a: a.update(evidence={"id": OTHER_EV})),
+    "evidence_without_id": (False, lambda a: a.update(evidence={"source_url": S41})),
+}
+
+
+@pytest.mark.parametrize("name", sorted(BAD_FACTS))
+def test_c7_an_answer_without_its_promised_facts_refuses_the_call_and_is_not_read_as_no_such_row(
+        env, monkeypatch, name):
+    """(7) Wrong build: the call raises on the odd answer, or takes a missing fact for "no such row"."""
+    with_author, spoil = BAD_FACTS[name]
+    payload = tool_payload(standpoint_author_id=env.ids["person"] if with_author else "")
+    with on_arm(env, monkeypatch) as (o, _fake):
+        real, before = env.srv._internal_read_via_owner, store_rows(env.home)
+
+        def odd(method, params):
+            answer, failure = real(method, params)
+            assert failure is None, failure
+            spoil(answer)
+            return answer, None
+
+        monkeypatch.setattr(env.srv, "_internal_read_via_owner", odd)
+        reply = json.loads(env.call(TOOL, json.dumps(payload)))
+        assert TOOL not in served(o) and store_rows(env.home) == before, served(o)
+    assert reply["status"] == "rejected" and reply["reason"] == "answer_unusable", reply
+
+
 # --- 8. every refusal of the op reaches the agent with its remedy -----------------------------------------------------------
 
 OP_WORDS = ["invalid_field", "unexpected_prediction_block", "author_not_current", "author_outside_form",
@@ -659,6 +762,17 @@ def test_c9_an_answer_that_cannot_be_built_after_the_commit_still_names_the_ids_
     assert count(env.home, "observation_predictive") == 1 and obs_id in text and ev_id in text, reply
     assert "written" in text and "hints could not be built" in text and "do not repeat" in text.lower(), reply
     assert reply.get("prediction_id") and "planted failure" not in text, reply
+
+
+def test_c9_an_anchoring_line_that_cannot_be_written_does_not_cost_the_answer(env, monkeypatch):
+    """(9) The line is written after the commit. Wrong build: its error leaves the tool, with no id."""
+    def boom(*a, **k):
+        raise OSError("planted failure")
+
+    with on_arm(env, monkeypatch):
+        monkeypatch.setattr(env.srv._observation_mod, "_write_anchoring_log", boom)
+        reply = json.loads(env.call(TOOL, json.dumps(tool_payload())))
+    assert reply["status"] == "created" and reply["observation_id"], reply
 
 
 def _anchoring_lines(env) -> list:

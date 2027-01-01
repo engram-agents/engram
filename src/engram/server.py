@@ -3057,13 +3057,28 @@ def _observation_read_refusal(failure) -> str:
     elif failure.word == "owner_refused" and failure.cause == "request_too_large":
         what = "the claim is too large for the read of the facts of the call"
         remedy = f"shorten the claim and repeat the call, or set engramd.{flag} to false in $ENGRAM_HOME/config.json"
-    return _attach_walguard_banner(json.dumps({
+    return json.dumps({  # the caller attaches the degraded-store warning, as to every refusal of the prepare step
         "status": "rejected",
         "tool": "engram_add_observation",
         "reason": failure.word,
         "error": (f"[ENGRAM: {what} ({failure.word}); nothing was written and the store was not written directly.]"),
         "remedy": remedy,
-    }))
+    })
+
+
+def _observation_facts_ok(answer: dict, author_id) -> bool:
+    """True when the read's answer holds the two facts the call decides on, in the promised shape: `author` is null
+    exactly when no author was sent, and else says `current` and `hint`; `evidence` is there, null (no such row) or a
+    row with `id` and `source_url`. A fact that is missing is not the fact "no such row". `similar` is checked by
+    `_internal_read_via_owner`."""
+    if "author" not in answer or "evidence" not in answer:
+        return False
+    author, row = answer["author"], answer["evidence"]
+    if author_id is None:
+        author_ok = author is None
+    else:
+        author_ok = isinstance(author, dict) and {"current", "hint"} <= set(author)
+    return author_ok and (row is None or (isinstance(row, dict) and {"id", "source_url"} <= set(row)))
 
 
 def _observation_prepare_defaults() -> dict:
@@ -3093,7 +3108,7 @@ def _add_observation_via_owner(params: dict) -> str:
             {"claim": claim, "author_id": author_id, "evidence": evidence, "vectors": _lent_block(claim, probe)})
         if failure is not None:
             return _observation_read_refusal(failure)
-        if not (isinstance(answer.get("evidence"), (dict, type(None))) and isinstance(answer.get("author"), (dict, type(None)))):
+        if not _observation_facts_ok(answer, author_id):
             return _observation_read_refusal(InternalReadFailure("answer_unusable", ""))
         if epoch is not None:
             block = _probe_write_block(claim, probe, epoch)
