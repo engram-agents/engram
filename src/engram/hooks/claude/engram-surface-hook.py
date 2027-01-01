@@ -271,7 +271,7 @@ _OWNER_BLOCK_NAMES = {
     "_dormant_focus_set_candidates": "saved focus-set pointers",
     "_render_triggered_principles_section": "triggered principles",
     "_should_prepend": "keyword gate",
-    "_focused_ids": "recall probe ledger",
+    "_focused_ids": "pin marks for the recall probe ledger",
     "_check_db_liveness": "DB liveness",
 }
 # Row 6 results the owner path distinguishes (kept on _OWNER_RUN["liveness_stage"]).
@@ -5272,9 +5272,9 @@ def _main_impl():
     # only widens the semantic side and is recorded separately). It is recorded
     # whole: the daemon and the FTS fallback cut very long text (#5297).
     if not _recall_skipped:  # empty marker: no recall ran, nothing to record
-        # #3821 (row 5): the ledger builds its own in-context resolver when the probe is live for
-        # this session -- the same `_focused_ids` read, through the owner when the flag is ON
-        # (without it this is the second direct open of a flag-ON fire, U8's hole).
+        # #3821 (row 5): when the probe is live for this session the ledger's resolver reads the pins
+        # (`_focused_ids`), through the owner when the flag is ON, so a flag-ON fire never opens the
+        # store directly.
         _ledger_kw, _ledger_build = {}, True
         if _owner_active():
             _ledger_build, _rc = _focused_read_conn()
