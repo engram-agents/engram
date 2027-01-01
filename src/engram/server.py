@@ -2158,6 +2158,8 @@ _TOOL_WRITE_NEVER_DIRECT_STEP = "Do NOT write knowledge.db directly to work arou
 
 def _tool_write_flag_key(tool: str) -> str:
     """The `engramd` key that moves `tool` into the owner."""
+    if tool in _ledger.BLOCKS_WRITE_OPS:  # the single observation tool has its own key, not the creates' (#5473)
+        return _tool_writes.OBSERVATION_FLAG_KEY
     if tool in _tool_writes.CREATE_WRITES:
         return CREATE_WRITE_FLAG_KEY
     if tool == _ledger.SUMMARIES_WRITE_OP:
@@ -2384,8 +2386,14 @@ def _place_raised(sent: bool) -> tuple:
     return ("unknown" if sent else "unavailable"), None
 
 
+#: What a single observation call says when its write is larger than one request (1 MiB, the three vectors included).
+_OBSERVATION_TOO_LARGE_REMEDY = (
+    "nothing was written: the call is too large for one request to the owner; shorten quoted_text, interpretation or "
+    "claim (and the recall fields), then repeat the call")
+
+
 def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None, outcome: dict | None = None,
-                          block: dict | None = None) -> str:
+                          block: dict | None = None, blocks: dict | None = None) -> str:
     """Flag ON: ask the owner to run `tool`. Order: (1) the ping, whose `store_path` must be this process's store;
     (2) ONE tool op with a fresh request_id, sent once more with the SAME id when its ack was lost (the owner's
     ledger replays a write that had committed). Every failure is a typed reply, never an exception, and this process
@@ -2393,7 +2401,9 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
     reply says so. A caller that passes `acks` gets `(result, resent)` appended when the owner answered ok. A caller
     that passes `outcome` gets `word` and `reason` set on every way out of this function (the text is the same either
     way). `block`: the vector block for a tool in `_ledger.VECTOR_WRITE_OPS`, when the caller made it from text of its
-    own; without it the block is made from the payload as a create's."""
+    own; without it the block is made from the payload as a create's. `blocks`: the SET of vector blocks, by role, of a
+    tool in `_ledger.BLOCKS_WRITE_OPS`; such a tool sends `blocks` and never `embedding`, and without `blocks` it is
+    refused before anything is sent (#5473)."""
     try:
         import engramd_client as ec
     except Exception as exc:
@@ -2425,7 +2435,14 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
             request_id = str(_uuid.uuid4())
             params = {"payload_json": payload_json, "request_id": request_id}
             late: dict = {}  # the `late_params` keyword, for a tool that has one
-            if tool in _ledger.VECTOR_WRITE_OPS:
+            if tool in _ledger.BLOCKS_WRITE_OPS:
+                if blocks is None:  # no block is made from the payload for this tool: the caller made them or there are none
+                    return _done(outcome, "refused", _tool_write_rejected(
+                        tool, "vector_not_prepared", "the call carries no set of vector blocks",
+                        "see the MCP server's stderr; reconnect it with /mcp, then repeat the call"),
+                        "vector_not_prepared")
+                params["blocks"] = blocks
+            elif tool in _ledger.VECTOR_WRITE_OPS:
                 if block is not None:
                     params["embedding"] = block
                 else:
@@ -2491,6 +2508,8 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
                       f"engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json")
         elif answer.commit == "committed" and tool in _tool_writes.CREATE_WRITES:
             remedy = _tool_write_unknown_step(tool)  # committed, and no id can be given
+        elif answer.reason == "request_too_large" and tool in _ledger.BLOCKS_WRITE_OPS:
+            remedy = _OBSERVATION_TOO_LARGE_REMEDY
         return _done(outcome, _place_rejected(answer, sent, resent), _tool_write_rejected(
             tool, answer.reason, answer.detail, remedy, committed=answer.commit == "committed"))
     detail = f"the owner client answered a {type(answer).__name__}"
@@ -2993,7 +3012,133 @@ def engram_add_observation(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_OBSERVATION_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(_tool_writes.OBSERVATION_FLAG_KEY):  # read for each call
+        return _add_observation_via_owner(params)
     return _attach_walguard_banner(_add_observation_impl(**params))
+
+
+#: What a read of the owner that failed says of a single observation call, by failure word: (what, remedy). Each word
+#: its own sentence. Nothing was written: the call is refused whole, and no second path is taken.
+_OBSERVATION_READ_FAILURES = {
+    "client_unavailable": (
+        "the owner client could not be loaded in this server",
+        "this is an install problem: reinstall the plugin, or set engramd.{flag} to false in $ENGRAM_HOME/config.json"),
+    "client_raised": (
+        "the owner client raised while this server asked for the facts of the call",
+        "this is a client-side bug: report it, and set engramd.{flag} to false in $ENGRAM_HOME/config.json to run the "
+        "tool in the server meanwhile"),
+    "owner_unavailable": (
+        "the engramd owner did not answer the read of the facts of the call",
+        "start the owner of this home and repeat the call, or set engramd.{flag} to false in $ENGRAM_HOME/config.json"),
+    "owner_store_mismatch": (
+        "the owner on this home's socket does not serve this process's store",
+        "start the owner of THIS home (a second owner on the same host must not answer for this store), or set "
+        "engramd.{flag} to false in $ENGRAM_HOME/config.json"),
+    "owner_refused": (
+        "the engramd owner refused the read of the facts of the call",
+        "put the MCP server and the owner on the same build and repeat the call, or set engramd.{flag} to false in "
+        "$ENGRAM_HOME/config.json"),
+    "answer_unusable": (
+        "the owner's answer to the read of the facts of the call could not be used",
+        "repeat the call once; if the answer is unusable again, the owner and this server are not of one build: put "
+        "them on the same build, or set engramd.{flag} to false in $ENGRAM_HOME/config.json"),
+}
+
+
+def _observation_read_refusal(failure) -> str:
+    """The reply of a call whose read of the owner failed: nothing was written, and the reply names THIS flag."""
+    flag = _tool_writes.OBSERVATION_FLAG_KEY
+    what, remedy = _OBSERVATION_READ_FAILURES.get(failure.word, _OBSERVATION_READ_FAILURES["answer_unusable"])
+    remedy = remedy.format(flag=flag)
+    if failure.word == "owner_refused" and failure.cause == "unknown_operation":
+        what = "the running owner predates this tool and does not know the read of the facts of the call"
+        remedy = (f"restart the owner on the current build, or set engramd.{flag} to false in "
+                  "$ENGRAM_HOME/config.json")
+    elif failure.word == "owner_refused" and failure.cause == "request_too_large":
+        what = "the claim is too large for the read of the facts of the call"
+        remedy = f"shorten the claim and repeat the call, or set engramd.{flag} to false in $ENGRAM_HOME/config.json"
+    return _attach_walguard_banner(json.dumps({
+        "status": "rejected",
+        "tool": "engram_add_observation",
+        "reason": failure.word,
+        "error": (f"[ENGRAM: {what} ({failure.word}); nothing was written and the store was not written directly.]"),
+        "remedy": remedy,
+    }))
+
+
+def _observation_prepare_defaults() -> dict:
+    """The defaults of every keyword of `_add_observation_impl`, so a call that runs in the owner is prepared exactly
+    as the direct call is."""
+    import inspect
+    return {name: param.default for name, param in inspect.signature(_observation_mod._add_observation_impl).parameters.items()
+            if name != "_evidence_created_out"}
+
+
+def _add_observation_via_owner(params: dict) -> str:
+    """Flag ON: one `engram_add_observation` call through the owner (#5473). This process opens the store NOWHERE: the
+    checks that need no store run first, then ONE read of the owner answers the rest (author, evidence row, similar
+    observations), then the owner writes the rows in one transaction, and the answer is rebuilt here from its reply."""
+    made: dict = {}
+
+    def facts(claim, author_id, evidence):
+        epoch = None
+        try:
+            import engram_embedding_publish as publish
+            epoch = publish.current_epoch()  # before the vector, so a model changed in between is refused, not stored
+        except Exception as exc:  # the write then makes its own blocks
+            logging.getLogger(__name__).warning("the embedding epoch could not be read (%s)", type(exc).__name__)
+        probe = core._similarity_probe_vector(claim)
+        answer, failure = _internal_read_via_owner(
+            "engram_add_observation_read",
+            {"claim": claim, "author_id": author_id, "evidence": evidence, "vectors": _lent_block(claim, probe)})
+        if failure is not None:
+            return _observation_read_refusal(failure)
+        if not (isinstance(answer.get("evidence"), (dict, type(None))) and isinstance(answer.get("author"), (dict, type(None)))):
+            return _observation_read_refusal(InternalReadFailure("answer_unusable", ""))
+        if epoch is not None:
+            block = _probe_write_block(claim, probe, epoch)
+            if block is not None:
+                made["observation"] = (claim, block)
+        return answer
+
+    prepared = _observation_mod._observation_prepare(
+        **{**_observation_prepare_defaults(), **params}, facts=facts, made=made)
+    if isinstance(prepared, str):
+        return _attach_walguard_banner(prepared)
+
+    payload_json = json.dumps(_observation_mod._observation_op_payload(prepared))
+    acks: list = []
+    text = _tool_write_via_owner("engram_add_observation", payload_json, acks, blocks=prepared["blocks"])
+    if not acks:
+        return text
+    ack = acks[0][0]
+    try:
+        reply = json.loads(ack["reply"])
+        node_id = reply["observation_id"]
+    except Exception:  # an ack with no reply that says the ids: `_tool_write_reply` has already answered
+        return text
+    # The anchoring line: once per call, for the committed observation, with the confidence the owner worked out.
+    entry = prepared["anchoring_log_entry"]
+    if entry is not None and ack.get("verdict") is not None:
+        try:
+            _observation_mod._write_anchoring_log(node_id, {**entry, "confidence": reply.get("confidence")})
+        except Exception as exc:  # noqa: BLE001 — logging must never fail a write
+            logging.warning("anchoring log failed for %s: %s", node_id, exc)
+    if ack.get("verdict") not in (None, "durable"):
+        return text  # the closed failure answer, with its roles
+    try:
+        answer = _observation_mod._observation_answer_from_reply(reply, prepared)
+    except Exception as exc:  # noqa: BLE001 — the rows are written: answer with their ids, never an error without one
+        ids = {"observation_id": node_id, "evidence_id": reply.get("evidence_id")}
+        if reply.get("prediction_id"):
+            ids["prediction_id"] = reply["prediction_id"]
+        return _attach_walguard_banner(json.dumps({
+            "status": "written", **ids,
+            "message": (f"the observation is written ({type(exc).__name__} while building the rest of the answer): "
+                        "the hints could not be built. Do not repeat the call: the rows exist. Inspect "
+                        f"{node_id} to see them."),
+        }))
+    return _attach_walguard_banner(answer) if ack.get("banner") else answer
 
 
 # _add_observation_impl body moved to engram_observation.py (family A, #872 wave 9).

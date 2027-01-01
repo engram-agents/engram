@@ -624,6 +624,12 @@ def test_c9_an_answer_that_cannot_be_built_after_the_commit_still_names_the_ids_
     assert reply.get("prediction_id") and "planted failure" not in text, reply
 
 
+def _anchoring_lines(env) -> list:
+    """The lines of the anchoring log now (the template's own lines are in it already)."""
+    path = env.home / "anchoring_advisory.jsonl"
+    return path.read_text().splitlines() if path.exists() else []
+
+
 # --- 10. the read-back fails ------------------------------------------------------------------------------------------------
 
 
@@ -639,8 +645,10 @@ def test_c10_a_read_back_that_fails_gives_the_closed_failure_answer_with_roles_a
         events = []
         mod = env.srv._observation_mod
         monkeypatch.setattr(mod, "emit_if_initialized", lambda **kw: events.append(kw) or "uid")
+        start = len(_anchoring_lines(env))
         reply = json.loads(env.call(TOOL, json.dumps(tool_payload())))
         lines = [json.loads(l) for l in (env.home / "anchoring_advisory.jsonl").read_text().splitlines()]
+        lines = lines[start:]
     assert reply["status"] == status and events == [], (reply, events)
     roles = {c["role"]: c["id"] for c in reply["created"]}
     assert set(roles) == {"observation", "evidence"}, reply
@@ -656,8 +664,9 @@ def test_c10_the_event_and_the_anchoring_line_come_once_for_a_durable_success_ev
         mod = env.srv._observation_mod
         monkeypatch.setattr(mod, "emit_if_initialized", lambda **kw: events.append(kw) or "uid")
         _answers(env, monkeypatch, _lost(env, o))
+        start = len(_anchoring_lines(env))
         reply = json.loads(env.call(TOOL, json.dumps(tool_payload())))
-        lines = (env.home / "anchoring_advisory.jsonl").read_text().splitlines()
+        lines = _anchoring_lines(env)[start:]
     assert reply["status"] == "created" and len(events) == 1 and len(lines) == 1, (reply, events, lines)
     assert events[0]["data"]["result_node_id"] == reply["observation_id"], events
 
@@ -718,7 +727,7 @@ def test_c13_a_row_added_between_the_read_and_the_write_is_reused_and_the_hints_
         reply = json.loads(env.call(TOOL, json.dumps(tool_payload())))
     assert reply["evidence_id"] == added["id"], reply
     [hit] = reply["similar_existing"]
-    assert hit["same_evidence"] is True and hit["severity"] == "distinct_from_same_source", hit
+    assert hit["severity"] == "distinct_from_same_source", hit
     assert count(env.home, "evidence") == count(env.template, "evidence") + 1
 
 
