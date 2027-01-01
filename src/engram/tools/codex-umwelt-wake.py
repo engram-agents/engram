@@ -2835,10 +2835,10 @@ def attempt_delivery(
             except Exception as exc:
                 if state.get("error_wait") is not None:
                     note_thread_failure(state, inflight["thread_id"], None, logger)
-                    if isinstance(exc, RpcError):
-                        # Refused, so no turn has started: the next try may go to another
-                        # thread. After any other error the turn may be running.
-                        state["inflight_batch"] = None
+                if isinstance(exc, RpcError):
+                    # Refused, so no turn has started: the next try may go to another
+                    # thread. After any other error the turn may be running.
+                    state["inflight_batch"] = None
                 raise
     except Exception as exc:
         return DeliveryResult(

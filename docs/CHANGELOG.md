@@ -27,8 +27,9 @@ with an `-alpha` suffix during the alpha phase.
 - The Codex wake bridge (`codex-umwelt-wake.py`) no longer stops at a thread that Codex marked `systemError`, for
   example after a usage limit. It starts a turn there after a delay that grows from 1 to 30 minutes, puts the
   messages of a wake turn that failed back in the queue, does not pass over a newer thread in error for an older idle
-  one, and names the state in `status` (`waiting_after_error`) and in its log. It acts only while a message is queued
-  (addresses #5609).
+  one (only a new child-completion notice still goes to its own thread first), and names the state in `status`
+  (`waiting_after_error`) and in its log. Messages whose start a thread refused are no longer tied to that thread. It
+  acts only while a message is queued (addresses #5609).
 
 ## [v0.5.9] - 2027-01-01
 

@@ -295,6 +295,20 @@ def test_after_a_refused_start_a_newer_session_gets_the_messages(seat):
     assert (result.status, result.thread_id) == ("delivered", "thread-2")
 
 
+def test_a_refusal_by_a_healthy_thread_ties_the_messages_to_nothing(seat):
+    # No thread is in error here, so there is no wait; the refusal alone decides.
+    seat.state["queue"] = [_event("9")]
+    seat.codex.reject_start = "server overloaded"
+    assert seat.cycle().status == "wake_failed"
+    assert seat.state.get("error_wait") is None
+    assert seat.queued() == [_event("9")["id"]]
+    seat.codex.reject_start = None
+    seat.codex.add_thread("thread-2")
+    seat.session("thread-2", "2026-12-31T10:00:00+00:00")
+    result = seat.cycle()
+    assert (result.status, result.thread_id) == ("delivered", "thread-2")
+
+
 def test_a_start_without_an_answer_stays_with_its_thread(seat, monkeypatch):
     # The turn may be running, so the batch is not offered to another thread.
     seat.codex.person_types("thread-1", fails=True)
