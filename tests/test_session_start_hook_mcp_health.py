@@ -20,6 +20,9 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 _HOOK_PATH = _REPO_ROOT / "src" / "engram" / "hooks" / "claude" / "engram-session-start-hook.py"
 
 import pytest  # noqa: E402
+
+from _vec_probe_ok import vec_probe_ok  # noqa: F401 -- autouse: same output on every host
+
 # #4029: in-process hook/tools loads run inside this window (sys.path / sys.modules restored).
 pytestmark = pytest.mark.usefixtures("isolate_hook_loads")
 

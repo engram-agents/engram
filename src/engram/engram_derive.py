@@ -225,7 +225,9 @@ def _derive_impl(
       authority_expert (0.95), authority_consensus (0.98, corroborative, multi-source)
 
     To resolve an open question, contradiction, or prediction, use engram_resolve
-    instead — it creates a derivation with a 'resolves' edge.
+    instead — it wires a 'resolves' edge from a derivation like this one. For a
+    question it also states `coverage` ("full" if the derivation settles the
+    whole question, "partial" if it answers only a part).
 
     Args:
         claim: The atomic, falsifiable claim being derived.

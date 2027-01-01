@@ -8,7 +8,8 @@ line that an agent appends to every external communication:
 
 (the separator is U+00B7 MIDDLE DOT). When the harness reports no marketing
 name, the middle part is just ``<model id>``. When the deployed build is
-tagged and clean, the version renders as ``ENGRAM <version> (<alpha_tag>)``.
+tagged and clean, the version renders as ``ENGRAM <version> (<tag>)``, one tag
+chosen from the stamp's ``alpha_tag`` list (see ``_shown_tag``).
 The final ``<site>`` segment is the project website (default ``PROJECT_SITE``),
 so a reader of an externally posted signature can find where to get ENGRAM; it
 is omitted when ``signature_site`` is set to the empty string. ``<human>`` is
@@ -737,6 +738,30 @@ def _read_plugin_version(plugin_root: Path) -> str:
     return v.strip()
 
 
+_RELEASE_TAG = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-rc([0-9]+))?")
+
+
+def _shown_tag(recorded: str) -> str | None:
+    """The one tag to show from the stamp's ``alpha_tag`` value.
+
+    The installer records every deployable tag on the commit, comma-joined, and
+    the sentinel ``none`` for an untagged build (#5247). Order of preference:
+    the highest final release ``vX.Y.Z``, else the highest candidate
+    ``vX.Y.Z-rcN`` (both compared as numbers), else the first tag listed.
+    """
+    tags = [t for t in (p.strip() for p in recorded.split(","))
+            if t and t != "none"]
+    releases = []
+    for t in tags:
+        m = _RELEASE_TAG.fullmatch(t)
+        if m:
+            x, y, z, rc = m.groups()
+            releases.append(((rc is None, int(x), int(y), int(z), int(rc or 0)), t))
+    if releases:
+        return max(releases)[1]
+    return tags[0] if tags else None
+
+
 def _alpha_tag(data_dir: Path) -> str | None:
     """The deploy tag, only when the stamp says the build was clean.
 
@@ -754,8 +779,8 @@ def _alpha_tag(data_dir: Path) -> str | None:
         k, sep, v = ln.partition("=")
         if sep and k.strip():
             kv[k.strip()] = v.strip()
-    if kv.get("alpha_dirty") == "clean" and kv.get("alpha_tag"):
-        return kv["alpha_tag"]
+    if kv.get("alpha_dirty") == "clean":
+        return _shown_tag(kv.get("alpha_tag", ""))
     return None
 
 

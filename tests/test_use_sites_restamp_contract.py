@@ -232,7 +232,7 @@ def test_resolve_restamps_target_and_resolver():
     })))["derivation_id"]
     _sentinel(server, [q_id, dv_id])
     r = json.loads(server.engram_resolve(payload_json=json.dumps(
-        {"target_id": q_id, "resolving_node_id": dv_id})))
+        {"target_id": q_id, "resolving_node_id": dv_id, "coverage": "full"})))
     assert r.get("status") == "resolution_created", r
     _assert_restamped(_state(server, q_id))
     _assert_restamped(_state(server, dv_id))

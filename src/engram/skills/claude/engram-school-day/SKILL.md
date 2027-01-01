@@ -156,7 +156,7 @@ Walk through the nodes written in iters 2-4 of this cycle. This is **proactive s
 Skim the cohort at a reading pace. Ask: do any derivations want to emerge?
 
 - Observations that converge on a shared insight → promote via `engram_derive`
-- Questions registered earlier that later observations now answer → `engram_resolve`
+- Questions registered earlier that later observations now answer → `engram_resolve` (state `coverage`: `full` only if the answer settles the whole question, `partial` if it answers a part and a rest stays open)
 - Claim pairs that quietly disagree → `engram_contradict`
 - Later observation that cleanly replaces an earlier one → `engram_supersede`
 - Recurring vocabulary across several nodes that warrants a term → `engram_add_definition`

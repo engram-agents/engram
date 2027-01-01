@@ -214,6 +214,7 @@ RUNTIME_FILES = {
     # #5473: the node id form. engram_tool_writes imports it at module level.
     "engram_ids.py": "src/engram/engram_ids.py",
     "engram_search_rules.py": "src/engram/engram_search_rules.py",
+    "engram_vec_probe.py": "src/engram/engram_vec_probe.py",  # #3142: engram_core imports it
     "tools/__init__.py": "src/engram/tools/__init__.py",
     "tools/recall_summary_validator.py": "src/engram/tools/recall_summary_validator.py",
     # U9 / #3747: the session-start arm's fire (derived by running the sanity driver in a built layout, both

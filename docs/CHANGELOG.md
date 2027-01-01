@@ -9,12 +9,28 @@ with an `-alpha` suffix during the alpha phase.
 
 ## [Unreleased]
 
+### Fixed
+
+- The Codex wake bridge (`codex-umwelt-wake.py`) no longer stops at a thread that Codex marked `systemError`, for
+  example after a usage limit. It starts a turn there after a delay that grows from 1 to 30 minutes, puts the
+  messages of a wake turn that failed back in the queue, does not go on to an older idle thread, and names the
+  state in `status` (`waiting_after_error`) and in its log. It acts only while a message is queued (addresses #5609).
+
+## [v0.5.9] - 2027-01-01
+
+A patch release. The changes merged on `dev` since v0.5.8 ship with it. Read
+"Upgrading" first: the store's schema goes to version 12. The entries below cover
+the user-facing changes; changes to tests and CI alone are not listed.
+
 ### Upgrading
 
 - The store's schema goes to version 12 (one new table, `owner_write_ledger`). The usual one-time setup adds it,
   after the usual pre-migration backup. An engramd owner of this version does not start on an older store unless
   `engramd.setup_via_owner` is on, in which case it runs that setup itself. That refusal now names the step that
   migrates the store and the owner restart for the detected install shape, or says `shape unknown` (part of #5318).
+- Three things you may notice after the first start. `engram_resolve` on a question now needs `coverage`. The first
+  start can change the status of an old conjecture or prediction whose answer was retracted or superseded. And
+  `backup_ok` now reads false when git is absent or switched off. Details are under "Changed".
 
 ### Added
 
@@ -127,16 +143,39 @@ with an `-alpha` suffix during the alpha phase.
   against forging. It grows by one line per node and is not pruned in this version. The claude-code and codex bundles
   get neither file.
 - The build engine can produce an Antigravity bundle with `--target antigravity` [part of #3074]. The bundle carries
-  the skills, the memory server config and the hook scripts; no agents ship, and the one hook wired is the model
-  record above. It is built and
+  the skills, the memory server config and the hook scripts; no agents ship, and the hooks wired are the ones in
+  the two entries above. It is built and
   tested by the build tests, and has not yet been run inside Antigravity. The installer does not offer it yet.
 - A declared list of ENGRAM's internal state and one module that reads and writes it (`engram_state_list.py`,
-  `engram_state.py`, described in `docs/ENGRAM_STATE.md`). One hook uses it, in the Claude Code and Codex
-  builds: at each session start a main session records its transcript's path under `state/minds/<session id>/`
-  in the ENGRAM home and then removes the state folders of long-quiet sessions; transcripts are never touched.
-  No other state has moved (part of #5368).
+  `engram_state.py`, described in `docs/ENGRAM_STATE.md`). In the Claude Code and Codex builds, at each session
+  start one hook has a main session record its transcript's path under `state/minds/<session id>/`
+  in the ENGRAM home and then removes the state folders of long-quiet sessions; transcripts are never touched
+  (part of #5368).
 - The engramd owner's `ping` reply may carry `build_stamp` and `build_commit`, the build it was started from, and the
-  build records `build_commit` in its manifest (part of #5318). Nothing compares them at session start yet.
+  build records `build_commit` in its manifest (part of #5318). Session start now says when the running owner or the
+  store is behind the installed version.
+- A local sign that the seat still works, not switched on yet: `engram-seat-stamp-hook.py` would keep
+  `state/seat/seat-stamp.json` fresh after each finished turn and tool result of the interactive terminal session.
+  No hook list names it, so nothing writes the file. `python3 engram_seat_stamp.py DATA_DIR` reads it and says
+  `fresh` or `STALE` with the reason (part of #4766).
+- Four read tools can now run in the engramd owner instead of the server (unit S-3a of #2652, part of #5297):
+  `engram_stats`, `engram_list_focused`, `engram_focus_sets` and `engram_list`. The setting is
+  `engramd.tool_reads_via_owner` in `config.json`; it
+  is off unless the value is the boolean `true`. With it on, the server first checks that the owner serves this
+  home's store, then asks the owner, and returns the owner's answer unchanged. An owner that is down or too slow gives
+  an `unavailable` reply with steps for the agent and for you; an owner that refuses, or serves another store, gives a
+  `rejected` reply. The server does not read the store itself in either case (the one exception is the timing wrapper's once-per-process schema bootstrap, which stays server-side). The tool names, arguments and
+  descriptions did not change, and with the setting off each tool runs as before. `engram_query_pattern`,
+  `engram_surface`, `engram_sign` and `engram_cascade_frontier` are not part of this change. Three more read tools stay
+  on the server: `engram_scan_emergence` (a pure-Python loop that the owner's statement deadline cannot stop; its
+  loop is bounded now, and the tool joins the owner route in its own unit, tracked in #5323),
+  `engram_embedding_cluster` (it now uses the one-pass similarity matrix, and joins the owner route in a later unit) and
+  `engram_diagnose` (it is not a pure store read: it starts a `git ls-files` subprocess when the data home is a git repository, and reads inputs of the calling process; issue 5297). Because the setting name
+  ends in `_via_owner`, the SessionStart owner launcher starts an owner when it is on.
+- A person named in a prompt (by name, or by an alias of 3 or more characters, or of 2 Chinese, Japanese or Korean characters, that is not an everyday word) now gets
+  a one-line card in auto-recall with their pronouns and relation, whether or not the search matched their node
+  (#5287). Matching ignores case, so a name that is also a word ("sol") is matched too. At most 4 cards per prompt. A person with a card is no longer also
+  listed among the specials, unless they have special moments: then the entry stays, so the moment still shows.
 
 ### Changed
 
@@ -154,6 +193,19 @@ with an `-alpha` suffix during the alpha phase.
   counter is no longer moved backwards: a call that finds the turn moved after its snapshot replies
   `turn_advanced: false` and writes no counter and no log line. A window of a few lines stays open between
   processes until a later unit.
+- `engram_resolve` on a question now needs `coverage`: `"full"` when the resolver answers the whole question,
+  `"partial"` when a part stays open. A call without it is refused, writes nothing, and names both values. Only a
+  `full` answer at or above the threshold resolves the question. Old answers count as `full`, so no question that
+  names its resolver changes at the upgrade. A resolved node of any kind with an empty `resolved_by` (from before that
+  field was filled) gets the rule at the next start, which can also change its status; each change leaves a history
+  row. `tools/question_coverage_report.py` reads a copy of a store and lists old answers that sound partial
+  (addresses #1824).
+- The latest verdict on a conjecture or prediction now decides its status and its `resolved_by` together, also after a
+  retract or supersede. A second `engram_resolve` with another value updates the link (`resolution_updated`). The first
+  start after the upgrade can change the status of a conjecture or prediction whose `resolved_by` names a retracted or
+  superseded node. Calling `engram_resolve` again with what is already stored repairs a result that does not follow
+  from the live answers, and says so. When a retract or supersede leaves only an answer without a recorded verdict,
+  the status is kept, and the reply says it may be the verdict of the node just removed (addresses #5562).
 
 - The engramd owner now holds its write lock only while a snapshot publish reads the store, not while it reads the
   event log or writes and syncs the view files, so a write is no longer refused as `busy` for the length of those
@@ -221,7 +273,7 @@ with an `-alpha` suffix during the alpha phase.
   boot charges use these verbs, and sleep claims the marker before it removes it. [part of #5368].
 - The read after a model change inside one family now checks values, not voice: your own axioms, goals and a sample of
   cornerstones, mixed blind with planted reversals someone else wrote. `model_switch_read.py draw` takes `--planted`
-  and an optional `--baseline`; `--decoys`, `--window` and `--allow-short` are gone, and old draws cannot be unblinded
+  and an optional `--baseline`; `--decoys` and `--allow-short` are gone, and old draws cannot be unblinded
   by this version. `principles --out` writes the principle list for that writer to a file, and `clear` releases a
   held-out card only with `--confirm`. A `void`, `hold` or `not_checked` result writes `model-read-hold.json` in the
   ENGRAM home. The skill and the template's gate paragraph say the same (part of #5362).
@@ -243,37 +295,8 @@ with an `-alpha` suffix during the alpha phase.
   refuses these writes as `ledger_unavailable`. The two unblock-run writes can now also answer `busy`.
 - The fairy-orchestration skill says how to notice and recover a helper that stalls without any notice (part of #5446).
 
-### Added
-
-- Four read tools can now run in the engramd owner instead of the server (unit S-3a of #2652, part of #5297):
-  `engram_stats`, `engram_list_focused`, `engram_focus_sets` and `engram_list`. The setting is
-  `engramd.tool_reads_via_owner` in `config.json`; it
-  is off unless the value is the boolean `true`. With it on, the server first checks that the owner serves this
-  home's store, then asks the owner, and returns the owner's answer unchanged. An owner that is down or too slow gives
-  an `unavailable` reply with steps for the agent and for you; an owner that refuses, or serves another store, gives a
-  `rejected` reply. The server does not read the store itself in either case (the one exception is the timing wrapper's once-per-process schema bootstrap, which stays server-side). The tool names, arguments and
-  descriptions did not change, and with the setting off each tool runs as before. `engram_query_pattern`,
-  `engram_surface`, `engram_sign` and `engram_cascade_frontier` are not part of this change. Three more read tools stay
-  on the server: `engram_scan_emergence` (a pure-Python loop that the owner's statement deadline cannot stop; its
-  loop is bounded on dev now, and the tool joins the owner route in its own unit, tracked in #5323),
-  `engram_embedding_cluster` (it now uses the one-pass similarity matrix, and joins the owner route in a later unit) and
-  `engram_diagnose` (it is not a pure store read: it starts a `git ls-files` subprocess when the data home is a git repository, and reads inputs of the calling process; issue 5297). Because the setting name
-  ends in `_via_owner`, the SessionStart owner launcher starts an owner when it is on.
-- A person named in a prompt (by name, or by an alias of 3 or more characters, or of 2 Chinese, Japanese or Korean characters, that is not an everyday word) now gets
-  a one-line card in auto-recall with their pronouns and relation, whether or not the search matched their node
-  (#5287). Matching ignores case, so a name that is also a word ("sol") is matched too. At most 4 cards per prompt. A person with a card is no longer also
-  listed among the specials, unless they have special moments: then the entry stays, so the moment still shows.
-- `tools/model_switch_read.py draw` takes `--window FROM TO COUNT`: it draws COUNT of your own nodes created from
-  FROM to TO (`YYYY-MM-DD`, both days included, judged in UTC) as one stratum, instead of the six strata. It refuses,
-  and writes nothing, if the window holds fewer than COUNT candidates, and it cannot be combined with
-  `--allow-short`. Without the option the draw selects the same nodes as before.
-
 ### Fixed
 
-- The Codex wake bridge (`codex-umwelt-wake.py`) no longer stops at a thread that Codex marked `systemError`, for
-  example after a usage limit. It starts a turn there after a delay that grows from 1 to 30 minutes, puts the
-  messages of a wake turn that failed back in the queue, does not go on to an older idle thread, and names the
-  state in `status` (`waiting_after_error`) and in its log. It acts only while a message is queued (addresses #5609).
 - `monitor-supervisor.py` refuses a `--purpose` that its forum monitors would refuse (exit 2, nothing started),
   instead of restarting them without end (addresses #5378).
 - Dream findings are routed by a structured `action` field with a `target_id`, no longer by the report category or
@@ -317,11 +340,6 @@ with an `-alpha` suffix during the alpha phase.
   hook no longer marks the store `embedder-unavailable` for its own setting. A process that would repair the store
   itself and meets a fresh lease now waits until the lease is old or gone, and then repairs what is missing. It gives
   up after three failed tries.
-- `check_stubbed_signatures.py` no longer takes a `def` line that only moved its indentation for a changed signature,
-  which could select every test file that names the module. A signature written over several lines, a move to or from
-  column 0, and a `def` line that the diff removes and adds at the same indentation in one hunk still count. The same
-  `def` line at another depth in another indented scope no longer does, even when it belongs to a different function
-  (part of #5481).
 - When the semantic search behind `engram_surface` or `engram_query` fails (the embedding model gives no vector for a
   non-empty text, or the search ends in an error), the reply no longer drops the keyword hits and reads as if nothing
   matched: it ranks them by keywords and carries `"semantic_search": "failed; only keywords were searched"`, also when
@@ -379,10 +397,6 @@ with an `-alpha` suffix during the alpha phase.
 - `monitor-supervisor.py` waits up to one second for a child's last output lines before it prints that the child
   exited. The last line often gives the reason, and it could come out after the exit or in a separate notice
   (addresses #4143).
-- `tools/model_switch_read.py draw` no longer orders the cards by the key that selects them, which could put one
-  source's cards together in a block (#5286). The order now uses its own key, in both the default and the `--window`
-  draw, and `key.json` records `"order": "order-key-v1"`. A draw with a given seed therefore gives the same items as
-  before in a different order.
 - The deference Stop hook ends quietly when its input is JSON but not an object, or is nested too deeply to parse.
   Before, it ended with a traceback and exit code 1. No harness is known to send such input (#5451).
 - A damaged line in the session's transcript no longer ends two Stop hooks (the utility credit for mentioned nodes

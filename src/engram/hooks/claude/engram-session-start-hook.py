@@ -526,6 +526,16 @@ except Exception as _backlog_exc:  # noqa: BLE001
     _read_snapshot_backlog = None
     _BACKLOG_IMPORT_ERROR = _backlog_exc
 
+# #3142: own resolver call for engram_vec_probe.py (gh#2570). A tree without the module
+# must still start; _check_vec then reports "unknown".
+try:
+    _VEC_PROBE_RUNTIME_DIR = resolve_runtime_dir(ENGRAM_HOME, "engram_vec_probe.py")
+    if _VEC_PROBE_RUNTIME_DIR not in sys.path:
+        sys.path.insert(0, _VEC_PROBE_RUNTIME_DIR)
+    from engram_vec_probe import probe_vec as _probe_vec
+except Exception:  # noqa: BLE001
+    _probe_vec = None
+
 # alpha #2574 WS3: this hook's TRIGGER-ENTRY site literal (participation
 # manifest_id) for engram.telemetry.reached -- see main()'s first line.
 _MAIN_MANIFEST_ID = "hooks/claude/engram-session-start-hook.py:main"
@@ -1112,6 +1122,26 @@ def _check_json1(connect=None) -> tuple[str, str | None]:
                 conn.close()
             except Exception:
                 pass
+
+
+def _check_vec() -> tuple[str, str | None]:
+    """Can the sqlite-vec backend load in this interpreter (#3142)?
+
+    This hook runs under the same venv Python as the MCP server. Returns
+    ("ok", None), ("off", cause) or ("unknown", reason); never raises and
+    never touches knowledge.db.
+    """
+    if _probe_vec is None:
+        return "unknown", "probe module not available"
+    try:
+        status, reason = _probe_vec()
+    except Exception as exc:  # advisory -- must never break session start
+        return "unknown", type(exc).__name__
+    if status == "ok":
+        return "ok", None
+    if status in ("no_loader", "no_module", "load_failed"):
+        return "off", reason
+    return "unknown", reason
 
 
 # ── Viz-server health probe (#2783) ─────────────────────────────────────────
@@ -4172,6 +4202,7 @@ def _main_impl() -> None:
     json1_status, json1_reason = _check_json1()  # #3327
     json1_missing = json1_status == "missing"
     json1_unknown = json1_status not in ("ok", "missing")
+    vec_status, vec_reason = _check_vec()  # #3142
 
     # Tri-state (#1754): False = confirmed absent (hard alarm); None =
     # indeterminate probe (soft note, no "tell the user immediately" — a
@@ -4201,6 +4232,7 @@ def _main_impl() -> None:
     if (
         mcp_offline or not stale_ok or backlog_status != "ok" or viz_down
         or viz_inconclusive or embed_restore_ok is False or json1_missing
+        or vec_status == "off"
     ):
         _health_lines.append("⚠️  ENGRAM substrate health:")
         if mcp_offline:
@@ -4254,6 +4286,12 @@ def _main_impl() -> None:
                 "  Not checked: only this hook's interpreter was probed, not "
                 "the MCP server's or the surface hook's."
             )
+        if vec_status == "off":
+            _health_lines.append(f"  sqlite-vec: OFF ({str(vec_reason)[:160]})")
+            _health_lines.append(
+                "  → semantic search still works, on the slower pure-Python fallback; "
+                "owner-served reads (embedding_reads_via_owner) do not use it."
+            )
     if embed_restore_ok is None:
         # #3521: unknown is informational, NOT a ⚠️ warning (the #3202
         # convention) — and never silent-ok. Type/reason class only, never the
@@ -4268,6 +4306,11 @@ def _main_impl() -> None:
         _health_lines.append(
             f"ℹ️  ENGRAM substrate health: JSON1 probe: unknown "
             f"({str(json1_reason)[:100]})"
+        )
+    if vec_status == "unknown":
+        _health_lines.append(
+            f"ℹ️  ENGRAM substrate health: sqlite-vec probe: unknown "
+            f"({str(vec_reason)[:100]})"
         )
     if mcp_inconclusive:
         # #3202: unknown liveness is informational, NOT a ⚠️ alarm -- seats

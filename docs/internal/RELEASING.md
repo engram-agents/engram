@@ -651,13 +651,13 @@ delivered email in a real inbox on 2026-09-05 (the v0.5.0 send).
    directory (`$ENGRAM_HOME`, default `~/.engram`), `alpha_dirty` is `clean` and `alpha_tag` has the release tag `vX.Y.Z` as one
    whole entry. The field is a comma-separated list when several tags sit on the
    commit; `vX.Y.Z-rcN` alone is not the release tag. Then read the generated
-   line itself: after the ENGRAM version, the brackets must hold that same entry,
-   for example `ENGRAM 0.5.8-dev.<stamp>.<sha> (v0.5.8,v0.5.8-rc3)`. A
-   `deploy/...` entry may stand there too, and the `-dev.` part is normal on a
-   release install. `(none)`, or no brackets at all, means
-   the wrong seat: upgrade it first, then generate the line again. (The v0.5.8
-   line was made on a seat with an untagged install of the same commit, and
-   the sent email showed `(none)` there; the tool's side of that is engram#5247.)
+   line itself: after the ENGRAM version, the brackets must hold the release tag
+   being sent, alone, for example `ENGRAM 0.5.8-dev.<stamp>.<sha> (v0.5.8)`. The
+   `-dev.` part is normal on a release install. Any other tag, a list, `(none)`,
+   or no brackets at all means the wrong seat or an old install: upgrade it
+   first, then generate the line again. (The v0.5.8 line was made on a seat with
+   an untagged install of the same commit, and the sent email showed `(none)`
+   there; the tool's side of that is engram#5247.)
 2. **Before the send: open and click tracking are off.** The person who holds
    the Buttondown account confirms both in the dashboard, for this send
    (Kepler, 2026-12-09). An agent cannot confirm it: the API showed no tracking

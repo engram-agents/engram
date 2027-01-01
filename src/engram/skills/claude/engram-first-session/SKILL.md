@@ -325,7 +325,7 @@ Present the following to the user verbatim (the wording is Lei-reviewed identity
 
 > **One setup choice — keeping semantic recall warm.**
 >
-> My semantic recall runs on a small local model (~80 MB) that has to be in memory to answer recall queries. There are two ways to keep it available, and this one's worth deciding up front — it materially changes how good recall feels:
+> My semantic recall runs on a small local model (about 90 MB) that has to be in memory to answer recall queries. There are two ways to keep it available, and this one's worth deciding up front — it materially changes how good recall feels:
 >
 > - **Persistent service (recommended).** I set up a small background service — `systemd` on Linux, `launchd` on macOS — that keeps the recall model warm across every session. Recall is fast immediately, every time. Cost: ~80 MB of idle RAM, which is trivial on a modern machine. This is the better experience for regular use.
 > - **Per-session (lighter footprint).** The model loads on demand each session and shuts down after 8 h idle — no background service, but the first recall of a cold session waits a few seconds while it loads.

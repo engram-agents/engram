@@ -314,9 +314,6 @@ def _backfill_edit_history(*args, **kwargs):
 def _backfill_resolved_by(*args, **kwargs):
     return core._backfill_resolved_by(*args, **kwargs)
 
-def _best_resolver_for(*args, **kwargs):
-    return core._best_resolver_for(*args, **kwargs)
-
 def _walguard_startup_clear(*args, **kwargs):
     return core._walguard_startup_clear(*args, **kwargs)
 
@@ -7807,7 +7804,9 @@ def engram_ask(payload_json: str) -> str:
 
     Open questions persist across sessions and surface via auto-recall + dream-
     cycle fairy-1 scans. Pair with engram_resolve when a claim-bearing answer
-    is found. Pass all fields as one JSON object string in payload_json.
+    is found; that call states `coverage` ("full" if the answer settles the
+    whole question, "partial" if it answers only a part). Pass all fields as
+    one JSON object string in payload_json.
 
     Args:
         payload_json: JSON object (as a string) with these fields:
@@ -7858,7 +7857,7 @@ def engram_ask(payload_json: str) -> str:
 # resolves edge. This eliminates the chain-dilution failure mode that broke
 # the chain-dilution contradiction-resolution saga (issue #229) and parallels how engram_supersede is pure-relational.
 _RESOLVE_FIELDS = frozenset({
-    "target_id", "resolving_node_id", "prediction_outcome",
+    "target_id", "resolving_node_id", "prediction_outcome", "coverage",
 })
 
 
@@ -7886,9 +7885,13 @@ _RESOLVE_FIELDS = frozenset({
 #   2. engram_resolve(target_id=..., resolving_node_id=...) wires the edge +
 #      flips status based on resolving_node.confidence.
 #
-# Status flip semantics: target's status becomes "resolved" if the resolving
-# node's confidence meets the resolution_confidence_threshold (config-driven,
-# default 0.70); otherwise "partially_resolved" with the resolver still wired.
+# Status semantics (#1824, #5562): ONE rule, core._recompute_resolution_target,
+# decides status and resolved_by. A question: "resolved" iff a live resolver wired
+# with coverage "full" meets the resolution_confidence_threshold (config-driven,
+# default 0.70), else "partially_resolved"; the caller states `coverage` ("full"
+# or "partial"), required for a question. A conjecture or prediction: the LATEST
+# live resolver's prediction_outcome. A contradiction or goal tension: by the
+# highest-confidence live resolver, as before.
 @mcp.tool(
     name="engram_resolve",
     capability=(
@@ -7924,13 +7927,33 @@ def engram_resolve(payload_json: str) -> str:
                 that resolves the target. Must be is_current=1.
             prediction_outcome (str, optional): Required for predictions
                 (confirmed/partially_confirmed/refuted/partially_refuted)
-                or conjectures (supported/refuted/inconclusive).
+                or conjectures (supported/refuted/inconclusive). Refused on
+                any other kind.
+            coverage (str, required for a question): "full" if the resolver
+                settles the whole question, "partial" if it answers only a
+                part of it and a rest stays open. Exactly "full" or "partial"
+                (lower case, a string); a missing or other value is refused
+                and nothing is written. Refused on any other kind. A question
+                is "resolved" only by a "full" resolver at or above the
+                resolution threshold; a "partial" one leaves it
+                "partially_resolved" whatever its confidence.
 
     Returns:
         JSON with the wired edge, target status flip, and resolving node's
         confidence. On payload-parsing failure, returns {"error": "..."}.
         When partial_resolution is due to threshold gate, includes
         discipline_hint advising against chain dilution.
+        Calling it again on an existing edge UPDATES it when the call states
+        something new (another coverage; for a conjecture or prediction another
+        outcome, or the same outcome when that edge no longer decides), status
+        "resolution_updated", no second utility reward; the same value on an
+        edge that already decides is a "no_op". When the call leaves two live
+        resolvers of a conjecture or prediction with different outcomes, the
+        reply carries `earlier_resolver_disagrees` (the earlier resolver and its
+        outcome) and a note naming the two acts: retract or supersede it, or
+        register a contradiction. If the latest live resolver of a conjecture or
+        prediction has no recorded outcome, the reply carries
+        `unknown_outcome_resolver`: the status is kept and resolved_by empty.
         When the target is a question with `bears_on` edges (#3615; also on
         the idempotent no_op path), the return adds `bears_on` (the LIVE
         DIRECT targets, each {target_id, target_type}; a superseded target

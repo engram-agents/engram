@@ -173,7 +173,7 @@ The prev-sleep timestamp is the one logged by the last `engram_advance_turn()` (
 Skim at reading pace. Look for:
 
 - Observations converging on a shared derivation → file via `engram_derive`
-- Open questions later observations now answer → file via `engram_resolve`
+- Open questions later observations now answer → file via `engram_resolve` (state `coverage`: `full` only if the answer settles the whole question, `partial` if it answers a part and a rest stays open)
 - Claim pairs that quietly disagree → file via `engram_contradict`
 - Later observations cleanly replacing earlier ones → file via `engram_supersede`
 - Recurring vocabulary across nodes warranting a definition → file via `engram_add_definition`

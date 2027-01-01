@@ -191,6 +191,13 @@
       "note": "focus_block() no longer lives here (#1732, 2026-07-09) -- PostCompact cannot inject additionalContext at all, so it moved to engram-session-start-hook.py. The starred-letters block (deleted in #4272) and its test file are gone from this glob; test_engine_phase3.py kept for the INTER_AGENT_DIR dead-assignment premise + leak-pattern bundling checks, which still apply."
     },
     {
+      "path_prefix_or_glob": "engram_vec_probe.py",
+      "test_globs": [
+        "tests/test_vec_backend_off_3142.py"
+      ],
+      "note": "#3142: the shared sqlite-vec classification; engram_core's loader, the session-start hook and the health-exam skill use it."
+    },
+    {
       "path_prefix_or_glob": "hooks/claude/engram-session-start-hook.py",
       "test_globs": [
         "tests/test_session_start_hook_auto_sleep_cron.py",
@@ -241,6 +248,13 @@
         "tests/test_loop_marker_readers_5368.py"
       ],
       "note": "engram#5368: test_loop_marker_readers_5368.py runs the readers of the loop marker as processes, so the layer-1 AST import graph does not see that it covers this file."
+    },
+    {
+      "path_prefix_or_glob": "hooks/claude/engram-seat-stamp-hook.py",
+      "test_globs": [
+        "tests/test_seat_stamp_hook_4766.py"
+      ],
+      "note": "engram#4766: refreshes the seat's local stamp; registered nowhere yet. Its tests run it as a process (hyphenated filename), so it is invisible to the layer-1 AST import graph."
     },
     {
       "path_prefix_or_glob": "hooks/claude/engram-state-start-hook.py",
@@ -1003,6 +1017,12 @@
       "path_prefix_or_glob": "tools/surgical.py",
       "test_globs": [
         "tests/test_engine_unit.py"
+      ]
+    },
+    {
+      "path_prefix_or_glob": "tools/question_coverage_report.py",
+      "test_globs": [
+        "tests/test_resolution_rule_1824.py"
       ]
     },
     {
