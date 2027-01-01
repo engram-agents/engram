@@ -429,6 +429,43 @@ def test_c5_a_call_makes_no_more_model_runs_than_off_and_a_store_free_refusal_no
     assert texts_made(off_fake) == texts_made(on_fake) == [] and seen == [], seen
 
 
+def test_c5b_the_embedding_epoch_is_read_before_any_vector_is_made(env, monkeypatch):
+    """(5) A model that changes while the vector is made must be refused by the owner, not stored under the new epoch:
+    so the epoch is taken BEFORE the first vector, as the lesson tool does. Wrong build: the epoch is read after the
+    probe vector, or after the vectors of the write."""
+    import engram_embedding_publish as publish
+    order = []
+    real_epoch = publish.current_epoch
+    with on_arm(env, monkeypatch) as (o, _fake):
+        real_probe = env.core._similarity_probe_vector
+        real_block = env.core.prepare_write_embedding
+        monkeypatch.setattr(publish, "current_epoch", lambda *a, **k: (order.append("epoch"), real_epoch(*a, **k))[1])
+        monkeypatch.setattr(env.core, "_similarity_probe_vector",
+                            lambda *a, **k: (order.append("vector"), real_probe(*a, **k))[1])
+        monkeypatch.setattr(env.core, "prepare_write_embedding",
+                            lambda *a, **k: (order.append("vector"), real_block(*a, **k))[1])
+        reply = json.loads(env.call(TOOL, json.dumps(tool_payload(recall_summary="a short line"))))
+    assert reply["status"] == "created", reply
+    assert "epoch" in order and "vector" in order and order.index("epoch") < order.index("vector"), order
+
+
+def test_c5c_an_epoch_that_cannot_be_read_does_not_stop_the_call_and_sends_no_probe_vector(env, monkeypatch):
+    """(5) The epoch is only for the probe vector's write block. Without it the call still succeeds, and the
+    observation's vector is made by the write step (the claim is embedded by it, not taken from the search). Wrong build:
+    the call is refused, or a block with no epoch is sent."""
+    import engram_embedding_publish as publish
+
+    def broken(*a, **k):
+        raise OSError("no epoch")
+
+    with on_arm(env, monkeypatch) as (o, fake):
+        monkeypatch.setattr(publish, "current_epoch", broken)
+        reply = json.loads(env.call(TOOL, json.dumps(tool_payload())))
+        made = texts_made(fake)
+    assert reply["status"] == "created", reply
+    assert made.count(CLAIM) >= 2, made  # the search's, then the write step's own (once only when the probe is taken over)
+
+
 # --- 6. capitals, edge spaces, non-Latin letters --------------------------------------------------------------------------
 
 
