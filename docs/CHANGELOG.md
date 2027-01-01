@@ -21,6 +21,11 @@ with an `-alpha` suffix during the alpha phase.
   the text alone can show (an invented url scheme, a recall flag that contradicts its text), a vector block that is not of the row's text
   or the store's current model, and a call whose evidence row, author or turn it cannot confirm, each by its own
   word [part of #5473].
+- `engramd.creates_via_owner` (default off, config only): when on, `engram_add_lesson` also creates its lesson inside
+  the engramd owner, in one transaction, recorded in the owner's write ledger. The server first reads the similar
+  lessons through the owner and adds them to the reply of a created lesson. A read that is refused or fails does not
+  stop the write, and the reply says so in `similar_existing_incomplete`. The incident and trigger caches are rebuilt
+  after the commit [part of #5473].
 
 ### Changed
 

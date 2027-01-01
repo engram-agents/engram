@@ -14512,8 +14512,9 @@ SIMILAR_NOT_RUN_REASONS: frozenset = frozenset({
     "keyword_search_failed",
 })
 
-# #5473: the two reasons only the owner's add-observation read gives, for a list that is short or empty because the
-# search ran out of its own time, or because the whole reply was too large to send. Never a reason of the helper.
+# #5473: the two reasons only the owner's own reads give (add-observation and add-lesson), for a list that is short or
+# empty because the search ran out of its own time, or because the whole reply was too large to send. Never a reason of
+# the helper.
 SIMILAR_READ_ONLY_REASONS: frozenset = frozenset({"deadline", "too_large"})
 
 
