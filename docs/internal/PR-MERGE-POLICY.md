@@ -554,7 +554,8 @@ seat can run it and any other seat can check that it ran.
    Scope of the census, wherever it is cited: scans done in-process and through `git ls-files` or
    `git grep` were seen; a scan done in any other subprocess was not, and 601 test files that list
    no directory were not read. Narrow-directory enumerators (23 more) are a separate change to the
-   runner, not this list.
+   runner, not this list. The 2027-01-01 count found seven further ones; they have their own rows in
+   `src/engram/packaging/test-map.json` (note `2027-01-01 count:`).
    **Record the base SHA the scratch merge used** (`git rev-parse origin/<base>` at
    the time of the run, after a fetch); item 8 asserts against it and item 10 names
    it (Borges, 2026-10-22).

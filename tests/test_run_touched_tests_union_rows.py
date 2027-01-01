@@ -336,6 +336,8 @@ LATER_COUNT_SELECTS = [
     ("src/engram/agents/claude/zz-new-agent.md", "tests/test_agent_specs_report_relative_path_5134.py"),
     ("src/engram/skills/zz-new-skill/SKILL.md", "tests/test_agent_specs_report_relative_path_5134.py"),
     ("src/engram/tools/zz_new_tool.py", "tests/test_tools_dir_not_first_4471.py"),
+    ("src/engram/tools/zz_gone.py", "tests/test_collab_loop_skill_labels_4255s7.py"),
+    ("tools/zz_gone.py", "tests/test_collab_loop_skill_labels_4255s7.py"),
     ("src/engram/viz/static/zz_new.js", "tests/test_viz_html_sinks_5100s4r5.py"),
     ("src/engram/viz/templates/zz_new.html", "tests/test_viz_html_sinks_5100s4r5.py"),
     ("src/zz_new/deeper/zz_new.json", "tests/test_baton_hook.py"),

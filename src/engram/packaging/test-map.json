@@ -1585,6 +1585,13 @@
       "note": "2027-01-01 count: test_tools_dir_not_first_4471.py reads every .py file directly in this directory"
     },
     {
+      "path_prefix_or_glob": "src/engram/tools/",
+      "test_globs": [
+        "tests/test_collab_loop_skill_labels_4255s7.py"
+      ],
+      "note": "2027-01-01 count: test_collab_loop_skill_labels_4255s7.py lists the tracked files of this directory; a deleted or renamed tool can turn it red"
+    },
+    {
       "path_prefix_or_glob": "src/engram/viz/static/",
       "test_globs": [
         "tests/test_viz_html_sinks_5100s4r5.py"
@@ -1625,6 +1632,13 @@
         "tests/test_selfreload_check_4327.py"
       ],
       "note": "2027-01-01 count: test_selfreload_check_4327.py reads every non-test .ts file of this directory"
+    },
+    {
+      "path_prefix_or_glob": "tools/",
+      "test_globs": [
+        "tests/test_collab_loop_skill_labels_4255s7.py"
+      ],
+      "note": "2027-01-01 count: test_collab_loop_skill_labels_4255s7.py lists the tracked files of this directory; a deleted or renamed tool can turn it red"
     },
     {
       "path_prefix_or_glob": "tools/probes/mods-recall/hooks/",
