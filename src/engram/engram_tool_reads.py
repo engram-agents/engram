@@ -101,8 +101,9 @@ ADD_LESSON_READ = "engram_add_lesson_read"
 
 
 def run_internal_body(tool, args, window, max_bytes):
-    """The owner's dispatch for its own reads. `args` are the read's own, in its order; `window` is the owner's context manager for the search's own deadline;
-    `max_bytes` the reply size limit the owner enforces on every read. KeyError for any other name."""
+    """The owner's dispatch for its own reads. `args` are the read's own, in its order; `window` is the owner's context
+    manager for the search's own deadline; `max_bytes` the reply size limit the owner enforces on every read. KeyError
+    for any other name."""
     if tool == ADD_OBSERVATION_READ:
         return add_observation_read(*args, window, max_bytes)
     if tool == ADD_LESSON_READ:
