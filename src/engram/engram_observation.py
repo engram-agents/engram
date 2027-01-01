@@ -80,6 +80,7 @@ import sqlite3
 import subprocess
 import tempfile
 import types
+import unicodedata
 from datetime import date
 from datetime import datetime as _datetime
 from pathlib import Path
@@ -1265,35 +1266,17 @@ def _evidence_row_id_for_url(url: str) -> Optional[str]:
         conn.close()
 
 
-def _evidence_url_error(url: str, source_repo: str = "", repo_path: str = "") -> Optional[str]:
-    """Every rejection an evidence write makes about the url alone (#3399): the
-    file:// committed-before-cite capture check, and for web urls the hostname /
-    TLD / localhost / DNS checks, and the unrecognized-scheme check.
-
-    ITEM-INDEPENDENT and write-free: no DB, no observation input. Returns the
-    bare error text (no "Failed to create evidence node:" prefix), or None when
-    the url may be cited. Called by _add_evidence_impl itself, after its
-    existing-row reuse short-circuit, and by the batch's up-front check, so a
-    url the evidence write would refuse is refused once at batch level instead
-    of once per item (and one DNS lookup instead of one per item).
-    """
+def _evidence_url_form_error(url: str) -> Optional[str]:
+    """The checks of `_evidence_url_error` that need the text of the url and nothing else: the scheme, and the
+    hostname of a web url. No file, no network, so the owner's op can run them under the write lock (#5473)."""
     RECOGNIZED_SCHEMES = ("http://", "https://", "file://")
     _HONESTY_REMINDER = (
         "\n\nRemember: cheating blinds you. A fabricated URL corrupts your own memory "
         "and every future step built on it. If the real source is hard to find, "
         "raise the problem transparently — never solve it with a shortcut. (the provenance axiom)"
     )
-    if url.startswith("file://"):
-        # File:// URLs: enforce the committed-before-cite guard. Do NOT
-        # store the version state on the evidence — that lives on each
-        # citing observation now.
-        ver = _capture_file_version(url, source_repo=source_repo, repo_path=repo_path)
-        if not ver["ok"]:
-            return ver["error"]
-    elif url.startswith("http://") or url.startswith("https://"):
-        # --- Validation for web URLs ---
-        parsed_url = urlparse(url)
-        hostname = parsed_url.hostname or ""
+    if url.startswith("http://") or url.startswith("https://"):
+        hostname = urlparse(url).hostname or ""
 
         # Check 1: Structural — must have a valid hostname
         if not hostname:
@@ -1321,6 +1304,46 @@ def _evidence_url_error(url: str, source_repo: str = "", repo_path: str = "") ->
                 "with a TLD (e.g., 'arxiv.org', 'reuters.com')."
                 + _HONESTY_REMINDER
             )
+    elif not any(url.startswith(s) for s in RECOGNIZED_SCHEMES):
+        return (
+            f"Unrecognized URL scheme in '{url}'. Evidence URLs must be resolvable — "
+            "use file:// for local files or https:// for web sources. "
+            "Do not invent synthetic schemes (e.g., conversation://, measurement://)."
+            + _HONESTY_REMINDER
+        )
+    return None
+
+
+def _evidence_url_error(url: str, source_repo: str = "", repo_path: str = "") -> Optional[str]:
+    """Every rejection an evidence write makes about the url alone (#3399): the
+    file:// committed-before-cite capture check, and for web urls the hostname /
+    TLD / localhost / DNS checks, and the unrecognized-scheme check.
+
+    ITEM-INDEPENDENT and write-free: no DB, no observation input. Returns the
+    bare error text (no "Failed to create evidence node:" prefix), or None when
+    the url may be cited. Called by _add_evidence_impl itself, after its
+    existing-row reuse short-circuit, and by the batch's up-front check, so a
+    url the evidence write would refuse is refused once at batch level instead
+    of once per item (and one DNS lookup instead of one per item).
+    """
+    _HONESTY_REMINDER = (
+        "\n\nRemember: cheating blinds you. A fabricated URL corrupts your own memory "
+        "and every future step built on it. If the real source is hard to find, "
+        "raise the problem transparently — never solve it with a shortcut. (the provenance axiom)"
+    )
+    _form_error = _evidence_url_form_error(url)
+    if _form_error:
+        return _form_error
+    if url.startswith("file://"):
+        # File:// URLs: enforce the committed-before-cite guard. Do NOT
+        # store the version state on the evidence — that lives on each
+        # citing observation now.
+        ver = _capture_file_version(url, source_repo=source_repo, repo_path=repo_path)
+        if not ver["ok"]:
+            return ver["error"]
+    elif url.startswith("http://") or url.startswith("https://"):
+        # --- Validation for web URLs --- (checks 1 and 2 are in `_evidence_url_form_error`)
+        hostname = urlparse(url).hostname or ""
 
         # Check 3: DNS resolution — verify the domain actually exists.
         # If the agent is citing an online source, network should be available.
@@ -1342,14 +1365,6 @@ def _evidence_url_error(url: str, source_repo: str = "", repo_path: str = "") ->
         except (socket.timeout, OSError):
             # Network issues — warn but don't block, since the domain might be real
             pass
-
-    elif not any(url.startswith(s) for s in RECOGNIZED_SCHEMES):
-        return (
-            f"Unrecognized URL scheme in '{url}'. Evidence URLs must be resolvable — "
-            "use file:// for local files or https:// for web sources. "
-            "Do not invent synthetic schemes (e.g., conversation://, measurement://)."
-            + _HONESTY_REMINDER
-        )
     return None
 
 
@@ -2644,6 +2659,353 @@ def _observation_write_rows(conn, f: dict) -> dict:
         "prediction_embedding": pred_emb_outcome,
     }
 
+
+
+# ---------------------------------------------------------------------------
+# The op of the engramd owner (#5473): one observation call, written in one transaction
+# ---------------------------------------------------------------------------
+
+#: The fields of the op's `payload_json`: a closed set, in one place. They are the fields of `_observation_write`
+#: less what the owner works out under the lock (`confidence`, `quote_verified`, `evidence_metadata` and whether the
+#: evidence row is new), plus the FORM of the evidence ("id": cite a row, with the url the quote was checked
+#: against; "url": reuse the row of that url or make one) and the outcome of the server's similarity search.
+_OP_WORKED_OUT = frozenset({"confidence", "quote_verified", "evidence_metadata", "evidence_new"})
+OBSERVATION_OP_FIELDS = tuple(f for f in _OBSERVATION_WRITE_FIELDS if f not in _OP_WORKED_OUT) + (
+    "evidence_form", "similar_outcome")
+
+#: The words the op's own checks refuse a call with: fixed, each a different refusal from a fault of the owner. The
+#: core's own words (`no_block_for_role`, `unknown_role`, `recipe_changed`, `epoch_changed`, `changed_concurrently`,
+#: ...) are used where they say it. No refusal repeats a value or a key the caller sent.
+OBSERVATION_REFUSALS = frozenset({
+    "invalid_field", "unexpected_prediction_block", "author_not_current", "author_outside_form", "config_unreadable",
+    "evidence_vanished"})
+
+_OP_REMEDY = "nothing was written: put the MCP server and the owner on the same build and repeat the call"
+#: Refusals that two processes of one build meet too: the store or the owner's config is not what the server read.
+_OP_REMEDIES = {
+    "author_not_current": "nothing was written: name a current person node as standpoint_author_id, then repeat the "
+                          "call",
+    "author_outside_form": "nothing was written: give standpoint_author_id a stable id, not a display name, then "
+                           "repeat the call",
+    "config_unreadable": "nothing was written: repair config.json in the owner's ENGRAM home, then repeat the call",
+    "evidence_vanished": "nothing was written: repeat the call; if it is refused again, check the store with "
+                         "engram_diagnose",
+}
+_OP_ROW_GONE_REMEDY = ("nothing was written: the store has no evidence row for this url now; repeat the call, and "
+                       "send a title for the evidence if it had none")
+#: The server checks a url's form only when it finds no row of it, so a bad one gets here in two ways: an old row that
+#: went between the read and the write, or another build.
+_OP_URL_FORM_REMEDY = ("nothing was written: the store has no evidence row for this url and the url cannot make a new "
+                       "one; repeat the call with a resolvable url (https:// or file://); if this url is one, put the "
+                       "MCP server and the owner on the same build")
+#: The longest git sha the op takes: a name or an abbreviation is good, so no 40-hex rule, only a bound.
+GIT_SHA_MAX_CHARS = 256
+_HEX64 = re.compile(r"[0-9a-fA-F]{64}")
+# The same sets `_observation_prepare` checks against (it holds them inline).
+_OP_ARCHITECTURES = frozenset({"transformer", "vision-spatial", "embodied-sensorimotor", "graph-neural", "human", "other"})
+_OP_EVIDENCE_TYPES = frozenset({"forum_thread", "session_transcript", "local_file", "web_page", "pdf"})
+_OP_FS_CLASSES = frozenset({"re-executable", "frozen"})
+_OP_NODE_TYPES = frozenset({"observation_factual", "observation_predictive"})
+_OP_SEARCH_RAN = frozenset({"full", "keywords", "semantic", "none"})
+#: What `metadata_replaced` can be: `core._metadata_replacement` names the kind of a blob that is no object.
+METADATA_KINDS = frozenset({"invalid JSON", "of type null", "of type bool", "of type int", "of type float",
+                            "of type str", "of type list", "of type bytes"})
+
+
+def _op_refusal(reason: str, detail: str) -> "core.PreparedVectorRefused":
+    return core.PreparedVectorRefused(reason, detail, _OP_REMEDIES.get(reason, _OP_REMEDY))
+
+
+def _op_text(value) -> bool:
+    return isinstance(value, str)
+
+
+def _op_filled(value) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _op_in(value, options) -> bool:
+    return isinstance(value, str) and value in options
+
+
+def _git_sha_ok(value) -> bool:
+    return (isinstance(value, str) and len(value) <= GIT_SHA_MAX_CHARS
+            and not any(ch.isspace() or unicodedata.category(ch) in ("Cc", "Cs") for ch in value))
+
+
+def _search_outcome_ok(value) -> bool:
+    if not isinstance(value, dict) or set(value) != {"ran", "reason"}:
+        return False
+    ran, reason = value["ran"], value["reason"]
+    if not _op_in(ran, _OP_SEARCH_RAN):
+        return False
+    if ran == "full":
+        return reason is None
+    return _op_in(reason, core.SIMILAR_NOT_RUN_REASONS | core.SIMILAR_READ_ONLY_REASONS)
+
+
+def _recall_faults(params: dict) -> list:
+    """The recall fields that are not what the server's own check makes of them: the text unstripped, the keywords not
+    trimmed, a flag that contradicts the text. Refused, never corrected: the observation's vector is made from them."""
+    sent = {f: params[f] for f in ("recall_summary", "recall_keywords", "needs_tightening", "summary_missing")}
+    summary, keywords, tighten, missing, error = core._validate_recall_fields(
+        sent["recall_summary"], sent["recall_keywords"])
+    if error is not None:
+        return ["recall_summary"]
+    sent["recall_keywords"] = sent["recall_keywords"] or []
+    right = {"recall_summary": summary, "recall_keywords": keywords, "needs_tightening": tighten,
+             "summary_missing": missing}
+    return [f for f in right if sent[f] != right[f]]
+
+
+def _op_source_faults(params: dict) -> list:
+    """What `_observation_prepare` refuses or leaves out for a source that is no file, from the text alone: a quote
+    under the floor (nothing can show that it is a whole line), and a sha or a hash (a web url has none)."""
+    url = params["evidence_url"]
+    if url.startswith("file://"):
+        return []
+    return ([] if _short_quote_error(url, params["quoted_text"]) is None else ["quoted_text"]) \
+        + [f for f in ("git_sha", "content_hash") if params[f] != ""]
+
+
+def _encodable(value) -> bool:
+    """Whether the store can take `value` (a text, or the list of keywords): a lone surrogate cannot be written or
+    looked up, now or on a retry."""
+    try:
+        "".join(value or ()).encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+#: The free text a lone surrogate is refused in: the columns that hold it as it is, the look-up by id, and the
+#: keywords. The direct path stores such a keyword (its column holds JSON); the op does not. The other fields have a
+#: closed form or are inside JSON only (`original_url`); `resolution_timeframe` is judged with its prediction.
+_OP_STORE_TEXT = ("evidence_id", "recall_keywords", "evidence_url", "evidence_title", "evidence_domain",
+                  "evidence_source_date", "claim", "quoted_text", "interpretation", "standpoint_author_id",
+                  "standpoint_collection_id", "standpoint_override_tag", "recall_summary", "predicted_event")
+
+
+_OP_VALUE_CHECKS = {
+    "evidence_form": lambda v: _op_in(v, ("id", "url")),
+    "evidence_id": _op_text, "evidence_url": _op_text, "evidence_title": _op_text, "evidence_domain": _op_text,
+    "evidence_source_date": _op_text,
+    "node_type": lambda v: _op_in(v, _OP_NODE_TYPES),
+    "claim": lambda v: _op_filled(v) and not core._text_has_nul(v),
+    "quoted_text": _op_filled, "interpretation": _op_filled,
+    "quote_type": lambda v: _op_in(v, VALID_QUOTE_TYPES), "source_class": lambda v: _op_in(v, VALID_SOURCE_CLASSES),
+    "git_sha": _git_sha_ok,
+    "content_hash": lambda v: isinstance(v, str) and (v == "" or _HEX64.fullmatch(v) is not None),
+    "standpoint_author_id": _op_text, "standpoint_collection_id": _op_text, "standpoint_override_tag": _op_text,
+    "standpoint_lineage": lambda v: isinstance(v, str) and (v == "" or core._LINEAGE_RE.fullmatch(v) is not None),
+    "standpoint_architecture": lambda v: isinstance(v, str) and (v == "" or v in _OP_ARCHITECTURES),
+    "fs_class": lambda v: v is None or _op_in(v, _OP_FS_CLASSES),
+    "needs_tightening": lambda v: type(v) is bool, "summary_missing": lambda v: type(v) is bool,
+    "lifetime": lambda v: v is None or _op_in(v, _LIFETIME_VALUES),
+    "evidence_type": lambda v: isinstance(v, str) and (v == "" or v in _OP_EVIDENCE_TYPES),
+    "original_url": _op_text, "predicted_event": _op_text, "resolution_timeframe": _op_text,
+    "similar_outcome": _search_outcome_ok,
+    "recall_summary": lambda v: isinstance(v, str) and not core._text_has_nul(v),
+    "recall_keywords": lambda v: v is None or (isinstance(v, list) and all(isinstance(k, str) for k in v)),
+}
+
+
+def _op_payload(payload_json: str) -> dict:
+    """The op's payload, checked against the closed set. Raises `core.PreparedVectorRefused` (`invalid_field`) whose
+    text names the fields that are missing or have a wrong value, from this module's own list, and counts the
+    unknown ones: it never repeats a value or a key the caller sent."""
+    try:
+        params = json.loads(payload_json)
+    except (ValueError, RecursionError):
+        params = None
+    if not isinstance(params, dict):
+        raise _op_refusal("invalid_field", "the payload is not an object")
+    known = set(OBSERVATION_OP_FIELDS)
+    missing = [f for f in OBSERVATION_OP_FIELDS if f not in params]
+    unknown = sum(1 for key in params if key not in known)
+    wrong = [f for f in OBSERVATION_OP_FIELDS if f in params and f not in _OP_VALUE_CHECKS]
+    wrong += [f for f, check in _OP_VALUE_CHECKS.items() if f in params and not check(params[f])]
+    wrong += [f for f in _OP_STORE_TEXT if f in params and f not in wrong and not _encodable(params[f])]
+    # the checks that read two fields
+    if not (missing or unknown or wrong):
+        wrong += _recall_faults(params) + _op_source_faults(params)
+        if params["evidence_form"] == "id":
+            if not (params["evidence_id"] and len(params["evidence_id"]) <= 256):
+                wrong.append("evidence_id")
+            wrong += [f for f in ("evidence_title", "evidence_domain", "evidence_source_date") if params[f] != ""]
+        else:
+            # a row cited by id can hold no url (the direct path takes it); a url that is looked up is never blank,
+            # else it would find such a row
+            wrong += [f for f, bad in (("evidence_id", params["evidence_id"] != ""),
+                                       ("evidence_url", not params["evidence_url"].strip())) if bad]
+        if params["node_type"] == "observation_factual" and params["predicted_event"] != "":
+            wrong.append("predicted_event")
+        elif params["predicted_event"] and not _encodable(params["resolution_timeframe"]):
+            wrong.append("resolution_timeframe")  # stored with a prediction only
+    if missing or unknown or wrong:
+        parts = ([f"missing: {', '.join(missing)}"] if missing else []) \
+            + ([f"{unknown} field(s) this build does not know"] if unknown else []) \
+            + ([f"wrong value: {', '.join(wrong)}"] if wrong else [])
+        raise _op_refusal("invalid_field", "the payload is not the closed set of fields (" + "; ".join(parts) + ")")
+    return params
+
+
+def _op_author_check(conn, params: dict) -> None:
+    """The author gate of `_observation_prepare`, run again under the lock: with the gate on, an author outside the
+    stable form is refused, and a person-node author must be a CURRENT person now (the read may be old)."""
+    author = params["standpoint_author_id"]
+    if not author or not _get_standpoint_config().get("author_id_hard_gate", True):
+        return
+    if not _STABLE_ID_RE.match(author):
+        raise _op_refusal("author_outside_form", "the author id is not a stable id")
+    if re.match(r"^pn_\d+$", author):
+        if not conn.execute("SELECT id FROM nodes WHERE id = ? AND type = 'person' AND is_current = 1",
+                            (author,)).fetchone():
+            raise _op_refusal("author_not_current", "the author is not a current person node")
+
+
+def _op_turn_check() -> None:
+    """The turn comes from config.json, read for each write. A file that cannot be read refuses the call before its
+    first statement: no row and no id is used."""
+    try:
+        turn = core._get_current_turn()
+    except Exception:  # noqa: BLE001 -- any failure to read the config is the one refusal; nothing is repeated
+        turn = None
+    if type(turn) is not int:
+        raise _op_refusal("config_unreadable", "the owner could not read the current turn from its config")
+
+
+def _op_url_refused(url: str) -> bool:
+    """Whether a NEW evidence row may not hold this url, as far as its text can tell: an invented scheme, a web url
+    with no real hostname, a file url that is no absolute path. The DNS look-up and the git check of the file stay
+    with the server: neither belongs under the write lock."""
+    if url.startswith("file://"):
+        return not os.path.isabs(url[len("file://"):])
+    try:
+        return _evidence_url_form_error(url) is not None
+    except ValueError:  # a url that cannot be parsed
+        return True
+
+
+def _op_fill(conn, params: dict, blocks: dict) -> dict:
+    """The values `_observation_write` takes, from the checked payload and what the store holds NOW: whether the
+    evidence row is new, its raw metadata, `quote_verified` from its url, and the confidence. Runs inside the
+    owner's transaction, before the first statement of the write."""
+    _op_turn_check()
+    _op_author_check(conn, params)
+    predictive_event = params["node_type"] == "observation_predictive" and bool(params["predicted_event"])
+    if blocks.get("prediction") is not None and not predictive_event:
+        raise _op_refusal("unexpected_prediction_block", "a prediction block was sent for a call with no predictive event")
+    if params["evidence_form"] == "id":
+        row = conn.execute("SELECT id, source_url, metadata FROM nodes WHERE id = ? AND type = 'evidence'",
+                           (params["evidence_id"],)).fetchone()
+        if row is None or (row["source_url"] or "") != params["evidence_url"]:
+            raise core.ChangedConcurrentlyRefused(
+                "changed_concurrently", core.changed_concurrently_text("Evidence node", params["evidence_id"]),
+                core.CHANGED_CONCURRENTLY_REMEDY)
+        new, evidence_id, ev_url, raw_metadata = False, row["id"], row["source_url"] or "", row["metadata"]
+    else:
+        found = evidence_row_for_url(conn, params["evidence_url"])
+        if found is not None:
+            raw = conn.execute("SELECT metadata FROM nodes WHERE id = ?", (found["id"],)).fetchone()
+            new, evidence_id, ev_url, raw_metadata = False, found["id"], found["source_url"] or "", raw["metadata"]
+        else:
+            if not params["evidence_title"].strip():
+                raise core.PreparedVectorRefused(
+                    "invalid_field", "the payload is not the closed set of fields (wrong value: evidence_title)",
+                    _OP_ROW_GONE_REMEDY)
+            if _op_url_refused(params["evidence_url"]):
+                raise core.PreparedVectorRefused(
+                    "invalid_field", "the payload is not the closed set of fields (wrong value: evidence_url)",
+                    _OP_URL_FORM_REMEDY)
+            if blocks.get("evidence") is None:
+                raise core.PreparedVectorRefused(
+                    "no_block_for_role", "the call has no vector block for its evidence row", _OP_ROW_GONE_REMEDY)
+            new, evidence_id, ev_url, raw_metadata = True, "", params["evidence_url"], None
+    node_type = params["node_type"]
+    fields = {name: params[name] for name in _OBSERVATION_WRITE_FIELDS if name in params}
+    fields.update({
+        "evidence_new": new,
+        "evidence_id": evidence_id,
+        # the RAW column value of the row as it is under the lock: the guarded update is bound to it
+        "evidence_metadata": raw_metadata,
+        "evidence_url": ev_url,
+        "evidence_title": params["evidence_title"] if new else "",
+        "evidence_domain": params["evidence_domain"] if new else "",
+        "evidence_source_date": params["evidence_source_date"] if new else "",
+        "confidence": core._compute_confidence(
+            conn, node_type, quote_type=params["quote_type"], is_predictive=node_type == "observation_predictive",
+            source_class=params["source_class"]),
+        # True when the source is a file: the quote was checked against it by the server, as on the direct path
+        "quote_verified": ev_url.startswith("file://"),
+    })
+    return fields
+
+
+def _observation_person_mentions(conn, claim: str) -> list:
+    """The current people whose name or alias the claim mentions: `[{"person_id", "person_name", "message"}]`. A
+    plain read, and a hint only: a person row whose name is no text, or an alias that is none, is passed over and
+    never raises. In the owner this runs BEFORE the commit, so one damaged person row would else refuse every
+    observation of the seat."""
+    mentions = []
+    claim_lower = claim.lower()
+    for prow in conn.execute("SELECT id, metadata FROM nodes WHERE type = 'person' AND is_current = 1").fetchall():
+        pmeta = core._metadata_dict(prow["metadata"])
+        pname = pmeta.get("name", "")
+        paliases = pmeta.get("aliases", [])
+        if not isinstance(pname, str):
+            continue
+        vocab = [pname] + (paliases if isinstance(paliases, list) else [])
+        if any(core.person_term_matches(term, claim_lower) for term in vocab if isinstance(term, str) and term):
+            mentions.append({"person_id": prow["id"], "person_name": pname,
+                             "message": f"mentions {pname} — wire an about-edge?"})
+    return mentions
+
+
+def _op_reply(conn, params: dict, written: dict) -> dict:
+    """The op's reply: what was written, closed. Keys that have no value are left out."""
+    reply = {
+        "status": written["status"], "observation_id": written["observation_id"],
+        "evidence_id": written["evidence_id"], "evidence_created": written["evidence_created"],
+    }
+    if written["prediction_id"] is not None:
+        reply["prediction_id"], reply["prediction_status"] = written["prediction_id"], written["prediction_status"]
+    reply["node_type"], reply["confidence"] = written["node_type"], written["confidence"]
+    reply["evidence_source_type"] = written["evidence_source_type"]
+    if written["metadata_replaced"]:
+        reply["metadata_replaced"] = written["metadata_replaced"]
+    for key in ("evidence_type_conflict", "original_url_conflict"):
+        if written[key]:
+            reply[key] = written[key]
+    for role, outcome in (("observation", written["observation_embedding"]), ("evidence", written["evidence_embedding"]),
+                          ("prediction", written["prediction_embedding"])):
+        block = core._embedding_response_block(outcome) if outcome is not None else None
+        if block:
+            reply[f"{role}_embedding_failure"] = block
+    if params["similar_outcome"]["ran"] != "full":
+        reply["similar_existing_incomplete"] = dict(params["similar_outcome"])
+    mentions = _observation_person_mentions(conn, params["claim"])
+    if mentions:
+        reply["person_mentions"] = mentions
+    return reply
+
+
+def _observation_op_body(payload_json: str) -> dict:
+    """The whole write of one observation call, for the owner: the checks, the fill-in under the lock, then
+    `_observation_write` on the lent connection, and the commit that connection counts. Nothing is written by a call
+    that raises; the owner rolls the transaction back and answers the refusal's word."""
+    params = _op_payload(payload_json)
+    conn, blocks = core._get_db(), core._PREPARED_BLOCKS.get()
+    if blocks is None:
+        raise _op_refusal("invalid_blocks", "the call carries no set of vector blocks")
+    fields = _op_fill(conn, params, blocks)
+    try:
+        written = _observation_write(conn, fields, blocks)
+    except _EvidenceVanished:
+        raise _op_refusal("evidence_vanished", "the evidence row is not there right after it was written or found")
+    reply = _op_reply(conn, params, written)
+    conn.commit()
+    return reply
 
 
 def _observation_answer(written: dict, prepared: dict) -> dict:

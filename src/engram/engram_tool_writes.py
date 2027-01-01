@@ -3,7 +3,7 @@ the six focus tools that write (#5449, unit S-4.2; flag `engramd.focus_via_owner
 (unit S-4.3 of #2652; flag `engramd.creates_via_owner`; `engram_ask`, `engram_goal_tension`,
 `engram_add_conjecture`, `engram_contradict`, `engram_add_axiom`, `engram_add_definition`,
 `engram_add_goal`, `engram_derive`, `engram_add_trust_signal`, `engram_add_person`,
-`engram_add_cornerstone`, `engram_add_task` and `engram_report_feeling` so far).
+`engram_add_cornerstone`, `engram_add_task`, `engram_report_feeling` and `engram_add_observation` so far).
 
 The decorated wrappers stay in `server.py` with the same name, signature and docstring. Each calls `run_body` here
 (flag `engramd.updates_via_owner` OFF, the default) or asks the engramd owner to run it (flag ON). The owner calls
@@ -34,6 +34,7 @@ import engram_derive as _derive_mod
 import engram_epistemic as _epistemic_mod
 import engram_focus as _focus_mod
 import engram_ids as _ids
+import engram_observation as _observation_mod
 import engram_recall_summaries as _summaries_mod
 import engram_tasks as _tasks_mod
 import engram_trust as _trust_mod
@@ -52,6 +53,9 @@ CREATE_WRITES = CREATE_WRITE_OPS
 #: The `engramd` key that moves the recall-summaries tool into the owner: its own, so a seat that has another flag ON
 #: is not switched over by an upgrade.
 SUMMARIES_FLAG_KEY = "summaries_via_owner"
+#: The `engramd` key that moves the SINGLE observation tool into the owner: its own, default off. The batch tool
+#: (`engram_add_observation_batch`) keeps the direct path whatever this says.
+OBSERVATION_FLAG_KEY = "observation_single_via_owner"
 #: The reply key that holds the id each create hands out.
 CREATED_ID_KEYS = {"engram_ask": "question_id", "engram_goal_tension": "tension_id",
                    "engram_add_conjecture": "conjecture_id", "engram_contradict": "contradiction_id",
@@ -60,11 +64,10 @@ CREATED_ID_KEYS = {"engram_ask": "question_id", "engram_goal_tension": "tension_
                    "engram_derive": "derivation_id",
                    "engram_add_trust_signal": "trust_signal_id", "engram_add_person": "person_id",
                    "engram_add_cornerstone": "cornerstone_id", "engram_add_task": "task_id",
-                   "engram_report_feeling": "feeling_id"}
+                   "engram_report_feeling": "feeling_id", "engram_add_observation": "observation_id"}
 #: Per tool, the reply keys that name ids the call MENTIONS beside the one it creates, which the create's read-back
-#: follows too (an evidence row, a prediction row). Mentioned, not new: an `evidence_id` can be an old row. No tool
-#: declares any yet.
-MENTIONED_ID_KEYS: dict = {}
+#: follows too (an evidence row, a prediction row). Mentioned, not new: an `evidence_id` can be an old row.
+MENTIONED_ID_KEYS: dict = {"engram_add_observation": ("evidence_id", "prediction_id")}
 #: The key of a blocked derive's unblock targets in the body's reply; the owner moves it out of the reply.
 REFUSAL_TARGETS_KEY = _derive_mod._REFUSAL_TARGETS_KEY
 
@@ -563,6 +566,12 @@ def engram_report_feeling(payload_json, finish, server_facts=None):
     return finish(_tasks_mod._report_feeling_impl(**params, server_facts=server_facts))
 
 
+def engram_add_observation(payload_json, finish):
+    """The op of the owner (not a body of the tool): the checks, the fill-in under the lock and the one write. The
+    vector blocks of the call are the set the owner lent; a refusal is raised and answered by name."""
+    return finish(json.dumps(_observation_mod._observation_op_body(payload_json)))
+
+
 def _filled(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -644,6 +653,15 @@ def new_node_fields(tool: str, params: dict) -> "dict | None":
         # refused.
         if _filled(params.get("description")) and params.get("scope", "routine") in ("milestone", "routine"):
             return {"node_type": "task", "claim": params["description"]}
+    if tool == "engram_add_observation":
+        # The text of the observation's own vector, as `_observation_prepare` makes it. The evidence row's and the
+        # prediction's texts come from their own fields, and the server makes those blocks itself.
+        summary, keywords, _, _, error = core._validate_recall_fields(
+            params.get("recall_summary"), params.get("recall_keywords"))
+        if _filled(params.get("claim")) and not error and isinstance(params.get("is_predictive", False), bool):
+            return {"node_type": "observation_predictive" if params.get("is_predictive") else "observation_factual",
+                    "claim": params["claim"], "recall_summary": summary or None,
+                    "recall_keywords": json.dumps(keywords) if keywords else None}
     if tool == "engram_report_feeling":
         # The body's own tests of the fields. A tag that is no string raises there.
         state, tag = params.get("reported_state"), params.get("categorical_tag")
@@ -749,6 +767,8 @@ def run_body(tool: str, payload_json: str, finish=None, server_facts=None) -> st
         return engram_add_task(payload_json, finish)
     if tool == "engram_report_feeling":
         return engram_report_feeling(payload_json, finish, server_facts)
+    if tool == "engram_add_observation":
+        return engram_add_observation(payload_json, finish)
     raise KeyError(tool)
 
 
@@ -792,6 +812,7 @@ RETRY_CLASSES = {
     "engram_add_cornerstone": "appends",  # a second run creates a second cornerstone
     "engram_add_task": "appends",  # a second run creates a second task
     "engram_report_feeling": "appends",  # a second run creates a second report
+    "engram_add_observation": "appends",  # a second run creates a second observation
 }
 
 _LIST_FOCUSED, _FOCUS_SETS = "engram_list_focused", "engram_focus_sets"
@@ -843,7 +864,7 @@ _CREATED_TEXT_FIELDS = {"engram_ask": "question", "engram_goal_tension": "descri
                         "engram_derive": "claim",
                         "engram_add_trust_signal": "claim", "engram_add_person": "name",
                         "engram_add_cornerstone": "title", "engram_add_task": "description",
-                        "engram_report_feeling": "reported_state"}
+                        "engram_report_feeling": "reported_state", "engram_add_observation": "claim"}
 
 
 def search_step(tool: str) -> str:
@@ -941,8 +962,40 @@ def _subject(tool: str, params: dict, reply: dict) -> dict:
     raise KeyError(tool)
 
 
+#: What an observation call that committed but did not read back says. One verdict for the whole call: the read-back
+#: compares every row it made, so "not durable" means "not all as written", never "nothing is there".
+_OBSERVATION_LOST = (
+    "The write committed, but the read-back after it did not match what was written: at least one part of it could "
+    "not be confirmed. The other parts may be in the store, and it is not known which. Inspect each id listed in "
+    "`created` with engram_inspect, and do not repeat the call before that: a repeat could make a second "
+    "observation. Do NOT cite any of them until re-verified.")
+_OBSERVATION_LOST_NO_IDS = (
+    "The write may have committed, but its outcome could not be confirmed, and no id of it is known. It may have "
+    f"made an observation, an evidence row and a prediction. {{search}}")
+
+
+def _observation_failure_reply(params: dict, reply: "dict | None", verdict: str) -> dict:
+    """The answer for an observation call that did not verify: the ids THIS call made, each with its role (a row it
+    only reused is not in the list), and one sentence for the whole call."""
+    reply = reply or {}
+    made = []
+    if isinstance(reply.get("observation_id"), str):
+        made.append({"id": reply["observation_id"], "role": "observation"})
+    if reply.get("evidence_created") is True and isinstance(reply.get("evidence_id"), str):
+        made.append({"id": reply["evidence_id"], "role": "evidence"})
+    if reply.get("prediction_status") == "created" and isinstance(reply.get("prediction_id"), str):
+        made.append({"id": reply["prediction_id"], "role": "prediction"})
+    attempted = {"claim": params["claim"]} if "claim" in params else {}
+    error = _OBSERVATION_LOST if made else _OBSERVATION_LOST_NO_IDS.format(search=search_step("engram_add_observation"))
+    return {**({"created": made} if made else {}), "attempted": attempted,
+            "status": "durability_indeterminate" if verdict == core.DURABILITY_INDETERMINATE else "failed_not_durable",
+            "durability": {"readback": verdict, "commit": "committed_unverified"}, "error": error}
+
+
 def failure_reply(tool: str, params: dict, reply: "dict | None", verdict: str) -> dict:
     """The reply for a write that committed but did not read back as durable (`verdict`)."""
+    if tool == "engram_add_observation":
+        return _observation_failure_reply(params, reply, verdict)
     detail = {"readback": verdict, "commit": "committed_unverified"}
     reply = reply or {}
     remedy = (_create_remedy(tool, params, reply.get(CREATED_ID_KEYS[tool])) if tool in CREATE_WRITES
@@ -1060,6 +1113,19 @@ REPLY_FIELDS = {
         "status feeling_id no_confidence context_nodes embedding_failure",
         "claim nudge_source categorical_tag intensity_hint context_fingerprint embedding_failure.detail "
         "embedding_failure.message"),
+    # Every nested path is declared one by one (no container is a class of its own, so no sub-key goes unnamed). The
+    # conflicts' `existing` values are node text: read back, never stored. The people are named by id only in the row.
+    "engram_add_observation": _fields(
+        "status observation_id evidence_id evidence_created prediction_id prediction_status node_type confidence "
+        "evidence_source_type metadata_replaced similar_existing_incomplete.ran similar_existing_incomplete.reason "
+        "person_mentions.person_id "
+        + " ".join(f"{role}_embedding_failure.{key}" for role in ("observation", "evidence", "prediction")
+                   for key in ("status", "revive_attempted_at", "revive_result", "next_revive_not_before")),
+        "evidence_type_conflict.attempted original_url_conflict.attempted "
+        + " ".join(f"{role}_embedding_failure.{key}" for role in ("observation", "evidence", "prediction")
+                   for key in ("detail", "message")),
+        "evidence_type_conflict.existing original_url_conflict.existing person_mentions.person_name "
+        "person_mentions.message"),
 }
 
 # --- the focus replies ------------------------------------------------------------------------------------
@@ -1356,6 +1422,123 @@ def check_reply(tool: str, params: dict, reply: dict) -> None:
     write as a whole."""
     if tool == "engram_report_feeling":
         _checked_feeling(reply, params)
+    if tool == "engram_add_observation":
+        check_observation_reply(params, reply)
+
+
+#: The keys of an observation's reply, `embedding_failure` blocks, conflicts, mentions and the search outcome aside.
+_OBSERVATION_KEYS = frozenset({
+    "status", "observation_id", "evidence_id", "evidence_created", "prediction_id", "prediction_status", "node_type",
+    "confidence", "evidence_source_type", "metadata_replaced"})
+_OBSERVATION_FAILURES = {role: f"{role}_embedding_failure" for role in ("observation", "evidence", "prediction")}
+_OBSERVATION_CONFLICTS = ("evidence_type_conflict", "original_url_conflict")
+_OBSERVATION_MENTION_KEYS = frozenset({"person_id", "person_name", "message"})
+_OBSERVATION_FAILURE_KEYS = frozenset({
+    "status", "detail", "revive_attempted_at", "revive_result", "next_revive_not_before", "message"})
+_OBSERVATION_PREDICTION_STATUSES = ("created", "linked_to_existing")
+_OBSERVATION_OPTIONAL = (*_OBSERVATION_FAILURES.values(), *_OBSERVATION_CONFLICTS, "similar_existing_incomplete",
+                         "person_mentions")
+
+
+def _observation_failure_form(value) -> dict:
+    """The stored form of one `<role>_embedding_failure` block: the declared keys only. The exception text and the
+    message are the call's own and are left out; the owner's own store-failure code is kept. An undeclared sub-key is
+    an error."""
+    if not (isinstance(value, dict) and set(value) == _OBSERVATION_FAILURE_KEYS and value["status"] == "failed"
+            and value["revive_result"] in _REVIVE_RESULTS):
+        raise ValueError("engram_add_observation: an embedding failure block is not the declared one")
+    return {"status": value["status"],
+            "detail": value["detail"] if value["detail"] == core.EMBED_STORE_FAILED_CODE else None,
+            "revive_attempted_at": value["revive_attempted_at"], "revive_result": value["revive_result"],
+            "next_revive_not_before": value["next_revive_not_before"], "message": None}
+
+
+def _observation_form(reply: dict) -> dict:
+    """The stored form of an observation op's reply, built from the declared paths: every `scalar` as it is, every
+    `echo` and `store_read` leaf empty. A key or a sub-key with no declaration is an error, and no text of the error
+    holds a key or a value of the reply."""
+    form: dict = {}
+    for key, value in reply.items():
+        if key in _OBSERVATION_KEYS:
+            form[key] = value
+        elif key in _OBSERVATION_FAILURES.values():
+            form[key] = _observation_failure_form(value)
+        elif key in _OBSERVATION_CONFLICTS:
+            if not isinstance(value, dict) or set(value) != {"existing", "attempted"}:
+                raise ValueError("engram_add_observation: a conflict block is not the declared one")
+            keeps = key == "evidence_type_conflict" and _observation_mod._op_in(
+                value["existing"], _observation_mod._OP_EVIDENCE_TYPES)
+            form[key] = {"existing": value["existing"] if keeps else None, "attempted": None}
+        elif key == "similar_existing_incomplete":
+            if not (_observation_mod._search_outcome_ok(value) and value["ran"] != "full"):
+                raise ValueError("engram_add_observation: the search outcome is not a declared one")
+            form[key] = {"ran": value["ran"], "reason": value["reason"]}
+        elif key == "person_mentions":
+            if not (isinstance(value, list) and all(isinstance(m, dict) and set(m) == _OBSERVATION_MENTION_KEYS
+                                                     for m in value)):
+                raise ValueError("engram_add_observation: a person mention is not the declared one")
+            form[key] = [{"person_id": m["person_id"], "person_name": None, "message": None} for m in value]
+        else:
+            raise ValueError("engram_add_observation: the reply holds a key this tool does not declare")
+    return form
+
+
+def _checked_observation_form(form: dict, params: dict) -> None:
+    """ValueError unless `form` is a stored form of this call: exactly the declared keys, each of the declared
+    values, and facts that agree with the call (a failure only for a row the call made). Used when the row is
+    written and when it is read; the text holds no value of the form."""
+    bad = ValueError("engram_add_observation: the stored form of the reply is not one of this call")
+    if not isinstance(form, dict) or not set(form) <= _OBSERVATION_KEYS | set(_OBSERVATION_OPTIONAL):
+        raise bad
+    node_id, evidence_id, prediction_id = form.get("observation_id"), form.get("evidence_id"), form.get("prediction_id")
+    ids = [value for value in (node_id, evidence_id, prediction_id) if value is not None]
+    if not (form.get("status") == "created" and all(isinstance(v, str) and _ids.NODE_ID_RE.fullmatch(v) for v in ids)
+            and isinstance(node_id, str) and isinstance(evidence_id, str)
+            and type(form.get("evidence_created")) is bool and form.get("node_type") == params.get("node_type")
+            and type(form.get("confidence")) in (int, float) and _observation_mod._op_in(form.get("node_type"), _observation_mod._OP_NODE_TYPES)
+            and (form.get("evidence_source_type") is None or _observation_mod._op_in(
+                form["evidence_source_type"], core.VALID_SOURCE_TYPES))
+            and (form.get("metadata_replaced") is None or _observation_mod._op_in(
+                form["metadata_replaced"], _observation_mod.METADATA_KINDS))
+            and ("prediction_id" in form) == ("prediction_status" in form)
+            and form.get("prediction_status", "created") in _OBSERVATION_PREDICTION_STATUSES
+            and (prediction_id is None or (form["node_type"] == "observation_predictive" and params.get("predicted_event")))
+            and (not form["evidence_created"] or params.get("evidence_form") == "url")
+            and (params.get("evidence_form") != "id" or evidence_id == params.get("evidence_id"))):
+        raise bad
+    made = {"observation": True, "evidence": form["evidence_created"], "prediction": form.get("prediction_status") == "created"}
+    for role, key in _OBSERVATION_FAILURES.items():
+        if key in form:
+            if not made[role]:
+                raise bad
+            block = form[key]
+            if not (isinstance(block, dict) and set(block) == _OBSERVATION_FAILURE_KEYS and block["status"] == "failed"
+                    and block["revive_result"] in _REVIVE_RESULTS and block["message"] is None
+                    and (block["detail"] is None or block["detail"] == core.EMBED_STORE_FAILED_CODE)):
+                raise bad
+    for key in _OBSERVATION_CONFLICTS:
+        if key in form:
+            conflict = form[key]
+            if not (isinstance(conflict, dict) and set(conflict) == {"existing", "attempted"} and conflict["attempted"] is None
+                    and (conflict["existing"] is None or (key == "evidence_type_conflict"
+                                                          and _observation_mod._op_in(
+                                                              conflict["existing"], _observation_mod._OP_EVIDENCE_TYPES)))):
+                raise bad
+    if "similar_existing_incomplete" in form and form["similar_existing_incomplete"] != params.get("similar_outcome"):
+        raise bad
+    if "similar_existing_incomplete" not in form and params.get("similar_outcome", {}).get("ran") != "full":
+        raise bad
+    mentions = form.get("person_mentions")
+    if mentions is not None and not (
+            isinstance(mentions, list) and all(
+                isinstance(m, dict) and set(m) == _OBSERVATION_MENTION_KEYS and isinstance(m["person_id"], str)
+                and m["person_name"] is None and m["message"] is None for m in mentions)):
+        raise bad
+
+
+def check_observation_reply(params: dict, reply: dict) -> None:
+    """The check of a fresh observation reply, inside the write's transaction."""
+    _checked_observation_form(_observation_form(reply), params)
 
 
 _REBUILD_KEY = "cache_rebuild"
@@ -1423,6 +1606,8 @@ def minimal_form(tool: str, reply: dict, indexes: "dict | None" = None) -> dict:
     with no declared class raises ValueError, inside the write's transaction."""
     if tool in FOCUS_WRITES:
         return _focus_minimal_form(tool, reply, indexes)
+    if tool == "engram_add_observation":
+        return _observation_form(reply)
     declared = REPLY_FIELDS[tool]
     form: dict = {}
     for key, value in reply.items():
@@ -1623,6 +1808,21 @@ def _derive_store_values(conn, form: dict, params: dict, walk_deadline: float) -
     return out
 
 
+def _observation_store_values(conn, form: dict, params: dict) -> dict:
+    """The `store_read` fields of an observation reply: what the evidence row holds now for each conflict, and the
+    people the claim mentions among the current ones (a plain read)."""
+    out: dict = {}
+    node = _node(conn, form.get("evidence_id"))
+    metadata = core._metadata_dict(node[1]) if node is not None else {}
+    for key, field in (("evidence_type_conflict", "evidence_type"), ("original_url_conflict", "original_url")):
+        if key in form and field in metadata:
+            out[f"{key}.existing"] = metadata[field]
+    mentions = _observation_mod._observation_person_mentions(conn, params.get("claim", ""))
+    if mentions:
+        out["person_mentions"] = mentions
+    return out
+
+
 def store_values(conn, tool: str, form: dict, params: "dict | None" = None,
                  walk_deadline: float = float("inf")) -> dict:
     """The `store_read` fields of the reply `form` describes, read from the committed store. A field whose node
@@ -1633,6 +1833,8 @@ def store_values(conn, tool: str, form: dict, params: "dict | None" = None,
     if tool == "engram_derive":
         return _derive_store_values(conn, form, params or {}, walk_deadline)
     out: dict = {}
+    if tool == "engram_add_observation":
+        return _observation_store_values(conn, form, params or {})
     if tool == "engram_update_task":
         node = _node(conn, form.get("task_id"))
         if node is not None:
@@ -1691,6 +1893,29 @@ def _old_values(conn, form: dict) -> dict:
     return out
 
 
+def _observation_render(form: dict, params: dict, stored: dict, blocks: "dict | None") -> dict:
+    """The agent's reply of an observation op, from the stored form, the call's own params and blocks, and what the
+    store gives now (`stored`). The fresh answer and a replay both come through here. The people are worked out from
+    the claim over the people now, so a replay may name another list; the conflicts say what the row holds now."""
+    _checked_observation_form(form, params)
+    reply: dict = {}
+    for key, value in form.items():
+        if key in _OBSERVATION_FAILURES.values():
+            role = key.removesuffix("_embedding_failure")
+            reply[key] = _failure_block(value, (blocks or {}).get(role))
+        elif key in _OBSERVATION_CONFLICTS:
+            existing = value["existing"] if value["existing"] is not None else stored.get(f"{key}.existing")
+            reply[key] = {**({"existing": existing} if existing is not None or f"{key}.existing" in stored else {}),
+                          "attempted": params["evidence_type" if key == "evidence_type_conflict" else "original_url"]}
+        elif key == "person_mentions":
+            continue  # worked out from the claim below, whatever the row held
+        else:
+            reply[key] = value
+    if stored.get("person_mentions"):
+        reply["person_mentions"] = stored["person_mentions"]
+    return reply
+
+
 def render(tool: str, form: dict, params: dict, post_results: list, stored: dict,
            block: "dict | None" = None, facts: "dict | None" = None) -> dict:
     """The agent's reply from the stored form, the call's params, the post-commit results and the values read
@@ -1698,6 +1923,8 @@ def render(tool: str, form: dict, params: dict, post_results: list, stored: dict
     `block`: the vector block of a create's call. `facts`: its `server_facts` block, if it has one."""
     if tool in FOCUS_WRITES:
         return _focus_render(tool, form, params, stored)
+    if tool == "engram_add_observation":
+        return _observation_render(form, params, stored, block)
     declared = REPLY_FIELDS[tool]
     echoed = echo_values(tool, params, facts)
     if tool == "engram_report_feeling":
