@@ -806,6 +806,38 @@ def test_b14_a_word_of_no_known_kind_is_unknown_and_stops_the_batch(env, monkeyp
     assert third["status"] == "not_attempted", reply
 
 
+@pytest.mark.parametrize("fault", ["raises", "no_json", "no_word", "word_of_no_kind"])
+def test_b14_an_item_that_says_nothing_usable_of_its_outcome_is_unknown_and_stops_the_batch(env, monkeypatch, fault):
+    """B14. Item 2 was committed, and then the path of the item raised, or answered with a text that is no JSON, or
+    left the outcome empty, or named a word no table holds. In each, the batch stops: item 3 is `not_attempted` and
+    was not sent, item 2 is not called `not_attempted`, and item 1 alone counts as created. Wrong build: any of the
+    four taken for a refusal (the loop goes on, and the caller repeats an item that is in the store)."""
+    with monkeypatch.context() as m:
+        with arm_on(env, m):
+            real, calls = env.srv._add_observation_via_owner, []
+
+            def second_goes_wrong(params, outcome=None, flag_key=None):
+                calls.append(params["claim"])
+                text = real(params, outcome, flag_key)
+                if len(calls) != 2:
+                    return text
+                outcome.clear()
+                if fault == "raises":
+                    raise RuntimeError("planted after the commit")
+                if fault == "word_of_no_kind":
+                    outcome["word"] = "a_word_nobody_knows"
+                return "no json" if fault == "no_json" else json.dumps({"error": "planted"})
+
+            m.setattr(env.srv, "_add_observation_via_owner", second_goes_wrong)
+            reply = json.loads(env.call(BATCH, json.dumps(THREE(env))))
+            assert observations(env) == 2 and len(calls) == 2
+    first, second, third = rows(reply)
+    assert first["status"] == "created" and third["status"] == "not_attempted", reply
+    assert reply["created"] == 1 and "error" in second and second.get("status") != "not_attempted", reply
+    if fault in ("raises", "no_json"):  # the item has no answer of its own: the batch says what is not known
+        assert second["status"] == "unknown" and "may have been written" in second["error"], reply
+
+
 def test_b14_the_words_of_a_failed_read_place_as_the_table_says(env):
     """B14. Busy and too large refuse one item; another store, an owner that does not know the read and one with no
     vector index stop the batch; every other failed read stops it too, and none is `unknown`. Wrong build: a failed
