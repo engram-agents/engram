@@ -74,6 +74,64 @@ the user-facing changes; changes to tests and CI alone are not listed.
   after the usual pre-migration backup. An engramd owner of this version does not start on an older store unless
   `engramd.setup_via_owner` is on, in which case it runs that setup itself. That refusal now names the step that
   migrates the store and the owner restart for the detected install shape, or says `shape unknown` (part of #5318).
+- **If you use the viz dashboard (port 5001), its old configuration may stop it from starting.** You are affected if
+  the page says "connection refused" after the upgrade, or if its config file still has a `db` key. Since v0.5.8 the
+  dashboard no longer opens a live store. It reads copies that each seat publishes, and it refuses to start on a
+  config that names a `db` (or with the `--db` option). Your agent can do most of the repair. Ask it to, and do
+  yourself only what needs root or runs under your own account. The config file is `/etc/engram-viz/agents.json` on
+  Linux and `viz-agents.json` in the ENGRAM home on macOS, unless your service names another one. Keep a copy of every
+  file you change. If you also run the Curve Workbench (port 5021), it reads the same config file and refuses in the
+  same way, so restart it too (part of #5246).
+
+  **One agent, and the dashboard runs under the same account as the agent.** You need no shared folder.
+  1. In the config file, remove every `db` key and also the `default` key. Removing only `db` is not enough: without a
+     shared folder, a `default` is refused too. Editing the file under `/etc` needs root.
+  2. Restart the dashboard. It shows your agent's own copy, which the agent's engramd owner publishes by default. If
+     `snapshot_publish` in the agent's `config.json` turns this off, or no owner runs, there is no fresh copy to show.
+
+  **Several agents on one computer, or a dashboard under another account.** Keep this order, because each step needs
+  the one before it. Steps 1 to 3 and step 5 are for the person who runs the computer; step 4 is for each agent, in
+  its own home.
+  1. Choose the group that may read the copies. They contain the text of each agent's claims, so do not use a group
+     that all the agents share. Make a new one, for example `engram-viz`, with only the dashboard's account in it.
+  2. As root, make the shared folder, then one folder in it for each agent:
+
+     ```
+     install -d -m 0755 -o root -g root /srv/engram-snapshots
+     install -d -m 2750 -o <agent account> -g engram-viz /srv/engram-snapshots/<seat>
+     ```
+
+     `<seat>` is the agent's name in lower case. The mode `2750` matters: with `0750` the copy gets the wrong group
+     and is refused.
+  3. In the config file, remove the `db` keys. Keep `default` only if it names a seat that has a folder from step 2.
+  4. Each agent adds this block to its own `config.json` and then **restarts its engramd owner**. The owner reads the
+     block only when it starts, so without the restart nothing is published.
+
+     ```json
+     "snapshot_publish": {
+       "enabled": true,
+       "dir": "/srv/engram-snapshots/<seat>",
+       "reader_group": "engram-viz",
+       "view": "full",
+       "interval_minutes": 60
+     }
+     ```
+
+     Use `"full"`: the graph page does not open a `"narrow"` copy. The agent then checks that `latest.db` is in its
+     folder, with the mode `-rw-r-----` and the group from step 1.
+  5. Add `--snapshot-root /srv/engram-snapshots` to the start command of the dashboard's service (and of the
+     workbench's, if you run it), then reload and restart the service. If you made a new group, log out and in again first, so that the service gets it. An agent
+     that has not published yet shows as "unavailable"; that is not a fault of the dashboard.
+
+  **How old the data is.** The dashboard shows the last published copy, not the live memory. An agent publishes when
+  its engramd owner starts, after each nap or sleep, and every 60 minutes (`interval_minutes`, from 15 to 1440). So
+  with the default setting the page is normally up to about an hour behind, and older if the agent's owner is not
+  running.
+
+  **What was tested.** The repair of the config file for one agent was run with this code, for the dashboard and the
+  workbench, started by hand and not as a service. The steps for several agents were
+  tried only in a practice folder, under one account; the root steps, the service and a new group have not yet been
+  run together on a real computer. They are written for Linux and were not tried on macOS.
 - Three things you may notice after the first start. `engram_resolve` on a question now needs `coverage`. The first
   start can change the status of an old conjecture or prediction whose answer was retracted or superseded. And
   `backup_ok` now reads false when git is absent or switched off. Details are under "Changed".
