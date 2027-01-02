@@ -228,6 +228,8 @@ export const PASS_TAGGED: Gate = {
   exitCode: 0,
   stdout: `ref=${REF}\ndigest=${DIGEST}\nannotation_digest=${ANNOTATION_DIGEST}\nstate=tagged\ntester=sol\nsigner=holder-a\n`,
 }
+/** The same in the SOAK state (a signed release candidate): no tester line. */
+export const PASS_SOAK: Gate = { exitCode: 0, stdout: `ref=${REF}\ndigest=${DIGEST}\nannotation_digest=${ANNOTATION_DIGEST}\nstate=soak\nsigner=holder-a\n` }
 /** The default passing answer. */
 export const PASS: Gate = PASS_GREEN
 

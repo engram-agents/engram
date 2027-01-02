@@ -1875,7 +1875,7 @@ def _sample_output(state: str) -> str:
     return ns["format_gate_success"](rel, SAMPLE_INSTALLED_DIGEST)
 
 
-@pytest.mark.parametrize("state, fixture", [("tagged", "gate-success-tagged.txt"), ("green", "gate-success-green.txt")])
+@pytest.mark.parametrize("state, fixture", [("tagged", "gate-success-tagged.txt"), ("green", "gate-success-green.txt"), ("soak", "gate-success-soak.txt")])
 def test_the_gate_success_output_equals_its_fixture_byte_for_byte(state, fixture):
     assert _sample_output(state).encode() == (FIXTURES / fixture).read_bytes()
 
@@ -1884,6 +1884,7 @@ def test_the_gate_success_output_has_the_keys_the_mod_reads_and_no_others():
     keys = lambda text: [l.split("=", 1)[0] for l in text.splitlines()]
     assert keys(_sample_output("tagged")) == ["ref", "digest", "annotation_digest", "state", "tester", "signer"]
     assert keys(_sample_output("green")) == ["ref", "digest", "annotation_digest", "state", "signer"]
+    assert keys(_sample_output("soak")) == ["ref", "digest", "annotation_digest", "state", "signer"]
 
 
 def _ts_fixture_strings() -> dict[str, bytes]:
@@ -1897,6 +1898,7 @@ def test_the_mods_fixture_module_carries_the_same_bytes_as_the_fixture_files():
     assert got == {
         "GATE_TAGGED": (FIXTURES / "gate-success-tagged.txt").read_bytes(),
         "GATE_GREEN": (FIXTURES / "gate-success-green.txt").read_bytes(),
+        "GATE_SOAK": (FIXTURES / "gate-success-soak.txt").read_bytes(),
         "REFUSAL_TAGGED_NOT_GREEN": (FIXTURES / "refusal-tagged-not-green.txt").read_bytes(),
     }
 
@@ -2851,8 +2853,8 @@ def test_5248_t2_the_same_two_in_the_other_order_is_refused_too_ordering_never_d
 
 
 def test_5248_t3_a_set_with_no_deploy_tag_is_refused_and_the_record_is_named(make_seat):
-    msg = _refusal(make_seat(record={"alpha_tag": "v0.5.8,v0.5.8-rc3"}), "no deploy tag")
-    assert "'v0.5.8,v0.5.8-rc3'" in msg, msg
+    msg = _refusal(make_seat(record={"alpha_tag": "v0.5.8,v0.5.7"}), "no deploy tag")
+    assert "'v0.5.8,v0.5.7'" in msg, msg
 
 
 def test_5248_a_deploy_shaped_part_that_is_not_the_gates_pattern_counts_as_no_deploy_tag(make_seat):
@@ -3065,22 +3067,270 @@ def test_5256_a_pair_with_trailing_junk_never_counts_as_a_pair_and_green_is_not_
     _refusal(seat, f"tag {PAIR_BASE} not found in the repository")
 
 
-# ---- #5213 cell 17: a deploy record that holds only an -rcN tag is refused (an invariant, not a note)
+# ---- #5213 cell 17, as narrowed by #5618: a record with no deploy name is refused unless it names ONE -rcN tag
 #
-# `docs/internal/RELEASING.md` says a soak seat that installs the candidate tag `vX.Y.Z-rcN` records
-# alpha_tag=vX.Y.Z-rcN and reloads by hand. That is deliberate: this gate accepts only a signed
-# `deploy/YYYY-MM-DD` or `-green` name, so a deploy claim cannot be minted from an unmerged tree. The
-# check is NOT widened for the release-branch candidate; these cells keep the next person from "fixing" it.
+# A record holding exactly one `vX.Y.Z-rcN` now reaches the soak state (the #5618 cells below); the signature
+# on that tag is still required. Two or more candidates, or a release tag alone, stay refused.
 
 
-@pytest.mark.parametrize("alpha_tag", ["v0.5.9-rc1", "v0.5.9-rc1,v0.5.9-rc2", "v0.5.9-rc1,v0.5.9"])
-def test_run_gate_5213_a_record_holding_only_rc_or_release_tags_is_refused(make_seat, alpha_tag):
+@pytest.mark.parametrize(
+    "alpha_tag, reason",
+    [("v0.5.9-rc1,v0.5.9-rc2", "more than one release candidate tag"), ("v0.5.9", "the deploy record lists no deploy tag")],
+)
+def test_run_gate_5213_a_record_holding_only_rc_or_release_tags_is_refused(make_seat, alpha_tag, reason):
     seat = make_seat(record={"alpha_tag": alpha_tag})
-    msg = _refusal(seat, "the deploy record lists no deploy tag")
-    assert "deploy/YYYY-MM-DD" in msg
+    msg = _refusal(seat, reason)
+    if reason.startswith("the deploy record lists no"):
+        assert "deploy/YYYY-MM-DD" in msg
 
 
 def test_run_gate_5213_an_rc_tag_beside_a_signed_deploy_tag_is_still_the_deploy_tag_that_is_verified(make_seat):
     """The refusal above is about the absence of a deploy name; an rc listed beside one changes nothing."""
     seat = make_seat(record={"alpha_tag": f"v0.5.9-rc1,{BASE_TAG}"})
     assert seat.gate().startswith("ref=")
+
+
+# ------------------------------------------------------------------ #5618: a signed `vX.Y.Z-rcN` tag is the soak state
+#
+# Any seat may take it; no tester line is needed and one that is present is never printed. Every other tag check
+# applies. The gate selects it only from a deploy record that has no `deploy/*` name and exactly one rc name.
+
+RC_TAG = "v0.5.9-rc1"
+
+
+def _sign_rc(repo, shims, name=RC_TAG, **kw):
+    sign_tag(repo, shims, name, message=annotation(repo, **{"tester": None, **kw}))
+
+
+def _sign_rc_with_line(repo, shims, key: str, line: str) -> None:
+    """A signed rc tag whose `key:` line is replaced by `line` (`annotation(drop=...)` would drop an `extra` line too)."""
+    message, n = re.subn(rf"(?m)^{key}:.*$", lambda _: line, annotation(repo, tester=None))
+    assert n == 1, key
+    sign_tag(repo, shims, RC_TAG, message=message)
+
+
+@pytest.mark.parametrize("name", [RC_TAG, "v10.20.30-rc12"])
+def test_5618_a_signed_rc_tag_is_accepted_as_the_soak_state(tmp_path, shims, name):
+    repo = make_repo(tmp_path / "r")
+    _sign_rc(repo, shims, name)
+    r = _verify(repo, shims, name)
+    assert r.returncode == 0, r.stderr
+    got = tag_line(r)
+    assert set(got) == EXPECTED_GREEN_KEYS
+    assert got["state"] == "soak" and got["signer"] == "holder-a"
+    assert got["tag"] == _git(repo, "rev-parse", f"refs/tags/{name}")
+    assert got["commit"] == _git(repo, "rev-parse", "HEAD") and got["annotation_digest"] == DIGEST
+
+
+@pytest.mark.parametrize("config", [None, {"agent_name": "another-seat"}, {"agent_name": ""}])
+def test_5618_soak_needs_no_seat_identity(tmp_path, shims, config):
+    repo = make_repo(tmp_path / "r")
+    _sign_rc(repo, shims)
+    r = _verify(repo, shims, RC_TAG, home=_seat(tmp_path, config))
+    assert r.returncode == 0, r.stderr
+    assert tag_line(r)["state"] == "soak"
+    none = _verify(repo, shims, RC_TAG, home=None)
+    assert none.returncode == 0 and tag_line(none)["state"] == "soak", none.stderr
+
+
+@pytest.mark.parametrize("tester", ["zed", "holder-a"])
+def test_5618_a_tester_line_on_a_soak_tag_is_ignored_and_never_printed(tmp_path, shims, tester):
+    repo = make_repo(tmp_path / "r")
+    _sign_rc(repo, shims, tester=tester)  # `holder-a` is the signer: the own-seat rule is the tagged state's only
+    r = _verify(repo, shims, RC_TAG)
+    assert r.returncode == 0, r.stderr
+    assert "tester" not in tag_line(r) and tester not in r.stdout.replace("signer=holder-a", "")
+
+
+@pytest.mark.parametrize("own", ["v0.5.9-rc2", "v0.5.9", GREEN_TAG])
+def test_5618_soak_refuses_a_signed_object_whose_inner_name_is_another(tmp_path, shims, own):
+    """A replay: an old or other-state signed object under an rc ref name."""
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, own, message=annotation(repo, tester=None))
+    old = _git(repo, "rev-parse", f"refs/tags/{own}")
+    _git(repo, "update-ref", f"refs/tags/{RC_TAG}", old)
+    r = _verify(repo, shims, RC_TAG)
+    _refused(r)
+    assert f"named {own}, not {RC_TAG}" in r.stderr
+
+
+def test_5618_a_soak_object_is_not_accepted_under_a_deploy_name(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    _sign_rc(repo, shims)
+    old = _git(repo, "rev-parse", f"refs/tags/{RC_TAG}")
+    for name in (BASE_TAG, GREEN_TAG):
+        _git(repo, "update-ref", f"refs/tags/{name}", old)
+        r = _verify(repo, shims, name)
+        _refused(r)
+        assert f"named {RC_TAG}, not {name}" in r.stderr
+
+
+def test_5618_a_lightweight_or_unsigned_rc_tag_refuses(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    _git(repo, "tag", RC_TAG)
+    r = _verify(repo, shims, RC_TAG)
+    _refused(r)
+    assert "not an annotated tag" in r.stderr
+    _git(repo, "tag", "-f", "-a", "-m", annotation(repo, tester=None), RC_TAG)
+    r = _verify(repo, shims, RC_TAG)
+    _refused(r)
+    assert "not a good signature by a pinned key" in r.stderr
+    _git(repo, "tag", "-d", RC_TAG)
+    _sign_rc(repo, shims)
+    r = _verify(repo, shims, RC_TAG, env={"FAKE_VERIFY": "bad"})
+    _refused(r)
+    assert "signature did not verify" in r.stderr
+
+
+def test_5618_a_soak_tag_signed_by_a_key_that_is_not_pinned_refuses(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    _sign_rc(repo, shims)
+    r = run("verify-tag", repo, RC_TAG, PIN_B, shims=shims)
+    _refused(r)
+    assert "pinned key" in r.stderr
+
+
+@pytest.mark.parametrize("key", ["commit", "tree", "digest", "tier"])
+def test_5618_soak_refuses_a_missing_key_line(tmp_path, shims, key):
+    repo = make_repo(tmp_path / "r")
+    _sign_rc(repo, shims, drop=(key,))
+    r = _verify(repo, shims, RC_TAG)
+    _refused(r)
+    assert f"missing {key}" in r.stderr
+
+
+@pytest.mark.parametrize(
+    "key, line",
+    [("commit", "commit: " + "a" * 39), ("tree", "tree:" + "a" * 40), ("digest", "digest: " + "c" * 63), ("tier", "tier: Dev")],
+)
+def test_5618_soak_refuses_a_malformed_key_line(tmp_path, shims, key, line):
+    repo = make_repo(tmp_path / "r")
+    _sign_rc_with_line(repo, shims, key, line)
+    r = _verify(repo, shims, RC_TAG)
+    _refused(r)
+    assert f"malformed {key}" in r.stderr
+
+
+@pytest.mark.parametrize("key", ["commit", "tree"])
+def test_5618_soak_refuses_a_commit_or_tree_that_is_not_the_tags(tmp_path, shims, key):
+    repo = make_repo(tmp_path / "r")
+    _sign_rc_with_line(repo, shims, key, f"{key}: {'e' * 40}")
+    r = _verify(repo, shims, RC_TAG)
+    _refused(r)
+    assert f"{key} is not the {key} the tag points at" in r.stderr
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "v0.5.9",  # the final release name is not a soak name
+        "v0.5.9-rc",
+        "v0.5.9-rc1x",
+        "v0.5.9-rc1-green",
+        "v0.5.9-RC1",
+        "v0.5-rc1",
+        "0.5.9-rc1",
+        "vv0.5.9-rc1",
+        "v0.5.9-rc1\n",
+        "v0.5.9-rc1 ",
+        "v0.5.9-rc\u0661",  # a non-ASCII digit
+        "refs/tags/v0.5.9-rc1",
+    ],
+)
+def test_5618_only_the_exact_rc_name_shape_is_a_soak_name(tmp_path, shims, name):
+    repo = make_repo(tmp_path / "r")
+    _sign_rc(repo, shims, "v0.5.9")  # the final name is signed and in the clone: it is refused by NAME
+    _sign_rc(repo, shims)
+    r = _verify(repo, shims, name)
+    _refused(r)
+    assert "tag name must match" in r.stderr
+
+
+# ---- selection from the deploy record
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [RC_TAG, f"{RC_TAG},v0.5.9", f"v0.5.8,{RC_TAG}", f" {RC_TAG} ,, v0.5.9 ,", f"{RC_TAG},v0.5.9-rc", f"{RC_TAG},v0.5.9-rc2-hotfix"],
+)
+def test_5618_select_takes_the_one_rc_name_when_there_is_no_deploy_name(make_seat, raw):
+    assert make_seat().ns["select_deploy_tag"](raw) == RC_TAG
+
+
+@pytest.mark.parametrize(
+    "raw, chosen",
+    [
+        ("deploy/2027-01-01,v0.5.9-rc1", "deploy/2027-01-01"),  # today's record
+        ("v0.5.9-rc1,deploy/2027-01-01", "deploy/2027-01-01"),
+        ("v0.5.9-rc1,v0.5.9-rc2,deploy/2027-01-01", "deploy/2027-01-01"),
+        ("deploy/2027-01-01,v0.5.9-rc1,deploy/2027-01-01-green", "deploy/2027-01-01-green"),
+    ],
+)
+def test_5618_a_deploy_name_is_selected_as_before_whatever_rc_names_sit_beside_it(make_seat, raw, chosen):
+    assert make_seat().ns["select_deploy_tag"](raw) == chosen
+
+
+@pytest.mark.parametrize(
+    "raw, reason",
+    [
+        ("deploy/garbage,v0.5.9-rc1", "no deploy tag"),  # ANY deploy/ part: the rc is not a fallback
+        ("deploy/2027-01-01x,v0.5.9-rc1", "no deploy tag"),
+        ("deploy/2027-01-01,deploy/2027-01-02,v0.5.9-rc1", "more than one deploy tag"),
+    ],
+)
+def test_5618_a_deploy_refusal_is_not_rescued_by_an_rc_name(make_seat, raw, reason):
+    _refusal(make_seat(record={"alpha_tag": raw}), reason)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["v0.5.9-rc1,v0.5.9-rc2", "v0.5.9-rc2,v0.5.8,v0.5.9-rc1", "v0.5.9-rc1,v0.5.9-rc1"],
+)
+def test_5618_two_rc_names_refuse_and_both_are_named(make_seat, raw):
+    msg = _refusal(make_seat(record={"alpha_tag": raw}), "more than one release candidate tag")
+    for name in [p for p in raw.split(",") if "-rc" in p]:
+        assert repr(name) in msg, msg
+
+
+def test_5618_the_two_rc_refusal_is_bounded_like_the_rest(make_seat):
+    names = [f"v0.5.9-rc{n}" for n in range(1, 9)]
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(names)}), "more than one release candidate tag")
+    assert msg.endswith(" and 3 more") and len(msg) < 400, msg
+    huge = _refusal(make_seat(record={"alpha_tag": ",".join([f"v0.5.9-rc{'1' * 500}"] * 1000)}), "more than one release candidate tag")
+    assert len(huge) < 600, len(huge)
+
+
+# ---- the gate end to end
+
+
+@pytest.mark.parametrize("record", [RC_TAG, f"{RC_TAG},v0.5.9"])
+@pytest.mark.parametrize("agent", ["seat-one", "seat-two"])
+def test_5618_a_candidate_install_record_passes_the_gate_as_soak(make_seat, record, agent):
+    seat = make_seat(tag=RC_TAG, tester=None, record={"alpha_tag": record}, config={"agent_name": agent})
+    got = dict(l.split("=", 1) for l in seat.gate().splitlines())
+    assert list(got) == ["ref", "digest", "annotation_digest", "state", "signer"]
+    assert got["state"] == "soak" and got["ref"] == _ref_of(seat, RC_TAG) and got["digest"] == seat.digest
+
+
+def test_5618_the_cli_gate_prints_soak(make_seat, shims):
+    seat = make_seat(tag=RC_TAG, tester=None)
+    r = _cli(seat.helper, shims, "update", "--seat-home", str(seat.home), "--mod-root", str(seat.mod))
+    assert r.returncode == 0, r.stderr
+    assert "state=soak\n" in r.stdout and "tester=" not in r.stdout
+
+
+def test_5618_a_candidate_record_whose_tag_the_clone_lacks_is_refused_for_that_name(make_seat):
+    seat = make_seat(record={"alpha_tag": RC_TAG})  # the clone holds only the base deploy tag
+    _refusal(seat, f"tag {RC_TAG} not found in the repository")
+
+
+def test_5618_an_unsigned_candidate_tag_does_not_pass_the_gate(make_seat):
+    seat = make_seat(record={"alpha_tag": RC_TAG})
+    _git(seat.repo, "tag", "-a", "-m", "candidate", RC_TAG)
+    _refusal(seat, "signature")  # the fake gpg is satisfied only by a signature block in the object
+
+
+def test_5618_the_readme_documents_the_soak_state():
+    readme = (MOD / "README.md").read_text(encoding="utf-8")
+    for word in ("vX.Y.Z-rcN", "soak (candidate)"):
+        assert word in readme, word

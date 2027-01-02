@@ -107,8 +107,8 @@ type Pending = Claim & { step: CommandStep; ready: boolean }
 /** `reason` is set for a `replace` that did not stop: the fixed wake line carries no reason. */
 type Last = Claim & { step: CommandStep; outcome: Outcome; reason?: string }
 
-/** The two release states and how the record names them. Anything else is never a state. */
-export const STATE_LABEL = { tagged: 'tagged (tester-only)', green: 'green' } as const
+/** The three release states and how the record names them. Anything else is never a state; `soak` is never `green`. */
+export const STATE_LABEL = { tagged: 'tagged (tester-only)', green: 'green', soak: 'soak (candidate)' } as const
 
 export type State = {
   pending: Pending | undefined
@@ -244,7 +244,7 @@ const whyOf = (proc: Proc): string => oneLine(proc.stderr.split('\n').find(l => 
  * update, reload and replace: the content helper, by argument vector. Exit 0 must come with a ref, the digest the
  * helper computed, the digest from the signed annotation, a state (and a tester in the tagged state) and the signer.
  * Every value is read from the helper's stdout and validated; a key that is missing, repeated or malformed
- * refuses. Nothing here defaults: a state that is not exactly `tagged` or `green` is no state.
+ * refuses. Nothing here defaults: a state that is not exactly `tagged`, `green` or `soak` is no state.
  */
 async function contentGate(io: Io, asked: CommandStep): Promise<Gated> {
   // `replace` is gated as the update it finishes; the content helper knows the two content steps only.
@@ -275,9 +275,9 @@ async function contentGate(io: Io, asked: CommandStep): Promise<Gated> {
   if (ref === undefined || digest === undefined) return { ok: false, reason: 'the content check passed without a ref and digest pair', helper }
   const annotation = field(proc.stdout, 'annotation_digest', DIGEST64)
   if (annotation === undefined) return { ok: false, reason: 'the content check passed without a valid annotation digest', helper }
-  const named = field(proc.stdout, 'state', /^(tagged|green)$/)
-  if (named !== 'tagged' && named !== 'green') return { ok: false, reason: 'the content check passed without a valid release state', helper }
-  // The holder whose key verified the tag: exactly one line, in the shape of a seat name, in both states.
+  const named = field(proc.stdout, 'state', /^(tagged|green|soak)$/)
+  if (named !== 'tagged' && named !== 'green' && named !== 'soak') return { ok: false, reason: 'the content check passed without a valid release state', helper }
+  // The holder whose key verified the tag: exactly one line, in the shape of a seat name, in every state.
   const signer = field(proc.stdout, 'signer', SEAT_NAME)
   if (signer === undefined) return { ok: false, reason: 'the content check passed without a valid signer', helper }
   let tester: string | null = null
@@ -286,7 +286,7 @@ async function contentGate(io: Io, asked: CommandStep): Promise<Gated> {
     if (who === undefined) return { ok: false, reason: 'the content check passed a tagged release without a valid tester', helper }
     tester = who
   } else if (lines('tester').length > 0) {
-    return { ok: false, reason: 'the content check passed a green release with a tester line', helper }
+    return { ok: false, reason: `the content check passed a ${named} release with a tester line`, helper }
   }
   return { ok: true, ref, digest, annotation_digest: annotation, state: STATE_LABEL[named], tester, signer, helper }
 }
