@@ -435,7 +435,6 @@ def _assemble_response(head: str, body_blocks: list) -> dict:
 # ---------------------------------------------------------------------------
 _MAIN_MANIFEST_ID = "hooks/claude/engram-user-identity-hook.py:main"
 _FIRE_HOOK_NAME = "engram-user-identity-hook"
-_SAFE_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _FIRE = None  # this fire's record state (None outside main(), or when the emitter is unavailable)
 _FIRE_FLAG = None  # the reads flag as main() resolved it for this fire (None: not resolved yet)
 _FIRE_RAW = None  # this fire's stdin text, read once by _fire_begin (None: _main_impl reads sys.stdin itself)
@@ -466,13 +465,6 @@ def _fire_begin(flag, t0):
         raw = None
     fire = {"emitter": None, "id": uuid.uuid4().hex, "flag_on": flag is True, "t0": t0, "code": 1}
     # Each step has its own try: a failure in one costs only that step, never the start record.
-    sid = "unknown"
-    try:
-        value = json.loads(raw).get("session_id") if raw else None  # a non-object payload raises here
-        if isinstance(value, str) and _SAFE_SESSION_ID.match(value):
-            sid = value
-    except Exception:
-        pass
     try:
         from _hooklib import resolve_runtime_dir
 
@@ -481,6 +473,19 @@ def _fire_begin(flag, t0):
             sys.path.insert(0, _tdir)
         from engram_telemetry_store import write_telemetry_record
         write_telemetry_record(manifest_id=_MAIN_MANIFEST_ID, event_type="engram.telemetry.reached", fields={})
+    except Exception:
+        pass
+    sid = "unknown"
+    try:
+        value = json.loads(raw).get("session_id") if raw else None  # a non-object payload raises here
+        from _hooklib import resolve_runtime_dir
+
+        runtime_dir = resolve_runtime_dir(ENGRAM_HOME, "engram_log_emitter.py")
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        from engram_log_emitter import is_safe_session_id
+        if is_safe_session_id(value):
+            sid = value
     except Exception:
         pass
     try:

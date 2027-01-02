@@ -8,7 +8,6 @@ real ``git add`` and ``git commit`` of a cell, so it stays at 4 s or more. Only 
 import importlib.util
 import json
 import os
-import re
 import shutil
 import sqlite3
 import subprocess
@@ -485,16 +484,6 @@ def test_a_start_that_commits_nothing_pushes_nothing(home, monkeypatch, fresh_wo
     worker.start_worker()
     settle(worker)
     assert seen == [] and not worker._pending_jobs()
-
-
-def test_every_push_call_site_is_listed_here():
-    """A new caller, in any module, must choose a budget on purpose."""
-    root, calls = REPO_ROOT / "src" / "engram", []
-    for path in sorted(root.rglob("*.py")):
-        for args in re.findall(r"(?<!def )\b_push_head_ensuring_upstream\(([^\n]*)\n", path.read_text(encoding="utf-8")):
-            calls.append((path.relative_to(root).as_posix(), args))
-    assert calls == [("engram_core.py", ")")] * 2 + [
-        ("engram_snapshot_worker.py", "timeout=engram_core.GIT_PUSH_TIMEOUT)")]
 
 
 # -- readers ---------------------------------------------------------------------

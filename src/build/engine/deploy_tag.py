@@ -34,7 +34,8 @@ matched groups).  The anchor is the TAG on origin, which only the release seat c
 create; the branch alone is not one (anyone with write access can create a
 ``release/*`` branch).  That step runs only after today's dev/main check said no, shares
 the wrapper's one deadline, FAILS CLOSED on any failure, and returns the accepted
-``-rcN`` tag(s) only.  The self-reload check is deliberately NOT widened for it.
+``-rcN`` tag(s) only.  Accepting a name here says nothing about a signature: the
+self-reload check verifies one itself, and takes only a signed ``-rcN`` tag (#5618).
 """
 
 from __future__ import annotations

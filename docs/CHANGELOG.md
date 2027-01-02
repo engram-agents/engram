@@ -30,7 +30,13 @@ with an `-alpha` suffix during the alpha phase.
   index cannot be used, such as a Python that cannot load SQLite extensions, the list of similar observations holds
   keyword matches only when the setting is on, and the answer says so in `similar_existing_incomplete`. With the setting
   off such an install compares the vectors one by one in Python. The observation is written in both cases.
-
+- A signed release-candidate tag `vX.Y.Z-rcN` is a new state, `soak`, in the `engram-selfreload` mod: any seat may
+  upgrade to it, and the mod records it as `soak (candidate)`, never as green. It needs the same signature by a pinned
+  release key and the same match with the installed tree as the other two states, and no tester line. Two limits on the
+  first use. Only a candidate that already contains this change and was signed can be taken this way; one that was
+  pushed unsigned stays upgradable by hand. And the mod that is running must already know the state: one loaded from
+  before this change refuses `state=soak`, even when the newly installed helper passes the tag (read in the code, not
+  run live) [part of #5618].
 - `engramd.observation_single_via_owner` (default off, config only): when on, `engram_add_observation` (the single
   tool, not `engram_add_observation_batch`) runs through the engramd owner. The server opens the store nowhere for
   the call: it makes the checks that need no store, asks the owner once for the author, the evidence row and the
@@ -64,6 +70,15 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- The log writer and the session start hook put a `session_id` into a file name only if it is 1 to 128 ASCII letters,
+  digits, `.`, `_` or `-` and starts with a letter or digit. For any other id the log writer writes nothing and says
+  so in one stderr line, and the session start hook writes no session file (addresses #5467).
+- With `recall_in_context_exclusion.enabled` on (default off), recall no longer leaves a node out because it is newer
+  than the session's start or because it is pinned. A node that a helper made, and a pin that the start text cut, now
+  reach the main session. What was shown in this context window, or stands in the last compaction summary, is still
+  left out. On the prompt route the separate `same_session_echo` guard still holds a new node back for its first
+  10 minutes. On the tool route, what was shown is now recorded also when the owner's client cannot be loaded; before,
+  the same hint could come again (addresses #5418).
 - The Codex wake bridge (`codex-umwelt-wake.py`) no longer stops at a thread that Codex marked `systemError`, for
   example after a usage limit. It starts a turn there after a delay that grows from 1 to 30 minutes, puts the
   messages of a wake turn that failed back in the queue, does not pass over a newer thread in error for an older idle

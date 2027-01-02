@@ -1117,8 +1117,11 @@ def test_deploy_source_spaces_around_key_and_equals_still_protect(
 
 
 def test_deploy_source_empty_value_line_protects_nothing_but_others_still_do(
-        tmp_path, _isolated_engram_home):
+        tmp_path, _isolated_engram_home, monkeypatch):
     # an empty value must not resolve to the current directory and protect it
+    here = tmp_path / "cwd"  # a cwd of its own: a run started in a young agent worktree meets the age guard
+    here.mkdir()
+    monkeypatch.chdir(here)
     named = tmp_path / "named-tree"
     unnamed = tmp_path / "unnamed-tree"
     named.mkdir()

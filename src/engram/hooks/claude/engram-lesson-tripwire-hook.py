@@ -270,11 +270,11 @@ def _owner_conn():
 
 
 def _focused_read_conn():
-    """(build, conn) for the in-context resolver's one store read, `_hooklib._focused_ids`
-    (#3710, U8). Flag OFF: (True, None), the direct path as before. Flag ON: (True, the
+    """(build, conn) for the one store read of the route ledger's resolver, `_hooklib._focused_ids`
+    (#3710, U8); the live exclusion does not read the store (#5418). Flag OFF: (True, None), the direct path as before. Flag ON: (True, the
     fire's owner connection). Flag ON but the client cannot be imported: the failure is
-    recorded (one loud notice) and (False, None): the caller builds NO resolver (drops
-    nothing), because the alternative is a direct open on a flag-ON fire."""
+    recorded (one loud notice) and (False, None): the caller writes no ledger
+    line, because the alternative is a direct open on a flag-ON fire."""
     if not _owner_active():
         return True, None
     try:
@@ -2385,11 +2385,8 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
         # cornerstone are exempt on THIS route: a tripwire's job is
         # action-time salience, so it re-shows even what is in context.
         try:
-            _build, _rc = _focused_read_conn() if in_context_exclusion_enabled(ENGRAM_HOME) else (False, None)
-            if _build:
-                _resolver = build_exclusion_resolver(
-                    hook_input, read_conn=_rc,
-                    on_failure=lambda _e: _record_owner_failure("focused_ids", _e))
+            if in_context_exclusion_enabled(ENGRAM_HOME):
+                _resolver = build_exclusion_resolver(hook_input)
                 _drop = in_context_drop_ids(
                     [n for n in pool if isinstance(n, dict)], _resolver,
                     exempt_types=("lesson", "cornerstone"))
@@ -2488,18 +2485,17 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
             return
         try:
             _build, _rc = _focused_read_conn()
-            if not _build:
-                return
-            write_route_ledger(
-                "tool_recall", hook_input.get("session_id"),
-                tool_fire_key(hook_input.get("tool_name"), hook_input.get("tool_input")),
-                recall_query, result_, shown_, cut_,
-                source=turn["source"], default_cut="not_in_pool",
-                extra={"novel_terms": list(novel)},
-                read_conn=_rc,
-                on_failure=lambda _e: _record_owner_failure("focused_ids", _e),
-                payload=hook_input,
-            )
+            if _build:  # False: no ledger line, but what was shown is still recorded below (#5418)
+                write_route_ledger(
+                    "tool_recall", hook_input.get("session_id"),
+                    tool_fire_key(hook_input.get("tool_name"), hook_input.get("tool_input")),
+                    recall_query, result_, shown_, cut_,
+                    source=turn["source"], default_cut="not_in_pool",
+                    extra={"novel_terms": list(novel)},
+                    read_conn=_rc,
+                    on_failure=lambda _e: _record_owner_failure("focused_ids", _e),
+                    payload=hook_input,
+                )
         except Exception as exc:  # e.g. an unserialisable tool_input: fail-open
             print(f"route-ledger: {type(exc).__name__}: {exc}"[:300], file=sys.stderr)
         # #3613 S1 / #3670: the shown record is NOT appended here (this runs
@@ -2527,7 +2523,6 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
 # ---------------------------------------------------------------------------
 _MAIN_MANIFEST_ID = "hooks/claude/engram-lesson-tripwire-hook.py:main"
 _FIRE_HOOK_NAME = "engram-lesson-tripwire-hook"
-_SAFE_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _FIRE = None  # this fire's record state (None outside main(), or when the emitter is unavailable)
 _FIRE_FLAG = None  # the owner flag as main() resolved it for this fire (None: not resolved yet)
 _FIRE_RAW = None  # this fire's stdin text, read once by _fire_begin (None: _main_impl reads sys.stdin itself)
@@ -2549,19 +2544,23 @@ def _fire_begin(flag_on: bool):
     fire = {"emitter": None, "id": uuid.uuid4().hex, "flag_on": flag_on, "t0": time.perf_counter(),
             "nudges": 0, "error": False}
     # Each step has its own try: a failure in one costs only that step, never the start record.
-    sid = "unknown"
-    try:
-        value = json.loads(raw).get("session_id") if raw else None  # a non-object payload raises here
-        if isinstance(value, str) and _SAFE_SESSION_ID.match(value):
-            sid = value
-    except Exception:
-        pass
     try:
         _tdir = resolve_runtime_dir(ENGRAM_HOME, "engram_telemetry_store.py")
         if _tdir not in sys.path:
             sys.path.insert(0, _tdir)
         from engram_telemetry_store import write_telemetry_record
         write_telemetry_record(manifest_id=_MAIN_MANIFEST_ID, event_type="engram.telemetry.reached", fields={})
+    except Exception:
+        pass
+    sid = "unknown"
+    try:
+        value = json.loads(raw).get("session_id") if raw else None  # a non-object payload raises here
+        runtime_dir = resolve_runtime_dir(ENGRAM_HOME, "engram_log_emitter.py")
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        from engram_log_emitter import is_safe_session_id
+        if is_safe_session_id(value):
+            sid = value
     except Exception:
         pass
     try:

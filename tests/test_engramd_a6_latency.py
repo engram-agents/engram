@@ -363,7 +363,7 @@ def _flat_variant(tmp_path, hook_transform=None, hooklib_transform=None):
 
 
 def _focused_read_skipped(src):
-    """CONTROL: `_hooklib._focused_ids` (the exclusion resolver's focus read) no longer opens
+    """CONTROL: `_hooklib._focused_ids` (the focus read of the route ledger's resolver) no longer opens
     the store -- the effect the U8 change (#3710) has on a flag-ON fire. Before U8, dev opened
     it directly (twice per exclusion-ON fire: the route-ledger resolver and the exclusion
     resolver); this control keeps the negative cell independent of the tree under test."""

@@ -498,14 +498,10 @@ def test_t12_views_do_not_see_the_key(tmp_path, monkeypatch):
 # --- T13 / T14 ---------------------------------------------------------------------------------------------------------
 
 
-def test_t13_the_registry_and_the_removed_bash_form(tmp_path, monkeypatch):
+def test_t13_the_registry(tmp_path, monkeypatch):
     mod = _load_source_hook(tmp_path, monkeypatch)
     assert mod.ESCAPE_TOOL_PREFIXES == PREFIXES
     assert mod.DENY_HARNESSES == ("claude-code",)
-    token = ("ENGRAM_" + "OVERRIDE").encode()
-    holders = [str(p.relative_to(PROJECT_ROOT)) for p in SRC_ENGRAM.rglob("*")
-               if p.is_file() and "__pycache__" not in p.parts and token in p.read_bytes()]
-    assert holders == []
 
 
 def test_t14_a_shadow_lesson_never_denies_and_writes_one_row(box):

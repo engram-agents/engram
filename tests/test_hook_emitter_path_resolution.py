@@ -419,3 +419,21 @@ class TestAllEightHooksImportCleanly:
         assert "Traceback (most recent call last)" not in result.stderr, (
             f"{hook_name} raised an uncaught exception:\n{result.stderr}"
         )
+
+
+class TestSharedSessionIdCheckResolvesWhenDeployed:
+    """#5467: user-identity and lesson-tripwire import `is_safe_session_id` from the emitter module
+    at fire time. In the flattened layout that import must resolve: a safe id then names the log
+    file, where a failed one would leave "unknown" or no file."""
+
+    @pytest.mark.parametrize(
+        "hook_name", ["engram-user-identity-hook.py", "engram-lesson-tripwire-hook.py"]
+    )
+    def test_a_safe_id_is_kept(self, hook_name, plugin_root, engram_home, tmp_path, monkeypatch):
+        shutil.copy(HOOKS_SRC / hook_name, plugin_root / "hooks" / hook_name)
+        monkeypatch.setenv("HOME", str(tmp_path / "user_home"))
+        payload = {"session_id": "sid-shared-check", "transcript_path": "", "prompt": "hello"}
+        result = _run_hook(hook_name, payload, plugin_root, engram_home)
+        logs = engram_home / "logs" / "sessions"
+        names = sorted(p.name for p in logs.iterdir()) if logs.is_dir() else []
+        assert names == ["sid-shared-check.l1.jsonl"], (result.stdout, result.stderr)

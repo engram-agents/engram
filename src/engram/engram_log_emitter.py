@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -68,9 +69,42 @@ def _warn_dir_fsync_once(stderr_fn, exc: OSError) -> None:
     _DIR_FSYNC_WARNED = True
     stderr_fn(f"directory fsync failed ({exc!r}); durability not guaranteed")
 
+
+# The one definition of a session_id that may become part of a file name (#5467).
+# Use it through is_safe_session_id(): fullmatch, so a trailing newline is refused.
+_SAFE_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+# Once-per-process sentinel for the refusal line. Tests reset it between runs.
+_UNSAFE_SESSION_ID_WARNED: bool = False
+
+
+def is_safe_session_id(value: Any) -> bool:
+    """True iff `value` is a str that is safe as part of a file name."""
+    return isinstance(value, str) and _SAFE_SESSION_ID.fullmatch(value) is not None
+
+
+def _shown_session_id(value: Any) -> str:
+    """`value` for a stderr line: as it is when safe, else the repr of a bounded prefix."""
+    if is_safe_session_id(value):
+        return value
+    if isinstance(value, str):
+        return repr(value[:64])
+    return f"<{type(value).__name__}>"
+
+
+def _warn_unsafe_session_id_once(stderr_fn, session_id: Any) -> None:
+    global _UNSAFE_SESSION_ID_WARNED
+    if _UNSAFE_SESSION_ID_WARNED:
+        return
+    _UNSAFE_SESSION_ID_WARNED = True
+    stderr_fn(
+        f"session_id {_shown_session_id(session_id)} is not safe as a file name; "
+        f"no session log is written"
+    )
+
+
 # Event-type namespace check. All event types must match engram.<domain>.<action>.
-# Cheap regex equivalent without importing re — three dots required, all
-# segments non-empty, starts with "engram.".
+# Plain string checks: at least three dot-separated segments, all non-empty,
+# starting with "engram.".
 def _is_valid_event_type(et: str) -> bool:
     if not isinstance(et, str) or not et.startswith("engram."):
         return False
@@ -114,6 +148,9 @@ class Emitter:
         self._engram_home = engram_home_or_none()
         if self._engram_home is None:
             self._disabled = True  # a refused home disables writes even if a logs_dir was passed
+        if not self._disabled and not is_safe_session_id(session_id):
+            self._disabled = True  # #5467: the id names the log files
+            _warn_unsafe_session_id_once(self._stderr, session_id)
         if not self._disabled:
             try:
                 self.sessions_dir.mkdir(parents=True, exist_ok=True)
@@ -154,10 +191,13 @@ class Emitter:
                     initial_turn=initial_turn,
                     logs_dir=logs_dir,
                 )
-            elif _EMITTER_INSTANCE.session_id != session_id:
+            elif _EMITTER_INSTANCE.session_id != session_id and (
+                # two unsafe ids: the refusal line already said what there is to say
+                is_safe_session_id(session_id) or is_safe_session_id(_EMITTER_INSTANCE.session_id)
+            ):
                 _EMITTER_INSTANCE._stderr(
-                    f"init() called with session_id={session_id} but instance "
-                    f"already bound to {_EMITTER_INSTANCE.session_id}; "
+                    f"init() called with session_id={_shown_session_id(session_id)} but instance "
+                    f"already bound to {_shown_session_id(_EMITTER_INSTANCE.session_id)}; "
                     f"returning existing instance"
                 )
             return _EMITTER_INSTANCE
