@@ -323,6 +323,7 @@ def test_p6_relative_file_symlink_into_worktree_refuses(rig, good_base):
     _assert_refused(rig, res, good_base / ".claude" / "worktrees" / "w" / "d.py")
 
 
+@pytest.mark.usefixtures("ephemeral_tmp_path")
 def test_p6_temp_looking_symlink_to_good_dir_allowed(rig, good_base, tmp_path):
     hooks = _hooks(good_base, "h")
     link = tmp_path / "looks-temp"
