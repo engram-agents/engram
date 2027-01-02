@@ -195,11 +195,17 @@ def test_state_of_each_fixture(tmp_path, state, name, build):
 def test_none_when_nothing_is_there(tmp_path):
     out = Fx(tmp_path).check()
     assert out["state"] == "none"
-    assert out["i_do"] == [] and out["you_do"] == []
+    assert out["i_do"] == []
+    # a page under another account may not be visible to this seat
+    (step,) = out["you_do"]
+    assert step["commands"] and "ps -axo" in step["commands"][0]
+    assert "may not be visible" in step["say"]
 
 
 def test_both_lists_say_when_they_are_empty(tmp_path):
-    proc = Fx(tmp_path).run(json_out=False)
+    fx = Fx(tmp_path)
+    READY["empty agents"](fx)
+    proc = fx.run(json_out=False)
     assert proc.returncode == 0
     assert "I do: nothing." in proc.stdout
     assert "You do: nothing." in proc.stdout
@@ -535,3 +541,307 @@ def test_example_config_is_ready_and_the_server_starts(tmp_path):
     fx.with_config(None, text=EXAMPLE.read_text()).with_unit()
     assert fx.check()["state"] == "ready"
     assert _server_starts(fx, _args_of(fx))
+
+
+# --- the printed python takes no code from the current directory ------------------------------
+
+
+def _planted(directory: Path) -> Path:
+    """A directory holding a json.py that leaves a mark when something imports it."""
+    directory.mkdir(exist_ok=True)
+    mark = directory / "ran"
+    (directory / "json.py").write_text(f"open({str(mark)!r}, 'w').close()\n")
+    return mark
+
+
+@posix_only
+@pytest.mark.parametrize("build", [SINGLE["db only"], SHARED["other seat with db"]])
+def test_printed_repair_does_not_run_code_from_the_current_directory(tmp_path, build):
+    fx = Fx(tmp_path)
+    build(fx)
+    command = _repair_command(fx.check())
+    mark = _planted(fx.tmp / "paste here")
+    proc = subprocess.run(["bash", "-c", command.replace("sudo ", "")], capture_output=True,
+                          text=True, timeout=30, cwd=mark.parent)
+    assert not mark.exists(), "the planted json.py ran"
+    assert proc.returncode == 0, proc.stderr
+    assert "db" not in fx.config.read_text().replace(str(fx.tmp), "")
+    assert "python3 -I - " in command
+
+
+@posix_only
+def test_relative_inputs_are_printed_absolute(tmp_path):
+    fx = Fx(tmp_path)
+    fx.with_config({"agents": [DB]}).with_unit(config=False)
+    (fx.home / "viz-agents.json").write_text("{nope")
+    proc = subprocess.run(
+        [sys.executable, str(TOOL), "--unit", fx.unit.name, "--home", fx.home.name,
+         "--config", str(Path(fx.home.name) / "viz-agents.json"), "--json"],
+        capture_output=True, text=True, cwd=fx.tmp, timeout=60)
+    out = json.loads(proc.stdout)
+    assert shlex.quote(str(fx.home / "viz-agents.json")) in " ".join(commands(out))
+
+
+# --- no sudo on the seat's own files ------------------------------------------------------------
+
+
+def test_a_file_under_the_own_home_is_read_without_sudo(tmp_path):
+    fx = Fx(tmp_path)
+    fx.config = fx.home / "viz-agents.json"
+    fx.with_config(None, text="{nope").with_unit()
+    out = fx.check()
+    assert out["state"] == "unknown"
+    (command,) = commands(out, ("you_do",))
+    assert "sudo" not in command
+    assert shlex.quote(str(fx.config)) in command
+
+
+# --- the page's account: what the pasted block really does --------------------------------------
+
+
+def _system_check(fx, monkeypatch, capsys):
+    """The check, with the fixture's directory counted as a system unit directory."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("viz_upgrade_check_under_test", TOOL)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "SYSTEM_UNIT_DIRS", (str(fx.tmp) + os.sep,))
+    argv = ["--unit", str(fx.unit), "--home", str(fx.home), "--config", str(fx.config), "--json"]
+    if fx.root is not None:
+        argv += ["--snapshot-root", str(fx.root)]
+    module.main(argv)
+    return json.loads(capsys.readouterr().out)
+
+
+class Paste:
+    """Run a generated block with stubs for everything that would touch the host."""
+
+    def __init__(self, tmp: Path, *, setup=True, setup_rc=0):
+        self.tmp = tmp
+        self.human = tmp / "human home"
+        self.log = tmp / "paste.log"
+        self.stubs = tmp / "paste stubs"
+        self.stubs.mkdir()
+        log = shlex.quote(str(self.log))
+        self._stub("id", 'case "$1" in\n  -un) echo "$STUB_USER" ;;\n'
+                         '  -nG) echo "$STUB_GROUPS" ;;\n  *) exit 1 ;;\nesac\n')
+        for tool in ("sudo", "systemctl", "launchctl", "dseditgroup", "ps"):
+            self._stub(tool, f'echo "{tool} $*" >> {log}\n')
+        self._stub("getent", "exit 0\n")
+        self.script = (self.human / ".engram" / "marketplace" / "plugins" / "engram" / "tools"
+                       / "operator-setup-viz.sh")
+        if setup:
+            self.script.parent.mkdir(parents=True)
+            self.script.write_text(
+                f'# takes --snapshot-root\necho "setup $*" >> {log}\nexit {setup_rc}\n')
+
+    def _stub(self, name, body):
+        path = self.stubs / name
+        path.write_text("#!/bin/bash\n" + body)
+        path.chmod(0o755)
+
+    def run(self, out, *, user="human", groups="staff engram-viz"):
+        self.log.write_text("")
+        env = {"PATH": f"{self.stubs}:/usr/bin:/bin", "HOME": str(self.human),
+               "STUB_USER": user, "STUB_GROUPS": groups}
+        proc = subprocess.run(["bash", "-c", paste_block(out)], capture_output=True, text=True,
+                              env=env, cwd=self.tmp, timeout=30)
+        calls = self.log.read_text().splitlines()
+        self.disabled = [c for c in calls if "disable --now engram-viz.service" in c]
+        self.enabled = [c for c in calls if "enable --now engram-viz.service" in c
+                        and c not in self.disabled]
+        self.setups = [c for c in calls if c.startswith("setup ")]
+        self.calls = calls
+        return proc.stdout
+
+
+def _system_fixture(tmp_path, monkeypatch, capsys, user=None):
+    fx = Fx(tmp_path)
+    fx.with_config({"agents": [DB, {"name": "beta"}]}).with_root("alpha", "beta")
+    fx.with_unit(user=user)
+    return fx, _system_check(fx, monkeypatch, capsys)
+
+
+@posix_only
+@pytest.mark.parametrize("user", [None, "nobody"])
+def test_system_unit_page_user_is_the_human(tmp_path, monkeypatch, capsys, user):
+    _, out = _system_fixture(tmp_path, monkeypatch, capsys, user)
+    block = paste_block(out)
+    assert out["state"] == "shared"
+    assert 'PAGE_USER="$(id -un)"' in block
+
+
+@posix_only
+def test_restart_guard_of_a_system_unit(tmp_path, monkeypatch, capsys):
+    fx, out = _system_fixture(tmp_path, monkeypatch, capsys)
+    paste = Paste(fx.tmp)
+
+    said = paste.run(out, groups="staff")
+    assert "restart the computer" in said
+    assert not paste.disabled and not paste.setups
+
+    paste.run(out)
+    assert paste.setups == [f"setup --snapshot-root {fx.root}"]
+    assert len(paste.disabled) == 1 and not paste.enabled
+    assert paste.calls.index(paste.disabled[0]) < paste.calls.index(paste.setups[0])
+
+
+@posix_only
+def test_old_service_is_not_stopped_without_an_install_for_the_page(tmp_path, monkeypatch, capsys):
+    fx, out = _system_fixture(tmp_path, monkeypatch, capsys)
+    paste = Paste(fx.tmp, setup=False)
+    said = paste.run(out)
+    assert "ENGRAM must be installed" in said
+    assert not paste.disabled and not paste.setups
+
+
+@posix_only
+def test_old_service_comes_back_when_the_new_one_cannot_start(tmp_path, monkeypatch, capsys):
+    fx, out = _system_fixture(tmp_path, monkeypatch, capsys)
+    paste = Paste(fx.tmp, setup_rc=1)
+    paste.run(out)
+    assert paste.disabled and paste.setups and len(paste.enabled) == 1
+    assert paste.calls.index(paste.setups[0]) < paste.calls.index(paste.enabled[0])
+
+
+@posix_only
+def test_single_seat_system_unit_restarts_the_system_unit(tmp_path, monkeypatch, capsys):
+    fx = Fx(tmp_path)
+    fx.with_config({"agents": [DB]}).with_unit(user=getpass.getuser())
+    out = _system_check(fx, monkeypatch, capsys)
+    assert out["state"] == "single"
+    assert "sudo systemctl restart engram-viz.service" in paste_block(out)
+    assert not any("--user restart" in c for c in commands(out))
+
+
+@posix_only
+@not_root
+def test_page_of_another_account_is_started_only_as_that_account(tmp_path):
+    fx = Fx(tmp_path)
+    fx.with_config({"agents": [DB]}).with_root("alpha").with_unit(user="root")
+    out = fx.check()
+    paste = Paste(fx.tmp)
+
+    said = paste.run(out, user="human")
+    assert "as root" in said
+    assert not paste.setups and not paste.disabled
+
+    said = paste.run(out, user="root", groups="staff")
+    assert "restart the computer" in said and not paste.setups
+
+    paste.run(out, user="root")
+    assert paste.setups == [f"setup --snapshot-root {fx.root}"]
+    assert not paste.disabled
+
+
+@posix_only
+def test_shared_setup_command_is_the_page_accounts_install(tmp_path):
+    fx = Fx(tmp_path)
+    SHARED["other seat with db"](fx)
+    block = paste_block(fx.check())
+    assert '"$HOME/.engram/marketplace/plugins/engram/tools/operator-setup-viz.sh"' in block
+    assert str(SRC) not in block
+
+
+# --- owner and mode are changed only on a dedicated directory -----------------------------------
+
+
+def _changes_to(out, path):
+    word = shlex.quote(str(path))
+    return [line for line in paste_block(out).splitlines()
+            if any(f"sudo {verb}" in line and line.endswith(" " + word)
+                   for verb in ("chown", "chmod"))]
+
+
+BUILDS = {"single": lambda fx: fx.with_config({"agents": []}).with_unit(),
+          "shared": lambda fx: fx.with_config({"agents": [DB, {"name": "beta"}]}).with_unit()}
+
+
+@posix_only
+@pytest.mark.parametrize("kind", list(BUILDS))
+def test_refused_dedicated_root_gets_owner_and_mode(tmp_path, kind):
+    fx = Fx(tmp_path)
+    fx.with_root("alpha")
+    BUILDS[kind](fx)
+    fx.root.chmod(0o777)
+    assert _changes_to(fx.check(), fx.root)
+
+
+@posix_only
+@not_root
+@pytest.mark.parametrize("kind", list(BUILDS))
+@pytest.mark.parametrize("what", ["other content", "the home"])
+def test_root_with_other_content_or_a_home_is_left_alone(tmp_path, kind, what):
+    fx = Fx(tmp_path)
+    if what == "the home":
+        fx.root = fx.tmp  # HOME of the check
+        fx.root.chmod(0o777)
+    else:
+        fx.with_root("alpha")
+        (fx.root / "notes.txt").write_text("x")
+        fx.root.chmod(0o777)
+    BUILDS[kind](fx)
+    out = fx.check()
+    fx.root.chmod(0o755)
+    assert not _changes_to(out, fx.root), paste_block(out)
+    assert "engram-snapshots" in paste_block(out)
+    assert any("not a directory made only for this" in s["say"] for s in out["you_do"])
+
+
+@posix_only
+@pytest.mark.parametrize("kind", list(BUILDS))
+@pytest.mark.parametrize("root", ["/", "/tmp", "/var", "/srv", "/home", "/Users", "/etc", "/usr",
+                                  "/private", "/private/tmp", "/private/var"])
+def test_system_directories_never_get_owner_or_mode(tmp_path, kind, root):
+    fx = Fx(tmp_path)
+    BUILDS[kind](fx)
+    out = fx.check("--snapshot-root", root)
+    assert not _changes_to(out, root), paste_block(out)
+
+
+@posix_only
+@not_root
+@pytest.mark.parametrize("kind", list(BUILDS))
+def test_writable_parent_is_named_as_the_cause(tmp_path, kind):
+    fx = Fx(tmp_path)
+    parent = fx.tmp / "open parent"
+    parent.mkdir()
+    fx.root = parent / "snap"
+    fx.root.mkdir()
+    fx.root.chmod(0o755)
+    parent.chmod(0o777)
+    BUILDS[kind](fx)
+    out = fx.check()
+    parent.chmod(0o755)
+    assert not _changes_to(out, fx.root), paste_block(out)
+    assert any("parent directory" in s["say"] for s in out["you_do"])
+    assert "engram-snapshots" in paste_block(out)
+
+
+# --- drop-ins of the installed unit --------------------------------------------------------------
+
+
+def test_dropins_of_the_installed_unit_are_judged_with_the_staged_one(tmp_path):
+    fx = Fx(tmp_path)
+    fx.with_config({"agents": []}).with_unit(config=False)
+    dropins = fx.tmp / "installed.service.d"
+    dropins.mkdir()
+    (dropins / "override.conf").write_text(
+        f"[Service]\nExecStart=\nExecStart=/usr/bin/python3 -m viz.server --db /x "
+        f"--config {shlex.quote(str(fx.config))}\n")
+    assert fx.check()["state"] == "ready"
+    out = fx.check("--dropins", str(dropins))
+    assert out["state"] == "single"
+    block = paste_block(out)
+    assert "operator-setup-viz.sh" not in block, "the setup script does not rewrite a drop-in"
+    assert any(str(dropins) in s["say"] for s in out["you_do"])
+
+
+# --- the upgrade skill ----------------------------------------------------------------------------
+
+
+def test_skill_runs_the_check_before_the_macos_note():
+    text = (SRC / "skills" / "claude" / "engram-upgrade" / "SKILL.md").read_text()
+    step = text[text.index("## Step 6 "):text.index("## Step 7 ")]
+    assert step.index("viz_upgrade_check.py") < step.index("**macOS note:**")

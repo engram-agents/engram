@@ -75,11 +75,11 @@ class Host:
         root.chmod(0o755)
         return root
 
-    def run(self, *args):
+    def run(self, *args, cwd=None):
         env = _make_env(str(self.stubs), str(self.home), engram_home=str(self.engram))
         env.pop("CLAUDE_PLUGIN_ROOT", None)
         return subprocess.run(["bash", str(self.script), *args], capture_output=True, text=True,
-                              env=env, timeout=120)
+                              env=env, timeout=120, cwd=cwd)
 
     def ok(self, *args):
         proc = self.run(*args)
@@ -214,3 +214,62 @@ def test_unreadable_installed_unit_does_not_lose_the_root(tmp_path):
     assert proc.returncode != 0
     assert "--snapshot-root" in proc.stderr
     assert host.plist.read_text() == "<?xml broken"
+    # and the advice works
+    root = host.root()
+    host.ok("--snapshot-root", str(root))
+    assert host.plist_root() == str(root)
+
+
+def test_unusable_kept_root_can_be_replaced(tmp_path):
+    host = Host(tmp_path, "Darwin")
+    root = host.root()
+    host.ok("--snapshot-root", str(root))
+    host.plist.write_text(host.plist.read_text().replace(str(root), "relative/root"))
+    proc = host.run()
+    assert proc.returncode != 0 and "--snapshot-root" in proc.stderr
+    host.ok("--snapshot-root", str(root))
+    assert host.plist_root() == str(root)
+
+
+@no_etc_config
+def test_linux_broken_units_are_replaced_when_the_root_is_given(tmp_path):
+    host = Host(tmp_path, "Linux")
+    host.unit.parent.mkdir(parents=True)
+    for unit in (host.unit, host.workbench):
+        unit.write_text("[Service]\nExecStart=/usr/local/bin/wrapper\n")
+    assert host.run().returncode != 0
+    root = host.root()
+    host.ok("--snapshot-root", str(root))
+    assert unit_root(host.unit) == str(root) == unit_root(host.workbench)
+
+
+def test_installed_dropin_is_judged_with_the_staged_unit(tmp_path):
+    host = Host(tmp_path, "Linux")
+    config = host.tmp / "agents.json"
+    config.write_text(json.dumps({"agents": []}))
+    dropins = Path(str(host.unit) + ".d")
+    dropins.mkdir(parents=True)
+    (dropins / "override.conf").write_text(
+        "[Service]\nExecStart=\nExecStart=/usr/bin/python3 -m viz.server --db /x "
+        f"--config {shlex.quote(str(config))}\n")
+    proc = host.run()
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert not host.unit.exists()
+    assert "restart" not in host.calls.read_text()
+
+
+def test_import_gate_takes_no_code_from_the_current_directory(tmp_path):
+    host = Host(tmp_path, "Darwin")
+    (host.plugin / "health").mkdir(exist_ok=True)
+    (host.plugin / "health" / "__init__.py").write_text("")
+    (host.plugin / "health" / "engine.py").write_text("import json\n")
+    (host.plugin / "tools" / "__init__.py").write_text("")
+    (host.plugin / "tools" / "config_schema.py").write_text("SCHEMA = {}\n")
+    _write_stub(host.stubs, "python3",
+                f'#!/usr/bin/env bash\nexec {shlex.quote(sys.executable)} "$@"\n')
+    here = host.tmp / "paste here"
+    here.mkdir()
+    mark = here / "ran"
+    (here / "json.py").write_text(f"open({str(mark)!r}, 'w').close()\n")
+    host.run("--dry-run", cwd=here)
+    assert not mark.exists(), "the planted json.py ran"
