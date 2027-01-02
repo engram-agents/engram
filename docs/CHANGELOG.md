@@ -18,11 +18,16 @@ with an `-alpha` suffix during the alpha phase.
   pushed unsigned stays upgradable by hand. And the mod that is running must already know the state: one loaded from
   before this change refuses `state=soak`, even when the newly installed helper passes the tag (read in the code, not
   run live) [part of #5618].
-- The engramd owner now has an op that writes one `engram_add_observation` call in one transaction: the observation,
-  its evidence row (new, or reused by url or id), its prediction when the call has a predictive event, each with the
-  vector of its own role, recorded in the owner's write ledger (part of unit S-4.3 of #2652). The server does not
-  call it yet and no setting reaches it, so a seat sees no change; the setting `engramd.observation_single_via_owner`
-  (default off) arrives with the server part and will cover the single tool only, not `engram_add_observation_batch`.
+- `engramd.observation_single_via_owner` (default off, config only): when on, `engram_add_observation` (the single
+  tool, not `engram_add_observation_batch`) runs through the engramd owner. The server opens the store nowhere for
+  the call: it makes the checks that need no store, asks the owner once for the author, the evidence row and the
+  similar observations, and then asks the owner to write the observation, its evidence row (new, or reused by url or
+  id) and its prediction in one transaction, each with the vector of its own role, recorded in the owner's write
+  ledger (part of unit S-4.3 of #2652). With the setting off the answer is byte for byte the answer of every earlier
+  build. A mistake that can be seen without the store is named before one that needs it, so with the setting on a call
+  with two mistakes may name the other one first. A keyword with a lone surrogate character is stored when the
+  setting is off and refused when it is on. A call larger than one request (1 MiB, the vectors included) is refused
+  with a message that names the fields to shorten; a refusal of the read says which setting to switch off.
   The owner works out the confidence, whether the source is a file, and the state of the evidence row's metadata
   inside the transaction, and checks the author again there; it refuses a value the direct path would refuse and that
   the text alone can show (an invented url scheme, a recall flag that contradicts its text), a vector block that is not of the row's text

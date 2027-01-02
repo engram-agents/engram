@@ -46,16 +46,16 @@ MALFORMED = [("number", 5), ("float", 1.5), ("boolean", True), ("object", {"ls_0
 #: The whole answer to a malformed value: it names the field and repeats nothing of the value.
 REFUSAL = {"error": f"{KEY} must be a string or a list of strings"}
 OWNER_FLAGS = ("updates_via_owner", "focus_via_owner", "creates_via_owner", "tool_reads_via_owner",
-               "embedding_reads_via_owner", "summaries_via_owner")
+               "embedding_reads_via_owner", "summaries_via_owner", "observation_single_via_owner")
 SESSION = "11111111-2222-3333-4444-555555555555"
 #: Their run is state of the owner process: with no owner up they refuse, whatever the flags say.
 NEEDS_OWNER = {"engram_cascade_start_unblock", "engram_cascade_end_unblock"}
 #: In the owner's read registry, but the server's own tool runs it in the server process whatever the flags say.
 #: Its owner path is compared on the owner's socket.
 SERVER_RUNS_ITSELF = {"engram_query"}
-#: The owner has the op, but the server does not send the call to it yet (#5473). The server part takes the tool out:
-#: from then on the owner IS asked, and the comparison goes red for a name left here.
-NOT_SENT_YET = {"engram_add_observation"}
+#: A tool the owner has the op for, and the server does not send yet (#5473): none now. A name here is compared as
+#: "the owner is NOT asked", and goes red for a tool the server does send.
+NOT_SENT_YET: set = set()
 LINE = "Alpha fixture sentence number {n} says the count is {n}."
 
 

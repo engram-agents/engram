@@ -162,4 +162,185 @@ def set_config(home, **sections) -> None:
     path.write_text(json.dumps(cfg), encoding="utf-8")
 
 
+# --- the server side of one call (part 2 of #5473): flag ON against flag OFF --------------------------------------
+
+import contextlib  # noqa: E402
+import socket  # noqa: E402
+import threading  # noqa: E402
+
+from _s41_harness import ABSENT, served  # noqa: E402
+
+FLAG = "observation_single_via_owner"  # fixed by the spec: `engramd.observation_single_via_owner`, default OFF
+TOOL = OBS
+READ = "engram_add_observation_read"
+ASKED = ["ping", READ, "ping", TOOL]  # what a flag-ON call that reaches the write asks of the owner, in order
+MARK = "zqxmark"  # a word no fixture holds; the leak cell plants it in every text field
+NX_HOST = "no-such-host.invalid"  # the DNS stub answers "no such name" for this host
+
+
+def nid(prefix: str, number: int) -> str:
+    """A node id that no row holds, made at run time (the cells never write such a token in a file)."""
+    return f"{prefix}_{number}"
+
+
+GHOST_EV, GHOST_PN = nid("ev", 9999), nid("pn", 9999)  # no such evidence row, no such person
+OTHER_EV, PLANTED_EV = nid("ev", 9100), nid("ev", 9901)  # the source of a planted match; a row a cell inserts
+
+
+def tool_payload(**changes) -> dict:
+    """A good payload of the TOOL (not of the op): a new url, a factual observation."""
+    base = {"url": "https://five.example.org/page-a", "title": "A page about the survey",
+            "quoted_text": "The survey found the quantity rose by nine percent.",
+            "interpretation": "Reads as a rise in the quantity.", "claim": "The quantity rose nine percent.",
+            "quote_type": "attributed_analysis"}
+    return {**base, **changes}
+
+
+def dns_stub(mp) -> None:
+    """Every host resolves, but `NX_HOST`, which is a definite name-not-found (as the direct path reads it)."""
+    def getaddrinfo(host, *a, **k):
+        if host == NX_HOST:
+            raise socket.gaierror(socket.EAI_NONAME, "no such name")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+    mp.setattr(socket, "getaddrinfo", getaddrinfo)
+
+
+class TextFailEmbedder(FakeEmbedder):
+    """An embedder that fails for the texts `fails(text)` says, and is good for the rest."""
+
+    def __init__(self, fails):
+        super().__init__()
+        self.fails = fails
+
+    def embed(self, text, _model):
+        self.embeds.append((text, threading.get_ident()))
+        if self.fails(text):
+            raise RuntimeError(self.message)
+        return self.vector(text)
+
+
+class NoEmbedder(FakeEmbedder):
+    """No embedder on this seat: the server embeds nothing and says so."""
+
+    def is_available(self):
+        return False
+
+
+def install_embedder(env, mp, kind=None):
+    """`kind`: None (good), "down" (every call fails), "none" (unavailable), a function of the text (fails where
+    true), or an embedder object. Returns the embedder installed."""
+    if kind is None:
+        fake = FakeEmbedder()
+    elif kind == "down":
+        fake = FakeEmbedder(fail=-1)
+    elif kind == "none":
+        fake = NoEmbedder()
+    elif callable(kind):
+        fake = TextFailEmbedder(kind)
+    else:
+        fake = kind
+    mp.setattr(env.core, "_embedder", fake)
+    return fake
+
+
+def texts_made(fake) -> list:
+    """The texts this server thread embedded (the in-process owner embeds nothing for this tool)."""
+    return [t for t, thread in fake.embeds if thread == threading.get_ident()]
+
+
+def match(i, similarity, evidence_id, kind="semantic") -> dict:
+    """A planted match of the similarity search, in the shape the search gives."""
+    m = {"id": f"ob_9{i:03d}", "claim": f"an older claim number {i}", "confidence": 0.8, "match_type": kind,
+         "evidence_id": evidence_id, "recall_summary": None, "recall_keywords": None}
+    if kind == "semantic":
+        m["similarity"] = similarity
+    return m
+
+
+class Plant:
+    """The similarity search answers a planted list, on both paths: the direct path's search (`core`), and the
+    `similar` part of the owner's read as the server gets it."""
+
+    def __init__(self, make, ran="full", reason=None):
+        self.make, self.ran, self.reason = make, ran, reason
+
+    def off(self, env, mp) -> None:
+        matches, ran, reason = self.make(env), self.ran, self.reason
+
+        def fake(*a, **k):
+            outcome = k.get("outcome")
+            if outcome is not None:
+                outcome["ran"], outcome["reason"] = ran, reason
+            return [dict(m) for m in matches]
+
+        mp.setattr(env.core, "_similar_existing_matches", fake)
+
+    def on(self, env, mp) -> None:
+        matches, ran, reason = self.make(env), self.ran, self.reason
+        real = env.srv._internal_read_via_owner
+
+        def wrapped(method, params):
+            answer, failure = real(method, params)
+            if answer is not None:
+                answer = {**answer, "similar": {"ran": ran, "reason": reason, "matches": [dict(m) for m in matches]}}
+            return answer, failure
+
+        mp.setattr(env.srv, "_internal_read_via_owner", wrapped)
+
+
+def run_off(env, mp, text, *, setup=None, embedder=None, plant=None, flag=ABSENT):
+    """One call on a fresh copy of the store, the flag absent (or `flag`). Returns (reply, home, embedder)."""
+    home = env.arm()
+    env.set_flag(flag, key=FLAG)
+    fake = install_embedder(env, mp, embedder)
+    if setup:
+        setup(env)
+    if plant:
+        plant.off(env, mp)
+    return env.call(TOOL, text), home, fake
+
+
+class Served(list):
+    """The method names the owner served, and (`calls`) the (method, params) pairs."""
+    calls: list = []
+
+
+@contextlib.contextmanager
+def on_arm(env, mp, *, setup=None, embedder=None):
+    """A fresh copy of the store with the flag ON and an owner. `setup` runs BEFORE the flag is set and the owner
+    starts. Yields (owner, embedder)."""
+    env.arm()
+    env.set_flag(ABSENT, key=FLAG)
+    fake = install_embedder(env, mp, embedder)
+    if setup:
+        setup(env)
+    env.set_flag(True, key=FLAG)
+    with env.owner() as o:
+        o.seen.clear()
+        yield o, fake
+
+
+def run_on(env, mp, text, *, setup=None, embedder=None, plant=None):
+    """The same call with the flag ON and an owner, on another fresh copy. Returns (reply, home, embedder, what the
+    owner served as a `Served`)."""
+    with on_arm(env, mp, setup=setup, embedder=embedder) as (o, fake):
+        if plant:
+            plant.on(env, mp)
+        reply = env.call(TOOL, text)
+        seen = Served(served(o))
+        seen.calls = list(o.seen)
+    return reply, env.home, fake, seen
+
+
+def both(env, monkeypatch, payload, **kw):
+    """(off reply, on reply, off home, on home, off embedder, on embedder, what the owner served)."""
+    text = payload if isinstance(payload, str) else json.dumps(payload)
+    with monkeypatch.context() as m:
+        off, off_home, off_fake = run_off(env, m, text, **kw)
+    with monkeypatch.context() as m:
+        on, on_home, on_fake, seen = run_on(env, m, text, **kw)
+    return off, on, off_home, on_home, off_fake, on_fake, seen
+
+
 __all__ = [n for n in dir() if not n.startswith("_")] + ["FakeEmbedder", "fake_vector", "sha"]

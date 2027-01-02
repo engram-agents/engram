@@ -1387,6 +1387,10 @@ def _evidence_reuse_reply(evidence_id: str, yellow_warning: Optional[str]) -> di
     return reuse
 
 
+#: The default of `_evidence_plan`'s `existing`: look the url up in the store, as every caller but one does.
+_LOOK_UP = object()
+
+
 def _evidence_plan(
     url: str = "",
     title: str = "",
@@ -1395,6 +1399,7 @@ def _evidence_plan(
     content_snippet: str = "",
     source_repo: str = "",
     repo_path: str = "",
+    existing=_LOOK_UP,
 ) -> dict:
     """Everything an evidence write decides before it writes (#5473). WRITES NOTHING.
 
@@ -1415,11 +1420,14 @@ def _evidence_plan(
 
     The look-up here is only a saving: ``_insert_evidence_row`` looks the url up
     again inside the write transaction, and that answer decides.
+
+    ``existing``: a caller that already has the answer of the look-up (the evidence row of this url, or None)
+    gives it here, and the store is not opened (the server of a call that runs in the owner, #5473).
     """
     _fields_err = _evidence_fields_error(url, title)
     if _fields_err:
         return {"status": "error", "error": _fields_err}
-    conn = core._get_db()
+    conn = core._get_db() if existing is _LOOK_UP else None
     try:
         # Compute domain + yellow-card match early so every success return path
         # can surface the warning (short-circuit reuse returns included).
@@ -1431,9 +1439,11 @@ def _evidence_plan(
         # Check for existing URL — same URL → same evidence node, always.
         # Per-observation versioning (the evidence-block refactor derivation) means content changes don't fork
         # evidence; the new revision is recorded on the observation citing it.
-        existing = evidence_row_for_url(conn, url)
+        if conn is not None:
+            existing = evidence_row_for_url(conn, url)
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
     if existing:
         return {
             "status": "reuse",
@@ -1945,6 +1955,27 @@ class _EvidenceVanished(Exception):
         self.evidence_id = evidence_id
 
 
+def _author_shape_message(author_id: str) -> str:
+    """The text for a `standpoint_author_id` that is not a stable id. One copy: the warning with the hard gate off, the
+    direct gate and the gate in the owner path must say the same words."""
+    return (
+        f"standpoint_author_id '{author_id}' looks like a display name "
+        "rather than a stable ID. Use a pn_* node ID for in-graph entities, or a "
+        "namespaced string (orcid:…, doi-author:…, domain:handle) for external "
+        "authors. See #1348 convention."
+    )
+
+
+def _author_dangling_message(author_id: str) -> str:
+    """The text for a `pn_*` id that names no current person node. One copy, for both paths."""
+    return (
+        f"standpoint_author_id '{author_id}' has the pn_* shape but does "
+        "not resolve to an existing, current person node — a dangling reference. "
+        "See #1827. No current person node has this ID. Check for a typo, or mint "
+        "one: engram_add_person."
+    )
+
+
 def _observation_prepare(
     *,
     quoted_text: str,
@@ -1976,13 +2007,30 @@ def _observation_prepare(
     recall_keywords: Optional[list],
     evidence_type: str,
     original_url: str,
+    facts=None,
+    made=None,
 ):
     """Everything an observation call decides before it writes: every check, every read, and every model
     call but one (the polarity check, off by default, runs in `_observation_answer`).
 
     Returns the refusal text (a str, the reply of the call) or the dict the next steps use: ``fields`` and ``blocks``
-    for `_observation_write`, and the rest for `_observation_answer` and the driver. Writes nothing. It opens its own
-    store connection for the reads and closes it (a second open per call: the write step gets the driver's).
+    for `_observation_write`, and the rest for `_observation_answer` and the driver. Writes nothing. On the direct
+    path it opens its own store connection for the reads and closes it (a second open per call: the write step gets
+    the driver's); with ``facts`` it opens none.
+
+    ``facts`` (#5473): None is the direct path above, as it always was. Otherwise the call runs in the engramd owner and
+    this function opens the store NOWHERE: ``facts(claim, author_id, evidence)`` is called once, after every check that
+    needs no store, and gives the read of the owner (a dict with ``author``, ``evidence`` and ``similar``), or a str:
+    the refusal text the call then ends with. ``evidence`` is ``{"id": ...}`` or ``{"url": ...}``; ``author_id`` is
+    None when no author is to be checked. Then, in this order: the author (shape and hint, dangling person), an
+    evidence id that is not there, and what needs the row: the quote and version of a row cited by id, and the url
+    checks of a url that has no row. A mistake that can be seen without the store is named before one that needs it.
+    ``made``: the vectors the caller made before the read, ``{"observation": (text, block)}``; the block is used for
+    the observation when the text it was made of is the text the row will hold, exactly.
+
+    The two paths part at each test of ``facts`` below, in this order: the author gate, the one read and the checks on
+    its answer, the evidence plan, the main connection, the evidence row, the similar list, the row's metadata, and
+    the evidence inputs of the write. An edit at one of them has a second side to read.
     """
 
     # Per the bool-string-truthy lesson: bool-string truthy trap at wrapper boundary. JSON-string
@@ -2136,22 +2184,12 @@ def _observation_prepare(
         # Legacy warn-not-reject (#1348), byte-compatible with pre-#1827:
         # format check only, no dangling-pn lookup, no repair hint.
         if _author_id_bad_shape:
-            _author_id_warning = (
-                f"standpoint_author_id '{standpoint_author_id}' looks like a display name "
-                "rather than a stable ID. Use a pn_* node ID for in-graph entities, or a "
-                "namespaced string (orcid:…, doi-author:…, domain:handle) for external "
-                "authors. See #1348 convention."
-            )
-    elif standpoint_author_id:
+            _author_id_warning = _author_shape_message(standpoint_author_id)
+    elif standpoint_author_id and facts is None:
         _gate_conn = core._get_db()
         try:
             if _author_id_bad_shape:
-                _author_id_msg = (
-                    f"standpoint_author_id '{standpoint_author_id}' looks like a display name "
-                    "rather than a stable ID. Use a pn_* node ID for in-graph entities, or a "
-                    "namespaced string (orcid:…, doi-author:…, domain:handle) for external "
-                    "authors. See #1348 convention."
-                )
+                _author_id_msg = _author_shape_message(standpoint_author_id)
                 _repair_hint = _find_person_repair_hint(_gate_conn, standpoint_author_id)
                 if _repair_hint:
                     _author_id_msg = f"{_author_id_msg} {_repair_hint}"
@@ -2162,12 +2200,7 @@ def _observation_prepare(
                     (standpoint_author_id,),
                 ).fetchone()
                 if not _pn_row:
-                    return json.dumps({"error": (
-                        f"standpoint_author_id '{standpoint_author_id}' has the pn_* shape but does "
-                        "not resolve to an existing, current person node — a dangling reference. "
-                        "See #1827. No current person node has this ID. Check for a typo, or mint "
-                        "one: engram_add_person."
-                    )})
+                    return json.dumps({"error": _author_dangling_message(standpoint_author_id)})
         finally:
             _gate_conn.close()
 
@@ -2254,6 +2287,30 @@ def _observation_prepare(
         if _short_err:
             return json.dumps({"error": _short_err})
 
+    _read = None
+    if facts is not None:
+        # The call runs in the owner (#5473): the store is asked ONCE, and only now, after every check that needs no
+        # store. The evidence plan's own required-field check needs none either, so it comes first.
+        if not evidence_id and url:
+            _fields_err = _evidence_fields_error(url, title)
+            if _fields_err:
+                return json.dumps({"error": f"Failed to create evidence node: {_fields_err}"})
+        _read = facts(claim, (standpoint_author_id or None) if _hard_gate else None,
+                      {"id": evidence_id} if evidence_id else {"url": url})
+        if isinstance(_read, str):
+            return _read  # the read failed: the refusal text of the call
+        if _hard_gate and standpoint_author_id:
+            _author = _read["author"]
+            if _author_id_bad_shape:
+                _author_id_msg = _author_shape_message(standpoint_author_id)
+                if _author["hint"]:
+                    _author_id_msg = f"{_author_id_msg} {_author['hint']}"
+                return json.dumps({"error": _author_id_msg})
+            if re.match(r"^pn_\d+$", standpoint_author_id) and not _author["current"]:
+                return json.dumps({"error": _author_dangling_message(standpoint_author_id)})
+        if evidence_id and _read["evidence"] is None:
+            return json.dumps({"error": f"Evidence node '{evidence_id}' not found."})
+
     _yellow_forward = None
     _ev_plan = None
     if not evidence_id and url:
@@ -2263,6 +2320,7 @@ def _observation_prepare(
         _ev_plan = _evidence_plan(
             url=url, title=title, domain=domain, source_date=source_date,
             source_repo=source_repo, repo_path=repo_path,
+            **({} if facts is None else {"existing": _read["evidence"]}),
         )
         if _ev_plan["status"] == "error":
             return json.dumps({"error": f"Failed to create evidence node: {_ev_plan['error']}"})
@@ -2273,7 +2331,7 @@ def _observation_prepare(
     # call's one transaction. `evidence_id` stays empty until then.
     _new_evidence = _ev_plan is not None and _ev_plan["status"] == "new"
 
-    conn = core._get_db()
+    conn = core._get_db() if facts is None else None
     try:
 
         if _new_evidence:
@@ -2283,6 +2341,11 @@ def _observation_prepare(
             # Do not read `ev` before that.
             ev = None
             ev_url = url
+        elif facts is not None:
+            # The row the read found (by id: checked above; by url: the plan reused it). Its metadata is not read:
+            # the owner reads it again under its lock.
+            ev = _read["evidence"]
+            ev_url = ev["source_url"] or ""
         else:
             # Validate evidence exists
             ev = conn.execute(
@@ -2319,6 +2382,8 @@ def _observation_prepare(
         captured_git_sha = ver["git_sha"]
 
         node_type = "observation_predictive" if is_predictive else "observation_factual"
+        # A quote_type that passed the check above gives its confidence without the store (`conn` is None in the owner's
+        # arm of the call).
         confidence = core._compute_confidence(
             conn, node_type, quote_type=quote_type, is_predictive=is_predictive,
             source_class=source_class,
@@ -2331,15 +2396,20 @@ def _observation_prepare(
         # been removed). Since #3058 it applies no importance floor and
         # reaches every current observation, so an old near-duplicate is
         # found.
-        probe_vector = core._similarity_probe_vector(claim)
-        # Starts as "did not run", so a path that never fills it says so (#5473).
-        _similar_outcome = {"ran": "none", "reason": "search_failed"}
-        similar_matches = core._similar_existing_matches(
-            conn, claim,
-            probe_vector=probe_vector,
-            outcome=_similar_outcome,
-            **SIMILAR_OBSERVATION_SEARCH,
-        )
+        if facts is None:
+            probe_vector = core._similarity_probe_vector(claim)
+            # Starts as "did not run", so a path that never fills it says so (#5473).
+            _similar_outcome = {"ran": "none", "reason": "search_failed"}
+            similar_matches = core._similar_existing_matches(
+                conn, claim,
+                probe_vector=probe_vector,
+                outcome=_similar_outcome,
+                **SIMILAR_OBSERVATION_SEARCH,
+            )
+        else:
+            # The owner's search, made on the claim and the vector this server lent with the read.
+            similar_matches = _read["similar"]["matches"]
+            _similar_outcome = {"ran": _read["similar"]["ran"], "reason": _read["similar"]["reason"]}
 
         # Anchoring (#2602 facet 2): the measurement needs no node id. Its log
         # line is written after the commit, for a committed observation only.
@@ -2365,10 +2435,15 @@ def _observation_prepare(
         _obs_text_fields = dict(
             claim=claim, recall_summary=_recall_summary or None,
             recall_keywords=_stored_keywords)
-        blocks["observation"] = core.prepare_write_embedding(
-            core._embedding_text_from_fields(node_type, **_obs_text_fields),
-            row_text=core._embedding_text_from_fields(
-                node_type, **{**_obs_text_fields, "recall_keywords": None}))
+        _obs_text = core._embedding_text_from_fields(node_type, **_obs_text_fields)
+        _lent = (made or {}).get("observation")
+        if _lent is not None and _lent[0] == _obs_text and _lent[1] is not None:
+            blocks["observation"] = _lent[1]  # the vector made of this very text before the read (#5473)
+        else:
+            blocks["observation"] = core.prepare_write_embedding(
+                _obs_text,
+                row_text=core._embedding_text_from_fields(
+                    node_type, **{**_obs_text_fields, "recall_keywords": None}))
         # The prediction's vector, only for a call that can create the prediction (a predictive call with an event);
         # when the prediction already exists the write step does not look at it.
         if is_predictive and predicted_event:
@@ -2379,7 +2454,7 @@ def _observation_prepare(
             "evidence_new": _new_evidence,
             "evidence_id": "" if _new_evidence else evidence_id,
             # the RAW column value read here: the guarded update of an existing row is bound to it (#4166)
-            "evidence_metadata": None if _new_evidence else ev["metadata"],
+            "evidence_metadata": None if (_new_evidence or facts is not None) else ev["metadata"],
             "evidence_url": ev_url,
             "evidence_title": title if _new_evidence else "",
             "evidence_domain": _ev_plan["domain"] if _new_evidence else "",
@@ -2427,9 +2502,14 @@ def _observation_prepare(
             "is_predictive": is_predictive,
             "predicted_event": predicted_event,
             "resolution_timeframe": resolution_timeframe,
+            # What a url-form request to the owner sends of the evidence even for a row that exists (#5473).
+            "evidence_inputs": (
+                {"url": url, "title": title, "domain": domain or _extract_domain(url), "source_date": source_date}
+                if facts is not None and _ev_plan is not None else None),
         }
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 
@@ -3008,6 +3088,71 @@ def _observation_op_body(payload_json: str) -> dict:
     return reply
 
 
+#: The fields of the op that hold text and take "" where the direct path holds None.
+_OP_NONE_AS_EMPTY = frozenset({
+    "original_url", "evidence_type", "resolution_timeframe", "predicted_event", "recall_summary",
+    "standpoint_author_id", "standpoint_collection_id", "standpoint_override_tag", "standpoint_lineage",
+    "standpoint_architecture", "git_sha", "content_hash"})
+
+
+def _observation_op_payload(prepared: dict) -> dict:
+    """The payload of the op for a call `_observation_prepare` ended well with (read of the owner given): every field
+    of `OBSERVATION_OP_FIELDS`, in that order, built by name, never by filtering (#5473).
+
+    A url is sent as the FORM "url", with the url the caller gave and the title, domain and date it gave, also for a
+    row the read found (the owner finds it again under its lock, and makes the row when it went away); a cited id
+    is sent as the form "id", with the url the quote was checked against and no title, domain or date."""
+    f, inputs = prepared["fields"], prepared["evidence_inputs"]
+    by_url = inputs is not None
+    outcome = prepared["similar_outcome"]
+    payload = {}
+    for name in OBSERVATION_OP_FIELDS:
+        if name == "evidence_form":
+            value = "url" if by_url else "id"
+        elif name == "evidence_id":
+            value = "" if by_url else f["evidence_id"]
+        elif name == "evidence_url":
+            value = inputs["url"] if by_url else f["evidence_url"]
+        elif name in ("evidence_title", "evidence_domain", "evidence_source_date"):
+            value = (inputs[name.replace("evidence_", "")] or "") if by_url else ""
+        elif name == "similar_outcome":
+            value = {"ran": outcome["ran"], "reason": outcome["reason"]}
+        else:
+            value = f[name]
+            if value is None and name in _OP_NONE_AS_EMPTY:
+                value = ""
+        payload[name] = value
+    return payload
+
+
+def _observation_written_from_reply(reply: dict) -> dict:
+    """What `_observation_answer` takes as `written`, from the op's reply. A key the op leaves out is None here,
+    as the direct path holds it; the vector outcomes are not carried (the reply has the rendered blocks)."""
+    written = {key: reply.get(key) for key in _OBSERVATION_WRITTEN_KEYS}
+    for key in ("observation_embedding", "evidence_embedding", "prediction_embedding"):
+        written[key] = None
+    return written
+
+
+def _observation_raw_failures_from_reply(reply: dict) -> dict:
+    """The role -> block map of `_observation_failure_blocks`, from the keys the op's reply carries."""
+    return {role: reply.get(f"{role}_embedding_failure") for role in ("observation", "prediction", "evidence")}
+
+
+def _observation_answer_from_reply(reply: dict, prepared: dict):
+    """The answer of a call that ran in the owner, rebuilt on the server from the op's reply and what
+    `_observation_prepare` gave: returns the JSON text. Raises whatever the building raises (the caller answers with
+    the ids then)."""
+    written = _observation_written_from_reply(reply)
+    result = _observation_answer(written, prepared)
+    if reply.get("person_mentions"):
+        result["person_mentions"] = reply["person_mentions"]
+    failures = _observation_failure_blocks(
+        _observation_raw_failures_from_reply(reply), written["observation_id"], written["prediction_id"],
+        written["evidence_id"], bool(written["evidence_created"]))
+    return _observation_tail(result, prepared["similar_matches"], failures)
+
+
 def _observation_answer(written: dict, prepared: dict) -> dict:
     """The reply of a written observation, as a dict (the driver strips and serialises it): the advisories, the
     similar-existing list graded by what was written, the warnings. Runs after the write and before the commit, so
@@ -3220,6 +3365,115 @@ def _observation_answer(written: dict, prepared: dict) -> dict:
 
 
 
+def _observation_raw_failures(written: dict) -> dict:
+    """The blocks `core._embedding_response_block` makes of the outcomes of a direct write: role -> block or None."""
+    _pred_outcome, _ev_outcome = written["prediction_embedding"], written["evidence_embedding"]
+    return {
+        "observation": core._embedding_response_block(written["observation_embedding"]),
+        # The prediction outcome is None on the linked_to_existing path and whenever there is no event;
+        # _embedding_response_block requires a real EmbeddingOutcome, so it must not be called with None.
+        "prediction": core._embedding_response_block(_pred_outcome) if _pred_outcome is not None else None,
+        "evidence": core._embedding_response_block(_ev_outcome) if _ev_outcome is not None else None,
+    }
+
+
+def _observation_failure_blocks(raw: dict, node_id, prediction_id, evidence_id, evidence_created: bool) -> dict:
+    """The blocks a reply shows for a row whose vector failed, rendered: reply key -> block, in the reply's order.
+    `raw` is role -> the block `core._embedding_response_block` makes, or None (the owner's reply carries the same
+    blocks, and the server of an owner call hands them in).
+
+    #345 PR3 B4: R1 (round 2) renamed the key to "embedding_failure", which never collides with _AGENT_STRIP_KEYS'
+    literal "embedding" entry (the raw vector payload strip). #3348 round 2 (Kepler's ruling on PR #3352, option B +
+    rider): "embedding_failure" is the OBSERVATION node's outcome, always a dict, never a list. The prediction node's
+    outcome (when the prediction was CREATED this call and its embed failed) goes in its OWN key,
+    "prediction_embedding_failure", same shape. Both dicts carry "node_id", and each "message" names its own node id:
+    f"{node_id}: " + <the message _embedding_response_block returned>. #5473: an evidence row created by THIS call
+    whose vector failed gets its own key, same shape. Not for a reused row: its vector is not this call's to report.
+    """
+    out: dict = {}
+    for role, key, row_id in (("observation", "embedding_failure", node_id),
+                              ("prediction", "prediction_embedding_failure", prediction_id),
+                              ("evidence", "evidence_embedding_failure", evidence_id)):
+        block = raw.get(role)
+        if block and (role != "evidence" or evidence_created):
+            block = dict(block)
+            block["node_id"] = row_id
+            block["message"] = f"{row_id}: " + block["message"]
+            out[key] = block
+    return out
+
+
+def _observation_tail(result: dict, similar_matches: list, failures: dict) -> str:
+    """What an observation call does last, after the commit and the read-back: the event, the stripping of the answer
+    for the agent, and the rendered failure blocks (`_observation_failure_blocks`). Shared by the direct path and by a
+    call that ran in the owner (#5473). Returns the JSON text of the answer."""
+    # --- engram.tool.engram_call event (DESIGN.md §4.2) ---
+    # Emit AFTER commit per the honesty axiom (structural honesty): logging an event
+    # that says "this happened" before commit succeeds would risk
+    # asserting a falsehood if the commit raises.
+    # Decision context: similar-existing hits + dedup hint + result.
+    # emit_if_initialized is a silent no-op when the server-side emitter
+    # is not yet initialized (Phase 4 will add the init path).
+    _similar_count = len(similar_matches)
+    _highest_sim = None
+    _first_hint = None
+    if similar_matches:
+        sims = [m.get("similarity") for m in similar_matches if m.get("similarity") is not None]
+        if sims:
+            _highest_sim = max(sims)
+        _first_hint = similar_matches[0].get("action_hint")
+    # alpha #2574 WS5: site attestation + outcome recording +
+    # protection (docs/internal/2574-telemetry-design.md §1/§4/§5). New,
+    # narrowly-scoped try/except around this new code only -- see
+    # engram_derive.py's _derive_impl blocked-path site for the full
+    # rationale (identical shape: this function's own try/finally has
+    # no except, so an uncaught raise here would propagate straight
+    # out of this MCP tool call, breaching §8).
+    _site = "server.engram_add_observation"
+    try:
+        _had_emitter = Emitter.get() is not None
+        _uid = emit_if_initialized(
+            event_type="engram.tool.engram_call",
+            level=1,
+            data={
+                "tool_name": "engram_add_observation",
+                "similar_existing_returned_count": _similar_count,
+                "highest_similarity": _highest_sim,
+                "dedup_action_hint": _first_hint,
+                "result_status": result.get("status"),
+                "result_node_id": result.get("observation_id"),
+                "validation_warnings": (
+                    [result["yellow_card_warning"]] if result.get("yellow_card_warning") else []
+                ),
+            },
+            site="server.engram_add_observation",
+        )
+        write_telemetry_record(
+            manifest_id=_site,
+            event_type="engram.tool.engram_call",
+            fields={
+                "outcome": (
+                    "delivered" if _uid is not None
+                    else "dropped" if _had_emitter
+                    else "no_emitter"
+                )
+            },
+        )
+    except Exception:
+        try:
+            write_telemetry_record(
+                manifest_id=_site,
+                event_type="engram.tool.engram_call",
+                fields={"outcome": "init_failed"},
+            )
+        except Exception:
+            pass
+
+    _stripped = core._strip_agent_facing(result)
+    _stripped.update(failures)
+    return json.dumps(_stripped)
+
+
 def _add_observation_impl(
     quoted_text: str = "",
     interpretation: str = "",
@@ -3402,111 +3656,11 @@ def _add_observation_impl(
             )
             # Never let suggestion scan block the primary result
 
-        # --- engram.tool.engram_call event (DESIGN.md §4.2) ---
-        # Emit AFTER commit per the honesty axiom (structural honesty): logging an event
-        # that says "this happened" before commit succeeds would risk
-        # asserting a falsehood if the commit raises.
-        # Decision context: similar-existing hits + dedup hint + result.
-        # emit_if_initialized is a silent no-op when the server-side emitter
-        # is not yet initialized (Phase 4 will add the init path).
-        _similar_count = len(similar_matches)
-        _highest_sim = None
-        _first_hint = None
-        if similar_matches:
-            sims = [m.get("similarity") for m in similar_matches if m.get("similarity") is not None]
-            if sims:
-                _highest_sim = max(sims)
-            _first_hint = similar_matches[0].get("action_hint")
-        # alpha #2574 WS5: site attestation + outcome recording +
-        # protection (docs/internal/2574-telemetry-design.md §1/§4/§5). New,
-        # narrowly-scoped try/except around this new code only -- see
-        # engram_derive.py's _derive_impl blocked-path site for the full
-        # rationale (identical shape: this function's own try/finally has
-        # no except, so an uncaught raise here would propagate straight
-        # out of this MCP tool call, breaching §8).
-        _site = "server.engram_add_observation"
-        try:
-            _had_emitter = Emitter.get() is not None
-            _uid = emit_if_initialized(
-                event_type="engram.tool.engram_call",
-                level=1,
-                data={
-                    "tool_name": "engram_add_observation",
-                    "similar_existing_returned_count": _similar_count,
-                    "highest_similarity": _highest_sim,
-                    "dedup_action_hint": _first_hint,
-                    "result_status": result.get("status"),
-                    "result_node_id": result.get("observation_id"),
-                    "validation_warnings": (
-                        [result["yellow_card_warning"]] if result.get("yellow_card_warning") else []
-                    ),
-                },
-                site="server.engram_add_observation",
-            )
-            write_telemetry_record(
-                manifest_id=_site,
-                event_type="engram.tool.engram_call",
-                fields={
-                    "outcome": (
-                        "delivered" if _uid is not None
-                        else "dropped" if _had_emitter
-                        else "no_emitter"
-                    )
-                },
-            )
-        except Exception:
-            try:
-                write_telemetry_record(
-                    manifest_id=_site,
-                    event_type="engram.tool.engram_call",
-                    fields={"outcome": "init_failed"},
-                )
-            except Exception:
-                pass
-
-        # #345 PR3 B4: R1 (round 2) renamed this block's key to "embedding_failure", which never collides with
-        # _AGENT_STRIP_KEYS' literal "embedding" entry (the raw vector payload strip).
-        _stripped = core._strip_agent_facing(result)
-        _emb_block = core._embedding_response_block(written["observation_embedding"])
-        # #3348 round 2 (Kepler's ruling on PR #3352, option B + rider): "embedding_failure" is the OBSERVATION node's
-        # outcome, always a dict, never a list. The prediction node's outcome (when the prediction was CREATED this
-        # call and its embed failed) goes in its OWN key, "prediction_embedding_failure", same shape. Both dicts carry
-        # "node_id", and each "message" names its own node id: f"{node_id}: " + <the message _embedding_response_block
-        # returned>.
-        #
-        # The prediction outcome is None on the linked_to_existing path and whenever there is no event;
-        # _embedding_response_block requires a real EmbeddingOutcome, so it must not be called with None.
-        _pred_emb_outcome = written["prediction_embedding"]
-        prediction_id = written["prediction_id"]
-        _pred_emb_block = (
-            core._embedding_response_block(_pred_emb_outcome)
-            if _pred_emb_outcome is not None else None
-        )
-        if _emb_block:
-            _emb_block = dict(_emb_block)
-            _emb_block["node_id"] = node_id
-            _emb_block["message"] = f"{node_id}: " + _emb_block["message"]
-            _stripped["embedding_failure"] = _emb_block
-        if _pred_emb_block:
-            _pred_emb_block = dict(_pred_emb_block)
-            _pred_emb_block["node_id"] = prediction_id
-            _pred_emb_block["message"] = (
-                f"{prediction_id}: " + _pred_emb_block["message"]
-            )
-            _stripped["prediction_embedding_failure"] = _pred_emb_block
-        # #5473: an evidence row created by THIS call whose vector failed gets its own key, same shape and stripping
-        # as the prediction's. Not for a reused row: its vector is not this call's to report.
-        _ev_emb_outcome = written["evidence_embedding"]
-        _ev_emb_block = (
-            core._embedding_response_block(_ev_emb_outcome)
-            if _ev_emb_outcome is not None else None
-        )
-        if _ev_emb_block and _evidence_created:
-            _ev_emb_block = dict(_ev_emb_block)
-            _ev_emb_block["node_id"] = evidence_id
-            _ev_emb_block["message"] = f"{evidence_id}: " + _ev_emb_block["message"]
-            _stripped["evidence_embedding_failure"] = _ev_emb_block
-        return json.dumps(_stripped)
+        # The blocks of a row whose vector failed, rendered, then the event, the stripping and the blocks' place in
+        # the reply: the tail both paths share (#5473).
+        _failures = _observation_failure_blocks(
+            _observation_raw_failures(written), node_id, written["prediction_id"], evidence_id, _evidence_created)
+        return _observation_tail(result, similar_matches, _failures)
     finally:
         conn.close()
 
