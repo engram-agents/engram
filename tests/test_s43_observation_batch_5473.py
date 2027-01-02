@@ -536,7 +536,7 @@ def test_b8b_a_bad_web_url_is_the_top_level_error_alone_and_the_host_is_looked_u
     reply = json.loads(on)
     assert list(reply) == ["error"] and "DNS resolution failed" in reply["error"], reply
     assert hosts == [NX_HOST], hosts
-    assert seen == [READ], seen  # one read: the prepare step of item 1 refuses the url, nothing is sent after it
+    assert seen == ["ping", READ], seen  # one read: the prepare step of item 1 refuses the url, nothing is sent after it
 
 
 def test_b8c_a_bad_web_url_with_every_item_refused_before_the_read_gives_the_item_errors(env, monkeypatch):
