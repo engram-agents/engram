@@ -14,6 +14,7 @@ import json
 import os
 import plistlib
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -114,7 +115,7 @@ def commands(out, which=("i_do", "you_do")):
 
 
 def paste_block(out):
-    lines = []
+    lines = [out["paste_first"]] if out.get("paste_first") else []
     for step in out["you_do"]:
         lines.append("# " + step["say"])
         lines.extend(step["commands"])
@@ -647,17 +648,23 @@ class Paste:
 
     def run(self, out, *, user="human", groups="staff engram-viz"):
         self.log.write_text("")
-        env = {"PATH": f"{self.stubs}:/usr/bin:/bin", "HOME": str(self.human),
-               "STUB_USER": user, "STUB_GROUPS": groups}
         proc = subprocess.run(["bash", "-c", paste_block(out)], capture_output=True, text=True,
-                              env=env, cwd=self.tmp, timeout=30)
+                              env=self.env(user, groups), cwd=self.tmp, timeout=30)
+        self.read_log()
+        return proc.stdout
+
+    def env(self, user="human", groups="staff engram-viz"):
+        return {"PATH": f"{self.stubs}:/usr/bin:/bin", "HOME": str(self.human),
+                "ZDOTDIR": str(self.stubs), "TERM": "xterm",
+                "STUB_USER": user, "STUB_GROUPS": groups}
+
+    def read_log(self):
         calls = self.log.read_text().splitlines()
         self.disabled = [c for c in calls if "disable --now engram-viz.service" in c]
         self.enabled = [c for c in calls if "enable --now engram-viz.service" in c
                         and c not in self.disabled]
         self.setups = [c for c in calls if c.startswith("setup ")]
         self.calls = calls
-        return proc.stdout
 
 
 def _system_fixture(tmp_path, monkeypatch, capsys, user=None):
@@ -957,3 +964,169 @@ def test_the_process_list_is_read_from_ps(tmp_path, body, state):
          "--config", str(fx.config), "--json"], capture_output=True, text=True, timeout=60,
         env={**os.environ, "HOME": str(fx.tmp), "PATH": f"{stubs}:/usr/bin:/bin"})
     assert json.loads(proc.stdout)["state"] == state, proc.stdout + proc.stderr
+
+
+# --- the block survives an interactive shell ------------------------------------------------------
+
+ZSH = shutil.which("zsh")
+needs_zsh = pytest.mark.skipif(ZSH is None, reason="no zsh on this host")
+
+
+def _guard_for(paste, text):
+    """Typed ahead of the block: never go on if a real sudo could be reached."""
+    return f'[ "$(command -v sudo)" = {shlex.quote(str(paste.stubs / "sudo"))} ] || exit 9\n' + text
+
+
+def _assert_pasted(paste, said, fx):
+    paste.read_log()
+    for trouble in ("unmatched", "parse error", "command not found", "unknown file attribute",
+                    "event not found", "no matches found"):
+        assert trouble not in said, said
+    assert paste.setups == [f"setup --snapshot-root {fx.root}"], said
+    assert len(paste.disabled) == 1 and not paste.enabled
+
+
+@posix_only
+@pytest.mark.parametrize("shell", [
+    pytest.param([ZSH, "-f", "-i"], id="zsh", marks=needs_zsh),
+    pytest.param(["bash", "--norc", "--noprofile", "-i"], id="bash")])
+def test_block_fed_to_an_interactive_shell(tmp_path, monkeypatch, capsys, shell):
+    fx, out = _system_fixture(tmp_path, monkeypatch, capsys)
+    assert "'" in "".join(step["say"] for step in out["you_do"]), "nothing left to trip over"
+    paste = Paste(fx.tmp)
+    paste.log.write_text("")
+    proc = subprocess.run(shell, input=_guard_for(paste, paste_block(out)) + "exit\n",
+                          capture_output=True, text=True, env=paste.env(), cwd=fx.tmp,
+                          timeout=30, start_new_session=True)
+    _assert_pasted(paste, proc.stdout + proc.stderr, fx)
+
+
+def _bracketed_paste(argv, env, cwd, text):
+    """What a terminal does on paste: the whole text between the bracket marks, then Enter."""
+    import pty
+    import select
+
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=cwd,
+                            start_new_session=True)
+    os.close(slave)
+    said, deadline = b"", time.time() + 30
+
+    def pump(pending, until_exit):
+        nonlocal said
+        quiet = time.time()
+        while time.time() < deadline:
+            readable, writable, _ = select.select([master], [master] if pending else [], [], 0.05)
+            if readable:
+                try:
+                    said += os.read(master, 4096)
+                except OSError:
+                    return
+                quiet = time.time()
+            if writable:
+                pending = pending[os.write(master, pending[:256]):]
+            if not pending and not until_exit and time.time() - quiet > 0.7:
+                return
+            if proc.poll() is not None and not readable:
+                return
+
+    try:
+        pump(b"", False)  # the first prompt
+        pump(b"\x1b[200~" + text.replace("\n", "\r").encode() + b"\x1b[201~\r", False)
+        pump(b"exit\r", True)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=10)
+        os.close(master)
+    return said.decode("utf-8", "replace")
+
+
+@posix_only
+@needs_zsh
+def test_block_pasted_into_zsh_on_a_terminal(tmp_path, monkeypatch, capsys):
+    fx, out = _system_fixture(tmp_path, monkeypatch, capsys)
+    paste = Paste(fx.tmp)
+    paste.log.write_text("")
+    said = _bracketed_paste([ZSH, "-f", "-i"], paste.env(), fx.tmp,
+                            _guard_for(paste, paste_block(out)).rstrip("\n"))
+    paste.read_log()
+    assert paste.setups == [f"setup --snapshot-root {fx.root}"], said[-3000:]
+    assert len(paste.disabled) == 1 and not paste.enabled
+    assert "zsh: " not in said, said[-3000:]
+
+
+def test_text_output_starts_the_block_with_the_zsh_line(tmp_path):
+    fx = Fx(tmp_path)
+    SHARED["other seat with db"](fx)
+    lines = fx.run(json_out=False).stdout.splitlines()
+    assert lines[lines.index("----- begin -----") + 1] == (
+        "setopt interactive_comments 2>/dev/null || true")
+
+
+# --- the repair never goes through a link ---------------------------------------------------------
+
+
+def _linked_config(fx, build):
+    build(fx)
+    victim = fx.tmp / "victim.json"
+    fx.config.rename(victim)
+    fx.config.symlink_to(victim)
+    return victim
+
+
+@posix_only
+@pytest.mark.parametrize("build", [SINGLE["db only"], SHARED["other seat with db"]],
+                         ids=["own", "sudo"])
+@pytest.mark.parametrize("raced", [False, True], ids=["link", "link after the test for it"])
+def test_repair_refuses_a_config_that_is_a_symlink(tmp_path, build, raced):
+    fx = Fx(tmp_path)
+    victim = _linked_config(fx, build)
+    before = victim.read_bytes()
+    command = _repair_command(fx.check())
+    if raced:  # the link appears between the script's own test and its open
+        command = command.replace("import json, os,", "import os.path\n"
+                                  "os.path.islink = lambda p: False\nimport json, os,")
+        assert "lambda" in command
+    proc = _run_repair(command)
+    assert proc.returncode != 0
+    assert "symlink" in proc.stdout + proc.stderr
+    assert "nothing was changed" in proc.stdout + proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert victim.read_bytes() == before and fx.config.is_symlink()
+    assert not _backups(fx) and not list(fx.tmp.glob("victim.json.bak-*"))
+
+
+@posix_only
+def test_repair_refuses_a_config_with_a_second_name(tmp_path):
+    fx = Fx(tmp_path)
+    SINGLE["db only"](fx)
+    command = _repair_command(fx.check())
+    os.link(fx.config, fx.tmp / "other name")
+    before = fx.config.read_bytes()
+    proc = _run_repair(command)
+    assert proc.returncode != 0 and "nothing was changed" in proc.stdout + proc.stderr
+    assert fx.config.read_bytes() == before and not _backups(fx)
+
+
+@posix_only
+def test_repair_writes_no_backup_through_a_planted_link(tmp_path):
+    fx = Fx(tmp_path)
+    SINGLE["db only"](fx)
+    fx.config.chmod(0o640)
+    original = fx.config.read_bytes()
+    command = _repair_command(fx.check())
+    victim = fx.tmp / "victim"
+    victim.write_text("keep")
+    now = time.time()
+    planted = []
+    for ahead in range(0, 30):
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now + ahead))
+        link = Path(f"{fx.config}.bak-{stamp}")
+        link.symlink_to(victim)
+        planted.append(link)
+    assert _run_repair(command).returncode == 0
+    assert victim.read_text() == "keep"
+    (backup,) = [b for b in _backups(fx) if not b.is_symlink()]
+    assert backup.read_bytes() == original
+    assert backup.stat().st_mode & 0o777 == 0o640 == fx.config.stat().st_mode & 0o777
