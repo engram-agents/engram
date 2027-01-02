@@ -669,15 +669,19 @@ def test_outcome_still_compares_the_rest_of_the_fire_budget_clause(change, monke
 @BOTH
 def test_two_fires_in_one_process_give_two_distinct_pairs_with_fresh_state(A, home, monkeypatch):
     """Two main() calls in one process (the existing suites do this): two distinct fire_ids, two pairs,
-    each start paired with its own fire in order; the second fire is not timed from the first's start
-    (the first stalls 80 ms, the second does not). Mutants: M10 (per-fire state not reset: the second
-    fire reuses the first's t0 or id) -> red; M11 (a second emit per fire) -> red; M15 (two starts) -> red."""
+    each start paired with its own fire in order; the second fire is not timed from the first's start.
+    The first fire stalls 80 ms, and the second's recorded duration must fit inside the measured length of
+    its own call: timed from the first's start it would record at least 80 ms more than its own time.
+    Mutants: M10 (per-fire state not reset: the second fire reuses the first's t0 or id) -> red; M11 (a
+    second emit per fire) -> red; M15 (two starts) -> red."""
     mod = A.prepare(home, monkeypatch)
     A.slow(mod, monkeypatch, 0.08)
     _reset_emitter()
     r1 = run_hook(mod, A.raw(A.normal_prompt))
     A.slow(mod, monkeypatch, 0.0)
+    began = time.perf_counter()
     r2 = run_hook(mod, A.raw(A.normal_prompt))
+    second_ms = (time.perf_counter() - began) * 1000
     _reset_emitter()
     assert ended_ok(r1) and ended_ok(r2), (r1.exc, r2.exc)
     kinds = [(e["event_type"], e["data"]["fire_id"]) for e in _events(home)
@@ -685,7 +689,8 @@ def test_two_fires_in_one_process_give_two_distinct_pairs_with_fresh_state(A, ho
     assert len(kinds) == 4 and kinds[0][0] == kinds[2][0] == "engram.hook.start"
     assert kinds[0][1] == kinds[1][1] and kinds[2][1] == kinds[3][1] and kinds[0][1] != kinds[2][1]
     _, fires = records(home, A.hook_name)
-    assert fires[0]["duration_ms"] >= 70 and fires[1]["duration_ms"] < 60, [f["duration_ms"] for f in fires]
+    assert fires[0]["duration_ms"] >= 70 and fires[1]["duration_ms"] <= second_ms, (
+        [f["duration_ms"] for f in fires], second_ms)
 
 
 @BOTH
@@ -1141,13 +1146,17 @@ def test_stop_a_failing_emitter_changes_nothing_the_hook_does(mode, variant, hom
 
 def test_stop_two_fires_in_one_process_give_two_distinct_pairs(home, monkeypatch):
     """Two main() calls in one process: two fire_ids, two pairs, the second not timed from the first's
-    start. Mutants: M10, M11 (a second emit per fire), M15 (two starts) -> red."""
+    start. The first fire stalls 80 ms, and the second's recorded duration must fit inside the measured
+    length of its own call: timed from the first's start it would record at least 80 ms more than its own
+    time. Mutants: M10, M11 (a second emit per fire), M15 (two starts) -> red."""
     mod = stop_prepare(home, monkeypatch, current=20, flag=False)
     _reset_emitter()
     monkeypatch.setattr(mod, "_read_node_threshold", lambda: (time.sleep(0.08) or STOP_THRESHOLD))
     r1 = run_hook(mod, stop_payload())
     monkeypatch.setattr(mod, "_read_node_threshold", lambda: STOP_THRESHOLD)
+    began = time.perf_counter()
     r2 = run_hook(mod, stop_payload())
+    second_ms = (time.perf_counter() - began) * 1000
     _reset_emitter()
     assert ended_ok(r1) and ended_ok(r2)
     kinds = [(e["event_type"], e["data"]["fire_id"]) for e in _events(home)
@@ -1155,7 +1164,8 @@ def test_stop_two_fires_in_one_process_give_two_distinct_pairs(home, monkeypatch
     assert len(kinds) == 4 and kinds[0][0] == kinds[2][0] == "engram.hook.start"
     assert kinds[0][1] == kinds[1][1] and kinds[2][1] == kinds[3][1] and kinds[0][1] != kinds[2][1]
     _, fires = records(home, STOP)
-    assert fires[0]["duration_ms"] >= 70 and fires[1]["duration_ms"] < 60
+    assert fires[0]["duration_ms"] >= 70 and fires[1]["duration_ms"] <= second_ms, (
+        [f["duration_ms"] for f in fires], second_ms)
 
 
 def test_stop_a_killed_fire_is_one_start_and_no_fire(home, monkeypatch):
