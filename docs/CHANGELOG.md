@@ -11,6 +11,22 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Added
 
+- `engramd.observation_batch_via_owner` (default off, config only, independent of `observation_single_via_owner` in both
+  directions): when on, `engram_add_observation_batch` writes every item through the engramd owner by the path of the
+  single tool, and the server opens the store nowhere for the call. Each item is one read of the owner and one write with
+  a request id of its own, so each item sees the items before it in its list of similar observations; there is no batch
+  op. The evidence row is made by the first item that commits, and every later item cites its id from the owner's own
+  reply. An item that is written, committed but not confirmed (it is never sent again), refused for a known reason, or
+  met a busy owner gets its own row and the batch goes on. An owner that cannot be reached or does not serve the tool, or
+  an item whose outcome is unknown (sent, and nothing says what was done), stops the batch: that item says why, and
+  each item after it gets a `not_attempted` row. With the setting on, a list of more than 50 items is refused whole,
+  before any url check, with one top-level `error` and nothing written; with it off the batch takes any number as before.
+  A web url is not looked up before the loop: a url that fails its checks is refused by the first item that reaches
+  the owner, and when nothing has been written so far the batch answers today's top-level `error` alone. When every item
+  is refused before that point (or the list is empty), the item errors come back instead of the url's error. Every
+  remedy names `observation_batch_via_owner`. With the setting off the answer is byte for byte the answer of every
+  earlier build [part of #5473].
+
 - `engramd.observation_single_via_owner` (default off, config only): when on, `engram_add_observation` (the single
   tool, not `engram_add_observation_batch`) runs through the engramd owner. The server opens the store nowhere for
   the call: it makes the checks that need no store, asks the owner once for the author, the evidence row and the

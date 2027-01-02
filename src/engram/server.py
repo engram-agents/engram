@@ -2271,9 +2271,11 @@ def _tool_write_fact(answer, resent: bool) -> str:
 
 
 def _tool_write_unavailable(tool: str, reason: str, detail: str, agent_steps, human_steps, socket_path: str = "",
-                            resent: bool = False) -> str:
+                            resent: bool = False, flag_key: "str | None" = None) -> str:
     """The `unavailable` reply: the owner could not be reached or did not answer in time. `resent`: the call went out
-    twice, so the first send may have committed, and the client's own "retry" steps are not given to the agent."""
+    twice, so the first send may have committed, and the client's own "retry" steps are not given to the agent.
+    `flag_key`: the `engramd` key the text names, when it is not the tool's own (the batch's, #5473)."""
+    flag = flag_key or _tool_write_flag_key(tool)
     unknown = " The outcome is unknown: the first send may have committed." if resent else ""
     if resent:
         agent_steps = [_tool_write_unknown_step(tool)]
@@ -2284,12 +2286,12 @@ def _tool_write_unavailable(tool: str, reason: str, detail: str, agent_steps, hu
         "tool": tool,
         "reason": reason,
         "error": (f"[ENGRAM UNAVAILABLE: the engramd owner did not answer {tool}.{unknown} This server did not write "
-                  f"the store itself (engramd.{_tool_write_flag_key(tool)} is ON). {then}]"),
+                  f"the store itself (engramd.{flag} is ON). {then}]"),
         "detail": detail,
         "socket_path": socket_path,
         "agent_steps": list(agent_steps) + [_TOOL_WRITE_NEVER_DIRECT_STEP],
         "human_steps": list(human_steps) + [
-            f"To run these tools in the server process meanwhile, set engramd.{_tool_write_flag_key(tool)} to "
+            f"To run these tools in the server process meanwhile, set engramd.{flag} to "
             "false in $ENGRAM_HOME/config.json."],
     })
 
@@ -2367,16 +2369,26 @@ def _place_unavailable(answer, sent: bool, resent: bool) -> tuple:
     return "unavailable", None
 
 
-def _place_rejected(answer, sent: bool, resent: bool) -> tuple:
-    """(word, reason) of a `Rejected`: the base fact first, then the closed reasons of the summaries tool place what
-    was not written. A reason that cannot be placed is `unknown` if something was sent and `unavailable` if not:
-    never `written`."""
+def _refusal_sets(tool: "str | None") -> tuple:
+    """(the reasons that say the owner cannot serve the op here, the reasons that refuse one call of it) of the op of
+    `tool`: each op its own closed sets, looked up by tool name. The observation op's are its own (the batch writes
+    through it); any other name, and None, gets the recall-summaries tool's sets, as every caller did before."""
+    if tool == "engram_add_observation":
+        return _observation_mod.OBSERVATION_NOT_SERVED_REASONS, _observation_mod.OBSERVATION_REFUSED_REASONS
+    return _recall_summaries_mod.NOT_SERVED_REASONS, _recall_summaries_mod.REFUSED_REASONS
+
+
+def _place_rejected(answer, sent: bool, resent: bool, tool: "str | None" = None) -> tuple:
+    """(word, reason) of a `Rejected`: the base fact first, then the closed reasons of the op of `tool` (`_refusal_sets`)
+    place what was not written. A reason that cannot be placed is `unknown` if something was sent and `unavailable` if
+    not: never `written`."""
     fact, reason = _tool_write_fact(answer, resent), answer.reason
+    not_served, refused = _refusal_sets(tool)
     if fact == "written":
         return "unverified", None
-    if fact == "not_written" and reason in _recall_summaries_mod.NOT_SERVED_REASONS:
+    if fact == "not_written" and reason in not_served:
         return "not_served", reason
-    if fact == "not_written" and reason in _recall_summaries_mod.REFUSED_REASONS:
+    if fact == "not_written" and reason in refused:
         return "refused", reason
     return ("unknown" if sent else "unavailable"), None
 
@@ -2392,8 +2404,14 @@ _OBSERVATION_TOO_LARGE_REMEDY = (
     "claim (and the recall fields), then repeat the call")
 
 
+#: What the owner's `create_guard_unavailable` remedy says, worded by the server where the remedy must name the batch's
+#: key and not the single tool's (the owner words its own remedy with the single tool's key; #5473).
+_CREATE_GUARD_REMEDY = "run the owner with Python 3.12 or newer, or turn engramd.{flag} off"
+
+
 def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None, outcome: dict | None = None,
-                          block: dict | None = None, blocks: dict | None = None) -> str:
+                          block: dict | None = None, blocks: dict | None = None,
+                          flag_key: "str | None" = None) -> str:
     """Flag ON: ask the owner to run `tool`. Order: (1) the ping, whose `store_path` must be this process's store;
     (2) ONE tool op with a fresh request_id, sent once more with the SAME id when its ack was lost (the owner's
     ledger replays a write that had committed). Every failure is a typed reply, never an exception, and this process
@@ -2403,7 +2421,10 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
     way). `block`: the vector block for a tool in `_ledger.VECTOR_WRITE_OPS`, when the caller made it from text of its
     own; without it the block is made from the payload as a create's. `blocks`: the SET of vector blocks, by role, of a
     tool in `_ledger.BLOCKS_WRITE_OPS`; such a tool sends `blocks` and never `embedding`, and without `blocks` it is
-    refused before anything is sent (#5473)."""
+    refused before anything is sent (#5473). `flag_key`: the `engramd` key every text of this function names, when it
+    is not the tool's own: None is the tool's own (`_tool_write_flag_key`); the batch tool passes its own (#5473), and
+    then the owner's `create_guard_unavailable` remedy, which names the single tool's key, is worded here."""
+    flag = flag_key or _tool_write_flag_key(tool)
     try:
         import engramd_client as ec
     except Exception as exc:
@@ -2411,7 +2432,7 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
             tool, "client_unavailable", f"engramd_client could not be loaded ({type(exc).__name__})",
             ["Do not retry in a loop: the owner client itself failed to load."],
             ["This is an install problem: reinstall the plugin and report the Detail line."],
-        ))
+            flag_key=flag))
     sent = resent = False
     taken: dict = {}  # what a `late_params` callable took
     try:
@@ -2430,7 +2451,7 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
                 return _done(outcome, "not_served", _tool_write_rejected(
                     tool, "owner_store_mismatch", sentence,
                     "start the owner of THIS home (a second owner on the same host must not answer for this store), "
-                    f"or set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json"),
+                    f"or set engramd.{flag} to false in $ENGRAM_HOME/config.json"),
                     "owner_store_mismatch")
             request_id = str(_uuid.uuid4())
             params = {"payload_json": payload_json, "request_id": request_id}
@@ -2476,7 +2497,7 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
             tool, "client_raised", f"the owner client raised {type(exc).__name__}",
             ["Do not retry in a loop: the client raised rather than reporting the owner down."],
             ["This is a client-side bug: report the Detail line."],
-        ))
+            flag_key=flag))
     if taken.get("raw") is not None and _tool_write_fact(answer, resent) == "not_written":
         core._put_back_feeling_nudge(taken["raw"])
     if isinstance(answer, ec.Ok):
@@ -2486,34 +2507,36 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
     if isinstance(answer, ec.Unavailable):
         return _done(outcome, _place_unavailable(answer, sent, resent), _tool_write_unavailable(
             tool, answer.reason or "unavailable", answer.detail or "", answer.agent_steps, answer.human_steps,
-            str(answer.socket_path or ""), resent=resent))
+            str(answer.socket_path or ""), resent=resent, flag_key=flag))
     if isinstance(answer, ec.Rejected):
         if answer.commit == "committed_unverified":
             params, _ = _parse_payload(payload_json)
-            return _done(outcome, _place_rejected(answer, sent, resent), _attach_walguard_banner(json.dumps(
+            return _done(outcome, _place_rejected(answer, sent, resent, tool), _attach_walguard_banner(json.dumps(
                 _tool_writes.failure_reply(tool, params or {}, None, core.DURABILITY_INDETERMINATE))))
         if resent and answer.commit != "committed":  # before the body's own text, which says it was rolled back
-            return _done(outcome, _place_rejected(answer, sent, resent), _tool_write_unknown(
+            return _done(outcome, _place_rejected(answer, sent, resent, tool), _tool_write_unknown(
                 tool, answer.reason, f"the reply to {tool} was lost and the resend was refused",
                 f"the resend's answer: {answer.detail}", who="the first send"))
         # The owner's catch-all carries no `commit`, whether it failed before the commit or after it.
         if sent and answer.reason == "internal_error" and answer.commit != "committed":
-            return _done(outcome, _place_rejected(answer, sent, resent), _tool_write_unknown(
+            return _done(outcome, _place_rejected(answer, sent, resent, tool), _tool_write_unknown(
                 tool, answer.reason, f"the engramd owner failed while handling {tool}", answer.detail))
         if answer.reason == "tool_body_rolled_back":  # engramd_owner.TOOL_BODY_ROLLED_BACK
-            return _done(outcome, _place_rejected(answer, sent, resent), _attach_walguard_banner(answer.detail))
+            return _done(outcome, _place_rejected(answer, sent, resent, tool), _attach_walguard_banner(answer.detail))
         remedy = answer.remedy
         if answer.reason == "unknown_operation":
             remedy = (f"the running owner predates this tool write: restart the owner on the current build, or set "
-                      f"engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json")
+                      f"engramd.{flag} to false in $ENGRAM_HOME/config.json")
         elif answer.commit == "committed" and tool in _tool_writes.CREATE_WRITES:
             remedy = _tool_write_unknown_step(tool)  # committed, and no id can be given
         elif answer.reason == "request_too_large" and tool in _ledger.BLOCKS_WRITE_OPS:
             remedy = _OBSERVATION_TOO_LARGE_REMEDY
-        return _done(outcome, _place_rejected(answer, sent, resent), _tool_write_rejected(
+        elif answer.reason == "create_guard_unavailable" and flag_key is not None:
+            remedy = _CREATE_GUARD_REMEDY.format(flag=flag)
+        return _done(outcome, _place_rejected(answer, sent, resent, tool), _tool_write_rejected(
             tool, answer.reason, answer.detail, remedy, committed=answer.commit == "committed"))
     detail = f"the owner client answered a {type(answer).__name__}"
-    remedy = f"report this; set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json"
+    remedy = f"report this; set engramd.{flag} to false in $ENGRAM_HOME/config.json"
     if sent:
         return _done(outcome, "unknown", _tool_write_unknown(
             tool, "owner_answer_unusable", f"the answer to {tool} could not be used", detail,
@@ -3045,9 +3068,10 @@ _OBSERVATION_READ_FAILURES = {
 }
 
 
-def _observation_read_refusal(failure) -> str:
-    """The reply of a call whose read of the owner failed: nothing was written, and the reply names THIS flag."""
-    flag = _tool_writes.OBSERVATION_FLAG_KEY
+def _observation_read_refusal(failure, flag_key: "str | None" = None) -> str:
+    """The reply of a call whose read of the owner failed: nothing was written, and the reply names THIS flag: the
+    single tool's, or `flag_key` (the batch's, #5473)."""
+    flag = flag_key or _tool_writes.OBSERVATION_FLAG_KEY
     what, remedy = _OBSERVATION_READ_FAILURES.get(failure.word, _OBSERVATION_READ_FAILURES["answer_unusable"])
     remedy = remedy.format(flag=flag)
     if failure.word == "owner_refused" and failure.cause == "unknown_operation":
@@ -3089,11 +3113,60 @@ def _observation_prepare_defaults() -> dict:
             if name != "_evidence_created_out"}
 
 
-def _add_observation_via_owner(params: dict) -> str:
+def _observation_read_outcome(failure) -> tuple:
+    """(word, reason) of a read of the owner that failed. Nothing was sent that writes, so the word is never `unknown`:
+    a read that says the owner is busy, or that the request is too large, refuses this one call; one that says the
+    owner serves another store, or does not know the read or the op, or has no vector index, is `not_served`; every
+    other way the read failed (the client could not be loaded or raised, the owner did not answer, the answer cannot
+    be used, a refusal this table does not hold) is `unavailable`. The last two kinds stop a batch."""
+    word, cause = failure.word, failure.cause
+    if word == "owner_store_mismatch":
+        return "not_served", "owner_store_mismatch"
+    if word == "owner_refused":
+        if cause in _observation_mod.OBSERVATION_NOT_SERVED_REASONS:
+            return "not_served", cause
+        if cause in ("busy", "request_too_large"):
+            return "refused", cause
+    return "unavailable", None
+
+
+def _without_walguard_banner(text: str) -> str:
+    """`text` without the degraded-store warning the single path attaches to each reply: a batch carries it once."""
+    try:
+        reply = json.loads(text)
+    except (TypeError, ValueError):
+        return text
+    if isinstance(reply, dict) and "_walguard_warning" in reply:
+        del reply["_walguard_warning"]
+        return json.dumps(reply)
+    return text
+
+
+def _observation_batch_item_via_owner(**item) -> tuple:
+    """The `write_item` of the batch tool with `engramd.observation_batch_via_owner` ON (#5473): one item through the
+    path of the single tool (one read of the owner, one write with a request id of its own), with the batch's key in
+    every text that names one. Takes the keywords of `_add_observation_impl`, and returns `(text, outcome)`: the
+    text the single path answers, without its degraded-store warning (the batch carries it once), and the outcome
+    dict (`word`, `reason`, and for a committed item the `evidence_id` and `evidence_created` of the owner's reply)."""
+    item.pop("_evidence_created_out", None)  # the owner's reply says it, and the outcome carries it
+    outcome: dict = {}
+    text = _add_observation_via_owner(item, outcome, _tool_writes.OBSERVATION_BATCH_FLAG_KEY)
+    return _without_walguard_banner(text), outcome
+
+
+def _add_observation_via_owner(params: dict, outcome: "dict | None" = None, flag_key: "str | None" = None) -> str:
     """Flag ON: one `engram_add_observation` call through the owner (#5473). This process opens the store NOWHERE: the
     checks that need no store run first, then ONE read of the owner answers the rest (author, evidence row, similar
-    observations), then the owner writes the rows in one transaction, and the answer is rebuilt here from its reply."""
+    observations), then the owner writes the rows in one transaction, and the answer is rebuilt here from its reply.
+
+    `outcome`: a dict that gets `word` and `reason` on EVERY way out (the batch reads them): what the write call says
+    (`WRITE_OUTCOMES`), `refused` for a refusal made here before the read or by the prepare step, `url_refused` for a
+    url the evidence plan refused, and for a failed read the word `_observation_read_outcome` gives. An item that
+    committed also gets the `evidence_id` and `evidence_created` of the owner's reply. `flag_key`: the `engramd` key
+    every text names, None for the single tool's own (the batch passes its own)."""
     made: dict = {}
+    read_outcome: dict = {}  # what a failed read says of the call
+    url_signal: dict = {}  # set by the prepare step where the evidence plan refuses the url
 
     def facts(claim, author_id, evidence):
         epoch = None
@@ -3106,10 +3179,11 @@ def _add_observation_via_owner(params: dict) -> str:
         answer, failure = _internal_read_via_owner(
             "engram_add_observation_read",
             {"claim": claim, "author_id": author_id, "evidence": evidence, "vectors": _lent_block(claim, probe)})
+        if failure is None and not _observation_facts_ok(answer, author_id):
+            failure = InternalReadFailure("answer_unusable", "")
         if failure is not None:
-            return _observation_read_refusal(failure)
-        if not _observation_facts_ok(answer, author_id):
-            return _observation_read_refusal(InternalReadFailure("answer_unusable", ""))
+            read_outcome["word"], read_outcome["reason"] = _observation_read_outcome(failure)
+            return _observation_read_refusal(failure, flag_key)
         if epoch is not None:
             block = _probe_write_block(claim, probe, epoch)
             if block is not None:
@@ -3117,13 +3191,18 @@ def _add_observation_via_owner(params: dict) -> str:
         return answer
 
     prepared = _observation_mod._observation_prepare(
-        **{**_observation_prepare_defaults(), **params}, facts=facts, made=made)
+        **{**_observation_prepare_defaults(), **params}, facts=facts, made=made, url_refused=url_signal)
     if isinstance(prepared, str):
-        return _attach_walguard_banner(prepared)
+        if read_outcome:
+            word = read_outcome["word"], read_outcome["reason"]
+        else:
+            word = ("url_refused" if url_signal.get("url_refused") else "refused"), None
+        return _done(outcome, word, _attach_walguard_banner(prepared))
 
     payload_json = json.dumps(_observation_mod._observation_op_payload(prepared))
     acks: list = []
-    text = _tool_write_via_owner("engram_add_observation", payload_json, acks, blocks=prepared["blocks"])
+    text = _tool_write_via_owner("engram_add_observation", payload_json, acks, outcome, blocks=prepared["blocks"],
+                                 flag_key=flag_key)
     if not acks:
         return text
     ack = acks[0][0]
@@ -3132,6 +3211,9 @@ def _add_observation_via_owner(params: dict) -> str:
         node_id = reply["observation_id"]
     except Exception:  # an ack with no reply that says the ids: `_tool_write_reply` has already answered
         return text
+    if outcome is not None and isinstance(reply.get("evidence_id"), str):
+        # committed, confirmed or not: the row the reply names is the row the call cited (the batch cites it next)
+        outcome["evidence_id"], outcome["evidence_created"] = reply["evidence_id"], reply.get("evidence_created") is True
     # The anchoring line: once per call, for the committed observation, with the confidence the owner worked out.
     entry = prepared["anchoring_log_entry"]
     if entry is not None and ack.get("verdict") is not None:
@@ -3293,6 +3375,11 @@ def engram_add_observation_batch(payload_json: str) -> str:
     first with engram-snapshot, then cite the returned file_url. Raw localhost
     URLs are rejected. See engram_add_observation's docstring for full usage.
 
+    Send at most 50 items per call. With engramd.observation_batch_via_owner
+    ON the server refuses a longer list whole (nothing written), and a batch
+    whose items are all refused before they reach the store answers with those
+    item errors, not with an error about the url.
+
     Args:
         payload_json: JSON object (as a string) with these fields:
             observations_json (str, required): Stringified JSON array of
@@ -3362,6 +3449,10 @@ def engram_add_observation_batch(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_OBSERVATION_BATCH_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(_tool_writes.OBSERVATION_BATCH_FLAG_KEY):  # read ONCE for the call, here
+        return _attach_walguard_banner(_add_observation_batch_impl(
+            **params, write_item=_observation_batch_item_via_owner,
+            max_items=_observation_mod.OBSERVATION_BATCH_MAX_ITEMS))
     return _attach_walguard_banner(_add_observation_batch_impl(**params))
 
 
