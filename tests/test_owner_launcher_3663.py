@@ -375,7 +375,10 @@ def test_c6_unit_pins_engram_home_in_the_environment(rendered):
 
 # ---- installer: ephemeral refusal applies to the OWNER script's path -------------
 
-def test_owner_mode_refuses_an_ephemeral_owner_script_path(sb):
+def test_owner_mode_refuses_an_ephemeral_owner_script_path(sb, monkeypatch):
+    # only outside the temp roots, so a default run still needs the installer's fixed roots
+    if not str(sb.tmp.resolve()).startswith(("/tmp/", "/private/", "/var/")):
+        monkeypatch.setenv("TMPDIR", str(sb.tmp))
     r = sb.run("--owner", engram_home=str(sb.tmp / "seat-a"), allow_path=False)
     assert r.returncode == 2, (r.returncode, r.stdout, r.stderr)
     assert "engramd_owner.py" in r.stderr and "ephemeral" in r.stderr
@@ -1267,32 +1270,35 @@ def test_f5_a_loser_whose_launch_died_reports_a_live_owner_that_is_not_serving(s
     serving owner, so the loser must say so ONCE instead of exiting silently -- while still
     launching no second owner. The report states the bound (the probe window), never that the
     owner does not serve."""
-    seat.config(FLAG_ON)
-    seat.systemctl("nobus")
-    # the probe must be able to run, or its answer would be `ambiguous:` and nothing is claimed
-    shutil.copy(SRC / "engramd_client.py", seat.plugin / "engramd_client.py")
-    shutil.copy(SRC / "engram_home_resolver.py", seat.plugin / "engram_home_resolver.py")  # #3863 step 2: the client imports it
-    seat.fail_flag.write_text("x")
-    winner = _race_winner(seat, order)
+    # the probe must be able to run, or its answer would be `ambiguous:` and nothing is claimed:
+    # the short home keeps the socket path bindable and copies the client the probe imports
+    d = _short_home_for_socket(seat)
     try:
-        r = seat.run()
+        seat.config(FLAG_ON)
+        seat.systemctl("nobus")
+        seat.fail_flag.write_text("x")
+        winner = _race_winner(seat, order)
+        try:
+            r = seat.run()
+        finally:
+            winner.kill()
+            winner.wait()
+        assert len(seat.launched()) == 1, "the hook should have attempted exactly one launch"
+        assert r.returncode == 0
+        lines = context_lines(r)
+        assert len(lines) == 1, r.stdout
+        line = lines[0]
+        assert "alive but NOT SERVING" in line, line
+        assert "(last: " in line, line  # the helper's own observation travels with the claim
+        assert "another launch for engramd.pid" in line, line
+        assert "most likely another session's hook" in line, line  # INFERRED, never stated as fact
+        assert "this launcher's own launch died" in line, line
+        assert "within the probe window" in line, line  # BUDGETED: never "does not serve"
+        assert "may still be starting" in line, line  # the winner is seconds old: a budgeted claim too
+        assert _physical(seat.eh) in line, line
+        assert len(_hook_lines_in_log(seat)) == 1, seat.log_lines()
     finally:
-        winner.kill()
-        winner.wait()
-    assert len(seat.launched()) == 1, "the hook should have attempted exactly one launch"
-    assert r.returncode == 0
-    lines = context_lines(r)
-    assert len(lines) == 1, r.stdout
-    line = lines[0]
-    assert "alive but NOT SERVING" in line, line
-    assert "(last: " in line, line  # the helper's own observation travels with the claim
-    assert "another launch for engramd.pid" in line, line
-    assert "most likely another session's hook" in line, line  # INFERRED, never stated as fact
-    assert "this launcher's own launch died" in line, line
-    assert "within the probe window" in line, line  # BUDGETED: never "does not serve"
-    assert "may still be starting" in line, line  # the winner is seconds old: a budgeted claim too
-    assert _physical(seat.eh) in line, line
-    assert len(_hook_lines_in_log(seat)) == 1, seat.log_lines()
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def test_f5_control_no_live_owner_after_the_wait_is_still_the_loud_failure(seat):

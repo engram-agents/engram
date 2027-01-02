@@ -198,28 +198,22 @@ def test_c2_symlink_candidate_untouched_never_followed(tmp_path):
     assert target.read_text() == "precious"
 
 
-def test_c2_directory_fifo_socket_candidates_untouched(tmp_path):
+def test_c2_directory_fifo_socket_candidates_untouched(tmp_path, monkeypatch):
     d = _sessions() / "dir.shown.jsonl"
     d.mkdir()
     os.utime(d, (1, 1))
     fifo = _sessions() / "fifo.shown.jsonl"
     os.mkfifo(fifo)
     os.utime(fifo, (1, 1))
-    sock_path = Path("/tmp") / f"sr3622-{os.getpid()}.sock"
-    s = socket.socket(socket.AF_UNIX)
-    try:
-        s.bind(str(sock_path))
-        sock_link_dir = _sessions()
-        # AF_UNIX path limit: bind short, then move the socket file in place
-        sk = sock_link_dir / "sock.shown.jsonl"
-        os.rename(sock_path, sk)
+    sk = _sessions() / "sock.shown.jsonl"
+    with socket.socket(socket.AF_UNIX) as s:
+        # AF_UNIX path limit: bind the bare name from inside the directory
+        with monkeypatch.context() as m:
+            m.chdir(sk.parent)
+            s.bind(sk.name)
         os.utime(sk, (1, 1))
         assert _hooklib.prune_shown_records() == 0
         assert sk.exists()
-    finally:
-        s.close()
-        if sock_path.exists():
-            sock_path.unlink()
     assert d.is_dir() and fifo.exists()
 
 
