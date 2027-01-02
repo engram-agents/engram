@@ -43,11 +43,10 @@ from pathlib import Path
 
 import pytest
 
+from _temp_roots import TEMP_ROOTS, make_ephemeral
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SETUP_SCRIPT = REPO_ROOT / "src" / "engram" / "tools" / "setup-surface-daemon-service.sh"
-
-_TEMP_ROOTS = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp",
-               "/var/folders", "/private/var/folders")
 
 
 def _under(path: str, root: str) -> bool:
@@ -57,7 +56,7 @@ def _under(path: str, root: str) -> bool:
 
 def _is_ephemeral(path: Path) -> bool:
     p = str(path.resolve())
-    roots = list(_TEMP_ROOTS)
+    roots = list(TEMP_ROOTS)
     if os.environ.get("TMPDIR"):
         roots.append(str(Path(os.environ["TMPDIR"]).resolve()))
     return any(_under(p, r) for r in roots) or "/.claude/worktrees/" in p + "/"
@@ -80,6 +79,12 @@ def good_base():
         yield base
     finally:
         shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.fixture
+def ephemeral_tmp_path(tmp_path, monkeypatch):
+    """For cells that expect the installer to treat `tmp_path` as a temp folder."""
+    make_ephemeral(monkeypatch, tmp_path)
 
 
 @pytest.fixture
@@ -159,6 +164,7 @@ def _assert_ran_normally(r, res):
 
 
 @pytest.mark.parametrize("os_name", ["Darwin", "Linux"])
+@pytest.mark.usefixtures("ephemeral_tmp_path")
 def test_p1_tmp_path_refused_before_any_write_or_service_call(rig, tmp_path, os_name):
     hooks = _hooks(tmp_path, "h")
     res = rig.run(hooks, os_name=os_name)
@@ -234,12 +240,14 @@ def _assert_allowed_with_warn(r, res, path: Path):
     assert r.spy_calls() != [] and r.written(), out
 
 
+@pytest.mark.usefixtures("ephemeral_tmp_path")
 def test_p4_flag_allows_with_warn(rig, tmp_path):
     hooks = _hooks(tmp_path, "h")
     res = rig.run(hooks, args=["--allow-path"])
     _assert_allowed_with_warn(rig, res, (hooks / "engram-surface-daemon.py").resolve())
 
 
+@pytest.mark.usefixtures("ephemeral_tmp_path")
 def test_p4_env_one_allows_with_warn(rig, tmp_path):
     hooks = _hooks(tmp_path, "h")
     res = rig.run(hooks, env_extra={"ENGRAM_SETUP_ALLOW_PATH": "1"})
@@ -253,6 +261,7 @@ def test_p4_flag_allows_worktree_path_too(rig, good_base):
 
 
 @pytest.mark.parametrize("value", ["0", "", "true", "yes", "11", " 1"])
+@pytest.mark.usefixtures("ephemeral_tmp_path")
 def test_p4_env_other_values_still_refuse(rig, tmp_path, value):
     hooks = _hooks(tmp_path, "h")
     res = rig.run(hooks, env_extra={"ENGRAM_SETUP_ALLOW_PATH": value})
@@ -268,6 +277,7 @@ def test_p4_allow_flag_does_not_warn_on_a_good_path(rig, good_base):
 # --------------------------------------------------------------------- P5
 
 
+@pytest.mark.usefixtures("ephemeral_tmp_path")
 def test_p5_refusal_identical_across_os(rig, tmp_path):
     hooks = _hooks(tmp_path, "h")
     results = {}
@@ -283,6 +293,7 @@ def test_p5_refusal_identical_across_os(rig, tmp_path):
 # --------------------------------------------------------------------- P6
 
 
+@pytest.mark.usefixtures("ephemeral_tmp_path")
 def test_p6_file_symlink_in_good_dir_into_temp_refuses(rig, good_base, tmp_path):
     real = tmp_path / "real-daemon.py"
     real.write_text("# stub\n")
@@ -293,6 +304,7 @@ def test_p6_file_symlink_in_good_dir_into_temp_refuses(rig, good_base, tmp_path)
     _assert_refused(rig, res, real.resolve())
 
 
+@pytest.mark.usefixtures("ephemeral_tmp_path")
 def test_p6_dir_symlink_in_good_dir_into_temp_refuses(rig, good_base, tmp_path):
     real_hooks = _hooks(tmp_path, "h")
     (good_base / "linkdir").symlink_to(real_hooks)

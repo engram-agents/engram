@@ -36,6 +36,8 @@ from pathlib import Path
 
 import pytest
 
+from _temp_roots import make_ephemeral
+
 # Reuse the #3663 harness by import (tests/ is on sys.path; the module imports cleanly).
 from test_owner_launcher_3663 import (  # noqa: E402
     _TINY_LAUNCHD_ENV,
@@ -1576,7 +1578,8 @@ def test_k6_owner_mode_non_regular_pidfile_is_refused_before_plist_or_launchctl(
 # K7 -- #3519 guards
 # ===========================================================================
 
-def test_k7_darwin_owner_mode_with_an_ephemeral_owner_script_is_refused_before_any_write(tmp_path):
+def test_k7_darwin_owner_mode_with_an_ephemeral_owner_script_is_refused_before_any_write(tmp_path, monkeypatch):
+    make_ephemeral(monkeypatch, tmp_path)
     sb = DSandbox(tmp_path / "i", os_name="Darwin")
     home = sb.tmp / "seat-a"
     r = sb.run("--owner", engram_home=str(home), allow_path=False)
@@ -1658,11 +1661,12 @@ def test_a4_owner_plist_content_is_byte_exact_with_utf8_home_plugin_and_python_p
 
 @pytest.mark.parametrize("layout", ["plain", "symlink-chain"])
 @pytest.mark.parametrize("bash", BASHES)
-def test_a2_daemon_real_keeps_a_utf8_install_path_exact(tmp_path, bash, layout):
+def test_a2_daemon_real_keeps_a_utf8_install_path_exact(tmp_path, monkeypatch, bash, layout):
     """A2 (#3794): `_physical_path` pinned only AFTER its readlink loop, and its caller captured its
     stdout at top level.  The plugin root is ASCII here (so A1 is not what this cell sees); the daemon
     lives in a UTF-8 hooks dir given by ENGRAM_HOOKS_DIR.  `DAEMON_REAL` shows up verbatim in the
     ephemeral-path WARN (tmp is ephemeral).  `symlink-chain` also runs the readlink/dirname captures."""
+    make_ephemeral(monkeypatch, tmp_path)
     sb = DSandbox(tmp_path / "inst", os_name="Darwin")
     real_dir = sb.tmp / "café-real"
     real_dir.mkdir()
