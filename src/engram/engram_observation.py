@@ -3710,7 +3710,7 @@ _BATCH_STOP_WORDS = frozenset({"unavailable", "not_served", "unknown"})
 #: The row of every item after a stop.
 _BATCH_NOT_ATTEMPTED = ("not attempted: an earlier item stopped the batch and nothing was sent for this item; read "
                         "that item's error, then repeat the call for this item and the ones after it")
-#: The row of an item that was sent and whose outcome is not known.
+#: The row of an item that was sent and whose answer cannot be read (`write_item` raised): its outcome is not known.
 _BATCH_UNKNOWN = ("outcome unknown: this item was sent to the owner and nothing says what was done, so it may have "
                   "been written. Nothing after it was attempted. Look for it with engram_query (its claim) before "
                   "repeating it")
@@ -3947,11 +3947,10 @@ def _add_observation_batch_impl(
                 created_count += 1
             if word in _BATCH_STOP_WORDS:
                 stopped = True
-            if word == "unknown":
-                # Said in one fixed text: the answer of the item may say that nothing was written, and that is not known.
-                reason = r.get("reason") if isinstance(r, dict) else None
-                results.append({"index": i, "status": "unknown", "error": _BATCH_UNKNOWN,
-                                **({"reason": reason} if isinstance(reason, str) else {})})
+            if r is None:
+                # `write_item` raised, or its text is no JSON object: what was sent is not known, and there is no
+                # answer of its own to show. An `unknown` item is never a `not_attempted` one.
+                results.append({"index": i, "status": "unknown", "error": _BATCH_UNKNOWN})
                 continue
         r["index"] = i
         # The batch asks once, at batch level (#5357).
