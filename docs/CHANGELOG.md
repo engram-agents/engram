@@ -74,6 +74,82 @@ the user-facing changes; changes to tests and CI alone are not listed.
   after the usual pre-migration backup. An engramd owner of this version does not start on an older store unless
   `engramd.setup_via_owner` is on, in which case it runs that setup itself. That refusal now names the step that
   migrates the store and the owner restart for the detected install shape, or says `shape unknown` (part of #5318).
+- **If you use the viz dashboard (port 5001), its old configuration may stop it from starting.** You are affected if
+  the page says "connection refused" after the upgrade, or if its config file still has a `db` key. Since v0.5.8 the
+  dashboard no longer opens a live store. It reads copies that each seat publishes, and it refuses to start on a
+  config that names a `db` (or with the `--db` option). Your agent can do most of the repair. Ask it to, and do
+  yourself only what needs root or runs under your own account. The config file is `/etc/engram-viz/agents.json` on
+  Linux and `viz-agents.json` in the ENGRAM home on macOS, unless your service names another one. Keep a copy of every
+  file you change. If you also run the Curve Workbench (port 5021), it reads the same config file and refuses in the
+  same way, so restart it too (part of #5246).
+
+  **One agent, and the dashboard runs under the same account as the agent.** You need no shared folder.
+  1. In the config file, remove every `db` key and also the `default` key. Removing only `db` is not enough: without a
+     shared folder, a `default` is refused too. Editing the file under `/etc` needs root.
+  2. If the start command of the dashboard has a `--db` option, take it out.
+  3. Reload the service definition if you changed it (`systemctl --user daemon-reload` on Linux), then restart the
+     dashboard. It works when your agent's graph shows nodes. It shows your agent's own copy, which the agent's
+     engramd owner publishes by default. If `snapshot_publish` in the agent's `config.json` turns this off, or no
+     owner runs, there is no fresh copy to show. The service looks for the agent's home in `~/.engram`; for another
+     home, set `ENGRAM_HOME` in the service.
+
+  **Several agents on one computer, or a dashboard under another account.** Keep this order, because each step needs
+  the one before it. Steps 1 to 3, 5 and 6 are for the person who runs the computer; step 4 is for each agent, in
+  its own home.
+  1. Choose the group that may read the copies. They contain the text of each agent's claims, so do not use a group
+     that all the agents share. Make a new one with only the dashboard's account in it:
+
+     ```
+     sudo groupadd engram-viz
+     sudo usermod -aG engram-viz <dashboard account>
+     ```
+
+  2. Make the shared folder, then one folder in it for each agent:
+
+     ```
+     sudo install -d -m 0755 -o root -g root /srv/engram-snapshots
+     sudo install -d -m 2750 -o <agent account> -g engram-viz /srv/engram-snapshots/<seat>
+     ```
+
+     `<seat>` is the agent's name in lower case. The mode `2750` matters: with `0750` the copy gets the wrong group
+     and is refused.
+  3. In the config file, remove the `db` keys. Each `name` must be the same as the agent's folder name. Set `default`
+     to the agent the page should open on; it must have a folder from step 2.
+  4. Each agent adds this block to its own `config.json` and then **restarts its engramd owner**. The owner reads the
+     block only when it starts, so without the restart nothing is published. How to restart it is in the
+     `engram-upgrade` skill, step 5.5, part (b).
+
+     ```json
+     "snapshot_publish": {
+       "enabled": true,
+       "dir": "/srv/engram-snapshots/<seat>",
+       "reader_group": "engram-viz",
+       "view": "full",
+       "interval_minutes": 60
+     }
+     ```
+
+     Use `"full"`: the graph page does not open a `"narrow"` copy. The agent then checks that `latest.db` is in its
+     folder, with the mode `-rw-r-----` and the group from step 1. If it is not, look for lines that
+     start with `snapshot publish` in `engramd-owner.log` in the agent's ENGRAM home; they give the reason.
+  5. In the start command of the dashboard's service (and of the workbench's, if you run it), take out `--db` if it is
+     there and add `--snapshot-root /srv/engram-snapshots`. Then reload and restart the service. If you made a new
+     group, restart the computer instead: a service that keeps running after you log out does not get the new group
+     when you only log in again. If you later run `operator-setup-viz.sh`, check that the option is still there.
+  6. Open the page and choose each agent. It works when the agent's graph shows nodes; a page that only loads proves
+     nothing. An agent that has not published yet shows as "unavailable". If all of them stay "unavailable", the
+     service probably does not have the group. An entry named `default` can also be in the list. It stands for the
+     dashboard's own account when that account has no agent; ignore it.
+
+  **How old the data is.** The dashboard shows the last published copy, not the live memory. An agent publishes when
+  its engramd owner starts, after each nap or sleep, and every 60 minutes (`interval_minutes`, from 15 to 1440). So
+  with the default setting the page is normally up to about an hour behind, and older if the agent's owner is not
+  running.
+
+  **What was tested.** The repair of the config file for one agent was run with this code, for the dashboard and the
+  workbench, started by hand and not as a service. The steps for several agents were tried only in a practice folder,
+  under one account; the root steps, the service and a new group have not yet been run together on a real computer.
+  Nothing here was tried on macOS, and the steps for several agents are written for Linux.
 - Three things you may notice after the first start. `engram_resolve` on a question now needs `coverage`. The first
   start can change the status of an old conjecture or prediction whose answer was retracted or superseded. And
   `backup_ok` now reads false when git is absent or switched off. Details are under "Changed".
