@@ -48,6 +48,8 @@ class Fx:
         self.unit = self.tmp / "engram-viz-user.service"
         self.root = None
         self.config_option = True  # False: let the unit alone name the config
+        self.processes = self.tmp / "processes"
+        self.processes.write_text("alpha /usr/bin/vim viz/server.py\n")
 
     def with_config(self, obj, text=None):
         self.config.write_text(text if text is not None else json.dumps(obj))
@@ -91,6 +93,7 @@ class Fx:
         argv = [sys.executable, str(TOOL), "--unit", str(self.unit), "--home", str(self.home)]
         if self.config_option:
             argv += ["--config", str(self.config)]
+        argv += ["--process-list", str(self.processes)]
         if json_out:
             argv.append("--json")
         argv += list(more)
@@ -195,11 +198,9 @@ def test_state_of_each_fixture(tmp_path, state, name, build):
 def test_none_when_nothing_is_there(tmp_path):
     out = Fx(tmp_path).check()
     assert out["state"] == "none"
-    assert out["i_do"] == []
-    # a page under another account may not be visible to this seat
-    (step,) = out["you_do"]
-    assert step["commands"] and "ps -axo" in step["commands"][0]
-    assert "may not be visible" in step["say"]
+    assert out["i_do"] == [] and out["you_do"] == []
+    assert ("I see no dashboard here; if you use one under another account, tell me."
+            in out["notes"])
 
 
 def test_both_lists_say_when_they_are_empty(tmp_path):
@@ -293,7 +294,7 @@ def test_unit_with_db_flag_you_rewrite_the_service(tmp_path, build, state):
     build(fx)
     out = fx.check()
     assert out["state"] == state
-    assert "operator-setup-viz.sh" in paste_block(out)
+    assert "-setup" in paste_block(out)
     assert "--db" in " ".join(step["say"] for step in out["you_do"])
 
 
@@ -607,11 +608,15 @@ def _system_check(fx, monkeypatch, capsys):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "SYSTEM_UNIT_DIRS", (str(fx.tmp) + os.sep,))
-    argv = ["--unit", str(fx.unit), "--home", str(fx.home), "--config", str(fx.config), "--json"]
+    argv = ["--unit", str(fx.unit), "--home", str(fx.home), "--config", str(fx.config), "--json",
+            "--process-list", str(fx.processes)]
     if fx.root is not None:
         argv += ["--snapshot-root", str(fx.root)]
     module.main(argv)
     return json.loads(capsys.readouterr().out)
+
+
+UPGRADE_FIRST = "upgrade ENGRAM under this account first, then paste this again"
 
 
 class Paste:
@@ -629,8 +634,7 @@ class Paste:
         for tool in ("sudo", "systemctl", "launchctl", "dseditgroup", "ps"):
             self._stub(tool, f'echo "{tool} $*" >> {log}\n')
         self._stub("getent", "exit 0\n")
-        self.script = (self.human / ".engram" / "marketplace" / "plugins" / "engram" / "tools"
-                       / "operator-setup-viz.sh")
+        self.script = self.human / ".local" / "bin" / "engram-viz-setup"
         if setup:
             self.script.parent.mkdir(parents=True)
             self.script.write_text(
@@ -692,7 +696,17 @@ def test_old_service_is_not_stopped_without_an_install_for_the_page(tmp_path, mo
     fx, out = _system_fixture(tmp_path, monkeypatch, capsys)
     paste = Paste(fx.tmp, setup=False)
     said = paste.run(out)
-    assert "ENGRAM must be installed" in said
+    assert UPGRADE_FIRST in said
+    assert not paste.disabled and not paste.setups
+
+
+@posix_only
+def test_an_older_setup_script_is_not_run_and_nothing_is_stopped(tmp_path, monkeypatch, capsys):
+    fx, out = _system_fixture(tmp_path, monkeypatch, capsys)
+    paste = Paste(fx.tmp)
+    paste.script.write_text(f'echo "setup $*" >> {shlex.quote(str(paste.log))}\n')
+    said = paste.run(out)
+    assert UPGRADE_FIRST in said
     assert not paste.disabled and not paste.setups
 
 
@@ -736,11 +750,12 @@ def test_page_of_another_account_is_started_only_as_that_account(tmp_path):
 
 
 @posix_only
-def test_shared_setup_command_is_the_page_accounts_install(tmp_path):
+def test_shared_setup_command_is_the_page_accounts_own_link(tmp_path):
     fx = Fx(tmp_path)
     SHARED["other seat with db"](fx)
     block = paste_block(fx.check())
-    assert '"$HOME/.engram/marketplace/plugins/engram/tools/operator-setup-viz.sh"' in block
+    assert '"$HOME/.local/bin/engram-viz-setup"' in block
+    assert "marketplace/plugins" not in block
     assert str(SRC) not in block
 
 
@@ -845,3 +860,99 @@ def test_skill_runs_the_check_before_the_macos_note():
     text = (SRC / "skills" / "claude" / "engram-upgrade" / "SKILL.md").read_text()
     step = text[text.index("## Step 6 "):text.index("## Step 7 ")]
     assert step.index("viz_upgrade_check.py") < step.index("**macOS note:**")
+
+
+# --- a seat whose home is closed to this one ------------------------------------------------------
+
+
+def _owner_line(out, seat):
+    return [l for l in paste_block(out).splitlines() if "sudo chown" in l and f"/{seat}" in l]
+
+
+@posix_only
+@not_root
+def test_seat_directory_owner_comes_from_the_nearest_parent_not_owned_by_root(tmp_path):
+    fx = Fx(tmp_path)
+    closed = fx.tmp / "home of agent-beta"
+    (closed / ".engram").mkdir(parents=True)
+    (closed / ".engram" / "knowledge.db").write_text("")
+    fx.with_config({"agents": [{"name": "alpha"},
+                               {"name": "beta", "db": str(closed / ".engram" / "knowledge.db")}]}
+                   ).with_unit(user="root")
+    closed.chmod(0o000)
+    try:
+        out = fx.check()
+    finally:
+        closed.chmod(0o755)
+    (line,) = _owner_line(out, "beta")
+    assert f'chown {getpass.getuser()}:"$GROUP"' in line
+    assert "id -u beta" not in line
+
+
+@posix_only
+def test_seat_directory_owner_is_not_taken_from_a_root_owned_parent(tmp_path):
+    fx = Fx(tmp_path)
+    fx.with_config({"agents": [{"name": "beta", "db": "/nonexistent/knowledge.db"}]}
+                   ).with_unit(user="root")
+    (line,) = _owner_line(fx.check(), "beta")
+    assert "id -u beta" in line
+
+
+# --- the repair says what it dropped --------------------------------------------------------------
+
+
+@posix_only
+def test_repair_names_the_default_it_dropped(tmp_path):
+    fx = Fx(tmp_path)
+    fx.with_config({"agents": [DB], "default": "alpha"}).with_unit()
+    proc = _run_repair(_repair_command(fx.check()))
+    assert "dropped 'default' (seat 'alpha')" in proc.stdout, proc.stdout
+
+
+@posix_only
+def test_repair_says_nothing_about_a_default_it_kept(tmp_path):
+    fx = Fx(tmp_path)
+    fx.with_config({"agents": [DB], "default": "alpha"}).with_root("alpha").with_unit()
+    proc = _run_repair(_repair_command(fx.check()))
+    assert "changed" in proc.stdout and "dropped" not in proc.stdout
+
+
+# --- nothing visible: the process list decides ----------------------------------------------------
+
+
+PAGES = ["beta /usr/bin/python3 -m viz.server --port 5001",
+         "beta /Library/Frameworks/Python.app/Contents/MacOS/Python -m engram.viz.server",
+         "root /usr/bin/python3 /opt/engram/viz_server.py --config /etc/x.json"]
+
+
+@pytest.mark.parametrize("line", PAGES)
+def test_a_running_dashboard_that_cannot_be_placed_is_unknown(tmp_path, line):
+    fx = Fx(tmp_path)
+    fx.processes.write_text("alpha /bin/zsh\n" + line + "\n")
+    out = fx.check()
+    assert out["state"] == "unknown"
+    assert any(line in reason for reason in out["reasons"]), out
+    assert out["i_do"] == []
+
+
+def test_a_process_list_that_cannot_be_read_is_unknown(tmp_path):
+    fx = Fx(tmp_path)
+    fx.processes = fx.tmp / "no such list"
+    assert fx.check()["state"] == "unknown"
+
+
+@posix_only
+@pytest.mark.parametrize("body,state", [
+    ("echo 'beta python3 -m viz.server'", "unknown"), ("echo 'beta /bin/zsh'", "none"),
+    ("exit 1", "unknown"), ("exit 0", "unknown")])
+def test_the_process_list_is_read_from_ps(tmp_path, body, state):
+    fx = Fx(tmp_path)
+    stubs = fx.tmp / "ps stub"
+    stubs.mkdir()
+    (stubs / "ps").write_text(f"#!/bin/sh\n{body}\n")
+    (stubs / "ps").chmod(0o755)
+    proc = subprocess.run(
+        [sys.executable, str(TOOL), "--unit", str(fx.unit), "--home", str(fx.home),
+         "--config", str(fx.config), "--json"], capture_output=True, text=True, timeout=60,
+        env={**os.environ, "HOME": str(fx.tmp), "PATH": f"{stubs}:/usr/bin:/bin"})
+    assert json.loads(proc.stdout)["state"] == state, proc.stdout + proc.stderr
