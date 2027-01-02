@@ -2390,9 +2390,11 @@ OBSERVATION_NOT_SERVED_REASONS = frozenset({
     "vector_index_unavailable"})
 
 
-#: The reasons a READ of the facts is refused with for the values of this one call: the owner's checks of the params and of
-#: the vector lent for the claim, and the client's two checks of the request. `busy` is here too: no owner answers this read
-#: with it today (a read that waited too long is `deadline_exceeded`, which stops the batch), and nothing ran when it does.
+#: The reasons that refuse ONE read of the facts and leave the next item to be tried: the owner's check of the params and of
+#: the vector lent for the claim, and the client's two checks of the request. The first two can also mean that the owner and
+#: this server are not of one build, and the word does not say which: then every item is refused by its own read, and
+#: nothing is written. No owner answers this read with `busy` today (a read that waited too long is `deadline_exceeded`,
+#: which stops the batch).
 OBSERVATION_READ_REFUSED_REASONS = frozenset({
     "invalid_params", "invalid_vectors", "request_too_large", "request_not_serializable", "busy"})
 

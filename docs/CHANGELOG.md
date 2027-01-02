@@ -16,8 +16,8 @@ with an `-alpha` suffix during the alpha phase.
   single tool, and the server opens the store nowhere for the call. Each item is one read of the owner and one write with
   a request id of its own, so each item sees the items before it in its list of similar observations; there is no batch
   op. The evidence row is made by the first item that commits, and every later item cites its id from the owner's own
-  reply. An item that is written, committed but not confirmed (it is never sent again), or refused for a known reason (a
-  value the tool does not take, or an owner that answers `busy` to the write) gets its own row and the batch goes on. An
+  reply. An item that is written, committed but not confirmed (it is never sent again), or refused for a known reason (such
+  as a value the tool does not take, or an owner that answers `busy` to the write) gets its own row and the batch goes on. An
   owner that cannot be reached, is too slow to answer, or does not serve the tool, or an item whose outcome is unknown
   (sent, and nothing says what was done), stops the batch: that item says why, and
   each item after it gets a `not_attempted` row. With the setting on, a list of more than 50 items is refused whole,
