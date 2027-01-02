@@ -57,6 +57,10 @@ SUMMARIES_FLAG_KEY = "summaries_via_owner"
 #: The `engramd` key that moves the SINGLE observation tool into the owner: its own, default off. The batch tool
 #: (`engram_add_observation_batch`) keeps the direct path whatever this says.
 OBSERVATION_FLAG_KEY = "observation_single_via_owner"
+#: The `engramd` key that moves the BATCH observation tool into the owner: its own, default off, independent of the
+#: single tool's key in both directions. The batch writes each item through the op of the single tool, but this key
+#: alone decides whether it does.
+OBSERVATION_BATCH_FLAG_KEY = "observation_batch_via_owner"
 #: The reply key that holds the id each create hands out.
 CREATED_ID_KEYS = {"engram_ask": "question_id", "engram_goal_tension": "tension_id",
                    "engram_add_conjecture": "conjecture_id", "engram_contradict": "contradiction_id",

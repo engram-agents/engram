@@ -2009,6 +2009,7 @@ def _observation_prepare(
     original_url: str,
     facts=None,
     made=None,
+    url_refused=None,
 ):
     """Everything an observation call decides before it writes: every check, every read, and every model
     call but one (the polarity check, off by default, runs in `_observation_answer`).
@@ -2027,6 +2028,9 @@ def _observation_prepare(
     checks of a url that has no row. A mistake that can be seen without the store is named before one that needs it.
     ``made``: the vectors the caller made before the read, ``{"observation": (text, block)}``; the block is used for
     the observation when the text it was made of is the text the row will hold, exactly.
+    ``url_refused``: a dict the caller gives, or None. The evidence plan is where a url is refused; when it returns its
+    error, ``url_refused["url_refused"]`` is set True, so that a caller which must tell this refusal from any other
+    never decides it by the text of the error (the batch does: #5473).
 
     The two paths part at each test of ``facts`` below, in this order: the author gate, the one read and the checks on
     its answer, the evidence plan, the main connection, the evidence row, the similar list, the row's metadata, and
@@ -2323,6 +2327,8 @@ def _observation_prepare(
             **({} if facts is None else {"existing": _read["evidence"]}),
         )
         if _ev_plan["status"] == "error":
+            if url_refused is not None:
+                url_refused["url_refused"] = True
             return json.dumps({"error": f"Failed to create evidence node: {_ev_plan['error']}"})
         _yellow_forward = _ev_plan["yellow_card_warning"]
         if _ev_plan["status"] == "reuse":
@@ -2759,6 +2765,16 @@ OBSERVATION_OP_FIELDS = tuple(f for f in _OBSERVATION_WRITE_FIELDS if f not in _
 OBSERVATION_REFUSALS = frozenset({
     "invalid_field", "unexpected_prediction_block", "author_not_current", "author_outside_form", "config_unreadable",
     "evidence_vanished"})
+
+#: The refusals of the whole write that the core raises (`core.PreparedVectorRefused`) and the op lets through: a set of
+#: vector blocks that is not one (`invalid_blocks`, `unknown_role`, from `core.check_prepared_blocks` and
+#: `_observation_op_body`), a row with no block (`no_block_for_role`, from `core._prepared_block_for_role` and
+#: `_op_fill`), a stamp with no role (`stamp_names_no_role`), a vector of another model or of another text
+#: (`epoch_changed`, `recipe_changed`, from `core._store_prepared_embedding`), and an evidence row that is not what
+#: the call read (`changed_concurrently`, from `_op_fill` and the guarded update of `_observation_write`).
+OBSERVATION_CORE_REFUSALS = frozenset({
+    "invalid_blocks", "unknown_role", "no_block_for_role", "stamp_names_no_role", "epoch_changed", "recipe_changed",
+    "changed_concurrently"})
 
 _OP_REMEDY = "nothing was written: put the MCP server and the owner on the same build and repeat the call"
 #: Refusals that two processes of one build meet too: the store or the owner's config is not what the server read.
@@ -3667,6 +3683,30 @@ def _add_observation_impl(
 
 
 
+#: The most items one batch call may hold when its items are written through the owner (#5473).
+OBSERVATION_BATCH_MAX_ITEMS = 50
+#: The words of an item written through the owner: the closed words of a write (`server.WRITE_OUTCOMES`) and `url_refused`
+#: (the evidence plan refused the url of the call).
+_BATCH_WORDS = ("written", "unverified", "refused", "url_refused", "unavailable", "not_served", "unknown")
+#: The words after which no later item is sent.
+_BATCH_STOP_WORDS = frozenset({"unavailable", "not_served", "unknown"})
+#: The row of every item after a stop.
+_BATCH_NOT_ATTEMPTED = ("not attempted: an earlier item stopped the batch and nothing was sent for this item; read "
+                        "that item's error, then repeat the call for this item and the ones after it")
+#: The row of an item that was sent and whose answer cannot be read (`write_item` raised): its outcome is not known.
+_BATCH_UNKNOWN = ("outcome unknown: this item was sent to the owner and nothing says what was done, so it may have "
+                  "been written. Nothing after it was attempted. Look for it with engram_query (its claim) before "
+                  "repeating it")
+
+
+def _batch_word(outcome) -> str:
+    """The closed word of an item's outcome (a dict with `word`, set by the server's write of the item). A dict with no
+    word and a word of no known kind are `unknown`. Which word a REASON gets is decided once, in the server, where the
+    closed sets of reasons are (`server._refusal_sets`): a reason no set holds is `unknown` there already."""
+    word = outcome.get("word") if isinstance(outcome, dict) else None
+    return word if word in _BATCH_WORDS else "unknown"
+
+
 def _add_observation_batch_impl(
     observations_json: str = "",
     url: str = "",
@@ -3678,6 +3718,9 @@ def _add_observation_batch_impl(
     git_sha: str = "",
     source_repo: str = "",
     repo_path: str = "",
+    *,
+    write_item=None,
+    max_items=None,
 ) -> str:
     """Internal implementation — see engram_add_observation_batch MCP tool for
     the public payload schema. Kept callable with named kwargs for in-server
@@ -3702,8 +3745,6 @@ def _add_observation_batch_impl(
             - predicted_event (optional): if predictive, the event predicted
             - resolution_timeframe (optional): if predictive, ISO date for resolution
             - source_class (optional): 'external' (default), 'introspective', or 'user_stated'
-            - content_hash (optional): SHA-256 of file content for file-based evidence
-            - git_sha (optional): Git commit SHA for file-based evidence
             - standpoint_author_id (optional): Persistent cross-session entity ID for who produced this observation's source claim ("who observes" axis).
             - standpoint_collection_id (optional): Corpus or work identity for this observation's source ("vantage" axis).
             - standpoint_override_tag (optional): Free-form standpoint label when the cluster key is insufficient.
@@ -3717,6 +3758,25 @@ def _add_observation_batch_impl(
         domain: Source domain (auto-extracted from URL if omitted).
         source_date: Publication date in ISO format (e.g. '2026-03-20').
         evidence_id: ID of an existing evidence node. Use this OR url+title, not both.
+        content_hash, git_sha, source_repo, repo_path: the version inputs of file-based evidence. They are given ONCE,
+            here, for the whole batch: an item has no such field of its own.
+        write_item: None (the direct path: each item is `_add_observation_impl`), or a callable that takes the same
+            keywords as `_add_observation_impl` and returns `(text, outcome)`: the answer of the item and a dict with
+            its `word` (one of `_BATCH_WORDS`) and `reason`, and, for an item that committed, the `evidence_id` and
+            `evidence_created` of the owner's reply. The server passes it when `engramd.observation_batch_via_owner`
+            is ON (#5473): the items are then written through the engramd owner, one read and one write each, by the
+            loop below and no other. An item that is written, not confirmed, refused (for a reason of this op) or
+            met a busy owner goes on; one that says the owner cannot be reached or does not serve the op, or whose
+            outcome is unknown (`_batch_word`), stops it, and each item after it gets a `not_attempted` row.
+        max_items: None (no limit: the direct path), or the most items a call may hold; a longer list is refused
+            whole, before any url check, with one top-level `error`.
+
+    With `write_item` the store is opened NOWHERE in this process, so a web url is not looked up before the loop: the
+    first item that reaches its read of the owner answers the question, and its prepare step refuses a url the evidence
+    plan refuses (`url_refused`). Nothing written so far: the batch then answers today's top-level `error` alone and
+    ends. Something written (`written` or `unverified`): that item and the later ones carry their own errors. KNOWN
+    DIFFERENCE from the direct path: when every item is refused before its read (or the list is empty), no item
+    reaches the check, so the item errors (or the empty batch) come back and not the url's error.
 
     Example:
         observations_json = '[{"quoted_text": "Gold fell 9.6%", "interpretation": "Worst weekly decline", "claim": "Gold declined 9.6% this week", "quote_type": "hard_data"}]'
@@ -3736,6 +3796,13 @@ def _add_observation_batch_impl(
 
     if not isinstance(observations, list):
         return json.dumps({"error": "observations_json must be a JSON array."})
+
+    # The size limit of the owner's arm (#5473): after the two checks above, before the url check and before any
+    # vector is made. The whole list is refused, so that nothing is written by half of it.
+    if max_items is not None and len(observations) > max_items:
+        return json.dumps({"error": (
+            f"observations_json holds {len(observations)} items and at most {max_items} are taken in one call: "
+            f"nothing was written. Split the batch into calls of at most {max_items} items.")})
 
     # The shared evidence row is NOT written here (#3399). A url batch hands
     # url+title to the single-observation path per item. That path writes the row
@@ -3766,8 +3833,16 @@ def _add_observation_batch_impl(
         # validates the url, so a non-file url whose row exists is not
         # re-validated here either (same as dev). file:// is always checked: the
         # single path's preflight does the same, row or no row.
-        _row_exists = (not url.startswith("file://")) and _evidence_row_id_for_url(url)
-        if not _row_exists:
+        if write_item is None:
+            _row_exists = (not url.startswith("file://")) and _evidence_row_id_for_url(url)
+            _check_url_now = not _row_exists
+        else:
+            # The owner's arm (#5473): this process opens the store nowhere, so a web url is not looked up here. The
+            # first item that reaches its read of the owner answers whether the url has a row, and its prepare step
+            # checks the url of one that has none (`url_refused` below). A file url has no row to ask for: it is
+            # checked now, as the direct path does.
+            _check_url_now = url.startswith("file://")
+        if _check_url_now:
             _cap_error = _evidence_capture_error(url, source_repo=source_repo, repo_path=repo_path)
             if _cap_error:
                 return json.dumps({"error": _cap_error})
@@ -3778,7 +3853,14 @@ def _add_observation_batch_impl(
 
     results = []
     lifetime_missing_at = []
+    created_count = 0
+    committed_any = False  # an item so far ended `written` or `unverified` (the owner's arm)
+    stopped = False  # an item ended in a word that stops the batch (the owner's arm)
     for i, obs in enumerate(observations):
+        if stopped:
+            results.append({"index": i, "status": "not_attempted", "error": _BATCH_NOT_ATTEMPTED})
+            continue
+
         if not isinstance(obs, dict):
             results.append({"index": i, "error": "Each observation must be a JSON object."})
             continue
@@ -3790,7 +3872,7 @@ def _add_observation_batch_impl(
             continue
 
         _ev_out = {}
-        r = json.loads(_add_observation_impl(
+        _item = dict(
             evidence_id=resolved_evidence_id or "",
             **({"url": url, "title": title, "domain": domain,
                 "source_date": source_date, "_evidence_created_out": _ev_out}
@@ -3816,21 +3898,62 @@ def _add_observation_batch_impl(
             repo_path=repo_path,
             recall_summary=obs.get("recall_summary", ""),
             recall_keywords=obs.get("recall_keywords"),
-        ))
+        )
+        word = None  # the closed word of the item's outcome: the owner's arm only
+        outcome = None
+        if write_item is None:
+            r = json.loads(_add_observation_impl(**_item))
+        else:
+            try:
+                _text, outcome = write_item(**_item)
+                r = json.loads(_text)
+                if not isinstance(r, dict):
+                    raise ValueError("the answer of an item is not an object")
+            except Exception:  # noqa: BLE001 -- what was sent is not known: the item is `unknown`
+                r, outcome = None, {}
+            word = _batch_word(outcome)
+            if word == "url_refused" and not committed_any:
+                # The url is refused and nothing has been written in this call: today's top-level error, alone. The
+                # loop ends here, so the host is looked up once.
+                return json.dumps({"error": r["error"]})
+            if word in ("written", "unverified"):
+                committed_any = True
+            if word == "written":
+                created_count += 1
+            if word in _BATCH_STOP_WORDS:
+                stopped = True
+            if r is None:
+                # `write_item` raised, or its text is no JSON object: what was sent is not known, and there is no
+                # answer of its own to show. An `unknown` item is never a `not_attempted` one.
+                results.append({"index": i, "status": "unknown", "error": _BATCH_UNKNOWN})
+                continue
         r["index"] = i
         # The batch asks once, at batch level (#5357).
         if r.pop("lifetime_missing", None):
             lifetime_missing_at.append(i)
-        if _use_url and r.get("status") == "created":
-            # Every created item cites the same url-keyed row: the first one
-            # wrote it (or reused a pre-existing one), the rest reuse it.
-            if resolved_evidence_id and r.get("evidence_id") != resolved_evidence_id:
-                raise RuntimeError(
-                    f"batch items disagree on the shared evidence row: "
-                    f"{resolved_evidence_id!r} vs {r.get('evidence_id')!r} (#3399)")
-            resolved_evidence_id = r.get("evidence_id")
-            if _ev_out.get("created"):
-                evidence_created = True
+        if _use_url:
+            if write_item is None:
+                _committed = r.get("status") == "created"
+                _row_id, _row_new = r.get("evidence_id"), _ev_out.get("created")
+                if _committed:
+                    created_count += 1
+            else:
+                # From the owner's own reply, never from `_ev_out`: an item that committed without being confirmed
+                # still names the row it cited.
+                _row_id, _row_new = outcome.get("evidence_id"), outcome.get("evidence_created")
+                _committed = word in ("written", "unverified") and isinstance(_row_id, str)
+            if _committed:
+                # Every committed item cites the same url-keyed row: the first one
+                # wrote it (or reused a pre-existing one), the rest reuse it.
+                if resolved_evidence_id and _row_id != resolved_evidence_id:
+                    raise RuntimeError(
+                        f"batch items disagree on the shared evidence row: "
+                        f"{resolved_evidence_id!r} vs {_row_id!r} (#3399)")
+                resolved_evidence_id = _row_id
+                if _row_new:
+                    evidence_created = True
+        elif write_item is None and r.get("status") == "created":
+            created_count += 1
         # The batch reports the evidence warning once, at batch level; the
         # per-item shape stays what the evidence_id path always returned.
         _item_yellow = r.pop("yellow_card_warning", None) if _use_url else None
@@ -3838,13 +3961,12 @@ def _add_observation_batch_impl(
             _batch_yellow = _item_yellow
         results.append(r)
 
-    created = [r for r in results if r.get("status") == "created"]
     batch_result = {
         "status": "batch_complete",
         "evidence_id": resolved_evidence_id,
         "evidence_created": evidence_created,
         "total": len(observations),
-        "created": len(created),
+        "created": created_count,
         "results": results,
     }
     if _batch_yellow:
@@ -3870,8 +3992,8 @@ def _add_observation_batch_impl(
                 "result_status": "batch_complete",
                 "result_node_id": None,
                 "batch_total": len(observations),
-                "batch_created": len(created),
-                "batch_error_count": len(observations) - len(created),
+                "batch_created": created_count,
+                "batch_error_count": len(observations) - created_count,
                 "validation_warnings": (
                     [batch_result["yellow_card_warning"]]
                     if batch_result.get("yellow_card_warning")

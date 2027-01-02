@@ -694,6 +694,19 @@ def test_c7_an_owner_that_does_not_know_the_read_says_restart_it_or_switch_this_
     no_id_leak(reply)
 
 
+@pytest.mark.parametrize("claim,cause", [(123, "invalid_params"), (float("nan"), "request_not_serializable")],
+                         ids=["a_number", "not_a_number"])
+def test_c7_a_claim_the_read_does_not_take_says_check_the_values_first(env, monkeypatch, claim, cause):
+    """(7) Nothing is patched: the claim is no text, and the real read refuses it. The reply names the cause and this
+    tool's own flag, and nothing is written. Wrong build: the remedy blames the builds first."""
+    with on_arm(env, monkeypatch) as (o, _fake):
+        before = store_rows(env.home)
+        reply = json.loads(env.call(TOOL, json.dumps(tool_payload(claim=claim))))
+        assert TOOL not in served(o) and store_rows(env.home) == before, served(o)
+    assert reply["status"] == "rejected" and cause in reply["error"], reply
+    assert reply["remedy"].startswith("check the values of this call") and f"engramd.{FLAG} to false" in reply["remedy"], reply
+
+
 def test_c7_a_refused_read_carries_the_warning_about_a_degraded_store(env, monkeypatch):
     """(7) Wrong build: the one refusal the server words itself leaves the warning out."""
     monkeypatch.setattr(env.srv, "_walguard_degraded_banner", lambda *a, **k: "PLANTED WARNING")
