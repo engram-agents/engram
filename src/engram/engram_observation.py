@@ -2775,23 +2775,6 @@ OBSERVATION_REFUSALS = frozenset({
 OBSERVATION_CORE_REFUSALS = frozenset({
     "invalid_blocks", "unknown_role", "no_block_for_role", "stamp_names_no_role", "epoch_changed", "recipe_changed",
     "changed_concurrently"})
-#: The owner's own checks of the request and of each vector, which refuse this op as they refuse every write with
-#: vectors (`_blocks_write_param_refusal`; `core.prepared_vector_refusal`).
-OBSERVATION_REQUEST_REFUSALS = frozenset({"invalid_params", "bad_dimension", "non_finite", "unusable_norm"})
-#: What the SERVER or the client refuses with, or the owner answers for any write, before anything is written: the
-#: vector of the call could not be made or is not one the store can hold, the owner was busy (it never took the write
-#: lock), the owner rolled the body back, or the request is not one the client would send.
-OBSERVATION_LOOP_REFUSALS = frozenset({
-    "vector_not_prepared", "invalid_vector", "busy", "tool_body_rolled_back", "request_too_large",
-    "request_not_serializable"})
-#: Every reason that refuses ONE call of this op and leaves the next one to be tried (the batch goes on).
-OBSERVATION_REFUSED_REASONS = (OBSERVATION_REFUSALS | OBSERVATION_CORE_REFUSALS | OBSERVATION_REQUEST_REFUSALS
-                               | OBSERVATION_LOOP_REFUSALS)
-#: The reasons that say the owner cannot serve this op here at all: every later item would fail the same way (the batch
-#: stops). The last two are the owner's (`create_guard_unavailable`, a write) and the read's (`vector_index_unavailable`).
-OBSERVATION_NOT_SERVED_REASONS = frozenset({
-    "owner_store_mismatch", "unknown_operation", "unregistered_template", "create_guard_unavailable",
-    "vector_index_unavailable"})
 
 _OP_REMEDY = "nothing was written: put the MCP server and the owner on the same build and repeat the call"
 #: Refusals that two processes of one build meet too: the store or the owner's config is not what the server read.
@@ -3717,19 +3700,11 @@ _BATCH_UNKNOWN = ("outcome unknown: this item was sent to the owner and nothing 
 
 
 def _batch_word(outcome) -> str:
-    """The closed word of an item's outcome (a dict with `word` and `reason`, set by the server's write of the item).
-    A dict with no word, a word of no known kind, a `refused` whose reason is not one of this op's
-    (`OBSERVATION_REFUSED_REASONS`), and a `not_served` whose reason is not one of `OBSERVATION_NOT_SERVED_REASONS`
-    are `unknown`: the batch never treats what it cannot place as a refusal."""
+    """The closed word of an item's outcome (a dict with `word`, set by the server's write of the item). A dict with no
+    word and a word of no known kind are `unknown`. Which word a REASON gets is decided once, in the server, where the
+    closed sets of reasons are (`server._refusal_sets`): a reason no set holds is `unknown` there already."""
     word = outcome.get("word") if isinstance(outcome, dict) else None
-    reason = outcome.get("reason") if isinstance(outcome, dict) else None
-    if word not in _BATCH_WORDS:
-        return "unknown"
-    if word == "refused" and reason is not None and reason not in OBSERVATION_REFUSED_REASONS:
-        return "unknown"
-    if word == "not_served" and reason not in OBSERVATION_NOT_SERVED_REASONS:
-        return "unknown"
-    return word
+    return word if word in _BATCH_WORDS else "unknown"
 
 
 def _add_observation_batch_impl(

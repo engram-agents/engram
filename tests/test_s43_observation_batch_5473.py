@@ -752,7 +752,7 @@ NOT_SERVED_WORDS = {"owner_store_mismatch", "unknown_operation", "unregistered_t
 def test_b14_the_cases_are_the_sets(env):
     """B14. Fails when either set gains or loses a word with no case here. Wrong build: a word added to the set
     that nothing runs."""
-    mod = env.srv._observation_mod
+    mod = env.srv
     assert mod.OBSERVATION_REFUSED_REASONS == REFUSED_WORDS, (
         sorted(mod.OBSERVATION_REFUSED_REASONS ^ REFUSED_WORDS))
     assert mod.OBSERVATION_NOT_SERVED_REASONS == NOT_SERVED_WORDS, (
@@ -949,8 +949,8 @@ WRITE_SITES = {
 def test_b16_each_text_of_the_shared_caller_names_the_batch_flag(env, monkeypatch, site):
     """B16. Every way out of `_tool_write_via_owner` whose text names a flag (the unavailable reply's two lines, the
     other store, an owner that does not know the op, the owner's guard refusal, an answer that cannot be used), with
-    the batch's key passed in. Wrong build: one text left behind on `_tool_write_flag_key(tool)`, or the owner's
-    own `create_guard_unavailable` remedy passed on (it names the single tool's flag)."""
+    the batch's key passed in. Wrong build: one text left behind on `_tool_write_flag_key(tool)`, or an owner's
+    remedy passed on as it is (its `create_guard_unavailable` names the single tool's flag)."""
     with monkeypatch.context() as m:
         with arm_on(env, m):
             WRITE_SITES[site](env, m)
@@ -958,15 +958,39 @@ def test_b16_each_text_of_the_shared_caller_names_the_batch_flag(env, monkeypatc
     names_only_the_batch_flag(reply)
 
 
-def test_b16_the_create_guard_remedy_reaches_a_row_of_the_batch_worded_by_the_server(env, monkeypatch):
-    """B16. End to end: the owner's remedy names the single tool's key; the row names the batch's. Wrong build: the
-    owner's remedy shown to the caller of the batch."""
+def test_b16_the_create_guard_remedy_of_a_real_owner_names_the_batch_flag_in_the_row(env, monkeypatch):
+    """B16. End to end, the owner's own words: a Python that cannot guard the index tables. They name the single
+    tool's key; the row names the batch's. Wrong build: the owner's remedy shown as it is."""
+    import engramd_owner
     with monkeypatch.context() as m:
         with arm_on(env, m):
-            _write_refused_with("create_guard_unavailable")(env, m)
+            m.setattr(engramd_owner, "_set_shadow_table_guard", lambda conn, on: None)
             reply = json.loads(env.call(BATCH, json.dumps(bp([item(1)]))))
-    names_only_the_batch_flag(rows(reply)[0])
-    assert "Python 3.12" in rows(reply)[0]["remedy"], reply
+    [row] = rows(reply)
+    assert row["reason"] == "create_guard_unavailable" and "Python 3.12" in row["remedy"], reply
+    names_only_the_batch_flag(row)
+
+
+@pytest.mark.parametrize("tool,flag,other", [(BATCH, BATCH_FLAG, SINGLE_FLAG), (TOOL, SINGLE_FLAG, BATCH_FLAG)])
+def test_b16_a_real_refusal_of_a_vector_of_another_text_names_the_flag_of_the_tool_called(
+        env, monkeypatch, tool, flag, other):
+    """B16. The owner itself refuses a vector that is not of the row's text (`recipe_changed`). The core words that
+    remedy for the creates; the caller of either observation tool must be told the key of the tool it called. Wrong
+    build: the core's remedy shown as it is (it names `creates_via_owner`, which moves neither tool)."""
+    with monkeypatch.context() as m:
+        with arm_on(env, m, flags=(flag,)):
+            real = env.ec.write
+
+            def other_text(method, params, **kw):
+                params["blocks"]["observation"]["text_sha256"] = "0" * 64
+                return real(method, params, **kw)
+
+            m.setattr(env.ec, "write", other_text)
+            reply = json.loads(env.call(tool, json.dumps(bp([item(1)]) if tool == BATCH else tool_payload())))
+            assert observations(env) == 0
+    row = rows(reply)[0] if tool == BATCH else reply
+    assert row["reason"] == "recipe_changed" and f"engramd.{flag} to false" in row["remedy"], reply
+    assert "creates_via_owner" not in json.dumps(reply) and other not in json.dumps(reply), reply
 
 
 def test_b16_the_sites_are_enumerated_no_text_keeps_the_tool_s_own_key(env):
@@ -1051,7 +1075,7 @@ def test_b17_an_unconfirmed_item_counts_as_written_so_a_url_that_fails_later_is_
 
 def test_b17_without_the_id_and_with_the_row_still_there_item_2_finds_it_by_its_url(env, monkeypatch):
     """B17. Item 1 committed and its answer named no evidence id; the row is there, so item 2 finds it by the url, and
-    the top-level `evidence_id` is the one of the first item that was confirmed (Borges, issue comment 8309076514).
+    the top-level `evidence_id` is the one of the first item that was confirmed.
     Wrong build: the first item's (unconfirmed) answer taken as the row, or no id at all."""
     with monkeypatch.context() as m:
         with arm_on(env, m):

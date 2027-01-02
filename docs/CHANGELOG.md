@@ -26,6 +26,10 @@ with an `-alpha` suffix during the alpha phase.
   is refused before that point (or the list is empty), the item errors come back instead of the url's error. Every
   remedy names `observation_batch_via_owner`. With the setting off the answer is byte for byte the answer of every
   earlier build [part of #5473].
+- For both settings (`observation_single_via_owner` and `observation_batch_via_owner`): on an install where the vector
+  index cannot be used, such as a Python that cannot load SQLite extensions, the list of similar observations holds
+  keyword matches only when the setting is on, and the answer says so in `similar_existing_incomplete`. With the setting
+  off such an install compares the vectors one by one in Python. The observation is written in both cases.
 
 - `engramd.observation_single_via_owner` (default off, config only): when on, `engram_add_observation` (the single
   tool, not `engram_add_observation_batch`) runs through the engramd owner. The server opens the store nowhere for

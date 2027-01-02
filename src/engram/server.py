@@ -2369,12 +2369,33 @@ def _place_unavailable(answer, sent: bool, resent: bool) -> tuple:
     return "unavailable", None
 
 
+#: The observation op (#5473). Its own refusals and the core's are named in its module. The sets below are what the
+#: owner, the client or this server refuses with for ANY write, so they are kept here, where an answer is placed.
+#: First: the owner's own checks of the request and of each vector (`_blocks_write_param_refusal`;
+#: `core.prepared_vector_refusal`).
+OBSERVATION_REQUEST_REFUSALS = frozenset({"invalid_params", "bad_dimension", "non_finite", "unusable_norm"})
+#: Refused before anything is written: the vector of the call could not be made or is not one the store can hold, the
+#: owner was busy (it never took the write lock), the owner rolled the body back, or the client would not send the
+#: request.
+OBSERVATION_LOOP_REFUSALS = frozenset({
+    "vector_not_prepared", "invalid_vector", "busy", "tool_body_rolled_back", "request_too_large",
+    "request_not_serializable"})
+#: Every reason that refuses ONE call of this op and leaves the next one to be tried (the batch goes on).
+OBSERVATION_REFUSED_REASONS = (_observation_mod.OBSERVATION_REFUSALS | _observation_mod.OBSERVATION_CORE_REFUSALS
+                               | OBSERVATION_REQUEST_REFUSALS | OBSERVATION_LOOP_REFUSALS)
+#: The reasons that say the owner cannot serve this op here at all: every later item would fail the same way (the batch
+#: stops). The last two are the owner's (`create_guard_unavailable`, a write) and the read's (`vector_index_unavailable`).
+OBSERVATION_NOT_SERVED_REASONS = frozenset({
+    "owner_store_mismatch", "unknown_operation", "unregistered_template", "create_guard_unavailable",
+    "vector_index_unavailable"})
+
+
 def _refusal_sets(tool: "str | None") -> tuple:
     """(the reasons that say the owner cannot serve the op here, the reasons that refuse one call of it) of the op of
     `tool`: each op its own closed sets, looked up by tool name. The observation op's are its own (the batch writes
     through it); any other name, and None, gets the recall-summaries tool's sets, as every caller did before."""
     if tool == "engram_add_observation":
-        return _observation_mod.OBSERVATION_NOT_SERVED_REASONS, _observation_mod.OBSERVATION_REFUSED_REASONS
+        return OBSERVATION_NOT_SERVED_REASONS, OBSERVATION_REFUSED_REASONS
     return _recall_summaries_mod.NOT_SERVED_REASONS, _recall_summaries_mod.REFUSED_REASONS
 
 
@@ -2404,9 +2425,12 @@ _OBSERVATION_TOO_LARGE_REMEDY = (
     "claim (and the recall fields), then repeat the call")
 
 
-#: What the owner's `create_guard_unavailable` remedy says, worded by the server where the remedy must name the batch's
-#: key and not the single tool's (the owner words its own remedy with the single tool's key; #5473).
-_CREATE_GUARD_REMEDY = "run the owner with Python 3.12 or newer, or turn engramd.{flag} off"
+def _remedy_with_flag(remedy: "str | None", flag: str) -> "str | None":
+    """The owner's remedy for an observation write, naming `flag`. The core words `recipe_changed` with the key of the
+    creates, and the owner words its guard with the single tool's key; neither knows which tool the caller used."""
+    for key in (CREATE_WRITE_FLAG_KEY, _tool_writes.OBSERVATION_FLAG_KEY):
+        remedy = remedy.replace(f"engramd.{key}", f"engramd.{flag}") if remedy else remedy
+    return remedy
 
 
 def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None, outcome: dict | None = None,
@@ -2422,8 +2446,8 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
     own; without it the block is made from the payload as a create's. `blocks`: the SET of vector blocks, by role, of a
     tool in `_ledger.BLOCKS_WRITE_OPS`; such a tool sends `blocks` and never `embedding`, and without `blocks` it is
     refused before anything is sent (#5473). `flag_key`: the `engramd` key every text of this function names, when it
-    is not the tool's own: None is the tool's own (`_tool_write_flag_key`); the batch tool passes its own (#5473), and
-    then the owner's `create_guard_unavailable` remedy, which names the single tool's key, is worded here."""
+    is not the tool's own: None is the tool's own (`_tool_write_flag_key`); the batch tool passes its own (#5473). A
+    remedy of the owner or the core that names another key is made to name this one (`_remedy_with_flag`)."""
     flag = flag_key or _tool_write_flag_key(tool)
     try:
         import engramd_client as ec
@@ -2531,8 +2555,8 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
             remedy = _tool_write_unknown_step(tool)  # committed, and no id can be given
         elif answer.reason == "request_too_large" and tool in _ledger.BLOCKS_WRITE_OPS:
             remedy = _OBSERVATION_TOO_LARGE_REMEDY
-        elif answer.reason == "create_guard_unavailable" and flag_key is not None:
-            remedy = _CREATE_GUARD_REMEDY.format(flag=flag)
+        elif tool in _ledger.BLOCKS_WRITE_OPS:
+            remedy = _remedy_with_flag(remedy, flag)
         return _done(outcome, _place_rejected(answer, sent, resent, tool), _tool_write_rejected(
             tool, answer.reason, answer.detail, remedy, committed=answer.commit == "committed"))
     detail = f"the owner client answered a {type(answer).__name__}"
@@ -3123,7 +3147,7 @@ def _observation_read_outcome(failure) -> tuple:
     if word == "owner_store_mismatch":
         return "not_served", "owner_store_mismatch"
     if word == "owner_refused":
-        if cause in _observation_mod.OBSERVATION_NOT_SERVED_REASONS:
+        if cause in OBSERVATION_NOT_SERVED_REASONS:
             return "not_served", cause
         if cause in ("busy", "request_too_large"):
             return "refused", cause
