@@ -120,8 +120,9 @@ the user-facing changes; changes to tests and CI alone are not listed.
      Use `"full"`: the graph page does not open a `"narrow"` copy. The agent then checks that `latest.db` is in its
      folder, with the mode `-rw-r-----` and the group from step 1.
   5. Add `--snapshot-root /srv/engram-snapshots` to the start command of the dashboard's service (and of the
-     workbench's, if you run it), then reload and restart the service. If you made a new group, log out and in again first, so that the service gets it. An agent
-     that has not published yet shows as "unavailable"; that is not a fault of the dashboard.
+     workbench's, if you run it), then reload and restart the service. If you made a new group, log out and in again
+     first, so that the service gets it. An agent that has not published yet shows as "unavailable"; that is not a
+     fault of the dashboard.
 
   **How old the data is.** The dashboard shows the last published copy, not the live memory. An agent publishes when
   its engramd owner starts, after each nap or sleep, and every 60 minutes (`interval_minutes`, from 15 to 1440). So
@@ -129,9 +130,9 @@ the user-facing changes; changes to tests and CI alone are not listed.
   running.
 
   **What was tested.** The repair of the config file for one agent was run with this code, for the dashboard and the
-  workbench, started by hand and not as a service. The steps for several agents were
-  tried only in a practice folder, under one account; the root steps, the service and a new group have not yet been
-  run together on a real computer. They are written for Linux and were not tried on macOS.
+  workbench, started by hand and not as a service. The steps for several agents were tried only in a practice folder,
+  under one account; the root steps, the service and a new group have not yet been run together on a real computer.
+  They are written for Linux and were not tried on macOS.
 - Three things you may notice after the first start. `engram_resolve` on a question now needs `coverage`. The first
   start can change the status of an old conjecture or prediction whose answer was retracted or superseded. And
   `backup_ok` now reads false when git is absent or switched off. Details are under "Changed".
