@@ -4521,7 +4521,6 @@ def _assemble_response(head_blocks: list, body_blocks: list, kept_out=None) -> d
 # _fire_begin, and handed to _main_impl; sys.stdin itself is left alone.
 # ---------------------------------------------------------------------------
 _FIRE_HOOK_NAME = "engram-surface-hook"
-_SAFE_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _FIRE = None  # this fire's record state (None outside main(), or when the emitter is unavailable)
 _FIRE_FLAGS = None  # (reads, writes) as main() resolved them for this fire (None: not resolved yet)
 _FIRE_RAW = None  # this fire's stdin text, read once by _fire_begin (None: _main_impl reads sys.stdin itself)
@@ -4557,7 +4556,8 @@ def _fire_begin(flags, t0):
     sid = "unknown"
     try:
         value = json.loads(raw).get("session_id") if raw else None  # a non-object payload raises here
-        if isinstance(value, str) and _SAFE_SESSION_ID.match(value):
+        from engram_log_emitter import is_safe_session_id
+        if is_safe_session_id(value):
             sid = value
     except Exception:
         pass

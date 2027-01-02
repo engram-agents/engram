@@ -39,6 +39,9 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- The log writer and the session start hook put a `session_id` into a file name only if it is 1 to 128 ASCII letters,
+  digits, `.`, `_` or `-` and starts with a letter or digit. For any other id the log writer writes nothing and says
+  so in one stderr line, and the session start hook writes no session file (addresses #5467).
 - With `recall_in_context_exclusion.enabled` on (default off), recall no longer leaves a node out because it is newer
   than the session's start or because it is pinned. A node that a helper made, and a pin that the start text cut, now
   reach the main session. What was shown in this context window, or stands in the last compaction summary, is still
