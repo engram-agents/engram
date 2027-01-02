@@ -912,7 +912,8 @@ def test_repair_names_the_default_it_dropped(tmp_path):
 @posix_only
 def test_repair_says_nothing_about_a_default_it_kept(tmp_path):
     fx = Fx(tmp_path)
-    fx.with_config({"agents": [DB], "default": "alpha"}).with_root("alpha").with_unit()
+    fx.with_config({"agents": [DB, {"name": "beta"}], "default": "alpha"}
+                   ).with_root("alpha", "beta").with_unit()
     proc = _run_repair(_repair_command(fx.check()))
     assert "changed" in proc.stdout and "dropped" not in proc.stdout
 

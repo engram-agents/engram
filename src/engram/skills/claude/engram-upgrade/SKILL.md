@@ -398,7 +398,7 @@ ROOT="${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/en
 ```
 
 - `ready`: go on.
-- `none`: go on, and hand your human the `ps` command it prints: a page under another account may not be visible to you.
+- `none`: go on, and tell your human the line it prints: a dashboard under another account may not be visible to you.
 - `single` or `shared`: do the "I do" list, and hand your human the "You do" block exactly as printed. Do not run their part yourself.
 - `unknown`: this is **not** fine. Hand over the command it prints and do not call the viz step done.
 

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """viz_upgrade_check: would the viz server start with this config after the upgrade? (engram#5246)
 
-It only reads. It changes nothing, starts nothing, opens no store and never runs sudo. It reads
+It only reads. It changes nothing, starts no service, opens no store and never runs sudo. It reads
 the viz config, the service definition (systemd unit text or launchd plist), this seat's
-config.json and the snapshot root's directory listing.
+config.json and the snapshot root's directory listing; when it finds neither a config nor a
+service definition, also the process list (one `ps`).
 
 It answers with one state:
 
-    none     no service definition and no viz config found                     exit 0
+    none     no service definition, no viz config, no viz.server process       exit 0
     ready    the config has no 'db', and 'default' and the root fit together   exit 0
     single   repair needed; this seat's account, no other seat named           exit 1
     shared   repair needed; other seats named, or another (or unseen) account  exit 1
@@ -28,6 +29,7 @@ import pwd
 import re
 import shlex
 import stat
+import subprocess
 import sys
 
 GROUP = "engram-viz"
@@ -43,8 +45,13 @@ VIZ_OPTIONS = ("--port", "--snapshot-root", "--db", "--config", "--bind", "--no-
                "--access-log")
 ACCOUNT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9._-]{0,63}\$?")
 SYSTEM_SERVICE = "engram-viz.service"
-# The page account's own install, expanded by the shell the human pastes into.
-PAGE_SETUP = '"$HOME/.engram/marketplace/plugins/engram/tools/operator-setup-viz.sh"'
+# The page account's own install (the link its setup script made), expanded by the shell the
+# human pastes into.
+PAGE_SETUP = '"$HOME/.local/bin/engram-viz-setup"'
+PS_ARGV = ("ps", "-A", "-ww", "-o", "user=,command=")
+PAGE_PROCESS = re.compile(
+    r"\s-m\s+(?:engram\.)?viz\.server(?:\s|$)|(?i:python)\S*\s(?:.*[\s/])?"
+    r"(?:viz/server\.py|viz_server\.py)(?:\s|$)")
 # Never given to chown or chmod, whatever a service file names.
 SHARED_DIRS = ("/", "/tmp", "/var", "/srv", "/home", "/Users", "/etc", "/usr", "/private",
                "/private/tmp", "/private/var")
@@ -313,6 +320,21 @@ def _seats(root: str, uid):
 # --- the judgement -----------------------------------------------------------------------------
 
 
+def _page_processes(path):
+    """The process lines that run a viz server, under any account. `path` stands in for ps."""
+    if path:
+        text = _read_bytes(path, "process list").decode("utf-8", "replace")
+    else:
+        try:
+            proc = subprocess.run(PS_ARGV, capture_output=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise Unreadable(f"cannot read the process list: {type(exc).__name__}")
+        text = proc.stdout.decode("utf-8", "replace")
+        if proc.returncode != 0 or not text.strip():
+            raise Unreadable("cannot read the process list")
+    return [line.strip() for line in text.splitlines() if PAGE_PROCESS.search(line)]
+
+
 def _find_service(args):
     if args.unit:
         candidates = [args.unit]
@@ -381,11 +403,18 @@ def _judge(args, result) -> None:
             f"the viz config {_shown(config_path)} does not exist; a server given it would exit",
             f"ls -l {shlex.quote(config_path)}" if _in_command(config_path) else PS_COMMAND)
     if service is None and cfg is None:
-        result["state"] = "none"
+        running = _page_processes(args.process_list)
+        if not running:
+            result["state"] = "none"
+            result["notes"].append("I see no dashboard here; if you use one under another "
+                                   "account, tell me.")
+            return
+        result["state"] = "unknown"
+        result["reasons"] += [f"a dashboard is running that I see no service file or config "
+                              f"for: {_shown(line)}" for line in running]
         result["you_do"].append({
-            "say": "I see no page here, but one that runs under another account may not be "
-                   "visible to me; this looks for it and only reads.",
-            "commands": [PS_COMMAND + " || true"]})
+            "say": "A dashboard is running whose service and config I cannot see: tell me whose "
+                   "it is and how it is started.", "commands": []})
         return
 
     seats, root_refusal = None, None
@@ -486,6 +515,8 @@ with open(path, "w", encoding="utf-8") as f:
     json.dump(cfg, f, indent=2)
     f.write("\n")
 print("changed %s; the old file is %s" % (path, backup))
+if default and "default" not in cfg:
+    print("dropped 'default' (seat %r)" % default)
 """
 
 
@@ -652,10 +683,25 @@ class _Plan:
             return _name_of(os.geteuid())
         for entry in (self.cfg or {}).get("agents", []):
             if entry.get("name") == name and isinstance(entry.get("db"), str):
-                try:
-                    return _name_of(os.stat(entry["db"]).st_uid)  # stat only: no store is opened
-                except (OSError, ValueError):
-                    pass
+                return _name_of(self._db_owner(entry["db"]))
+        return None
+
+    def _db_owner(self, db):
+        """The uid that owns the seat's db. When it cannot be stat'ed (a closed home), that of
+        the nearest parent that can be and is not root's. Stat only: no store is opened."""
+        path = _absolute(db, self.service)
+        try:
+            return os.stat(path).st_uid
+        except (OSError, ValueError):
+            pass
+        while os.path.dirname(path) != path:
+            path = os.path.dirname(path)
+            try:
+                uid = os.stat(path).st_uid
+            except (OSError, ValueError):
+                continue
+            if uid != 0:
+                return uid
         return None
 
     def shared(self):
@@ -732,9 +778,10 @@ class _Plan:
         if page:
             tests.append((f'[ "$(id -un)" != {shlex.quote(page)} ]', "echo " + shlex.quote(
                 f"run this part as {page}: sign in as that account and paste the block again")))
+        # An older setup script takes no arguments and would silently drop the root.
         tests.append(('! grep -q -e --snapshot-root "$SETUP" 2>/dev/null', "echo "
-                      + shlex.quote("ENGRAM must be installed (or updated) for this account "
-                                    "first; nothing was stopped")))
+                      + shlex.quote("upgrade ENGRAM under this account first, then paste this "
+                                    "again")))
         tests.append(("id -nG | tr ' ' '\\n' | grep -qx \"$GROUP\"",
                       self._setup_command('"$SETUP"', root)))
         lines = [f"SETUP={PAGE_SETUP}"]
@@ -803,6 +850,7 @@ def main(argv=None) -> int:
     parser.add_argument("--home", help="this seat's ENGRAM home")
     parser.add_argument("--snapshot-root", help="judge as if the service is run with this root")
     parser.add_argument("--dropins", help="read systemd drop-ins from here, not <unit>.d")
+    parser.add_argument("--process-list", help="read 'user command' lines here, not from ps")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--print-unit-root", action="store_true",
                         help="only print the --snapshot-root that --unit passes, if any")
