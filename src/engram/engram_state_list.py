@@ -105,10 +105,7 @@ STATES = [
                  "{\"ts\", \"route\", \"compaction_count\", \"ids\"}. The main agent counts the rows of its current "
                  "context window, a helper every row of its own. A helper that is a fork starts with its parent's "
                  "whole conversation, so it can be shown again some hints that it has. A helper that compacts "
-                 "loses its early hints and they stay dropped for the rest of its life. A known gap, #5418: the "
-                 "in-context check does not ask who made a node, so one that a helper made is dropped for the main "
-                 "agent, which never saw it. That check counts every pin as in context, also one that the start "
-                 "text cut.",
+                 "loses its early hints and they stay dropped for the rest of its life.",
         "writers": ["hooks/claude/_hooklib.py"],
         "shape": "rows",
         "where": "state/",

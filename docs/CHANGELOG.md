@@ -39,6 +39,12 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- With `recall_in_context_exclusion.enabled` on (default off), recall no longer leaves a node out because it is newer
+  than the session's start or because it is pinned. A node that a helper made, and a pin that the start text cut, now
+  reach the main session. What was shown in this context window, or stands in the last compaction summary, is still
+  left out. On the prompt route the separate `same_session_echo` guard still holds a new node back for its first
+  10 minutes. On the tool route, what was shown is now recorded also when the owner's client cannot be loaded; before,
+  the same hint could come again (addresses #5418).
 - The Codex wake bridge (`codex-umwelt-wake.py`) no longer stops at a thread that Codex marked `systemError`, for
   example after a usage limit. It starts a turn there after a delay that grows from 1 to 30 minutes, puts the
   messages of a wake turn that failed back in the queue, does not pass over a newer thread in error for an older idle
