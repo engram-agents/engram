@@ -194,6 +194,11 @@ source text cannot be read at write time (an `https://` URL is never fetched),
 the refusal stands, because the exception cannot be checked: snapshot the
 source and cite the `file://` copy.
 
+**In a session transcript only text you were told or said counts:** the text
+of a message, a tool result, a queued message or a hook note, and not what you
+typed into a tool call (or a compaction summary). A tool result that merely
+repeats your own call does not count either, so quote the part the tool added.
+
 Before calling `engram_add_observation`, verify the quote exists in the
 source file:
 

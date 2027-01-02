@@ -92,6 +92,14 @@ from engram_anchoring import anchor as _anchor_claim
 from engram_anchoring import LOW_QUOTE_CLAIM_SIMILARITY
 from engram_anchoring import quote_claim_similarity as _quote_claim_similarity
 from engram_log_emitter import Emitter, emit_if_initialized
+# #5171: what counts as a source in a session transcript, and the three matching
+# helpers that moved there. The names stay importable from this module.
+import engram_quote_source as _quote_source
+from engram_quote_source import (  # noqa: F401
+    _decode_from_source,
+    _escape_for_source,
+    _normalize_for_equivalence,
+)
 
 # alpha #2574 WS5: engram_telemetry_store.py ships at tier=convenience (WS1's
 # own tiering judgment call -- src/build/packaging/tiers.json), while THIS
@@ -388,84 +396,8 @@ def _format_yellow_warning(match: dict) -> str:
     return msg
 
 
-def _normalize_for_equivalence(text: str) -> str:
-    """Normalize text for equivalence-class quote matching (#1287).
-
-    Applied SYMMETRICALLY to both the quote and the source, so it can only
-    forgive presentational differences — never let a paraphrase pass, since
-    differing words survive normalization. Folds: Unicode NFC; curly→straight
-    quotes; em/en/figure-dash→hyphen; non-breaking & thin unicode spaces→space;
-    zero-width space→removed; all whitespace runs (incl. newlines/tabs)→single
-    space; strips ends.
-
-    NOTE: deliberately does NOT support elision/ellipsis skipping — see #1287.
-    """
-    import unicodedata
-    import re
-    t = unicodedata.normalize("NFC", text)
-    # Curly / typographic quotes → ASCII
-    t = t.translate({
-        0x2018: 0x27, 0x2019: 0x27, 0x201A: 0x27, 0x201B: 0x27,  # ' ' ‚ ‛ -> '
-        0x2032: 0x27,                                              # prime ′ -> '
-        0x201C: 0x22, 0x201D: 0x22, 0x201E: 0x22, 0x201F: 0x22,  # " " „ ‟ -> "
-        0x2033: 0x22,                                              # double prime ″ -> "
-    })
-    # Dashes → hyphen-minus
-    t = t.translate({0x2012: 0x2D, 0x2013: 0x2D, 0x2014: 0x2D, 0x2015: 0x2D})
-    # Non-breaking / specialty spaces → regular space; zero-width → removed
-    t = (t.replace(" ", " ")   # NO-BREAK SPACE
-          .replace(" ", " ")   # NARROW NO-BREAK SPACE
-          .replace(" ", " ")   # THIN SPACE
-          .replace(" ", " ")   # FIGURE SPACE
-          .replace("​", ""))   # ZERO WIDTH SPACE
-    # Collapse all whitespace runs (incl. newlines, tabs) to a single space; strip
-    t = re.sub(r"\s+", " ", t).strip()
-    return t
-
-
-def _escape_for_source(text: str, file_path: str) -> str:
-    """Escape text to match how it appears in a source file's raw content.
-
-    Different file formats encode special characters differently.
-    This function transforms human-readable text into the escaped form
-    that would appear in the raw file, enabling direct substring search
-    without parsing the entire file.
-
-    Uses ensure_ascii=False so non-ASCII characters (em dashes, accented
-    letters, CJK, etc.) are preserved as UTF-8 — matching modern JSON
-    writers. The verify function tries the ASCII-escaped form as a fallback.
-    """
-    if file_path.endswith((".jsonl", ".json")):
-        # JSON escaping: quotes become \", newlines become \\n, etc.
-        # json.dumps wraps in quotes — strip them to get the inner escaped form.
-        # ensure_ascii=False preserves Unicode chars as literal UTF-8.
-        return json.dumps(text, ensure_ascii=False)[1:-1]
-    # Future: XML/HTML escaping, etc.
-    return text  # Plain text, markdown, code — no escaping needed
-
-
-def _decode_from_source(text: str, file_path: str) -> str:
-    """Decode escaped text from a source file back to human-readable form.
-
-    Reverse of _escape_for_source: takes a substring extracted from a raw
-    file and decodes format-specific escaping back to plain text.
-
-    Uses regex instead of json.loads because the input is a partial fragment
-    (not a valid JSON string) — it may contain structural characters like
-    "},{"uuid": that would cause json.loads to fail.
-    """
-    if file_path.endswith((".jsonl", ".json")):
-        import re
-        _JSON_UNESC = {
-            '"': '"', '\\': '\\', '/': '/', 'n': '\n',
-            'r': '\r', 't': '\t', 'b': '\b', 'f': '\f',
-        }
-        return re.sub(
-            r'\\(.)',
-            lambda m: _JSON_UNESC.get(m.group(1), '\\' + m.group(1)),
-            text,
-        )
-    return text
+# _normalize_for_equivalence, _escape_for_source and _decode_from_source moved to
+# engram_quote_source.py (#5171); the names are imported at the top of this file.
 
 
 def _find_near_matches(
@@ -975,7 +907,8 @@ def _capture_file_version(url: str, content_hash: str = "", git_sha: str = "", s
 
 
 def _match_quote_in_content(quoted_text: str, content: "str | None", filename: str) -> "str | None":
-    """The ONE quote comparison, shared by the write path and the evidence audit (#2474).
+    """The plain quote comparison: the write path for any file that is not a session transcript, and the
+    raw-evidence audit for every file (#2474). A transcript on the write path is read by engram_quote_source (#5171).
 
     Pure: it reads no file. `filename` only selects the format escaping. Returns "exact" (the quote, escaped
     for the format, is a substring), "normalised" (equal under the presentation-only normalisation), or None.
@@ -1044,6 +977,12 @@ def _verify_quote_in_source(url: str, quoted_text: str) -> Optional[str]:
             "Cite a file inside it instead."
         )
 
+    # A session transcript is read by the one reader (#5171): the quote must stand
+    # in a text the agent was told or said, never in a tool input. Any other file,
+    # a .jsonl that is not a transcript included, keeps the code below unchanged.
+    if file_path.endswith(".jsonl") and _quote_source.is_transcript(file_path):
+        return _verify_quote_in_transcript(file_path, quoted_text)
+
     try:
         content = Path(file_path).read_text(encoding="utf-8", errors="replace")
     except Exception as e:
@@ -1097,11 +1036,66 @@ def _verify_quote_in_source(url: str, quoted_text: str) -> Optional[str]:
     return msg
 
 
+def _verify_quote_in_transcript(file_path: str, quoted_text: str) -> Optional[str]:
+    """The verbatim check for a session transcript (#5171). None = verified.
+
+    Asks engram_quote_source.find_quote, the one function every caller asks. A quote
+    that stands only outside the texts that count gets its own refusal, which does
+    not repeat the quote and shows no near match. A quote that stands nowhere keeps
+    the plain refusal's words; its near matches are cut from the texts that count,
+    so the refusal can never show the agent its own tool call.
+    """
+    try:
+        verdict = _quote_source.find_quote(file_path, quoted_text)
+    except Exception as e:
+        return f"Could not read evidence file for quote verification: {e}"
+    if verdict.status == _quote_source.FOUND:
+        return None
+    name = os.path.basename(file_path)
+    if verdict.status == _quote_source.OUTSIDE:
+        return (
+            f"Quoted text not found in '{name}' among what you were told or said. "
+            "It stands only in your own tool calls, in a tool result that repeats the "
+            "call it answers, or in records that are not a source (a compaction "
+            "summary, a hook note for a tool call, a thinking block). A quote counts "
+            "when it stands in the text of a message, a tool result, a queued message "
+            "or a hook note. For a result that repeats your call, quote the part the "
+            "tool added.\n\n"
+            "BEFORE RETRYING: check the engram-observe skill (Step A.4). "
+            'Run: "${ENGRAM_HOME:-$HOME/.engram}"/tools/verify_quote.py <file> <phrase>'
+        )
+    msg = (
+        f"Quoted text not found in '{name}'. "
+        "The quoted_text must be a verbatim substring of the evidence source. "
+        "Do not paraphrase, summarize, or fabricate quotes.\n\n"
+        "BEFORE RETRYING: check the engram-observe skill (Step A.4) for the "
+        "pre-verification script. For JSONL files, messages may not have flushed "
+        "yet — verify the quote exists in the file BEFORE calling this tool. "
+        'Run: "${ENGRAM_HOME:-$HOME/.engram}"/tools/verify_quote.py <file> <phrase>'
+    )
+    if verdict.near:
+        suggestions = []
+        for i, m in enumerate(verdict.near, 1):
+            suggestions.append(
+                f"  {i}. ({m['matched_words']}/{m['total_words']} words matched) "
+                f"...{m['context']}..."
+            )
+        msg += "\n\nNearest matches in the source:\n" + "\n".join(suggestions)
+        msg += (
+            "\n\nCopy the exact text from a match above as your quoted_text. "
+            "Trim to the relevant passage."
+        )
+    return msg
+
+
 def _message_texts(obj) -> list:
     """Decoded text of one transcript record: the text content of a user or
     assistant message (a plain string, or its text blocks joined by a newline),
     plus each text block on its own. Empty list for a record with no text."""
     if not isinstance(obj, dict):
+        return []
+    # A compaction summary is written by the model, not told to it (#5171).
+    if obj.get("isCompactSummary") is True:
         return []
     # Only a user or assistant message is a unit; queue-operation, system,
     # summary and any other record type is not a turn.
@@ -3793,9 +3787,21 @@ def _requote_archive_named(file_path: str) -> bool:
     return len(stem) == 64 and all(c in "0123456789abcdef" for c in stem)
 
 
-def _requote_row_has_quote(raw_line: str, quote: str, file_path: str) -> bool:
-    """Whether one transcript row holds the quote, by the verbatim check's
-    tolerance (escaped raw match, then normalized match on decoded text)."""
+def _requote_row_has_quote(raw_line: str, quote: str, file_path: str, scan=None) -> bool:
+    """Whether one row holds the quote.
+
+    For a session transcript `scan` is a engram_quote_source.QuoteScan for this
+    quote, and the row is judged by the one reader (#5171): a text that counts, not
+    a tool input, not a compaction summary, and not a tool result that repeats the
+    call it answers. That last rule needs the row's own call, which stands in an
+    EARLIER row; the scan has it because the caller feeds the scan every row in
+    file order (it remembers the ids of the calls whose input holds the quote).
+    So call this for each row from the first, and never for rows out of order.
+
+    Without `scan` (a .jsonl that is not a transcript) the verbatim check's old
+    tolerance applies (escaped raw match, then normalized match on decoded text)."""
+    if scan is not None:
+        return scan.feed_line(raw_line) is not None
     if _escape_for_source(quote, file_path) in raw_line:
         return True
     if json.dumps(quote, ensure_ascii=True)[1:-1] in raw_line:
@@ -3846,8 +3852,11 @@ def _requote_bounded_transcript(file_path: str, created_at: str, old_quote: str)
         info = {"version_check": "transcript_bounded", "bound": created_at,
                 "bound_kind": "timestamp"}
         return b"".join(kept), info, None
+    # One scan for the whole walk: the echo rule pairs a result with a call in an
+    # earlier row (see _requote_row_has_quote).
+    scan = _quote_source.QuoteScan(old_quote) if _quote_source.is_transcript(file_path) else None
     for idx, text in enumerate(decoded):
-        if _requote_row_has_quote(text, old_quote, file_path):
+        if _requote_row_has_quote(text, old_quote, file_path, scan=scan):
             info = {"version_check": "transcript_bounded",
                     "bound": f"row {idx + 1}", "bound_kind": "row_order"}
             return b"".join(raw_lines[: idx + 1]), info, None
@@ -4011,7 +4020,12 @@ def _requote_impl(
             version_info = {"version_check": "none"}
 
         check_url = f"file://{check_path}"
-        verbatim_error = _verify_quote_in_source(check_url, new_quoted_text)
+        # The cited file decides which check applies, not the cut copy: a cut
+        # before the first message row no longer looks like a transcript.
+        if check_path != file_path and _quote_source.is_transcript(file_path):
+            verbatim_error = _verify_quote_in_transcript(check_path, new_quoted_text)
+        else:
+            verbatim_error = _verify_quote_in_source(check_url, new_quoted_text)
         if verbatim_error:
             return _requote_refusal("not_in_source", verbatim_error)
         short_error = _short_quote_error(check_url, new_quoted_text)

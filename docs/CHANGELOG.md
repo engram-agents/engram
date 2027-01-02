@@ -215,6 +215,10 @@ the user-facing changes; changes to tests and CI alone are not listed.
 
 ### Changed
 
+- A quote cited to a session transcript verifies only when it stands in a text the agent was told or said as text. A
+  quote that stands only in the agent's own tool input, or in a result that repeats that input, is refused, with its
+  own message. This holds for `engram_add_observation`, its batch form, `engram_requote` and `verify_quote.py`. Stored
+  quotes are not checked again (addresses #5171).
 - A nap or a turn advance now takes the backup snapshot first and writes the turn counter after it (part of #2652).
   A process that dies during the snapshot leaves the counter unchanged, so the call can be made again. The
   checkpoint waits at most 60 seconds for the snapshot; a failed or late one is reported in `version_control` and
