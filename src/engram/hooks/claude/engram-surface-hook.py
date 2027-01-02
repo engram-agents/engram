@@ -175,7 +175,7 @@ _RENDER_SIZE_SITE = "surface-hook.render_size"
 #   row 2  _dormant_focus_set_candidates     the `read` op (two registered templates)
 #   row 3  _render_triggered_principles_section   the typed `chain` op
 #   row 4  main -> _should_prepend -> engram_idf.extract_keywords   COUNT template + typed `df`
-#   row 5  in-context exclusion / route ledger -> _hooklib._focused_ids   via the shim
+#   row 5  route ledger -> _hooklib._focused_ids   via the shim (not the in-context exclusion, #5418)
 #   row 6  _check_db_liveness                DERIVED from row 1's read (amended 13:56Z; fold 3): the
 #                                            fire's own store read answers Ok -> healthy, no extra trip;
 #                                            only when it FAILS is one `ping` sent, to tell owner-down
@@ -271,7 +271,7 @@ _OWNER_BLOCK_NAMES = {
     "_dormant_focus_set_candidates": "saved focus-set pointers",
     "_render_triggered_principles_section": "triggered principles",
     "_should_prepend": "keyword gate",
-    "_focused_ids": "in-context exclusion",
+    "_focused_ids": "pin marks for the recall probe ledger",
     "_check_db_liveness": "DB liveness",
 }
 # Row 6 results the owner path distinguishes (kept on _OWNER_RUN["liveness_stage"]).
@@ -491,13 +491,13 @@ def _owner_conn():
 
 
 def _focused_read_conn():
-    """(build, conn) for the in-context resolver's one store read, `_hooklib._focused_ids`
-    (#3710, U8) -- for BOTH callers in main (the live exclusion resolver and the route ledger's).
+    """(build, conn) for the one store read of the route ledger's resolver, `_hooklib._focused_ids`
+    (#3710, U8). The live exclusion does not read the store (#5418).
     Flag OFF: (True, None), the direct path as before. Flag ON: (True, the fire's owner
     connection). Flag ON but the client cannot be imported: the failure is recorded (one loud
-    owner line) and (False, None): the caller builds NO resolver and writes no ledger line,
+    owner line) and (False, None): the caller writes no ledger line,
     because the alternative is a direct open on a flag-ON fire. (A read that fails INSIDE
-    `_focused_ids` is recorded through the `on_failure` callback the callers pass (#3827; `_hooklib` ignores a callback that raises): a
+    `_focused_ids` is recorded through the `on_failure` callback the caller passes (#3827; `_hooklib` ignores a callback that raises): a
     refusal scoped to that one template reaches no other site of the fire.)"""
     if not _owner_active():
         return True, None
@@ -4521,7 +4521,6 @@ def _assemble_response(head_blocks: list, body_blocks: list, kept_out=None) -> d
 # _fire_begin, and handed to _main_impl; sys.stdin itself is left alone.
 # ---------------------------------------------------------------------------
 _FIRE_HOOK_NAME = "engram-surface-hook"
-_SAFE_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _FIRE = None  # this fire's record state (None outside main(), or when the emitter is unavailable)
 _FIRE_FLAGS = None  # (reads, writes) as main() resolved them for this fire (None: not resolved yet)
 _FIRE_RAW = None  # this fire's stdin text, read once by _fire_begin (None: _main_impl reads sys.stdin itself)
@@ -4557,7 +4556,8 @@ def _fire_begin(flags, t0):
     sid = "unknown"
     try:
         value = json.loads(raw).get("session_id") if raw else None  # a non-object payload raises here
-        if isinstance(value, str) and _SAFE_SESSION_ID.match(value):
+        from engram_log_emitter import is_safe_session_id
+        if is_safe_session_id(value):
             sid = value
     except Exception:
         pass
@@ -5152,16 +5152,7 @@ def _main_impl():
         _in_context_resolver = None
         try:
             if in_context_exclusion_enabled(os.path.dirname(CONFIG_PATH)):
-                if _owner_active():
-                    # #3821 (row 5): the focused-ids read goes through the owner (U8's
-                    # read_conn), never a direct open; no connection -> no resolver.
-                    _build, _rc = _focused_read_conn()
-                    if _build:
-                        _in_context_resolver = build_exclusion_resolver(
-                            hook_input, read_conn=_rc,
-                            on_failure=lambda _e: _record_owner_failure("_focused_ids", _e))
-                else:
-                    _in_context_resolver = build_exclusion_resolver(hook_input)
+                _in_context_resolver = build_exclusion_resolver(hook_input)
         except Exception:
             _in_context_resolver = None
         nudge = format_nudge(
@@ -5281,9 +5272,9 @@ def _main_impl():
     # only widens the semantic side and is recorded separately). It is recorded
     # whole: the daemon and the FTS fallback cut very long text (#5297).
     if not _recall_skipped:  # empty marker: no recall ran, nothing to record
-        # #3821 (row 5): the ledger builds its own in-context resolver when the probe is live for
-        # this session -- the same `_focused_ids` read, through the owner when the flag is ON
-        # (without it this is the second direct open of a flag-ON fire, U8's hole).
+        # #3821 (row 5): when the probe is live for this session the ledger's resolver reads the pins
+        # (`_focused_ids`), through the owner when the flag is ON, so a flag-ON fire never opens the
+        # store directly.
         _ledger_kw, _ledger_build = {}, True
         if _owner_active():
             _ledger_build, _rc = _focused_read_conn()

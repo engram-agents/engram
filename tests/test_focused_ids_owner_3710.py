@@ -85,10 +85,10 @@ def _probe_live(engram_home: Path) -> Path:
 def test_a_flag_on_exclusion_on_probe_live_a_full_fire_opens_the_store_zero_times(
         owner_kind, home, tmp_path, monkeypatch):
     """U6b's cell (a) on the switches it did not cover: exclusion ON (the in-turn recall
-    path builds the exclusion resolver) and the route probe live (the route ledger builds
-    the same resolver). Every direct open RAISES AND RECORDS; the record is empty, and the
+    path builds the exclusion resolver, which reads no pins since #5418) and the route probe
+    live (the route ledger builds the resolver that reads them). Every direct open RAISES AND RECORDS; the record is empty, and the
     owner received the `_focused_ids` statement, so the focused source was read through it.
-    Mutation: drop the pass-through in build_exclusion_resolver OR in write_route_ledger
+    Mutation: drop the pass-through in write_route_ledger
     -> a direct open is recorded -> red."""
     db = make_store(home)
     _focus(db, "ob_0001")
@@ -244,18 +244,16 @@ def test_e_no_connection_opens_knowledge_db_once_and_closes_it(home, monkeypatch
 # plumbing: the resolver builders pass the connection through
 # =========================================================================================
 
-def test_build_exclusion_resolver_passes_the_connection_through(home, tmp_path, monkeypatch):
-    """build_exclusion_resolver(payload, read_conn=c) must hand `c` to _focused_ids.
-    Mutation: drop it at either hop (build_exclusion_resolver -> make_in_context_resolver
-    -> _focused_ids) -> `got` is [None] -> red."""
+def test_build_exclusion_resolver_never_asks_for_the_pins(home, tmp_path, monkeypatch):
+    """The live exclusion counts only what was shown or summarised (#5418), so it reads no store.
+    Mutation: build it without `live=True` -> `got` is [None] -> red."""
     monkeypatch.setenv("ENGRAM_HOME", str(home))
     monkeypatch.setenv("HOME", str(tmp_path / "userhome"))
     hl = _hooklib()
     got = []
     monkeypatch.setattr(hl, "_focused_ids", lambda read_conn=None: (got.append(read_conn), (set(), True))[1])
-    sentinel = object()
-    assert hl.build_exclusion_resolver({"session_id": SESSION}, read_conn=sentinel) is not None
-    assert got == [sentinel]
+    assert hl.build_exclusion_resolver({"session_id": SESSION}) is not None
+    assert got == []
 
 
 def test_write_route_ledger_passes_the_connection_through(home, tmp_path, monkeypatch):
@@ -370,23 +368,21 @@ def test_g_on_failure_hears_why_a_read_failed_and_the_contract_is_unchanged(home
     assert ok == []
 
 
-def test_g_on_failure_is_threaded_through_both_resolver_builders(home, tmp_path, monkeypatch):
-    """build_exclusion_resolver(..., on_failure=cb) and write_route_ledger(..., on_failure=cb) (the
-    probe live) both hand cb to the focused read: a failing connection reaches it from each.
-    The resolver is still built (fail-open). Mutation: drop the kwarg at any hop -> `heard` empty."""
+def test_g_on_failure_is_threaded_through_the_ledgers_resolver(home, tmp_path, monkeypatch):
+    """write_route_ledger(..., on_failure=cb) (the probe live) hands cb to the focused read: a failing
+    connection reaches it, and the row is still written. Mutation: drop the kwarg at any hop -> `heard` empty."""
     make_store(home)
     monkeypatch.setenv("ENGRAM_HOME", str(home))
     user_home = tmp_path / "userhome"
     monkeypatch.setenv("HOME", str(user_home))
-    _probe_live(home)
+    probe = _probe_live(home)
     hl = _hooklib()
     boom = ec.OwnerReadError("rejected")
     heard = []
-    assert hl.build_exclusion_resolver({"session_id": SESSION}, read_conn=_FailingConn(boom), on_failure=heard.append) is not None
-    assert heard == [boom]
     hl.write_route_ledger("tool_recall", SESSION, "k", "q", DAEMON_RESULT, [], {}, source="daemon",
                           read_conn=_FailingConn(boom), on_failure=heard.append)
-    assert heard == [boom, boom]
+    assert heard == [boom]
+    assert list(probe.rglob("*.jsonl")), "no ledger row was written"
 
 
 def test_g_without_on_failure_the_plumbing_passes_no_extra_kwarg(home, tmp_path, monkeypatch):
@@ -396,8 +392,10 @@ def test_g_without_on_failure_the_plumbing_passes_no_extra_kwarg(home, tmp_path,
     monkeypatch.setenv("ENGRAM_HOME", str(home))
     monkeypatch.setenv("HOME", str(tmp_path / "userhome"))
     hl = _hooklib()
+    probe = _probe_live(home)
     monkeypatch.setattr(hl, "_focused_ids", lambda read_conn=None: (set(), True))
-    assert hl.build_exclusion_resolver({"session_id": SESSION}, read_conn=object()) is not None
+    hl.write_route_ledger("tool_recall", SESSION, "k", "q", DAEMON_RESULT, [], {}, source="daemon", read_conn=object())
+    assert list(probe.rglob("*.jsonl")), "no ledger row was written"
 
 
 @pytest.mark.parametrize("probe_live", [False, True], ids=["no-probe", "probe-live"])
@@ -405,8 +403,8 @@ def test_g_without_on_failure_the_plumbing_passes_no_extra_kwarg(home, tmp_path,
 def test_g_tripwire_flag_on_a_focused_template_refusal_is_recorded_once_and_the_fire_works(
         reason, probe_live, home, tmp_path, monkeypatch):
     """Tripwire hook, flag ON, exclusion ON, the owner refuses ONLY the focused-ids template:
-    exactly ONE owner-failure line at site `focused_ids` (the hook's own spelling, shared with
-    its build-failure record), kind rejected; the tripwire nudge is still delivered and the fire
+    with the probe live exactly ONE owner-failure line at site `focused_ids` (the hook's own spelling,
+    shared with its build-failure record), kind rejected; without it none, the pins are not read (#5418); the tripwire nudge is still delivered and the fire
     exits 0 (fail-open unchanged). Mutation: no recording in the tripwire hook -> zero lines."""
     make_store(home)
     set_config(home, flag=True, extra=EXCLUSION_ON)
@@ -429,7 +427,7 @@ def test_g_tripwire_flag_on_a_focused_template_refusal_is_recorded_once_and_the_
     lines = re.findall(
         r"^engram-lesson-tripwire-hook: owner read failed: (\w+) at (\w+)"
         r"(?:, bound \d+ ms)?(?:; failed \d+ ms into the \d+ ms fire budget)?$", run.stderr, re.M)
-    assert lines == [("rejected", "focused_ids")], (lines, run.stderr)
+    assert lines == ([("rejected", "focused_ids")] if probe_live else []), (lines, run.stderr)
     assert "Nudge for tripwire one" in run.ctx, run.ctx
 
 
@@ -439,16 +437,20 @@ def test_g_tripwire_flag_off_a_failing_focused_read_records_nothing(home, tmp_pa
     make_store(home)
     set_config(home, flag=False, extra=EXCLUSION_ON)
     monkeypatch.setenv("HOME", str(tmp_path / "userhome"))
+    _probe_live(home)  # the ledger is the one reader of the pins
     mod = load_hook(home, monkeypatch)
     hl = _hooklib()
     real = hl.connect_regular_ro
+    failed = []
 
     def selective(path, *a, **k):
         if k.get("timeout") == 0.2:
+            failed.append(1)
             raise sqlite3.OperationalError("focused read down (test)")
         return real(path, *a, **k)
     monkeypatch.setattr(hl, "connect_regular_ro", selective)
     run = run_main(mod)
     assert run.exc == "SystemExit(0)", run.exc
+    assert failed, "the focused read did not run"
     assert "owner read failed" not in run.stderr
     assert "Nudge for tripwire one" in run.ctx
