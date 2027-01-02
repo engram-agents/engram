@@ -44,7 +44,8 @@ class Host:
                         ignore=shutil.ignore_patterns("__pycache__"))
         (self.plugin / "tools").mkdir()
         shutil.copy(SRC / "tools" / "viz_upgrade_check.py", self.plugin / "tools")
-        shutil.copy(SRC / "engram_home_resolver.py", self.plugin)
+        for module in ("engram_home_resolver.py", "engram_regular_io.py"):
+            shutil.copy(SRC / module, self.plugin)
         self.stubs = self.tmp / "stubs"
         self.stubs.mkdir()
         self.calls = self.tmp / "service-calls.log"
@@ -190,6 +191,19 @@ def test_unknown_is_printed_and_setup_continues(tmp_path):
     assert "state: unknown" in out
     assert "could not be checked" in out
     assert host.plist.exists()
+
+
+def test_rerun_takes_db_out_of_the_service(tmp_path):
+    host = Host(tmp_path, "Darwin")
+    root = host.root()
+    host.ok("--snapshot-root", str(root))
+    host.plist.write_text(host.plist.read_text().replace(
+        "<string>--config</string>",
+        "<string>--db</string><string>/x/knowledge.db</string><string>--config</string>"))
+    host.ok()
+    argv = plistlib.loads(host.plist.read_bytes())["ProgramArguments"]
+    assert "--db" not in argv
+    assert host.plist_root() == str(root)
 
 
 def test_unreadable_installed_unit_does_not_lose_the_root(tmp_path):

@@ -21,6 +21,8 @@ ExecStart={{PYTHON}} -m viz.workbench --bind 127.0.0.1 --port 5021 --config /etc
 
 Restart=on-failure
 RestartSec=5s
+# Exit 2 is a refused config or argument: show "failed" instead of restarting forever.
+RestartPreventExitStatus=2
 StandardOutput=journal
 StandardError=journal
 

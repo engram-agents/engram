@@ -47,6 +47,7 @@ class Fx:
         self.config = self.tmp / "agents.json"
         self.unit = self.tmp / "engram-viz-user.service"
         self.root = None
+        self.config_option = True  # False: let the unit alone name the config
 
     def with_config(self, obj, text=None):
         self.config.write_text(text if text is not None else json.dumps(obj))
@@ -69,6 +70,7 @@ class Fx:
         return args
 
     def with_unit(self, *, config=True, user=None, extra=(), exec_line=None):
+        self.config_option = config
         args = self.server_args(config=config) + list(extra)
         line = exec_line or " ".join(
             ["/usr/bin/python3", "-m", "viz.server", "--bind", "127.0.0.1", "--port", "5001"]
@@ -86,8 +88,9 @@ class Fx:
         return self
 
     def run(self, *more, json_out=True):
-        argv = [sys.executable, str(TOOL), "--config", str(self.config), "--unit",
-                str(self.unit), "--home", str(self.home)]
+        argv = [sys.executable, str(TOOL), "--unit", str(self.unit), "--home", str(self.home)]
+        if self.config_option:
+            argv += ["--config", str(self.config)]
         if json_out:
             argv.append("--json")
         argv += list(more)
@@ -145,6 +148,8 @@ SINGLE = {
         {"agents": [{"name": "alpha"}], "default": "alpha"}).with_root().with_unit(),
     "default excluded": lambda f: f.with_config(
         {"exclude": ["alpha"], "default": "alpha"}).with_root("alpha").with_unit(),
+    "unit passes --db": lambda f: f.with_config({"agents": []}).with_unit(
+        extra=["--db", "/nonexistent/knowledge.db"]),
     "plist with db": lambda f: f.with_config({"agents": [DB]}).with_plist(),
     "explicit only, no agents": lambda f: f.with_config({"agents": []}).with_unit(
         extra=["--no-autodetect"]),
@@ -154,6 +159,9 @@ SHARED = {
     "other seat with db": lambda f: f.with_config(
         {"agents": [DB, {"name": "beta", "db": "/nonexistent/b.db"}], "default": "alpha"}
     ).with_unit(),
+    "unit passes --db, other seat": lambda f: f.with_config(
+        {"agents": [{"name": "beta"}]}).with_root("beta").with_unit(
+            extra=["--db=/nonexistent/knowledge.db"]),
     "other account": lambda f: f.with_config({"agents": [DB]}).with_unit(user="root"),
     "no unit visible": lambda f: f.with_config({"agents": [DB]}),
     "other seat default without dir": lambda f: f.with_config(
@@ -271,10 +279,24 @@ def test_dropin_execstart_overrides_the_unit(tmp_path):
     assert fx.check()["state"] == "unknown"
 
 
-def test_unit_with_db_flag_is_not_ready(tmp_path):
+@pytest.mark.parametrize("build,state", [
+    (SINGLE["unit passes --db"], "single"),
+    (SHARED["unit passes --db, other seat"], "shared")])
+def test_unit_with_db_flag_you_rewrite_the_service(tmp_path, build, state):
     fx = Fx(tmp_path)
-    fx.with_config({"agents": []}).with_unit(extra=["--db", "/x/knowledge.db"])
-    assert fx.check()["state"] == "single"
+    build(fx)
+    out = fx.check()
+    assert out["state"] == state
+    assert "operator-setup-viz.sh" in paste_block(out)
+    assert "--db" in " ".join(step["say"] for step in out["you_do"])
+
+
+def test_new_group_asks_for_a_restart_of_the_computer(tmp_path):
+    fx = Fx(tmp_path)
+    SHARED["other seat with db"](fx)
+    block = paste_block(fx.check())
+    assert "restart the computer" in block
+    assert "log out" not in block
 
 
 # --- safety ------------------------------------------------------------------------------------
