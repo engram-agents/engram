@@ -1955,6 +1955,27 @@ class _EvidenceVanished(Exception):
         self.evidence_id = evidence_id
 
 
+def _author_shape_message(author_id: str) -> str:
+    """The text for a `standpoint_author_id` that is not a stable id. One copy: the warning with the hard gate off, the
+    direct gate and the gate in the owner path must say the same words."""
+    return (
+        f"standpoint_author_id '{author_id}' looks like a display name "
+        "rather than a stable ID. Use a pn_* node ID for in-graph entities, or a "
+        "namespaced string (orcid:…, doi-author:…, domain:handle) for external "
+        "authors. See #1348 convention."
+    )
+
+
+def _author_dangling_message(author_id: str) -> str:
+    """The text for a `pn_*` id that names no current person node. One copy, for both paths."""
+    return (
+        f"standpoint_author_id '{author_id}' has the pn_* shape but does "
+        "not resolve to an existing, current person node — a dangling reference. "
+        "See #1827. No current person node has this ID. Check for a typo, or mint "
+        "one: engram_add_person."
+    )
+
+
 def _observation_prepare(
     *,
     quoted_text: str,
@@ -1993,8 +2014,9 @@ def _observation_prepare(
     call but one (the polarity check, off by default, runs in `_observation_answer`).
 
     Returns the refusal text (a str, the reply of the call) or the dict the next steps use: ``fields`` and ``blocks``
-    for `_observation_write`, and the rest for `_observation_answer` and the driver. Writes nothing. It opens its own
-    store connection for the reads and closes it (a second open per call: the write step gets the driver's).
+    for `_observation_write`, and the rest for `_observation_answer` and the driver. Writes nothing. On the direct
+    path it opens its own store connection for the reads and closes it (a second open per call: the write step gets
+    the driver's); with ``facts`` it opens none.
 
     ``facts`` (#5473): None is the direct path above, as it always was. Otherwise the call runs in the engramd owner and
     this function opens the store NOWHERE: ``facts(claim, author_id, evidence)`` is called once, after every check that
@@ -2005,6 +2027,10 @@ def _observation_prepare(
     checks of a url that has no row. A mistake that can be seen without the store is named before one that needs it.
     ``made``: the vectors the caller made before the read, ``{"observation": (text, block)}``; the block is used for
     the observation when the text it was made of is the text the row will hold, exactly.
+
+    The two paths part at each test of ``facts`` below, in this order: the author gate, the one read and the checks on
+    its answer, the evidence plan, the main connection, the evidence row, the similar list, the row's metadata, and
+    the evidence inputs of the write. An edit at one of them has a second side to read.
     """
 
     # Per the bool-string-truthy lesson: bool-string truthy trap at wrapper boundary. JSON-string
@@ -2158,22 +2184,12 @@ def _observation_prepare(
         # Legacy warn-not-reject (#1348), byte-compatible with pre-#1827:
         # format check only, no dangling-pn lookup, no repair hint.
         if _author_id_bad_shape:
-            _author_id_warning = (
-                f"standpoint_author_id '{standpoint_author_id}' looks like a display name "
-                "rather than a stable ID. Use a pn_* node ID for in-graph entities, or a "
-                "namespaced string (orcid:…, doi-author:…, domain:handle) for external "
-                "authors. See #1348 convention."
-            )
+            _author_id_warning = _author_shape_message(standpoint_author_id)
     elif standpoint_author_id and facts is None:
         _gate_conn = core._get_db()
         try:
             if _author_id_bad_shape:
-                _author_id_msg = (
-                    f"standpoint_author_id '{standpoint_author_id}' looks like a display name "
-                    "rather than a stable ID. Use a pn_* node ID for in-graph entities, or a "
-                    "namespaced string (orcid:…, doi-author:…, domain:handle) for external "
-                    "authors. See #1348 convention."
-                )
+                _author_id_msg = _author_shape_message(standpoint_author_id)
                 _repair_hint = _find_person_repair_hint(_gate_conn, standpoint_author_id)
                 if _repair_hint:
                     _author_id_msg = f"{_author_id_msg} {_repair_hint}"
@@ -2184,12 +2200,7 @@ def _observation_prepare(
                     (standpoint_author_id,),
                 ).fetchone()
                 if not _pn_row:
-                    return json.dumps({"error": (
-                        f"standpoint_author_id '{standpoint_author_id}' has the pn_* shape but does "
-                        "not resolve to an existing, current person node — a dangling reference. "
-                        "See #1827. No current person node has this ID. Check for a typo, or mint "
-                        "one: engram_add_person."
-                    )})
+                    return json.dumps({"error": _author_dangling_message(standpoint_author_id)})
         finally:
             _gate_conn.close()
 
@@ -2291,22 +2302,12 @@ def _observation_prepare(
         if _hard_gate and standpoint_author_id:
             _author = _read["author"]
             if _author_id_bad_shape:
-                _author_id_msg = (
-                    f"standpoint_author_id '{standpoint_author_id}' looks like a display name "
-                    "rather than a stable ID. Use a pn_* node ID for in-graph entities, or a "
-                    "namespaced string (orcid:…, doi-author:…, domain:handle) for external "
-                    "authors. See #1348 convention."
-                )
+                _author_id_msg = _author_shape_message(standpoint_author_id)
                 if _author["hint"]:
                     _author_id_msg = f"{_author_id_msg} {_author['hint']}"
                 return json.dumps({"error": _author_id_msg})
             if re.match(r"^pn_\d+$", standpoint_author_id) and not _author["current"]:
-                return json.dumps({"error": (
-                    f"standpoint_author_id '{standpoint_author_id}' has the pn_* shape but does "
-                    "not resolve to an existing, current person node — a dangling reference. "
-                    "See #1827. No current person node has this ID. Check for a typo, or mint "
-                    "one: engram_add_person."
-                )})
+                return json.dumps({"error": _author_dangling_message(standpoint_author_id)})
         if evidence_id and _read["evidence"] is None:
             return json.dumps({"error": f"Evidence node '{evidence_id}' not found."})
 

@@ -271,6 +271,43 @@ def test_c1c_the_version_of_a_committed_file_is_stored_as_today(env, monkeypatch
     assert head in stored[0] and '"content_hash"' in stored[0], stored
 
 
+@pytest.mark.parametrize("cited_by", ["url", "id"])
+@pytest.mark.parametrize("form", ["copy_outside_the_repository", "an_older_commit_named"])
+def test_c1h_the_version_inputs_of_the_caller_reach_the_stored_row(env, monkeypatch, form, cited_by):
+    """(1) `source_repo` with `repo_path` (the cited file is a copy outside the repository that holds it) and an
+    explicit `git_sha`. Wrong build: one of the three dropped on the way, so that the copy is refused as not
+    committed, or the newest commit is stored in place of the one the caller named. By url and by id, because the
+    version is read at a different place for each."""
+    committed = committed_file(env)[len("file://"):]
+    folder = committed.rsplit("/", 1)[0]
+
+    def git(*args):
+        return subprocess.run(["git", "-C", folder, "-c", "user.name=t", "-c", "user.email=t@example.org", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    named = git("rev-parse", "HEAD")
+    if form == "copy_outside_the_repository":
+        url, inputs = source_file(env, "page-copy.md"), dict(source_repo=folder, repo_path="page.md")
+    else:
+        git("commit", "-q", "--allow-empty", "-m", "a later commit")
+        assert git("rev-parse", "HEAD") != named
+        url, inputs = "file://" + committed, dict(git_sha=named)
+    if cited_by == "url":
+        payload, setup = tool_payload(url=url, title="a local page", **inputs), None
+    else:
+        def setup(env):
+            env.call(TOOL, json.dumps(tool_payload(url=url, title="a local page", claim="An earlier claim.", **inputs)))
+        env.arm()
+        env.set_flag(ABSENT, key=FLAG)
+        install_embedder(env, monkeypatch)
+        setup(env)
+        payload = tool_payload(url="", title="", evidence_id=evidence_id_of(env, url), **inputs)
+    _off, on = same(env, monkeypatch, payload, setup=setup)
+    assert on["status"] == "created", on
+    [stored] = query(env.home, "SELECT metadata FROM nodes WHERE id = ?", (on["observation_id"],))
+    assert named in stored[0] and '"content_hash"' in stored[0], stored
+
+
 def test_c1d_the_domain_and_date_the_caller_gave_are_the_ones_stored(env, monkeypatch):
     """(1) Wrong build: the domain worked out from the url although the caller gave one; the date dropped."""
     _off, on = same(env, monkeypatch, tool_payload(domain="given.example.net", source_date="2026-01-02"))
@@ -497,6 +534,32 @@ def test_c3_the_server_opens_the_store_zero_times_over_success_refusal_and_lost_
             lost = json.loads(env.call(TOOL, json.dumps(tool_payload(url=S41, claim="A third claim about the page."))))
         assert good["status"] == "created" and "error" in refused and lost["status"] == "created", (good, refused, lost)
         assert spy.records == [], spy.records
+
+
+ROUTES = C1 + [
+    ("committed_file", lambda env: tool_payload(url=committed_file(env), title="a local page"), {}),
+    ("copy_outside_the_repository", lambda env: tool_payload(
+        url=source_file(env, "page-copy.md"), title="a local page",
+        source_repo=committed_file(env)[len("file://"):].rsplit("/", 1)[0], repo_path="page.md"), {}),
+]
+
+
+@pytest.mark.parametrize("name,payload,kw", ROUTES, ids=[c[0] for c in ROUTES])
+def test_c3b_no_form_of_the_call_makes_the_server_open_the_store(env, monkeypatch, name, payload, kw):
+    """(3) The same count, for every form of the table of (1) and two forms with a stored version: each takes its own
+    way through the preparation. Wrong build: an open left on one way only (a row cited by id, a session, a file, a
+    prediction), which the three calls of the cell above do not take."""
+    body, kw = json.dumps(payload(env)), dict(kw)
+    plant = kw.pop("plant", None)
+    with monkeypatch.context() as m:
+        with on_arm(env, m, **kw) as (o, _fake):
+            if plant:
+                plant.on(env, m)
+            spy = OpenSpy(env, m)
+            reply = json.loads(env.call(TOOL, body))
+            assert served(o) == ASKED, served(o)
+            assert reply["status"] == "created", reply
+            assert spy.records == [], spy.records
 
 
 # --- 4. the promised one: the embedder is down and the first answer is lost ----------------------------------------------
