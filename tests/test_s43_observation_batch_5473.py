@@ -749,6 +749,10 @@ NOT_SERVED_WORDS = {"owner_store_mismatch", "unknown_operation", "unregistered_t
                     "vector_index_unavailable"}
 
 
+#: The words a read of the facts is refused with for the values of one call.
+READ_REFUSED_WORDS = {"invalid_params", "invalid_vectors", "request_too_large", "request_not_serializable", "busy"}
+
+
 def test_b14_the_cases_are_the_sets(env):
     """B14. Fails when either set gains or loses a word with no case here. Wrong build: a word added to the set
     that nothing runs."""
@@ -839,20 +843,37 @@ def test_b14_an_item_that_says_nothing_usable_of_its_outcome_is_unknown_and_stop
 
 
 def test_b14_the_words_of_a_failed_read_place_as_the_table_says(env):
-    """B14. Busy and too large refuse one item; another store, an owner that does not know the read and one with no
-    vector index stop the batch; every other failed read stops it too, and none is `unknown`. Wrong build: a failed
+    """B14. The five reasons about the call itself refuse one item; another store, an owner that does
+    not know the read and one with no vector index stop the batch; every other failed read stops it too, and none is `unknown`. Wrong build: a failed
     read placed as `unknown` or as a refusal that lets the loop go on."""
     Fail = env.srv.InternalReadFailure
     place = env.srv._observation_read_outcome
-    assert place(Fail("owner_refused", "busy")) == ("refused", "busy")
-    assert place(Fail("owner_refused", "request_too_large")) == ("refused", "request_too_large")
+    assert env.srv.OBSERVATION_READ_REFUSED_REASONS == READ_REFUSED_WORDS
+    for cause in sorted(READ_REFUSED_WORDS):
+        assert place(Fail("owner_refused", cause)) == ("refused", cause), cause
+    for cause in sorted(NOT_SERVED_WORDS - {"owner_store_mismatch"}):
+        assert place(Fail("owner_refused", cause)) == ("not_served", cause), cause
     assert place(Fail("owner_store_mismatch", "different")) == ("not_served", "owner_store_mismatch")
-    assert place(Fail("owner_refused", "unknown_operation")) == ("not_served", "unknown_operation")
-    assert place(Fail("owner_refused", "vector_index_unavailable")) == ("not_served", "vector_index_unavailable")
     for failure in (Fail("client_unavailable", "ImportError"), Fail("client_raised", "OSError"),
                     Fail("owner_unavailable", "timeout"), Fail("answer_unusable", ""),
                     Fail("owner_refused", "deadline_exceeded")):
         assert place(failure) == ("unavailable", None), failure
+
+
+@pytest.mark.parametrize("claim,cause", [(123, "invalid_params"), (float("nan"), "request_not_serializable")],
+                         ids=["a_number", "not_a_number"])
+def test_b14_a_claim_the_read_does_not_take_is_refused_alone_and_item_3_is_written(env, monkeypatch, claim, cause):
+    """B14. Nothing is patched: item 2 of 3 has a claim that is no text, and the real read refuses it. Its error names
+    the cause and tells the caller to check the values; items 1 and 3 are written. Wrong builds: the refusal stops the
+    batch; the remedy blames the builds first."""
+    with monkeypatch.context() as m:
+        with arm_on(env, m):
+            reply = json.loads(env.call(BATCH, json.dumps(bp([item(1), item(2, claim=claim), item(3)]))))
+            assert observations(env) == 2
+    first, second, third = rows(reply)
+    assert [first["status"], third["status"]] == ["created", "created"] and reply["created"] == 2, reply
+    assert second["status"] == "rejected" and cause in second["error"], second
+    assert second["remedy"].startswith("check the values of this call") and BATCH_FLAG in second["remedy"], second
 
 
 # --- B15. the size limit --------------------------------------------------------------------------------------------------
@@ -907,6 +928,7 @@ def test_b15_the_public_docstring_says_fifty_for_both_states(env):
 READ_WORDS = [("client_unavailable", "ImportError"), ("client_raised", "OSError"), ("owner_unavailable", "timeout"),
               ("owner_store_mismatch", "different"), ("owner_refused", "deadline_exceeded"),
               ("owner_refused", "unknown_operation"), ("owner_refused", "request_too_large"),
+              ("owner_refused", "invalid_params"), ("owner_refused", "request_not_serializable"),
               ("owner_refused", "busy"), ("answer_unusable", "")]
 
 
@@ -918,7 +940,7 @@ def names_only_the_batch_flag(text) -> None:
 
 @pytest.mark.parametrize("word,cause", READ_WORDS, ids=[f"{w}-{c}" for w, c in READ_WORDS])
 def test_b16_each_failure_of_the_read_names_the_batch_flag_and_not_the_single_one(env, monkeypatch, word, cause):
-    """B16. The six words of the read, and the two causes with a text of their own, through a batch of one item.
+    """B16. The six words of the read, and the causes with a text of their own, through a batch of one item.
     Wrong build: `_observation_read_refusal` still names the single tool's flag."""
     with monkeypatch.context() as m:
         with arm_on(env, m) as (o, _fake):
@@ -1061,6 +1083,23 @@ def lost_readback_without_id(env):
         return env.ec.Rejected("readback_mismatch", "COMMITTED but UNVERIFIED", "inspect", request_id=kw.get("request_id"),
                                commit="committed_unverified")
     return write
+
+
+def test_b17_an_unconfirmed_item_without_an_id_after_a_written_one_keeps_the_batch_s_answer(env, monkeypatch):
+    """B17. Item 1 is written; item 2 commits, and its answer names no evidence row; item 3 is written. The batch answers
+    with all three rows and the id of item 1. Wrong build: the missing id compared with the known one (the call ends in
+    an error, the caller sees no row, and repeats items that are in the store)."""
+    with monkeypatch.context() as m:
+        with arm_on(env, m):
+            second_only = lost_readback_without_id(env)
+            patch_client(env, m, write=lambda method, n, real, kw: second_only(method, 0, real, kw) if n == 1 else None)
+            reply = json.loads(env.call(BATCH, json.dumps(THREE(env))))
+            assert observations(env) == 3
+    assert "error" not in reply and reply["created"] == 2 and reply["total"] == 3, reply
+    first, second, third = rows(reply)
+    assert [first["status"], third["status"]] == ["created", "created"], reply
+    assert second["status"] not in ("created", "not_attempted") and "COMMITTED" in json.dumps(second).upper(), second
+    assert reply["evidence_id"] == first["evidence_id"] == third["evidence_id"], reply
 
 
 def url_fails_now(env):

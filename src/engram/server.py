@@ -2390,6 +2390,13 @@ OBSERVATION_NOT_SERVED_REASONS = frozenset({
     "vector_index_unavailable"})
 
 
+#: The reasons a READ of the facts is refused with for the values of this one call: the owner's checks of the params and of
+#: the vector lent for the claim, and the client's two checks of the request. `busy` is here too: no owner answers this read
+#: with it today (a read that waited too long is `deadline_exceeded`, which stops the batch), and nothing ran when it does.
+OBSERVATION_READ_REFUSED_REASONS = frozenset({
+    "invalid_params", "invalid_vectors", "request_too_large", "request_not_serializable", "busy"})
+
+
 def _refusal_sets(tool: "str | None") -> tuple:
     """(the reasons that say the owner cannot serve the op here, the reasons that refuse one call of it) of the op of
     `tool`: each op its own closed sets, looked up by tool name. The observation op's are its own (the batch writes
@@ -3105,6 +3112,10 @@ def _observation_read_refusal(failure, flag_key: "str | None" = None) -> str:
     elif failure.word == "owner_refused" and failure.cause == "request_too_large":
         what = "the claim is too large for the read of the facts of the call"
         remedy = f"shorten the claim and repeat the call, or set engramd.{flag} to false in $ENGRAM_HOME/config.json"
+    elif failure.word == "owner_refused" and failure.cause in ("invalid_params", "request_not_serializable"):
+        what = f"a value of the call is not one the read of the facts takes ({failure.cause})"
+        remedy = ("check the values of this call (claim is a non-empty text) and repeat it; if they are right, put the MCP "
+                  f"server and the owner on the same build, or set engramd.{flag} to false in $ENGRAM_HOME/config.json")
     return json.dumps({  # the caller attaches the degraded-store warning, as to every refusal of the prepare step
         "status": "rejected",
         "tool": "engram_add_observation",
@@ -3139,7 +3150,7 @@ def _observation_prepare_defaults() -> dict:
 
 def _observation_read_outcome(failure) -> tuple:
     """(word, reason) of a read of the owner that failed. Nothing was sent that writes, so the word is never `unknown`:
-    a read that says the owner is busy, or that the request is too large, refuses this one call; one that says the
+    a read refused for the values of the call (`OBSERVATION_READ_REFUSED_REASONS`) refuses this one call; one that says the
     owner serves another store, or does not know the read or the op, or has no vector index, is `not_served`; every
     other way the read failed (the client could not be loaded or raised, the owner did not answer, the answer cannot
     be used, a refusal this table does not hold) is `unavailable`. The last two kinds stop a batch."""
@@ -3149,7 +3160,7 @@ def _observation_read_outcome(failure) -> tuple:
     if word == "owner_refused":
         if cause in OBSERVATION_NOT_SERVED_REASONS:
             return "not_served", cause
-        if cause in ("busy", "request_too_large"):
+        if cause in OBSERVATION_READ_REFUSED_REASONS:
             return "refused", cause
     return "unavailable", None
 
