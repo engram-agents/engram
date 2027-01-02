@@ -3229,6 +3229,8 @@ def test_5618_soak_refuses_a_commit_or_tree_that_is_not_the_tags(tmp_path, shims
         "v0.5.9-rc1-green",
         "v0.5.9-RC1",
         "v0.5-rc1",
+        "v0x5.9-rc1",  # each dot is a literal dot, the first
+        "v0.5x9-rc1",  # and the second
         "0.5.9-rc1",
         "vv0.5.9-rc1",
         "v0.5.9-rc1\n",
@@ -3328,6 +3330,23 @@ def test_5618_an_unsigned_candidate_tag_does_not_pass_the_gate(make_seat):
     seat = make_seat(record={"alpha_tag": RC_TAG})
     _git(seat.repo, "tag", "-a", "-m", "candidate", RC_TAG)
     _refusal(seat, "signature")  # the fake gpg is satisfied only by a signature block in the object
+
+
+@pytest.mark.parametrize("tampered", ["commit", "tier", "tree"])
+def test_5627_a_candidate_seat_gets_the_same_installed_checks_as_a_deploy_seat(make_seat, tampered):
+    seat = make_seat(tag=RC_TAG, tester=None)
+    assert "state=soak" in seat.gate().splitlines()  # control: untampered, this seat passes
+    if tampered == "commit":
+        flipped = ("0" if seat.sha[0] != "0" else "1") + seat.sha[1:12]
+        (seat.home / ".deployed-version").write_text(f"alpha_tag={RC_TAG}\nalpha_sha={flipped}\nalpha_dirty=clean\n")
+        match = "signed commit differs from the installed record"
+    elif tampered == "tier":  # the manifest is in the digested tree too: the tier refusal comes first
+        (seat.root / ".engram-build-manifest.json").write_text(json.dumps({"tier": "essential"}))
+        match = "installed tier essential, signed tier dev"
+    else:
+        (seat.root / "mod" / "a.txt").write_text("tampered\n")
+        match = "the installed tree differs from the signed digest"
+    _refusal(seat, match)
 
 
 def test_5618_the_readme_documents_the_soak_state():
