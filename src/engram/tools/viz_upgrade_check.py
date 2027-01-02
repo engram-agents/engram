@@ -791,7 +791,7 @@ class _Plan:
         self.you("Start the page with the root, as the account that runs the page, from that "
                  "account's own ENGRAM install"
                  + (" (this also rewrites the service without --db)"
-                    if "unit_db" in self.kinds else "")
+                    if "unit_db" in self.kinds and not self.service["dropin"] else "")
                  + "; if a new group was made, restart the computer first and paste the block "
                  "again (a running service manager keeps the old groups).", "\n".join(lines))
 

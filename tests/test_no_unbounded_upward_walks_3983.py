@@ -89,6 +89,8 @@ PY_ALLOW = {
         "B: finds the repo root (pytest.ini + tests/), a dev tool",
     "tools/engram-repair-embeddings.py:_private_manifest_path":
         "C: directory containment requires checking every ancestor by identity against both store directories; no runtime file lookup",
+    "tools/viz_upgrade_check.py:_db_owner":
+        "C: nearest stat-able ancestor of a seat's db that root does not own (whose directory it is), not a runtime-file lookup",
     "viz/version_info.py:find_git_root":
         "B: finds the git root of a checkout",
 }
