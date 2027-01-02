@@ -338,3 +338,30 @@ def test_p6_worktree_looking_symlink_to_good_dir_allowed(rig, good_base):
     (good_base / ".claude" / "worktrees").symlink_to(good_base)
     res = rig.run(good_base / ".claude" / "worktrees" / "h")
     _assert_ran_normally(rig, res)
+
+
+# ------------------------------------------------- the temp-root helper itself
+
+
+@pytest.fixture
+def fixed_root_dir():
+    """A folder of its own under /tmp, whatever --basetemp says."""
+    base = Path(tempfile.mkdtemp(prefix=".engram-3519-", dir="/tmp")).resolve()
+    try:
+        yield base
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_make_ephemeral_sets_tmpdir_only_outside_the_fixed_roots(monkeypatch, fixed_root_dir, good_base):
+    monkeypatch.delenv("TMPDIR", raising=False)
+    make_ephemeral(monkeypatch, fixed_root_dir)
+    assert "TMPDIR" not in os.environ
+    make_ephemeral(monkeypatch, good_base)
+    assert os.environ["TMPDIR"] == str(good_base)
+
+
+def test_p1_fixed_root_path_refused_without_tmpdir(rig, fixed_root_dir):
+    hooks = _hooks(fixed_root_dir, "h")
+    res = rig.run(hooks, unset=("TMPDIR",))
+    _assert_refused(rig, res, hooks / "engram-surface-daemon.py")
