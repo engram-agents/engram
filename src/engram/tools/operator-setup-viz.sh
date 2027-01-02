@@ -192,7 +192,7 @@ for candidate in "${PYTHON_CANDIDATES[@]}"; do
   # name the real error instead of hiding it (engram-alpha#4154). The gate checks
   # what the viz server actually reaches: the health engine (`from health import
   # engine`, as viz/data/health.py does) and tools.config_schema.
-  if gate_err="$(ENGRAM_DIR="$PLUGIN_ENGRAM_DIR" "$candidate" -c "import sys, os; sys.path.insert(0, os.environ['ENGRAM_DIR']); from health import engine; from tools.config_schema import SCHEMA" 2>&1 >/dev/null)"; then
+  if gate_err="$(ENGRAM_DIR="$PLUGIN_ENGRAM_DIR" "$candidate" -c "import sys, os; sys.path[0] = os.environ['ENGRAM_DIR']; from health import engine; from tools.config_schema import SCHEMA" 2>&1 >/dev/null)"; then
     PYTHON_BIN="$candidate"
     break
   fi
@@ -213,7 +213,7 @@ if [[ -z "$PYTHON_BIN" ]]; then
   printf '%s' "$GATE_FAILURES" >&2
   echo "       Refusing to install a viz that would show a wrong/zero score." >&2
   echo "       Check that the plugin venv has the engram deps:" >&2
-  echo "         $PLUGIN_VENV_PYTHON -c \"from health import engine\"" >&2
+  echo "         (cd $PLUGIN_ENGRAM_DIR && $PLUGIN_VENV_PYTHON -c \"from health import engine\")" >&2
   exit 1
 fi
 
@@ -239,7 +239,7 @@ WORKBENCH_MODULE_INVOCATION="-m viz.workbench"
 WORKBENCH_SERVICE_NAME="engram-workbench-user.service"
 WORKBENCH_SERVICE_DEST="$HOME/.config/systemd/user/$WORKBENCH_SERVICE_NAME"
 WORKBENCH_GATE_OK=0
-if ENGRAM_DIR="$PLUGIN_ENGRAM_DIR" "$PYTHON_BIN" -c "import sys, os; sys.path.insert(0, os.environ['ENGRAM_DIR']); import viz.workbench" 2>/dev/null; then
+if ENGRAM_DIR="$PLUGIN_ENGRAM_DIR" "$PYTHON_BIN" -c "import sys, os; sys.path[0] = os.environ['ENGRAM_DIR']; import viz.workbench" 2>/dev/null; then
   WORKBENCH_GATE_OK=1
 fi
 
@@ -270,8 +270,10 @@ VIZ_CHECK="$PLUGIN_ENGRAM_DIR/tools/viz_upgrade_check.py"
 
 # Sets KEPT_ROOT to the --snapshot-root the installed unit/plist passes, or "".
 # A unit that cannot be read stops the script: rewriting it could drop a root.
+# With --snapshot-root there is nothing to keep, so the installed unit is not read.
 _installed_root() {
   KEPT_ROOT=""
+  [[ -z "$ROOT_OPTION" ]] || return 0
   [[ -f "$1" ]] || return 0
   if [[ -f "$VIZ_CHECK" ]]; then
     if ! KEPT_ROOT="$("$PYTHON_BIN" "$VIZ_CHECK" --print-unit-root --unit "$1")"; then
@@ -309,6 +311,7 @@ _add_root_to_unit() {
 }
 
 # Runs the check on the rendered candidate, before anything installed is touched.
+# $3: the installed unit's drop-in directory, which stays in force after the install.
 _check_config() {
   if [[ ! -f "$VIZ_CHECK" ]]; then
     echo "  WARNING: $VIZ_CHECK is missing; the viz config could not be checked." >&2
@@ -318,6 +321,9 @@ _check_config() {
   local args=(--unit "$1" --home "${ENGRAM_HOME:-$HOME/.engram}")
   if [[ -n "$2" ]]; then
     args+=(--snapshot-root "$2")
+  fi
+  if [[ -n "${3-}" ]]; then
+    args+=(--dropins "$3")
   fi
   "$PYTHON_BIN" "$VIZ_CHECK" "${args[@]}" || rc=$?
   case "$rc" in
@@ -393,7 +399,7 @@ if [[ "$OS" == "Linux" ]]; then
       -e "s|{{PLUGIN_ENGRAM_DIR}}|$PLUGIN_ENGRAM_DIR|g" \
       "$SERVICE_TEMPLATE" > "$STAGED"
   _add_root_to_unit "$STAGED" "$VIZ_ROOT"
-  _check_config "$STAGED" "$VIZ_ROOT"
+  _check_config "$STAGED" "$VIZ_ROOT" "$SERVICE_DEST.d"
 
   mkdir -p "$(dirname "$SERVICE_DEST")"
   cat "$STAGED" > "$SERVICE_DEST"

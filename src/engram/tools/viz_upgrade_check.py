@@ -42,6 +42,12 @@ PS_COMMAND = "ps -axo user=,command= | grep '[v]iz\\.server'"
 VIZ_OPTIONS = ("--port", "--snapshot-root", "--db", "--config", "--bind", "--no-autodetect",
                "--access-log")
 ACCOUNT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9._-]{0,63}\$?")
+SYSTEM_SERVICE = "engram-viz.service"
+# The page account's own install, expanded by the shell the human pastes into.
+PAGE_SETUP = '"$HOME/.engram/marketplace/plugins/engram/tools/operator-setup-viz.sh"'
+# Never given to chown or chmod, whatever a service file names.
+SHARED_DIRS = ("/", "/tmp", "/var", "/srv", "/home", "/Users", "/etc", "/usr", "/private",
+               "/private/tmp", "/private/var")
 
 # The tree this file ships in: <tree>/tools/<this file>, in the source and the installed layout.
 _TREE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -89,6 +95,16 @@ def _stat(path: str, what: str):
 
 def _cat(path: str) -> str:
     return f"sudo cat {shlex.quote(path)}" if _in_command(path) else PS_COMMAND
+
+
+def _without_sudo(command: str, home) -> str:
+    """The seat controls what is under its own home, so nothing there is read as root."""
+    if not home or not command.startswith("sudo cat "):
+        return command
+    path = shlex.split(command)[2]
+    inside = (os.path.abspath(path).startswith(os.path.abspath(home) + os.sep)
+              or os.path.realpath(os.path.dirname(path)).startswith(os.path.realpath(home)))
+    return f"ls -l {shlex.quote(path)} && cat {shlex.quote(path)}" if inside else command
 
 
 def _read_bytes(path: str, what: str) -> bytes:
@@ -139,9 +155,8 @@ def _systemd_lines(text: str):
             yield key.strip(), value.strip()
 
 
-def _systemd_definition(path: str):
+def _systemd_definition(path: str, dropins: str):
     texts = [_read_bytes(path, "service file").decode("utf-8")]
-    dropins = path + ".d"
     if _stat(dropins, "drop-in directory") is not None:
         try:
             names = sorted(n for n in os.listdir(dropins) if n.endswith(".conf"))
@@ -149,31 +164,36 @@ def _systemd_definition(path: str):
             raise Unreadable(f"cannot list {_shown(dropins)}: {type(exc).__name__}", _cat(path))
         texts += [_read_bytes(os.path.join(dropins, n), "drop-in").decode("utf-8")
                   for n in names]
-    execs, user, workdir = [], None, None
-    for text in texts:
+    execs, user, workdir, from_dropin = [], None, None, False
+    for number, text in enumerate(texts):
         for key, value in _systemd_lines(text):
             if key == "ExecStart":
                 execs = execs + [value] if value else []
+                from_dropin = number > 0
             elif key == "User":
                 user = value or None
             elif key == "WorkingDirectory":
                 workdir = value.lstrip("-") or None
     if len(execs) != 1:
         raise Unreadable(f"{_shown(path)} does not have exactly one ExecStart", _cat(path))
-    return shlex.split(execs[0]), user, workdir
+    return shlex.split(execs[0]), user, workdir, dropins if from_dropin else None
 
 
-def read_service(path: str, modules=("viz.server",)) -> dict:
-    """What the service definition at `path` runs: its viz options (as written), account, cwd."""
+def read_service(path: str, modules=("viz.server",), dropins=None) -> dict:
+    """What the service definition at `path` runs: its viz options (as written), account, cwd.
+
+    systemd drop-ins are read from `dropins`, by default `<path>.d`. "dropin" in the result is
+    that directory when the ExecStart in force comes from it."""
     data = _read_bytes(path, "service file")
     plist = data.startswith(b"bplist") or data.lstrip().startswith(b"<")
+    dropin = None
     try:
         if plist:
             doc = plistlib.loads(data)
             argv = [str(a) for a in doc["ProgramArguments"]]
             user, workdir = doc.get("UserName"), doc.get("WorkingDirectory")
         else:
-            argv, user, workdir = _systemd_definition(path)
+            argv, user, workdir, dropin = _systemd_definition(path, dropins or path + ".d")
     except Unreadable:
         raise
     except Exception as exc:
@@ -218,7 +238,7 @@ def read_service(path: str, modules=("viz.server",)) -> dict:
     else:
         uid = os.stat(path).st_uid
     return {"path": path, "plist": plist, "options": options, "uid": uid, "system": system,
-            "workdir": workdir}
+            "workdir": workdir, "dropin": dropin}
 
 
 def _service_path(value: str, service: dict) -> str:
@@ -311,6 +331,7 @@ def evaluate(args) -> dict:
     except Unreadable as exc:
         result["state"] = "unknown"
         result["reasons"].append(exc.why)
+        exc.command = _without_sudo(exc.command, args.home)
         result["you_do"] = [{
             "say": "I could not read everything I need. Run this and send me what it prints; "
                    "it only reads.",
@@ -319,17 +340,20 @@ def evaluate(args) -> dict:
 
 
 def _judge(args, result) -> None:
-    home = args.home
-    if not home:
+    if not args.home:
         resolved = _runtime("engram_home_resolver").engram_home_or_none()
         if resolved is None:
             raise Unreadable("this seat's ENGRAM home cannot be resolved")
-        home = str(resolved)
+        args.home = str(resolved)
+    # Every path that may be printed is absolute: none depends on where it is pasted.
+    home = args.home = os.path.abspath(args.home)
+    if args.unit:
+        args.unit = os.path.abspath(args.unit)
 
     unit_path, others_found = _find_service(args)
     for other in others_found:
         result["notes"].append(f"a second service file exists and was not judged: {_shown(other)}")
-    service = read_service(unit_path) if unit_path else None
+    service = read_service(unit_path, dropins=args.dropins) if unit_path else None
     options = service["options"] if service else {}
     mac = service["plist"] if service else sys.platform == "darwin"
 
@@ -342,7 +366,8 @@ def _judge(args, result) -> None:
         config_path = os.path.join(home, "viz-agents.json") if mac else LINUX_CONFIG
 
     root = None
-    if args.snapshot_root:
+    # With --dropins (the setup script), a drop-in's ExecStart is what will run: its root, not ours.
+    if args.snapshot_root and not (args.dropins and service and service["dropin"]):
         root = os.path.abspath(os.path.expanduser(args.snapshot_root))
     elif options.get("--snapshot-root"):
         value = os.path.expanduser(_service_path(options["--snapshot-root"], service))
@@ -357,6 +382,10 @@ def _judge(args, result) -> None:
             f"ls -l {shlex.quote(config_path)}" if _in_command(config_path) else PS_COMMAND)
     if service is None and cfg is None:
         result["state"] = "none"
+        result["you_do"].append({
+            "say": "I see no page here, but one that runs under another account may not be "
+                   "visible to me; this looks for it and only reads.",
+            "commands": [PS_COMMAND + " || true"]})
         return
 
     seats, root_refusal = None, None
@@ -460,9 +489,33 @@ print("changed %s; the old file is %s" % (path, backup))
 """
 
 
+def _dedicated(path: str, seats) -> bool:
+    """May this directory's owner and mode be changed? Only when it serves nothing else: not a
+    system directory or anyone's home, and holding nothing but seat directories (or nothing)."""
+    name_re = _runtime("viz.data.snapshot_reader").NAME_RE
+    shared = list(SHARED_DIRS) + [os.path.expanduser("~")] + [p.pw_dir for p in pwd.getpwall()]
+    shared = {form(d) for d in shared if os.path.isabs(d)
+              for form in (os.path.normpath, os.path.realpath)}
+    if {os.path.abspath(path), os.path.realpath(path)} & shared:
+        return False
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if not (entry.is_dir(follow_symlinks=False) and name_re.fullmatch(entry.name)):
+                    return False
+                if entry.name not in seats and any(
+                        not n.startswith("latest.db") for n in os.listdir(entry.path)):
+                    return False
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def _repair(config_path: str, root=None, sudo=False) -> str:
     argv = shlex.quote(config_path) + (" " + shlex.quote(root) if root else "")
-    return f"{'sudo ' if sudo else ''}python3 - {argv} <<'EOF'\n{_REPAIR}EOF"
+    return f"{'sudo ' if sudo else ''}python3 -I - {argv} <<'EOF'\n{_REPAIR}EOF"
 
 
 class _Plan:
@@ -483,26 +536,59 @@ class _Plan:
         return ["systemctl --user restart engram-viz-user.service",
                 "systemctl --user try-restart engram-workbench-user.service"]
 
-    def _suggested_root(self):
+    def _seat_names(self):
+        cfg = self.cfg or {}
+        named = [a["name"] for a in cfg.get("agents", []) if a.get("name")]
+        named += [cfg.get("default") or "", self.own.lower()]
+        exclude = set(cfg.get("exclude", []))
+        return sorted({n for n in named if self.name_re.fullmatch(n) and n not in exclude})
+
+    def _choose_root(self):
+        """(the root the commands use, or None; a sentence when the installed one is not it)."""
+        new = "/private/var/engram-snapshots" if self.mac else "/srv/engram-snapshots"
         root = self.root
         if not root:
-            return "/private/var/engram-snapshots" if self.mac else "/srv/engram-snapshots"
-        if self.root_refusal and "symlink" in self.root_refusal[0]:
-            return os.path.realpath(root)
-        return root
+            return new, None
+        if not self.root_refusal:
+            return root, None
+        reason, detail = self.root_refusal
+        if reason == "ancestor_writable":
+            why = (f"The cause is a parent directory, not {_shown(root)} itself "
+                   f"({_shown(detail)}); changing the root's own owner or mode does not fix it")
+        else:
+            real = os.path.realpath(root) if "symlink" in reason else root
+            if _dedicated(real, self._seat_names()):
+                return real, None
+            why = (f"{_shown(root)} is refused ({reason}) and is not a directory made only for "
+                   "this, so I print nothing that changes its owner or mode")
+        if new != root and _dedicated(new, self._seat_names()):
+            return new, f"{why}. The commands here use a new directory, {new}."
+        return None, (f"{why}. Choose a new directory that only root can write, and run "
+                      "operator-setup-viz.sh --snapshot-root with it.")
 
     def _root_commands(self, root):
+        """Empty when the directory is not ours to change."""
+        if not _dedicated(root, self._seat_names()):
+            return []
         q = shlex.quote(root)
         return [f"sudo mkdir -p {q}", f"sudo chown {self.owner_group} {q}",
                 f"sudo chmod 0755 {q}"]
 
-    def _setup_command(self, root):
-        """The setup script rewrites the service from its template, which has no --db."""
-        script = os.path.join(_TREE, "tools", "operator-setup-viz.sh")
-        if not _in_command(script):
-            return None
+    def _setup_command(self, script, root):
+        """The setup script rewrites the service from its template, which has no --db.
+
+        `script` is a shell word. An old system service is stopped in the same command, and
+        comes back if the new one does not start."""
         option = f" --snapshot-root {shlex.quote(root)}" if root else ""
-        return f"bash {shlex.quote(script)}{option}"
+        command = f"bash {script}{option}"
+        if not (self.service and self.service["system"]):
+            return command
+        if self.mac:
+            self.you("Remove the old system-wide service by hand first: it holds the port.")
+            return command
+        return (f"sudo systemctl disable --now {SYSTEM_SERVICE} && {{ {command} || {{ sudo "
+                f"systemctl enable --now {SYSTEM_SERVICE}; echo 'the new page did not start: the "
+                "old system service is on again'; }; }")
 
     def _by_hand(self):
         """Repairs no command of mine makes."""
@@ -524,19 +610,41 @@ class _Plan:
                 self.me(say, _repair(self.config_path))
             else:
                 self.you(say, _repair(self.config_path, sudo=True))
+        root, changed = self.root, False
         if "root" in self.kinds:
-            root = self._suggested_root()
-            if _in_command(root):
-                self.you("Make the snapshot root a real directory that only root can write; if "
-                         "the path changed, run operator-setup-viz.sh --snapshot-root with it.",
-                         *self._root_commands(root))
+            root, problem = self._choose_root()
+            if problem:
+                self.you(problem)
+            changed = bool(root) and root != self.root
+            if root and _in_command(root):
+                commands = self._root_commands(root)
+                if commands:
+                    self.you("Make the snapshot root a real directory that only root can write.",
+                             *commands)
         self._by_hand()
-        if "unit_db" in self.kinds:
-            command = self._setup_command(self._suggested_root() if self.root else None)
-            if command:
-                self.you("The service passes --db, which the server refuses: rewrite the service "
-                         "without it (run this as the account that runs the page).", command)
-        self.me("Restart the viz service (after your part, if there is one).", *self._restart())
+        db_here = "unit_db" in self.kinds and not self._db_in_dropin()
+        system = self.service and self.service["system"]
+        script = os.path.join(_TREE, "tools", "operator-setup-viz.sh")
+        usable = _in_command(script) and _in_command(root or "") and (root or not self.root)
+        if (db_here or changed) and usable:
+            say = ("The service passes --db, which the server refuses: rewrite the service "
+                   "without it" if db_here else "Point the service at the new root")
+            self.you(say + " (run this as the account that runs the page).",
+                     self._setup_command(shlex.quote(script), root))
+        elif system and not self.mac:
+            self.you("Restart the system service, which runs the page.",
+                     f"sudo systemctl restart {SYSTEM_SERVICE}")
+        if not system:
+            self.me("Restart the viz service (after your part, if there is one).",
+                    *self._restart())
+
+    def _db_in_dropin(self):
+        """True, and said, when --db comes from a drop-in: the setup script leaves those."""
+        if "unit_db" not in self.kinds or not self.service["dropin"]:
+            return False
+        self.you(f"A drop-in in {_shown(self.service['dropin'])} passes --db, which the server "
+                 "refuses: take it out of that file by hand.")
+        return True
 
     def _seat_owner(self, name):
         """The account to own a seat's directory, or None when I cannot tell."""
@@ -551,21 +659,27 @@ class _Plan:
         return None
 
     def shared(self):
-        root = self._suggested_root()
+        root, problem = self._choose_root()
+        if problem:
+            self.you(problem)
+        if not root:
+            return
         if not _in_command(root):
             self.you("The snapshot root path has a control character: choose another root.")
             return
-        q = shlex.quote(root)
-        cfg = self.cfg or {}
-        exclude = set(cfg.get("exclude", []))
-        named = [a["name"] for a in cfg.get("agents", []) if a.get("name")]
-        named += [cfg.get("default") or "", self.own.lower()]
-        seats = sorted({n for n in named if self.name_re.fullmatch(n) and n not in exclude})
+        seats = self._seat_names()
 
         if self.service is None:
             self.you("First see which account runs the page now; this only reads.",
                      PS_COMMAND + " || true")
-        page = _name_of(self.service["uid"]) if self.service else None
+        # A per-user service has one account. Under a system service, or with none in sight, the
+        # new per-user service is run by whoever pastes this.
+        per_user = bool(self.service) and not self.service["system"] \
+            and self.service["uid"] is not None
+        page = _name_of(self.service["uid"]) if per_user else None
+        if per_user and not page:
+            self.you("I cannot name the account that runs the page: do the group and start steps "
+                     "as that account, by hand.")
         commands = [f"GROUP={GROUP}",
                     f"PAGE_USER={shlex.quote(page)}" if page else 'PAGE_USER="$(id -un)"']
         if self.mac:
@@ -576,6 +690,8 @@ class _Plan:
         else:
             commands += ['getent group "$GROUP" >/dev/null || sudo groupadd "$GROUP"',
                          'sudo usermod -aG "$GROUP" "$PAGE_USER"']
+        if per_user and not page:
+            commands = [c for c in commands if "PAGE_USER" not in c]
         self.you("Choose who may read the claim text: by default a new group with only the "
                  "page's account in it, never the group all seats share (your own private group "
                  "is fine if nobody else is in it, but adding an account to it later opens every "
@@ -605,20 +721,32 @@ class _Plan:
                 self.you("The config path has a control character, so I print no command for "
                          "it: take out the db keys by hand.")
         self._by_hand()
-        if self.service and self.service["system"]:
-            self.you("Stop the old system service, which the new one replaces; its file stays.",
-                     "sudo systemctl disable --now engram-viz.service")
-        command = self._setup_command(root)
-        if command:
-            self.you("Start the page with the root, as the account that runs the page"
-                     + (" (this also rewrites the service without --db)"
-                        if "unit_db" in self.kinds else "")
-                     + "; if a new group was made, restart the computer first and paste the "
-                     "block again (a running service manager keeps the old groups).",
-                     "if id -nG | tr ' ' '\\n' | grep -qx \"$GROUP\"; then "
-                     f"{command}; "
-                     "else echo 'restart the computer, then paste this block again'; fi")
+        self._db_in_dropin()
+        if not (per_user and not page):
+            self._start_shared(root, page)
         self._mine_shared(root)
+
+    def _start_shared(self, root, page):
+        """One guarded command: the old service is stopped only where the new one can start."""
+        tests = []
+        if page:
+            tests.append((f'[ "$(id -un)" != {shlex.quote(page)} ]', "echo " + shlex.quote(
+                f"run this part as {page}: sign in as that account and paste the block again")))
+        tests.append(('! grep -q -e --snapshot-root "$SETUP" 2>/dev/null', "echo "
+                      + shlex.quote("ENGRAM must be installed (or updated) for this account "
+                                    "first; nothing was stopped")))
+        tests.append(("id -nG | tr ' ' '\\n' | grep -qx \"$GROUP\"",
+                      self._setup_command('"$SETUP"', root)))
+        lines = [f"SETUP={PAGE_SETUP}"]
+        lines += [f"{'elif' if i else 'if'} {test}; then {then}"
+                  for i, (test, then) in enumerate(tests)]
+        lines.append("else echo 'restart the computer, then paste this block again'; fi")
+        self.you("Start the page with the root, as the account that runs the page, from that "
+                 "account's own ENGRAM install"
+                 + (" (this also rewrites the service without --db)"
+                    if "unit_db" in self.kinds else "")
+                 + "; if a new group was made, restart the computer first and paste the block "
+                 "again (a running service manager keeps the old groups).", "\n".join(lines))
 
     def _mine_shared(self, root):
         own = self.own.lower()
@@ -674,6 +802,7 @@ def main(argv=None) -> int:
     parser.add_argument("--unit", help="the systemd unit or launchd plist of the viz service")
     parser.add_argument("--home", help="this seat's ENGRAM home")
     parser.add_argument("--snapshot-root", help="judge as if the service is run with this root")
+    parser.add_argument("--dropins", help="read systemd drop-ins from here, not <unit>.d")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--print-unit-root", action="store_true",
                         help="only print the --snapshot-root that --unit passes, if any")

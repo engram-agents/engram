@@ -390,8 +390,6 @@ Skip if you don't use the viz dashboard (T2 feature, may not be installed).
 
 The plugin rebuild (Step 3) replaced the `viz/` package (`viz/server.py` and its siblings) in the plugin tree, but any running viz service still executes the **old code**. Without a restart the health dashboard silently serves stale content — it appears healthy but reports on the pre-upgrade version.
 
-**macOS note:** systemd is Linux-only. On macOS, skip to the manual-start path below. launchd integration is a known gap (see #402); it is not handled here.
-
 **Before you restart, check the config.** The new code refuses a viz config that the old code accepted, and until the restart the old process still serves. The check only reads:
 
 ```bash
@@ -399,9 +397,12 @@ ROOT="${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/en
 "$HOME/.engram/venv/bin/python3" "$ROOT/tools/viz_upgrade_check.py"; echo "exit $?"
 ```
 
-- `ready` or `none`: go on.
+- `ready`: go on.
+- `none`: go on, and hand your human the `ps` command it prints: a page under another account may not be visible to you.
 - `single` or `shared`: do the "I do" list, and hand your human the "You do" block exactly as printed. Do not run their part yourself.
 - `unknown`: this is **not** fine. Hand over the command it prints and do not call the viz step done.
+
+**macOS note:** systemd is Linux-only. On macOS, skip to the manual-start path below. launchd integration is a known gap (see #402); it is not handled here.
 
 `tools/operator-setup-viz.sh` is the canonical path (it keeps an installed `--snapshot-root`, and stops if the config needs repair; its last step
 is this same restart) — use the bare restart below only for a code-only
@@ -421,7 +422,7 @@ systemctl --user restart engram-viz-user.service && echo "viz restarted" || echo
 
 Verify the server is live with new code after the restart:
 ```bash
-agent=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]+'/config.json'))['agent_name'])" "${ENGRAM_HOME:-$HOME/.engram}")
+agent=$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]+'/config.json'))['agent_name'])" "${ENGRAM_HOME:-$HOME/.engram}")
 curl -s "http://localhost:5001/api/health?agent=$agent" | python3 -m json.tool
 ```
 Scope the call with `?agent=` -- on a viz host that serves several agents' graphs the unscoped endpoint returns the first configured agent's graph, not yours. A `health_score` field in the response, for your own `agent`, confirms the viz server is up.
