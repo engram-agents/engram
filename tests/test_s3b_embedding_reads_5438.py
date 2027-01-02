@@ -2421,33 +2421,6 @@ def test_g_nothing_but_the_written_boolean_turns_the_route_on(fx, monkeypatch):
     assert PATTERN not in tap.served, tap.served
 
 
-def test_g_no_shipped_step_writes_or_defaults_the_setting():
-    """G (contract 12, control). Only the server, the owner and the tool-body module read the setting; three more files
-    name it once each, in a message that says when sqlite-vec is off. It is not on the default-ON list: no install or
-    upgrade step, template or script can turn it on by name. Mutant: an installer or upgrade step that writes it, a
-    second naming line in a message-only file, or a `DEFAULT_ON` entry."""
-    repo = SRC.parent.parent
-    listed = subprocess.run(["git", "ls-files", "-z"], cwd=repo, capture_output=True, check=True).stdout
-    naming = []
-    for rel in listed.decode("utf-8").split("\0"):
-        if not rel or rel.startswith(("tests/", "docs/")) or not (repo / rel).is_file():
-            continue
-        if EMBED_FLAG.encode() in (repo / rel).read_bytes():
-            naming.append(rel)
-    message_only = ["src/engram/engram_core.py", "src/engram/hooks/claude/engram-session-start-hook.py",
-                    "src/engram/skills/claude/engram-health-exam/SKILL.md"]
-    assert sorted(naming) == sorted(message_only + ["src/engram/engram_tool_reads.py", "src/engram/engramd_owner.py",
-                                                    "src/engram/server.py"]), naming
-    for rel in message_only:
-        assert (repo / rel).read_bytes().count(EMBED_FLAG.encode()) == 1, rel
-    sys.path.insert(0, str(SRC))
-    try:
-        import engramd_owner_flags
-    finally:
-        sys.path.remove(str(SRC))
-    assert EMBED_FLAG not in engramd_owner_flags.DEFAULT_ON
-
-
 @requires_linux_owner
 def test_g_an_owner_without_the_vector_index_says_so_only_where_a_lent_vector_was_used(fx, monkeypatch):
     """G (contract 18), as changed by #5297 (U4). The embedding pattern is refused in ONE request, with no
