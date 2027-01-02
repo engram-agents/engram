@@ -87,12 +87,14 @@ the user-facing changes; changes to tests and CI alone are not listed.
   1. In the config file, remove every `db` key and also the `default` key. Removing only `db` is not enough: without a
      shared folder, a `default` is refused too. Editing the file under `/etc` needs root.
   2. If the start command of the dashboard has a `--db` option, take it out.
-  3. Restart the dashboard. It shows your agent's own copy, which the agent's engramd owner publishes by default. If
-     `snapshot_publish` in the agent's `config.json` turns this off, or no owner runs, there is no fresh copy to show.
-     The service looks for the agent's home in `~/.engram`; for another home, set `ENGRAM_HOME` in the service.
+  3. Reload the service definition if you changed it (`systemctl --user daemon-reload` on Linux), then restart the
+     dashboard. It works when your agent's graph shows nodes. It shows your agent's own copy, which the agent's
+     engramd owner publishes by default. If `snapshot_publish` in the agent's `config.json` turns this off, or no
+     owner runs, there is no fresh copy to show. The service looks for the agent's home in `~/.engram`; for another
+     home, set `ENGRAM_HOME` in the service.
 
   **Several agents on one computer, or a dashboard under another account.** Keep this order, because each step needs
-  the one before it. Steps 1 to 3 and step 5 are for the person who runs the computer; step 4 is for each agent, in
+  the one before it. Steps 1 to 3, 5 and 6 are for the person who runs the computer; step 4 is for each agent, in
   its own home.
   1. Choose the group that may read the copies. They contain the text of each agent's claims, so do not use a group
      that all the agents share. Make a new one with only the dashboard's account in it:
@@ -128,8 +130,8 @@ the user-facing changes; changes to tests and CI alone are not listed.
      ```
 
      Use `"full"`: the graph page does not open a `"narrow"` copy. The agent then checks that `latest.db` is in its
-     folder, with the mode `-rw-r-----` and the group from step 1. If it is not, the owner's log has a line
-     `snapshot publish: outcome` with the reason.
+     folder, with the mode `-rw-r-----` and the group from step 1. If it is not, look for lines that
+     start with `snapshot publish` in `engramd-owner.log` in the agent's ENGRAM home; they give the reason.
   5. In the start command of the dashboard's service (and of the workbench's, if you run it), take out `--db` if it is
      there and add `--snapshot-root /srv/engram-snapshots`. Then reload and restart the service. If you made a new
      group, restart the computer instead: a service that keeps running after you log out does not get the new group
