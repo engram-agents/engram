@@ -115,11 +115,13 @@ def commands(out, which=("i_do", "you_do")):
 
 
 def paste_block(out):
-    lines = [out["paste_first"]] if out.get("paste_first") else []
-    for step in out["you_do"]:
-        lines.append("# " + step["say"])
-        lines.extend(step["commands"])
-    return "\n".join(lines) + "\n"
+    """The block a human pastes, as the tool printed it."""
+    return out.get("paste", "")
+
+
+def sentence_line(say):
+    """A step's sentence as a no-op command: no shell option is needed to paste it."""
+    return ": " + shlex.quote(say.replace("'", "\u2019"))
 
 
 # --- fixtures by expected state --------------------------------------------------------------
@@ -219,8 +221,12 @@ def test_text_and_json_carry_the_same_content(tmp_path):
     out = fx.check()
     text = fx.run(json_out=False).stdout
     assert "state: shared" in text
-    for step in out["i_do"] + out["you_do"]:
+    for step in out["i_do"]:
         assert step["say"] in text
+    for step in out["you_do"]:
+        assert sentence_line(step["say"]) in text
+    assert out["paste"] in text
+    for step in out["i_do"] + out["you_do"]:
         for command in step["commands"]:
             assert command.splitlines()[0] in text
 
@@ -1056,12 +1062,15 @@ def test_block_pasted_into_zsh_on_a_terminal(tmp_path, monkeypatch, capsys):
     assert "zsh: " not in said, said[-3000:]
 
 
-def test_text_output_starts_the_block_with_the_zsh_line(tmp_path):
+def test_sentences_in_the_block_are_commands_not_comments(tmp_path):
     fx = Fx(tmp_path)
     SHARED["other seat with db"](fx)
-    lines = fx.run(json_out=False).stdout.splitlines()
-    assert lines[lines.index("----- begin -----") + 1] == (
-        "setopt interactive_comments 2>/dev/null || true")
+    out = fx.check()
+    block = paste_block(out)
+    assert block.startswith(sentence_line(out["you_do"][0]["say"]) + "\n")
+    for step in out["you_do"]:
+        assert sentence_line(step["say"]) in block.splitlines()
+        assert "# " + step["say"] not in block
 
 
 # --- the repair never goes through a link ---------------------------------------------------------
