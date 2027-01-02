@@ -390,9 +390,21 @@ Skip if you don't use the viz dashboard (T2 feature, may not be installed).
 
 The plugin rebuild (Step 3) replaced the `viz/` package (`viz/server.py` and its siblings) in the plugin tree, but any running viz service still executes the **old code**. Without a restart the health dashboard silently serves stale content — it appears healthy but reports on the pre-upgrade version.
 
+**Before you restart, check the config.** The new code refuses a viz config that the old code accepted, and until the restart the old process still serves. The check only reads:
+
+```bash
+ROOT="${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}"
+"$HOME/.engram/venv/bin/python3" "$ROOT/tools/viz_upgrade_check.py"; echo "exit $?"
+```
+
+- `ready`: go on.
+- `none`: go on, and tell your human the line it prints: a dashboard under another account may not be visible to you.
+- `single` or `shared`: do the "I do" list, and hand your human the "You do" block exactly as printed. Do not run their part yourself.
+- `unknown`: this is **not** fine. Hand over the command it prints and do not call the viz step done.
+
 **macOS note:** systemd is Linux-only. On macOS, skip to the manual-start path below. launchd integration is a known gap (see #402); it is not handled here.
 
-`tools/operator-setup-viz.sh` is the canonical path (idempotent; its last step
+`tools/operator-setup-viz.sh` is the canonical path (it keeps an installed `--snapshot-root`, and stops if the config needs repair; its last step
 is this same restart) — use the bare restart below only for a code-only
 refresh where setup is already known-good.
 

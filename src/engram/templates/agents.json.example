@@ -1,16 +1,13 @@
 {
-  "_comment": "Viz server config for several agents' graphs. Used by `viz_server.py --config <this file>`. The viz process needs read access to each listed knowledge.db — the recommended pattern is a shared `agents` POSIX group that owns each agent's $ENGRAM_HOME. Lives at ~/.config/engram-viz/agents.json or /etc/engram-viz/agents.json for systemd-managed installs. The default agent loads when ?agent= is omitted.",
+  "_comment": "Optional viz config: labels for seats. The server shows the seats of the snapshot root (--snapshot-root DIR, one directory per seat, each filled by that seat's own publish step) and opens no live store, so a 'db' key is refused. 'label' names a seat of that root. A 'default' is accepted only when that seat has a directory in the root, so leave it out unless it does. Pass this file with --config; on Linux the service reads /etc/engram-viz/agents.json.",
   "agents": [
     {
       "name": "agent-a",
-      "label": "Agent A (Claude)",
-      "db": "/path/to/ENGRAM_HOME/knowledge.db"
+      "label": "Agent A"
     },
     {
       "name": "agent-b",
-      "label": "Agent B (Gemini)",
-      "db": "/home/agent-bob/.engram-gemini/knowledge.db"
+      "label": "Agent B"
     }
-  ],
-  "default": "agent-a"
+  ]
 }

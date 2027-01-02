@@ -33,6 +33,13 @@
 #   engram-viz-setup            # via symlink (created by this script)
 #   tools/operator-setup-viz.sh # direct invocation
 #   tools/operator-setup-viz.sh --dry-run  # print resolved paths + import check; don't install
+#   tools/operator-setup-viz.sh --snapshot-root /abs/dir  # serve the seats of that root
+#
+# The snapshot root (engram#5246): --snapshot-root DIR is written into the unit
+# (or plist). Without the option, a root the installed unit already has is kept.
+# Before the service is touched, tools/viz_upgrade_check.py judges the service
+# about to be installed; if the config needs repair it prints what to do and
+# this script stops.
 #
 # What this script does:
 #   1. Resolves PLUGIN_ENGRAM_DIR from this script's own real path.
@@ -107,12 +114,43 @@ VIZ_PY="$PLUGIN_ENGRAM_DIR/viz/server.py"
 VIZ_MODULE_INVOCATION="-m viz.server"
 
 # ---------------------------------------------------------------------------
-# --dry-run / --check flag
+# Arguments
 # ---------------------------------------------------------------------------
+USAGE="usage: operator-setup-viz.sh [--dry-run|--check] [--snapshot-root /absolute/dir]"
+
+# A root goes into a sed replacement, a systemd ExecStart and an XML plist.
+# Refused: relative paths; control characters; | & \ (sed); " \ % $ (systemd);
+# < > & (XML). Spaces and apostrophes are fine.
+_root_usable() {
+  case "$1" in
+    /*) ;;
+    *) printf "ERROR: the snapshot root must be an absolute path, got '%s'\n" "$1" >&2; return 1 ;;
+  esac
+  case "$1" in
+    *[[:cntrl:]]*|*'|'*|*'&'*|*'\'*|*'"'*|*'%'*|*'$'*|*'<'*|*'>'*)
+      printf '%s\n' "ERROR: the snapshot root may not contain control characters or any of | & \\ \" % \$ < >" >&2
+      return 1 ;;
+  esac
+}
+
 DRY_RUN=0
-if [[ "${1:-}" == "--dry-run" || "${1:-}" == "--check" ]]; then
-  DRY_RUN=1
-fi
+ROOT_OPTION=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run|--check) DRY_RUN=1 ;;
+    --snapshot-root)
+      if [[ $# -lt 2 ]]; then echo "ERROR: --snapshot-root needs a directory" >&2; exit 2; fi
+      shift
+      _root_usable "$1" || exit 2
+      ROOT_OPTION="$1" ;;
+    --snapshot-root=*)
+      _root_usable "${1#--snapshot-root=}" || exit 2
+      ROOT_OPTION="${1#--snapshot-root=}" ;;
+    -h|--help) echo "$USAGE"; exit 0 ;;
+    *) printf "ERROR: unknown argument '%s'\n%s\n" "$1" "$USAGE" >&2; exit 2 ;;
+  esac
+  shift
+done
 
 # ---------------------------------------------------------------------------
 # Verify viz/server.py is present (plugin bundle integrity check)
@@ -154,7 +192,7 @@ for candidate in "${PYTHON_CANDIDATES[@]}"; do
   # name the real error instead of hiding it (engram-alpha#4154). The gate checks
   # what the viz server actually reaches: the health engine (`from health import
   # engine`, as viz/data/health.py does) and tools.config_schema.
-  if gate_err="$(ENGRAM_DIR="$PLUGIN_ENGRAM_DIR" "$candidate" -c "import sys, os; sys.path.insert(0, os.environ['ENGRAM_DIR']); from health import engine; from tools.config_schema import SCHEMA" 2>&1 >/dev/null)"; then
+  if gate_err="$(ENGRAM_DIR="$PLUGIN_ENGRAM_DIR" "$candidate" -c "import sys, os; sys.path[0] = os.environ['ENGRAM_DIR']; from health import engine; from tools.config_schema import SCHEMA" 2>&1 >/dev/null)"; then
     PYTHON_BIN="$candidate"
     break
   fi
@@ -175,7 +213,7 @@ if [[ -z "$PYTHON_BIN" ]]; then
   printf '%s' "$GATE_FAILURES" >&2
   echo "       Refusing to install a viz that would show a wrong/zero score." >&2
   echo "       Check that the plugin venv has the engram deps:" >&2
-  echo "         $PLUGIN_VENV_PYTHON -c \"from health import engine\"" >&2
+  echo "         (cd $PLUGIN_ENGRAM_DIR && $PLUGIN_VENV_PYTHON -c \"from health import engine\")" >&2
   exit 1
 fi
 
@@ -201,7 +239,7 @@ WORKBENCH_MODULE_INVOCATION="-m viz.workbench"
 WORKBENCH_SERVICE_NAME="engram-workbench-user.service"
 WORKBENCH_SERVICE_DEST="$HOME/.config/systemd/user/$WORKBENCH_SERVICE_NAME"
 WORKBENCH_GATE_OK=0
-if ENGRAM_DIR="$PLUGIN_ENGRAM_DIR" "$PYTHON_BIN" -c "import sys, os; sys.path.insert(0, os.environ['ENGRAM_DIR']); import viz.workbench" 2>/dev/null; then
+if ENGRAM_DIR="$PLUGIN_ENGRAM_DIR" "$PYTHON_BIN" -c "import sys, os; sys.path[0] = os.environ['ENGRAM_DIR']; import viz.workbench" 2>/dev/null; then
   WORKBENCH_GATE_OK=1
 fi
 
@@ -217,10 +255,91 @@ fi
 echo
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
+  if [[ -n "$ROOT_OPTION" ]]; then
+    echo "  snapshot root:     $ROOT_OPTION"
+  fi
   echo "--- dry-run: import gate passed. Would install with the above settings. ---"
   echo "--- No changes made. ---"
   exit 0
 fi
+
+# ---------------------------------------------------------------------------
+# Snapshot root and the config check (engram#5246)
+# ---------------------------------------------------------------------------
+VIZ_CHECK="$PLUGIN_ENGRAM_DIR/tools/viz_upgrade_check.py"
+
+# Sets KEPT_ROOT to the --snapshot-root the installed unit/plist passes, or "".
+# A unit that cannot be read stops the script: rewriting it could drop a root.
+# With --snapshot-root there is nothing to keep, so the installed unit is not read.
+_installed_root() {
+  KEPT_ROOT=""
+  [[ -z "$ROOT_OPTION" ]] || return 0
+  [[ -f "$1" ]] || return 0
+  if [[ -f "$VIZ_CHECK" ]]; then
+    if ! KEPT_ROOT="$("$PYTHON_BIN" "$VIZ_CHECK" --print-unit-root --unit "$1")"; then
+      echo "ERROR: cannot tell whether $1 has a snapshot root." >&2
+      echo "       Nothing was changed. Run again with --snapshot-root <dir>." >&2
+      exit 1
+    fi
+  elif grep -q -- '--snapshot-root' "$1"; then
+    echo "ERROR: $1 has a snapshot root and this bundle cannot read it back." >&2
+    echo "       Nothing was changed. Run again with --snapshot-root <dir>." >&2
+    exit 1
+  fi
+  if [[ -n "$KEPT_ROOT" ]]; then
+    _root_usable "$KEPT_ROOT" || {
+      echo "       (read from $1; pass --snapshot-root <dir> to replace it)" >&2
+      exit 1
+    }
+  fi
+}
+
+# _add_root FILE DIR SED_EXPRESSION: put the root into a rendered unit or plist.
+_add_root() {
+  [[ -n "$2" ]] || return 0
+  sed -e "$3" "$1" > "$1.new"
+  cat "$1.new" > "$1"
+  rm -f "$1.new"
+  if ! grep -qF -- "$2" "$1"; then
+    echo "ERROR: could not write the snapshot root into the rendered service file." >&2
+    exit 1
+  fi
+}
+
+_add_root_to_unit() {
+  _add_root "$1" "$2" "/^ExecStart=/s|\$| --snapshot-root \"$2\"|"
+}
+
+# Runs the check on the rendered candidate, before anything installed is touched.
+# $3: the installed unit's drop-in directory, which stays in force after the install.
+_check_config() {
+  if [[ ! -f "$VIZ_CHECK" ]]; then
+    echo "  WARNING: $VIZ_CHECK is missing; the viz config could not be checked." >&2
+    return 0
+  fi
+  local rc=0
+  local args=(--unit "$1" --home "${ENGRAM_HOME:-$HOME/.engram}")
+  if [[ -n "$2" ]]; then
+    args+=(--snapshot-root "$2")
+  fi
+  if [[ -n "${3-}" ]]; then
+    args+=(--dropins "$3")
+  fi
+  "$PYTHON_BIN" "$VIZ_CHECK" "${args[@]}" || rc=$?
+  case "$rc" in
+    0) ;;
+    1)
+      echo >&2
+      echo "ERROR: the viz config needs repair (see above). The service was not touched." >&2
+      exit 1 ;;
+    *)
+      echo "  WARNING: the viz config could not be checked; continuing." >&2
+      echo "  The viz config could not be checked; continuing." ;;
+  esac
+}
+
+STAGE_DIR="$(mktemp -d)"
+trap 'rm -rf "$STAGE_DIR"' EXIT
 
 # ---------------------------------------------------------------------------
 # OS detection
@@ -266,11 +385,24 @@ if [[ "$OS" == "Linux" ]]; then
     exit 1
   fi
 
-  mkdir -p "$(dirname "$SERVICE_DEST")"
+  _installed_root "$SERVICE_DEST"
+  VIZ_ROOT="${ROOT_OPTION:-$KEPT_ROOT}"
+  if [[ -z "$ROOT_OPTION" && -n "$VIZ_ROOT" ]]; then
+    echo "  keeping the installed snapshot root: $VIZ_ROOT"
+  fi
+  # The workbench keeps a root of its own; otherwise it gets the viz server's.
+  _installed_root "$WORKBENCH_SERVICE_DEST"
+  WORKBENCH_ROOT="${ROOT_OPTION:-${KEPT_ROOT:-$VIZ_ROOT}}"
 
+  STAGED="$STAGE_DIR/$SERVICE_NAME"
   sed -e "s|{{PYTHON}}|$PYTHON_BIN|g" \
       -e "s|{{PLUGIN_ENGRAM_DIR}}|$PLUGIN_ENGRAM_DIR|g" \
-      "$SERVICE_TEMPLATE" > "$SERVICE_DEST"
+      "$SERVICE_TEMPLATE" > "$STAGED"
+  _add_root_to_unit "$STAGED" "$VIZ_ROOT"
+  _check_config "$STAGED" "$VIZ_ROOT" "$SERVICE_DEST.d"
+
+  mkdir -p "$(dirname "$SERVICE_DEST")"
+  cat "$STAGED" > "$SERVICE_DEST"
 
   echo "  unit → $SERVICE_DEST"
 
@@ -304,6 +436,7 @@ if [[ "$OS" == "Linux" ]]; then
       sed -e "s|{{PYTHON}}|$PYTHON_BIN|g" \
           -e "s|{{PLUGIN_ENGRAM_DIR}}|$PLUGIN_ENGRAM_DIR|g" \
           "$WORKBENCH_TEMPLATE" > "$WORKBENCH_SERVICE_DEST"
+      _add_root_to_unit "$WORKBENCH_SERVICE_DEST" "$WORKBENCH_ROOT"
 
       echo "  unit → $WORKBENCH_SERVICE_DEST"
 
@@ -376,6 +509,22 @@ elif [[ "$OS" == "Darwin" ]]; then
     exit 1
   fi
 
+  _installed_root "$PLIST_DEST"
+  VIZ_ROOT="${ROOT_OPTION:-$KEPT_ROOT}"
+  if [[ -z "$ROOT_OPTION" && -n "$VIZ_ROOT" ]]; then
+    echo "  keeping the installed snapshot root: $VIZ_ROOT"
+  fi
+
+  STAGED="$STAGE_DIR/$PLIST_LABEL.plist"
+  sed -e "s|{{PYTHON}}|$PYTHON_BIN|g" \
+      -e "s|{{PLUGIN_ENGRAM_DIR}}|$PLUGIN_ENGRAM_DIR|g" \
+      -e "s|{{ENGRAM_HOME}}|$ENGRAM_HOME|g" \
+      -e "s|{{VIZ_CONFIG}}|$VIZ_CONFIG|g" \
+      "$PLIST_TEMPLATE" > "$STAGED"
+  _add_root "$STAGED" "$VIZ_ROOT" \
+    "s|<string>--config</string><string>[^<]*</string>|&<string>--snapshot-root</string><string>$VIZ_ROOT</string>|"
+  _check_config "$STAGED" "$VIZ_ROOT"
+
   mkdir -p "$AGENTS_DIR"
 
   # Step 1: Back up any existing plist before overwriting, then render and install
@@ -388,11 +537,7 @@ elif [[ "$OS" == "Darwin" ]]; then
     echo "  existing plist backed up → $BACKUP_DEST"
   fi
 
-  sed -e "s|{{PYTHON}}|$PYTHON_BIN|g" \
-      -e "s|{{PLUGIN_ENGRAM_DIR}}|$PLUGIN_ENGRAM_DIR|g" \
-      -e "s|{{ENGRAM_HOME}}|$ENGRAM_HOME|g" \
-      -e "s|{{VIZ_CONFIG}}|$VIZ_CONFIG|g" \
-      "$PLIST_TEMPLATE" > "$PLIST_DEST"
+  cat "$STAGED" > "$PLIST_DEST"
 
   echo "  plist → $PLIST_DEST"
 

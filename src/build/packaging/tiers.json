@@ -870,6 +870,11 @@
       "tier": "convenience"
     },
     {
+      "path": "tools/viz_upgrade_check.py",
+      "tier": "convenience",
+      "note": "engram#5246: read-only check of the viz config and service definition, run by operator-setup-viz.sh and by the upgrade skill's viz step. Stdlib plus the viz package's snapshot reader; same tier as the setup script."
+    },
+    {
       "path": "tools/setup-surface-daemon-service.sh",
       "tier": "convenience"
     },
