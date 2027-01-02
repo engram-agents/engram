@@ -3,7 +3,8 @@ the six focus tools that write (#5449, unit S-4.2; flag `engramd.focus_via_owner
 (unit S-4.3 of #2652; flag `engramd.creates_via_owner`; `engram_ask`, `engram_goal_tension`,
 `engram_add_conjecture`, `engram_contradict`, `engram_add_axiom`, `engram_add_definition`,
 `engram_add_goal`, `engram_derive`, `engram_add_trust_signal`, `engram_add_person`,
-`engram_add_cornerstone`, `engram_add_task`, `engram_report_feeling` and `engram_add_observation` so far).
+`engram_add_cornerstone`, `engram_add_task`, `engram_report_feeling`, `engram_add_observation` and
+`engram_add_lesson` so far).
 
 The decorated wrappers stay in `server.py` with the same name, signature and docstring. Each calls `run_body` here
 (flag `engramd.updates_via_owner` OFF, the default) or asks the engramd owner to run it (flag ON). The owner calls
@@ -64,7 +65,8 @@ CREATED_ID_KEYS = {"engram_ask": "question_id", "engram_goal_tension": "tension_
                    "engram_derive": "derivation_id",
                    "engram_add_trust_signal": "trust_signal_id", "engram_add_person": "person_id",
                    "engram_add_cornerstone": "cornerstone_id", "engram_add_task": "task_id",
-                   "engram_report_feeling": "feeling_id", "engram_add_observation": "observation_id"}
+                   "engram_report_feeling": "feeling_id", "engram_add_observation": "observation_id",
+                   "engram_add_lesson": "lesson_id"}
 #: Per tool, the reply keys that name ids the call MENTIONS beside the one it creates, which the create's read-back
 #: follows too (an evidence row, a prediction row). Mentioned, not new: an `evidence_id` can be an old row.
 MENTIONED_ID_KEYS: dict = {"engram_add_observation": ("evidence_id", "prediction_id")}
@@ -132,6 +134,12 @@ _ADD_CORNERSTONE_FIELDS = frozenset({
     "prior_frame", "triggering_experience", "supporting_ids", "generalized_by",
 })
 _ADD_TASK_FIELDS = frozenset({"description", "goal_id", "implements_ids", "parent_task_id", "scope"})
+_ADD_LESSON_FIELDS = frozenset({
+    "claim", "incident_ids", "scaffolding_nudge", "logical_chain",
+    "reasoning_type", "context_ids", "situation_pattern", "bypass_prose_check",
+    "prevention_type", "tripwire_priority", "recall_summary", "recall_keywords",
+    "generalized_by",
+})
 _REPORT_FEELING_FIELDS = frozenset({
     "reported_state", "trigger", "categorical_tag",
     "intensity_hint", "context_ids",
@@ -572,6 +580,13 @@ def engram_add_observation(payload_json, finish):
     return finish(json.dumps(_observation_mod._observation_op_body(payload_json)))
 
 
+def engram_add_lesson(payload_json, finish):
+    params, err = _checked(payload_json, _ADD_LESSON_FIELDS)
+    if err:
+        return err
+    return finish(_epistemic_mod._add_lesson_impl(**params))
+
+
 def _filled(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -668,7 +683,28 @@ def new_node_fields(tool: str, params: dict) -> "dict | None":
         if (_filled(state) and _filled(params.get("trigger")) and (not tag or isinstance(tag, str))
                 and _tasks_mod._feeling_intensity(params.get("intensity_hint", -1.0))[1] is None):
             return {"node_type": "feeling_report", "claim": _tasks_mod._feeling_claim(state)}
+    if tool == "engram_add_lesson":
+        return _lesson_fields(params)
     return None
+
+
+def _lesson_fields(params: dict) -> "dict | None":
+    """`new_node_fields` for `engram_add_lesson`: None for each refusal `_add_lesson_impl` makes from the params alone,
+    and for a value it raises on. The incidents and parents are a look in the store: such a call is embedded, then
+    refused."""
+    try:
+        refusal, checked = _epistemic_mod._check_lesson_payload(**params)
+        if refusal is not None:
+            return None
+        # These run in the body after its looks in the store, and raise there on some values.
+        core.REASONING_CLASS.get(params.get("reasoning_type", "inductive_generalization"))
+        _epistemic_mod._lesson_ids(params.get("context_ids", ""))
+        _epistemic_mod._lesson_ids(params.get("generalized_by", ""))
+    except Exception:  # noqa: BLE001 -- the body raises on the same value
+        return None
+    _ids, summary, keywords = checked[:3]
+    return {"node_type": "lesson", "claim": params["claim"], "recall_summary": summary or None,
+            "recall_keywords": json.dumps(keywords) if keywords else None}
 
 
 def _derivation_fields(params: dict) -> "dict | None":
@@ -769,6 +805,8 @@ def run_body(tool: str, payload_json: str, finish=None, server_facts=None) -> st
         return engram_report_feeling(payload_json, finish, server_facts)
     if tool == "engram_add_observation":
         return engram_add_observation(payload_json, finish)
+    if tool == "engram_add_lesson":
+        return engram_add_lesson(payload_json, finish)
     raise KeyError(tool)
 
 
@@ -813,6 +851,7 @@ RETRY_CLASSES = {
     "engram_add_task": "appends",  # a second run creates a second task
     "engram_report_feeling": "appends",  # a second run creates a second report
     "engram_add_observation": "appends",  # a second run creates a second observation
+    "engram_add_lesson": "appends",  # a second run creates a second lesson
 }
 
 _LIST_FOCUSED, _FOCUS_SETS = "engram_list_focused", "engram_focus_sets"
@@ -864,7 +903,8 @@ _CREATED_TEXT_FIELDS = {"engram_ask": "question", "engram_goal_tension": "descri
                         "engram_derive": "claim",
                         "engram_add_trust_signal": "claim", "engram_add_person": "name",
                         "engram_add_cornerstone": "title", "engram_add_task": "description",
-                        "engram_report_feeling": "reported_state", "engram_add_observation": "claim"}
+                        "engram_report_feeling": "reported_state", "engram_add_observation": "claim",
+                        "engram_add_lesson": "claim"}
 
 
 def search_step(tool: str) -> str:
@@ -1126,6 +1166,11 @@ REPLY_FIELDS = {
                    for key in ("detail", "message")),
         "evidence_type_conflict.existing original_url_conflict.existing person_mentions.person_name "
         "person_mentions.message"),
+    # The similar lessons are not here: the server reads them itself and adds them to the reply.
+    "engram_add_lesson": _fields(
+        "status lesson_id reasoning_class importance_anchored embedding_failure",
+        "claim reasoning_type scaffolding_nudge prevention_type tripwire_priority incident_nodes context_nodes "
+        "generalized_by unarmed_warning recall_summary_overrun embedding_failure.detail embedding_failure.message"),
 }
 
 # --- the focus replies ------------------------------------------------------------------------------------
@@ -1393,6 +1438,37 @@ def _checked_task_keys(form: dict, params: dict) -> None:
         raise ValueError("engram_add_task: the stored form of the reply is not one of this call")
 
 
+#: The keys every lesson reply has that the call's params fill.
+_LESSON_KEYS = ("claim", "reasoning_type", "scaffolding_nudge", "prevention_type", "tripwire_priority",
+                "incident_nodes", "context_nodes")
+
+
+def _checked_lesson_form(form: dict) -> dict:
+    """`form` of an `engram_add_lesson` reply if its stored values are ones the body gives, each of its keys is a
+    declared one and no `echo` field holds a value; ValueError otherwise. The text holds no value and no key of the
+    form. Used when the row is written and when it is read."""
+    declared, node_id = REPLY_FIELDS["engram_add_lesson"], form.get("lesson_id")
+    if not (form.get("status") == "created" and isinstance(node_id, str) and node_id
+            and form.get("importance_anchored") is True
+            and form.get("reasoning_class") in (*core.REASONING_CLASS.values(), "unknown")
+            and all(key in declared for key in form)
+            and all(value is None for key, value in form.items() if declared[key] == _E)):
+        raise ValueError("engram_add_lesson: the stored form of the reply holds a value this tool never gives")
+    return form
+
+
+def _checked_lesson_keys(form: dict, params: dict) -> None:
+    """ValueError unless `form` has the keys that the body gives for this call: a key that the row has lost is refused,
+    never left out of the reply. `embedding_failure` cannot be told from the call."""
+    echoed = echo_values("engram_add_lesson", params)
+    command = not params.get("situation_pattern") and _epistemic_mod._is_command_shaped(params.get("claim"))
+    if not (all(key in form for key in _LESSON_KEYS)
+            and ("generalized_by" in form) == bool(echoed["generalized_by"])
+            and ("unarmed_warning" in form) == command
+            and ("recall_summary_overrun" in form) == (echoed["recall_summary_overrun"] is not None)):
+        raise ValueError("engram_add_lesson: the stored form of the reply is not one of this call")
+
+
 #: The keys of a feeling report's reply, `embedding_failure` aside.
 _FEELING_KEYS = frozenset({
     "status", "feeling_id", "claim", "no_confidence", "nudge_source", "categorical_tag", "intensity_hint",
@@ -1640,6 +1716,8 @@ def minimal_form(tool: str, reply: dict, indexes: "dict | None" = None) -> dict:
         form[_STORED_CODES_KEY] = _checked_letters(tool, indexes)  # inside the write's transaction: nothing is stored
     if tool == "engram_add_task":
         _checked_task_form(form)  # inside the write's transaction, like the letters
+    if tool == "engram_add_lesson":
+        _checked_lesson_form(form)
     return form
 
 
@@ -1712,6 +1790,20 @@ def echo_values(tool: str, params: dict, facts: "dict | None" = None) -> dict:
         return {"description": params.get("description"),
                 "serves_goal": goal_id, "non_current_goal_id": goal_id,
                 "parent_task": parent_id, "non_current_parent_task_id": parent_id}
+    if tool == "engram_add_lesson":
+        ids = _epistemic_mod._lesson_ids
+        summary = core._validate_recall_fields(params.get("recall_summary"), None)[0]
+        return {"claim": params.get("claim"),
+                "reasoning_type": params.get("reasoning_type", "inductive_generalization"),
+                "scaffolding_nudge": params.get("scaffolding_nudge"),
+                "prevention_type": params.get("prevention_type", "advisory"),
+                "tripwire_priority": params.get("tripwire_priority", "normal"),
+                "incident_nodes": list(dict.fromkeys(ids(params.get("incident_ids", "")))),
+                "context_nodes": ids(params.get("context_ids", "")),
+                # From the call, not from a new look in the store: a parent may have been superseded since.
+                "generalized_by": list(dict.fromkeys(ids(params.get("generalized_by", "")))),
+                "unarmed_warning": _epistemic_mod._UNARMED_WARNING,
+                "recall_summary_overrun": core._recall_summary_overrun_note(len(summary or ""))}
     return {}
 
 
@@ -1935,6 +2027,8 @@ def render(tool: str, form: dict, params: dict, post_results: list, stored: dict
     if tool == "engram_add_task":
         _checked_task_keys(_checked_task_form(form), params)
         echoed["implements"] = _task_implements(form, params)  # needs the new id, so it is not in `echo_values`
+    if tool == "engram_add_lesson":
+        _checked_lesson_keys(_checked_lesson_form(form), params)
     if "context_nodes" in echoed:  # #5524: these come from the params, so the new node's own id is taken out again
         echoed["context_nodes"] = core._without_self_id(echoed["context_nodes"], form.get(CREATED_ID_KEYS[tool]))
     if tool in CODED_CREATES:
@@ -1991,6 +2085,7 @@ def render(tool: str, form: dict, params: dict, post_results: list, stored: dict
 POST_COMMIT_TOOLS = frozenset({
     "engram_add_edge", "engram_remove_edge", "engram_retype_edge", "engram_update_lesson",
     "engram_lesson_register_incident", "engram_register_exemplar", "engram_goal_tension", "engram_add_task",
+    "engram_add_lesson",
 })
 
 #: Run when a committed write's own list of post-commit calls cannot be recovered (its reply was too large to

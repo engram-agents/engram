@@ -39,6 +39,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -313,14 +314,22 @@ class DirectProxy:
         return self._c.execute(sql, params)
 
 
+def probe_live(home) -> None:
+    """The route probe is live for SID, with no earlier row: its ledger is the one reader of the pins (#5418)."""
+    probe = Path(str(home)) / "probe" / "mods-recall" / SID
+    shutil.rmtree(probe, ignore_errors=True)
+    (probe / "routes").mkdir(parents=True)
+
+
 def fire(mod, home, monkeypatch, flag: bool, prompt=PROMPT, owner_kind="fake", mutate=None):
-    """One full main() fire with the flag ON/OFF (in-context exclusion enabled); returns
+    """One full main() fire with the flag ON/OFF (in-context exclusion enabled, probe live); returns
     (Run, raw) where raw is the list of (path, sql, args, rows) the hook read from the store, taken
     at the connection boundary on whichever path answered: the owner shim class (statements and the
     typed chain op) or a proxy on the hook's direct connections (plus the direct chain walk's
     result). `mutate`, if given, patches the NEW (owner) side only."""
     set_config(home, flag=flag, exclusion=True)
     reset_state(home)
+    probe_live(home)
     raw: list = []
     with monkeypatch.context() as m:
         owner = owner_of(owner_kind, home) if flag else contextlib.nullcontext()
@@ -818,7 +827,7 @@ def test_c2_flag_on_a_full_fire_opens_the_store_zero_times(owner_kind, probe_liv
     assert any(p.endswith("pack/knowledge.db") or p.endswith("pack" + os.sep + "knowledge.db") for p in so.others), so.others
     assert {SQL_EMBED, SQL_ACTIVE, SQL_SETS, SQL_COUNT, "df", "chain"} <= set(seen), seen
     assert "ping" not in seen, seen   # row 6 is derived from the SQL_EMBED read: no ping on a healthy fire
-    if exclusion or probe_live:
+    if probe_live:  # the exclusion itself reads no pins (#5418)
         assert SQL_FOCUSED in seen, seen
     else:
         assert SQL_FOCUSED not in seen, seen
@@ -1328,6 +1337,8 @@ def test_c6_the_restore_read_is_issued_once_per_fire_and_serves_both_answers(bre
 
 # Owner requests of ONE healthy flag-ON fire (exclusion ON, restore set, daemon stubbed, FakeOwner):
 # N at bc845fac (ping-only liveness) and K now (liveness derived from the fire's own restore read).
+# #5418 took one request away (the pins read of the exclusion) and brought one: the pinned node `ob_0002`
+# is no longer dropped, so its line is rendered and its chain is read.
 HEALTHY_CALLS_BC845FAC = 9
 HEALTHY_CALLS_NOW = 8
 
@@ -1359,6 +1370,7 @@ def test_c6_a_healthy_flag_on_fire_makes_exactly_the_pinned_owner_calls(home, mo
     assert sqls.count(SQL_EMBED) == 1, new
     assert "ping" not in methods, new
     assert SQL_LIVENESS not in sqls
+    assert SQL_FOCUSED not in sqls, new  # the exclusion reads no pins (#5418)
     assert len(new) == HEALTHY_CALLS_NOW, (len(new), HEALTHY_CALLS_NOW, methods)
 
 
@@ -1586,26 +1598,26 @@ def refuse_only_focused(monkeypatch, reason):
     monkeypatch.setattr(ec, "read", fake)
 
 
-@pytest.mark.parametrize("probe_live", [False, True], ids=["no-probe", "probe-live"])
+@pytest.mark.parametrize("live", [False, True], ids=["no-probe", "probe-live"])
 @pytest.mark.parametrize("reason", REFUSALS)
-def test_focused_ids_template_refusal_is_recorded_once_and_the_fire_still_works(reason, probe_live, home, monkeypatch):
-    """Flag ON, exclusion ON, the owner refuses ONLY the focused-ids template: the fire records
-    exactly ONE owner-failure line at site `_focused_ids` (kind rejected; with the probe live two
-    resolvers read it and it is still one line), and fails open as before: nothing is dropped (the
+def test_focused_ids_template_refusal_is_recorded_once_and_the_fire_still_works(reason, live, home, monkeypatch):
+    """Flag ON, exclusion ON, the owner refuses ONLY the focused-ids template: with the probe live the
+    fire records exactly ONE owner-failure line at site `_focused_ids` (kind rejected); without it
+    none, the pins are not read (#5418). It fails open as before: nothing is dropped (the
     focused node's line is still rendered), the other owner reads work (the dormant pointer is
     there), exit 0, and no other site is blamed. Mutation: removing the recording in the hook
     (or in _hooklib) -> zero lines -> red."""
     make_surface_store(home)
     set_config(home, flag=True, exclusion=True)
-    if probe_live:
-        (Path(str(home / "h")) / ".engram" / "probe" / "mods-recall" / SID / "routes").mkdir(parents=True)
+    if live:
+        probe_live(home)
     mod = load_hook(home, monkeypatch)
     refuse_only_focused(monkeypatch, reason)
     with FakeOwner(home):
         run = run_main(mod)
     assert run.exc == "SystemExit(0)", run.exc
     lines = re.findall(r"^engram-surface-hook: owner read failed: (\w+) at (\w+)" + OWNER_LINE_TAIL + "$", run.stderr, re.M)
-    assert lines == [("rejected", "_focused_ids")], (lines, run.stderr)
+    assert lines == ([("rejected", "_focused_ids")] if live else []), (lines, run.stderr)
     assert "focused summary two" in run.ctx and "saved focus-set 'dormant-hit'" in run.ctx, run.ctx
 
 
@@ -1615,10 +1627,13 @@ def test_focused_ids_failure_with_the_flag_off_records_nothing_and_changes_nothi
     direct path -> an `owner read failed` line appears -> red."""
     make_surface_store(home)
     set_config(home, flag=False, exclusion=True)
+    probe_live(home)
     mod = load_hook(home, monkeypatch)
     hl = sys.modules["_hooklib"]
+    failed = []
 
     def boom(*a, **k):
+        failed.append(1)
         raise sqlite3.OperationalError("focused read down (test)")
     real = hl.connect_regular_ro
 
@@ -1630,6 +1645,7 @@ def test_focused_ids_failure_with_the_flag_off_records_nothing_and_changes_nothi
     monkeypatch.setattr(hl, "connect_regular_ro", selective)
     run = run_main(mod)
     assert run.exc == "SystemExit(0)"
+    assert failed, "the focused read did not run"
     assert "owner read failed" not in run.stderr and "could NOT be read" not in run.ctx
     assert "focused summary two" in run.ctx
 
@@ -1643,6 +1659,7 @@ def test_statements_sent_to_the_owner_are_registered_templates_or_typed_ops(home
     df / chain / ping op. Mutation: a reworded SQL string in the owner path -> unregistered."""
     make_surface_store(home, restore="set")
     set_config(home, flag=True, exclusion=True)
+    probe_live(home)
     mod = load_hook(home, monkeypatch)
     with FakeOwner(home) as owner:
         run_main(mod)
@@ -1650,7 +1667,7 @@ def test_statements_sent_to_the_owner_are_registered_templates_or_typed_ops(home
     stmts = [statement_of(r["method"], r.get("params"))[0] for r in owner.requests if r["method"] != "ping"]
     assert stmts
     assert all(s in registered_sql() or s in (SQL_VOCAB, "chain") for s in stmts), stmts
-    # the in-context-exclusion-ON path IS in this fire (set_config exclusion=True): its focused-ids
+    # the probe is live in this fire, so the ledger's focused-ids
     # SQL was sent and is registered, so template drift on it reddens here; so is the row-6 read.
     assert SQL_FOCUSED in stmts and SQL_FOCUSED in registered_sql(), stmts
     assert SQL_LIVENESS not in stmts and SQL_EMBED in stmts, stmts   # row 6 adds no statement

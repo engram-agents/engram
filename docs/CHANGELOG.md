@@ -21,6 +21,11 @@ with an `-alpha` suffix during the alpha phase.
   the text alone can show (an invented url scheme, a recall flag that contradicts its text), a vector block that is not of the row's text
   or the store's current model, and a call whose evidence row, author or turn it cannot confirm, each by its own
   word [part of #5473].
+- `engramd.creates_via_owner` (default off, config only): when on, `engram_add_lesson` also creates its lesson inside
+  the engramd owner, in one transaction, recorded in the owner's write ledger. The server first reads the similar
+  lessons through the owner and adds them to the reply of a created lesson. A read that is refused or fails does not
+  stop the write, and the reply says so in `similar_existing_incomplete`. The incident and trigger caches are rebuilt
+  after the commit [part of #5473].
 
 ### Changed
 
@@ -37,6 +42,12 @@ with an `-alpha` suffix during the alpha phase.
 - The log writer and the session start hook put a `session_id` into a file name only if it is 1 to 128 ASCII letters,
   digits, `.`, `_` or `-` and starts with a letter or digit. For any other id the log writer writes nothing and says
   so in one stderr line, and the session start hook writes no session file (addresses #5467).
+- With `recall_in_context_exclusion.enabled` on (default off), recall no longer leaves a node out because it is newer
+  than the session's start or because it is pinned. A node that a helper made, and a pin that the start text cut, now
+  reach the main session. What was shown in this context window, or stands in the last compaction summary, is still
+  left out. On the prompt route the separate `same_session_echo` guard still holds a new node back for its first
+  10 minutes. On the tool route, what was shown is now recorded also when the owner's client cannot be loaded; before,
+  the same hint could come again (addresses #5418).
 - The Codex wake bridge (`codex-umwelt-wake.py`) no longer stops at a thread that Codex marked `systemError`, for
   example after a usage limit. It starts a turn there after a delay that grows from 1 to 30 minutes, puts the
   messages of a wake turn that failed back in the queue, does not pass over a newer thread in error for an older idle

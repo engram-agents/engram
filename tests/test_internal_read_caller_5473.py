@@ -106,6 +106,14 @@ def test_the_model_runs_once_over_one_whole_call(fx):
 
 
 @requires_linux_owner
+def test_a_claim_with_capitals_is_searched_in_full(fx):
+    """The owner finds the lent vector by the exact text, so the block carries the claim as it is written."""
+    with fx.owner():
+        answer, failure = fx.srv._internal_read_via_owner(OP, request(fx, claim="The Count Is Thirty"))
+    assert failure is None and answer["similar"]["ran"] == "full"
+
+
+@requires_linux_owner
 def test_a_search_that_fails_alone_is_an_answer_with_its_facts(fx, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError(MARK)

@@ -16,7 +16,7 @@ from _owner_platform import requires_linux_owner
 from _s41_harness import (ABSENT, BEFORE_WRITE_PATHS, EXPECTED, FIELD_CLASS_NAMES, FLAG_KEY, NOOPS,
                           RETRY_CLASS_NAMES, SCENARIOS, SRC, TESTS, Env, leaf_paths, path_matches, tool_writes)
 from _s42_harness import EXPECTED as FOCUS_WRITE_NAMES  # the six focus writes (#5449), by name
-from _s43_harness import (ax_plain, cj_plain, cs_plain, ct_plain, df_plain, dv_plain, fl_plain, gl_plain, gt_full,
+from _s43_harness import (ax_plain, cj_plain, cs_plain, ct_plain, df_plain, dv_plain, fl_plain, gl_plain, gt_full, ls_plain,
                           plain, pn_plain, tk_goal, ts_plain)  # one creating payload per create tool
 
 SCHEMA_PINS = TESTS / "fixtures" / "s41_tool_schema_5437.json"
@@ -199,7 +199,8 @@ def test_post_commit_membership_is_generated_from_what_the_bodies_do(env, monkey
                "engram_add_trust_signal": ts_plain, "engram_add_person": pn_plain,
                "engram_add_cornerstone": cs_plain,
                "engram_add_task": tk_goal,  # a goal: without one the body has no post-commit call
-               "engram_report_feeling": fl_plain}
+               "engram_report_feeling": fl_plain,
+               "engram_add_lesson": ls_plain}
     # The observation op takes the owner's own payload and vector blocks, which this file's calls (the server's
     # tools, with their own arguments) cannot send; its post-commit part is measured in test_s43_observation_owner_5473.
     assert set(creates) | {"engram_add_observation"} == set(tool_writes().CREATE_WRITES), (

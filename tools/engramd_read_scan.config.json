@@ -110,6 +110,7 @@
   "hooks/claude/_hooklib.py:_in_context_for",
   "hooks/claude/_hooklib.py:_state_module",
   "hooks/claude/_hooklib.py:_shown_record_ids",
+  "hooks/claude/_hooklib.py:_in_live_context",
   "hooks/claude/_hooklib.py:_in_helper_context",
   "hooks/claude/_hooklib.py:append_shown_record",
   "hooks/claude/_hooklib.py:_shown_record_candidate_session",

@@ -493,12 +493,13 @@ def test_a_row_changed_after_the_commit_is_not_durable_each_alone(env, monkeypat
 # --- the owed fixes of #5563 ------------------------------------------------------------------------------------------
 
 
-def test_the_internal_read_failure_says_only_the_type_is_in_the_log(env, caplog):
+@pytest.mark.parametrize("internal", ["engram_add_lesson_read", "engram_add_observation_read"])
+def test_the_internal_read_failure_says_only_the_type_is_in_the_log(env, caplog, internal):
     """The detail of an internal read that raised no longer says 'the detail is in the owner log': the log holds the
     exception type only, and the cell reads the log to check it. CONTROL for the other branch: a tool read keeps
     its wording and its flag remedy."""
     eo = env.eo
-    internal = sorted(eo.INTERNAL_READ_METHODS)[0]
+    assert eo.INTERNAL_READ_METHODS == {"engram_add_lesson_read", "engram_add_observation_read"}  # a third joins the list above
     with caplog.at_level(logging.WARNING, logger="engramd_owner"):
         out = eo.EngramdOwner._tool_read_body_failed(None, internal, RuntimeError("PLANT-quoted-parameter"))
     assert out["reason"] == "tool_read_body_failed"
