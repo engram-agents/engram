@@ -375,7 +375,10 @@ def test_c6_unit_pins_engram_home_in_the_environment(rendered):
 
 # ---- installer: ephemeral refusal applies to the OWNER script's path -------------
 
-def test_owner_mode_refuses_an_ephemeral_owner_script_path(sb):
+def test_owner_mode_refuses_an_ephemeral_owner_script_path(sb, monkeypatch):
+    # only outside the temp roots, so a default run still needs the installer's fixed roots
+    if not str(sb.tmp.resolve()).startswith(("/tmp/", "/private/", "/var/")):
+        monkeypatch.setenv("TMPDIR", str(sb.tmp))
     r = sb.run("--owner", engram_home=str(sb.tmp / "seat-a"), allow_path=False)
     assert r.returncode == 2, (r.returncode, r.stdout, r.stderr)
     assert "engramd_owner.py" in r.stderr and "ephemeral" in r.stderr
