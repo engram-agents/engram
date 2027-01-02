@@ -484,11 +484,30 @@ def _judge(args, result) -> None:
 
 
 _REPAIR = r"""# viz-config-repair: drop 'db' keys, and 'default' unless it has a directory in the root
-import json, os, shutil, sys, time
+import json, os, stat, sys, time, errno
 path = sys.argv[1]
 root = sys.argv[2] if len(sys.argv) > 2 else None
-with open(path, encoding="utf-8") as f:
-    cfg = json.load(f)
+
+
+def refuse(why):
+    print("%s %s; nothing was changed" % (path, why))
+    sys.exit(1)
+
+
+# This may run as root: no link is followed, and what is read is what gets written.
+if os.path.islink(path):
+    refuse("is a symlink")
+where = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+try:
+    fd = os.open(os.path.basename(path), os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=where)
+except OSError as exc:
+    refuse("is a symlink" if exc.errno == errno.ELOOP else "cannot be opened: %s" % exc.strerror)
+info = os.fstat(fd)
+if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+    refuse("is not a plain file with one name")
+config = os.fdopen(fd, "r+b")
+old = config.read()
+cfg = json.loads(old.decode("utf-8"))
 before = json.dumps(cfg, sort_keys=True)
 for entry in cfg.get("agents", []):
     entry.pop("db", None)
@@ -503,17 +522,21 @@ stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
 count = 0
 while True:
     backup = "%s.bak-%s%s" % (path, stamp, "-%d" % count if count else "")
-    try:
-        out = open(backup, "xb")  # never over an existing backup
+    try:  # a new file only: never over a backup, never through a link
+        copy = os.open(os.path.basename(backup), os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                       | os.O_NOFOLLOW, 0o600, dir_fd=where)
         break
     except FileExistsError:
         count += 1
-with out, open(path, "rb") as src:
-    out.write(src.read())
-shutil.copystat(path, backup)
-with open(path, "w", encoding="utf-8") as f:
-    json.dump(cfg, f, indent=2)
-    f.write("\n")
+with os.fdopen(copy, "wb") as out:
+    out.write(old)
+    out.flush()
+    os.fchmod(out.fileno(), stat.S_IMODE(info.st_mode))
+    os.utime(out.fileno(), ns=(info.st_atime_ns, info.st_mtime_ns))
+config.seek(0)
+config.truncate()
+config.write((json.dumps(cfg, indent=2) + "\n").encode("utf-8"))
+config.close()
 print("changed %s; the old file is %s" % (path, backup))
 if default and "default" not in cfg:
     print("dropped 'default' (seat %r)" % default)
@@ -819,6 +842,17 @@ class _Plan:
 # --- output ----------------------------------------------------------------------------------------
 
 
+def paste_block(steps) -> str:
+    """The "You do" block. Its sentences are no-op commands, not comments: an interactive zsh (the
+    macOS default) reads a whole paste before running any of it, with comments off, so an
+    apostrophe or a parenthesis in a comment breaks the paste. Quoted after `:` it does nothing."""
+    lines = []
+    for step in steps:
+        lines.append(": " + shlex.quote(step["say"].replace("'", "\u2019")))
+        lines += step["commands"]
+    return "".join(line + "\n" for line in lines)
+
+
 def render(result: dict) -> str:
     lines = [f"state: {result['state']}"]
     lines += [f"  - {reason}" for reason in result["reasons"]]
@@ -835,9 +869,7 @@ def render(result: dict) -> str:
     else:
         lines.append("You do: paste this as one block.")
         lines.append("----- begin -----")
-        for step in result["you_do"]:
-            lines.append(f"# {step['say']}")
-            lines += step["commands"]
+        lines.append(result["paste"].rstrip("\n"))
         lines.append("----- end -----")
     return "\n".join(lines) + "\n"
 
@@ -877,6 +909,8 @@ def main(argv=None) -> int:
                   "notes": [], "i_do": [], "you_do": [{
                       "say": "Run this and send me what it prints; it only reads.",
                       "commands": [PS_COMMAND]}]}
+    if result["you_do"]:
+        result["paste"] = paste_block(result["you_do"])
     sys.stdout.write(json.dumps(result, indent=2) + "\n" if args.json else render(result))
     return EXIT[result["state"]]
 
